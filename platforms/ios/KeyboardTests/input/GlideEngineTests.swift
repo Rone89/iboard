@@ -16,9 +16,12 @@ final class GlideEngineTests: XCTestCase {
     super.tearDown()
   }
 
-  /// 测试宿主随扩展一起暂存了词典三件套（project.yml 的 glide-engine 文件夹引用）。
+  /// 测试宿主随扩展一起暂存了精简后的 `glide.wmdict`（不再打包未使用的 `pinyin.wmcd` / `ngrams.wmcn`）。
   func testGlidebeamAssetsAreAvailableInTestHost() {
     XCTAssertTrue(GlideEngineChoice.glidebeamAvailable)
+    XCTAssertNotNil(Bundle.main.url(forResource: "glide", withExtension: "wmdict", subdirectory: "glide-engine"))
+    XCTAssertNil(Bundle.main.url(forResource: "pinyin", withExtension: "wmcd", subdirectory: "glide-engine"))
+    XCTAssertNil(Bundle.main.url(forResource: "ngrams", withExtension: "wmcn", subdirectory: "glide-engine"))
   }
 
   func testPreferenceRoundTripAndDefault() {
@@ -28,6 +31,78 @@ final class GlideEngineTests: XCTestCase {
     XCTAssertEqual(GlideEnginePreference.defaults.string(forKey: GlideEnginePreference.key), "glidebeam")
     GlideEnginePreference.choice = .msime
     XCTAssertEqual(GlideEnginePreference.choice, .msime)
+  }
+
+  /// GlideBeam 仅应在中文 26 键全拼时预热与使用；九键、双拼、网格、本地模式和英文均必须返回 false。
+  func testShouldUseGlideBeamOnlyInChinese26KeyQuanpin() {
+    XCTAssertTrue(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: true,
+        inputScheme: .quanpin,
+        usesLetterGrid: false,
+        isInLocalMode: false
+      )
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .msime,
+        isChineseMode: true,
+        inputScheme: .quanpin,
+        usesLetterGrid: false,
+        isInLocalMode: false
+      )
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: true,
+        inputScheme: .nineKey,
+        usesLetterGrid: false,
+        isInLocalMode: false
+      ),
+      "九键模式不应预热或调用 GlideBeam"
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: true,
+        inputScheme: .shuangpin,
+        usesLetterGrid: false,
+        isInLocalMode: false
+      ),
+      "双拼模式不应预热或调用 GlideBeam"
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: false,
+        inputScheme: .quanpin,
+        usesLetterGrid: false,
+        isInLocalMode: false
+      ),
+      "纯英文模式不应预热或调用 GlideBeam"
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: true,
+        inputScheme: .quanpin,
+        usesLetterGrid: true,
+        isInLocalMode: false
+      ),
+      "14/18 键字母网格不应预热或调用 GlideBeam"
+    )
+    XCTAssertFalse(
+      GlideEnginePreference.shouldUseGlideBeam(
+        choice: .glidebeam,
+        isChineseMode: true,
+        inputScheme: .quanpin,
+        usesLetterGrid: false,
+        isInLocalMode: true
+      ),
+      "本地模式不应预热或调用 GlideBeam"
+    )
   }
 
   /// 26 键的固定测试布局：三排 QWERTY，键 37×45、列距 6（与 iOS 27 官方度量同量级）。
@@ -128,6 +203,13 @@ final class GlideEngineTests: XCTestCase {
     XCTAssertFalse(readings.isEmpty)
     XCTAssertEqual(readings.first, "xian")
     XCTAssertEqual(Set(readings).count, readings.count)
+
+    let scored = engine.decodeScoredReadings(samples: samples, letters: letters, frames: rects, limit: 5)
+    XCTAssertEqual(scored.map(\.reading), readings)
+    XCTAssertTrue(scored.allSatisfy { $0.score.isFinite })
+    if scored.count >= 2 {
+      XCTAssertNotEqual(scored.first?.score, scored.last?.score, "GlideBeam 应透传真实的区分度分数")
+    }
 
     let expectation = expectation(description: "async glide decode")
     engine.decodeReadingsAsync(samples: samples, letters: letters, frames: rects, limit: 5) { asyncReadings in

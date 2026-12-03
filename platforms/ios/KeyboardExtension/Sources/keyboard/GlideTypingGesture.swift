@@ -10,10 +10,16 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   var letterIndex: @MainActor (UIView) -> Int? = { _ in nil }
   /// 二十六个字母键在手势所在视图坐标里的布局矩形，按 a..z 排列；按下时取一次，整笔滑行都用它。
   var keyFrames: @MainActor () -> [CGRect] = { [] }
+  /// 微软双拼第 27 键 `;` 的布局矩形（非微软双拼时为 nil），用于识别滑向 `;` 键起滑。
+  var semicolonFrame: @MainActor () -> CGRect? = { nil }
   /// 按下键是否允许纵向直接起滑（当同键启用了同向角标纵滑时收紧）。
   var allowsVerticalGlide: @MainActor (Int, CGPoint, CGPoint) -> Bool = { _, _, _ in true }
   /// 按下时刻是否正处于快速点按打字节律内（26 键连打时提高起滑门槛防误触）。
   var isRapidTyping: @MainActor () -> Bool = { false }
+  /// 距上一次普通字母点按经过的秒数（供 `.smoothDecay` 平滑衰减起滑曲线使用；无近期点按时返回 nil）。
+  var timeSinceLastTap: @MainActor () -> TimeInterval? = { nil }
+  /// 起滑阈值曲线策略，出厂默认 `.discrete` 保持既有手感不变，供 A/B 对比切入 `.smoothDecay`。
+  var startThresholdCurve: GlideTyping.StartThresholdCurve = .discrete
   /// 按下键是否已触发角标符号或长按弹窗；一旦触发立即放弃滑行判定，避免横移拖选时误抢手势。
   var shouldAbortBeforeStarting: @MainActor (Int) -> Bool = { _ in false }
   var onBegan: @MainActor () -> Void = {}
@@ -23,6 +29,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   var onEnded: @MainActor ([GlideTyping.Sample], [CGRect]) -> Void = { _, _ in }
   /// 系统打断了滑行（来电、键盘收起等），什么都不发送。
   var onCancelled: @MainActor () -> Void = {}
+  /// 滑行开始后因过短误滑、早期双指滚键或系统取消而被丢弃时上报原始轨迹与原因，供调试录制器排查吞滑手势。
+  var onDropped: @MainActor (String, [GlideTyping.Sample], [CGRect], CGFloat) -> Void = { _, _, _, _ in }
 
   /// 系统预测的下一帧触点（仅用于轨迹笔尖视觉超前补偿，从不写入解码采样 `samples`）。
   private(set) var predictedPoints: [CGPoint] = []
@@ -36,7 +44,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var downTime: TimeInterval = 0
   private var startedInGap = false
   private var rapidTypingAtDown = false
+  private var timeSinceLastTapAtDown: TimeInterval?
   private var frames: [CGRect] = []
+  private var semicolon: CGRect?
   private var samples: [GlideTyping.Sample] = []
   /// 滑行已经开始、还没有交给 `onEnded` 或 `onCancelled`。手势不经过抬手或系统取消就被重置时（例如被停用）据此补一次 `onCancelled`，键区不会一直挡着新的手指。
   private var unfinished = false
@@ -70,6 +80,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
             && cumulativePathLength < refSpan * 1.35
         }
         if isEarlyRollover {
+          onDropped("early_rollover", samples, frames, cumulativePathLength)
           state = .cancelled
           unfinished = false
           onCancelled()
@@ -116,7 +127,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     downLocation = location
     downTime = touch.timestamp
     rapidTypingAtDown = isRapidTyping()
+    timeSinceLastTapAtDown = timeSinceLastTap()
     self.frames = frames
+    self.semicolon = semicolonFrame()
     cumulativePathLength = 0
     samples = [GlideTyping.Sample(x: downLocation.x, y: downLocation.y, milliseconds: 0)]
   }
@@ -145,7 +158,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
                                  allowsVerticalGlide: allowVertical,
                                  rapidTyping: rapidTypingAtDown,
                                  startedInGap: startedInGap,
-                                 velocity: velocity) {
+                                 velocity: velocity,
+                                 semicolon: semicolon,
+                                 timeSinceLastTap: timeSinceLastTapAtDown,
+                                 elapsedSinceDown: elapsed,
+                                 thresholdCurve: startThresholdCurve) {
         state = .began
         unfinished = true
         onBegan()
@@ -163,6 +180,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     }
     if let view { record(touch, in: view) }
     if GlideTyping.isAccidentalShortSlip(samples: samples, frames: frames, pathLength: cumulativePathLength) {
+      onDropped("short_slip", samples, frames, cumulativePathLength)
       state = .cancelled
       unfinished = false
       onCancelled()
@@ -180,6 +198,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       state = .failed
       return
     }
+    onDropped("touches_cancelled", samples, frames, cumulativePathLength)
     state = .cancelled
     unfinished = false
     onCancelled()
@@ -195,6 +214,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     startedInGap = false
     rapidTypingAtDown = false
     frames = []
+    semicolon = nil
     samples = []
     predictedPoints = []
     cumulativePathLength = 0
@@ -216,12 +236,20 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   }
 }
 
-/// 滑行时跟着手指画在键盘上的轨迹：1:1 复刻 Y 键盘的 `SwipeTrailView`
-/// （几何见 `SwipeTrailGeometry`，自 GlideKeyboard MIT 移植）——单一
-/// `CAShapeLayer`、固定半透明灰填充、无描边、随明暗不变。抬手淡出冻结帧。
-/// 不接触摸，也不进无障碍树。
+/// 滑行时跟着手指画在键盘上的轨迹（几何见 `SwipeTrailGeometry`）：
+/// 单一 `CAShapeLayer`、无描边、按明暗外观自适应的轻透雾银灰填充；
+/// 融合受控预测超前补偿与 Chaikin 拐角平滑，抬手时以「向笔尖收束 + 透明度渐隐」消散，
+/// 低电量模式下自动限制淡出帧率以省电。不接触摸，也不进无障碍树。
 final class GlideTrailView: UIView {
+  /// 未显式传色时的兜底轨迹色，与 `KeyboardTheme.glideTrailColor` 的明暗自适应色保持一致。
+  static let defaultFillColor = UIColor { traits in
+    traits.userInterfaceStyle == .dark
+      ? UIColor(white: 0.74, alpha: 0.42)
+      : UIColor(white: 0.68, alpha: 0.32)
+  }
+
   private let shape = CAShapeLayer()
+  private var currentFillColor: UIColor = GlideTrailView.defaultFillColor
 
   private(set) var geometry = SwipeTrailGeometry()
 
@@ -231,11 +259,13 @@ final class GlideTrailView: UIView {
     isAccessibilityElement = false
     accessibilityElementsHidden = true
     accessibilityIdentifier = "glideTrail"
-    // 参照初始化：UIColor(white: 0.66, alpha: 0.32)，从不改变。
-    shape.fillColor = UIColor(white: 0.66, alpha: 0.32).cgColor
+    shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
     shape.strokeColor = nil
     shape.fillRule = .nonZero
     layer.addSublayer(shape)
+    registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (trail: GlideTrailView, _: UITraitCollection) in
+      trail.applyFillColor()
+    }
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -247,17 +277,15 @@ final class GlideTrailView: UIView {
   /// 是否正画着一条轨迹（淡出中的也算）。
   var hasTrail: Bool { !geometry.isEmpty }
 
-  /// `color` 为调用点兼容保留、不使用：参照的填充固定为灰，明暗一致
-  /// （GlideKeyboard 移植时保留了同样的参照特征）。每个采样进几何后按
-  /// 参照裁剪重建色带；<2pt 的密采样被丢弃，超过 150pt 的旧尾巴滑出窗口。
+  /// 更新当前帧轨迹：`samples` 截取末尾窗口并叠加经方向与步长裁剪的 `predicted` 预测点，
+  /// 经 1 轮 Chaikin 切角平滑后重建丝带路径；`color` 按当前 `traitCollection` 解析后直接更新填充色。
   ///
-  /// iBoard 没有 GK 的 begin(at:)，draw 就是每一笔的入口：先按参照
-  /// clearStroke 的次序移走上一笔的淡出动画、恢复不透明度。淡出动画
-  /// `isRemovedOnCompletion = false` + `fillMode = .forwards`，不清的话它
-  /// 会把新一笔的展示层永久压在透明度 0 上——轨迹看起来就丢了。
-  func draw(_ samples: [GlideTyping.Sample], predicted: [CGPoint] = [], color: UIColor) {
+  /// 每一笔都会先摘走上一笔残留的淡出动画并恢复不透明度，避免 `fillMode = .forwards`
+  /// 把新一笔的展示层压在透明度 0 上导致轨迹丢失。
+  func draw(_ samples: [GlideTyping.Sample], predicted: [CGPoint] = [], color: UIColor = GlideTrailView.defaultFillColor) {
     shape.removeAnimation(forKey: "fade")
     geometry.reset()
+    currentFillColor = color
     // 轨迹只展示最近 `windowLength`（150pt）的弧长：逆向截取末尾窗口再做平滑，避免长词滑行时每帧 O(N²) 重建整段历史。
     let tailBudget = SwipeTrailGeometry.windowLength + 24
     var startIndex = samples.count
@@ -272,25 +300,27 @@ final class GlideTrailView: UIView {
         prev = cur
       }
     }
-    var windowPoints: [CGPoint] = []
-    windowPoints.reserveCapacity((samples.count - startIndex) + predicted.count)
+    var realPoints: [CGPoint] = []
+    realPoints.reserveCapacity(samples.count - startIndex)
     for index in startIndex..<samples.count {
-      windowPoints.append(CGPoint(x: samples[index].x, y: samples[index].y))
+      realPoints.append(CGPoint(x: samples[index].x, y: samples[index].y))
     }
-    for point in predicted where point.x.isFinite && point.y.isFinite {
-      windowPoints.append(point)
-    }
+    let clampedPredicted = SwipeTrailGeometry.clampedPredictedPoints(predicted, after: realPoints)
+    var windowPoints = realPoints
+    windowPoints.reserveCapacity(realPoints.count + clampedPredicted.count)
+    windowPoints.append(contentsOf: clampedPredicted)
     geometry.replace(with: SwipeTrailGeometry.smoothed(windowPoints))
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+    shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
     shape.opacity = 1
+    shape.path = geometry.path()
     CATransaction.commit()
-    redraw()
   }
 
   /// 抬手后重画一次冻结帧，并以「向笔尖收束 + 透明度渐隐」组合动画消散（0.18s 舒缓出曲线、动画键 "fade"），
-  /// 模型透明度立即置 0。淡出途中开始新的一笔时 `draw` 会把动画移走。
-  func fadeOut() {
+  /// 模型透明度立即置 0。低电量模式下将动画帧率限制在 15–30fps。淡出途中开始新的一笔时 `draw` 会把动画移走。
+  func fadeOut(lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled) {
     guard !geometry.isEmpty else { return }
     let startPath = geometry.path()
     let endPath = geometry.retractedPath()
@@ -315,6 +345,9 @@ final class GlideTrailView: UIView {
     group.timingFunction = curve
     group.isRemovedOnCompletion = false
     group.fillMode = .forwards
+    if lowPowerMode {
+      group.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+    }
     shape.add(group, forKey: "fade")
   }
 
@@ -329,11 +362,10 @@ final class GlideTrailView: UIView {
     geometry.reset()
   }
 
-  /// 重建色带路径；隐式动画关闭，色带不在采样之间漂移。
-  private func redraw() {
+  private func applyFillColor() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    shape.path = geometry.path()
+    shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
     CATransaction.commit()
   }
 }

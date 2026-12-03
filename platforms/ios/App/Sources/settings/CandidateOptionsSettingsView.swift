@@ -24,6 +24,7 @@ struct CandidateOptionsSettingsView: View {
   private var pageSize = CandidatePageSizePreference.defaultSize
   @AppStorage(CandidateTransitionPreference.key, store: CandidateTransitionPreference.defaults)
   private var candidateTransitionRaw = CandidateTransitionPreference.defaultStyle.rawValue
+  @State private var selectionConfig = CandidateSelectionPreference.current
   @AppStorage(EnglishSuggestionsPreference.enabledKey, store: EnglishSuggestionsPreference.defaults)
   private var englishSuggestions = true
   @State private var candidateSize = CandidateFontPreference.defaultCandidateSize
@@ -32,8 +33,6 @@ struct CandidateOptionsSettingsView: View {
   @State private var fontFamily = CandidateFontPreference.defaultFamily
   @State private var englishFamily: String?
   @State private var fontFamilies: [String] = []
-  @State private var shuangpinRaw = true
-  @State private var shuangpinSeparated = false
   @State private var saveFailed = false
   @State private var cloudRecipient = "Google input-tools（inputtools.google.com）"
   /// A docked iPad keyboard has room for larger candidates than a phone strip; the keyboard applies the same limits when it draws.
@@ -62,7 +61,12 @@ struct CandidateOptionsSettingsView: View {
             identifier: "candidateTransitionStyle"
           )
           DesignDivider()
-          CandidateTransitionPreviewRow(style: candidateTransitionStyle)
+          CandidateTransitionPreviewRow(style: candidateTransitionStyle, selectionConfig: selectionConfig)
+          DesignDivider()
+          CandidateSelectionSettingsSection(
+            config: $selectionConfig,
+            estimatedBarHeight: estimatedCandidateBarHeight
+          )
         }
 
         DesignGroup(title: "字体") {
@@ -100,18 +104,6 @@ struct CandidateOptionsSettingsView: View {
                                       set: { pageSize = CandidatePageSizePreference.clamped($0) }),
                      in: CandidatePageSizePreference.range, identifier: "candidatePageSize",
                      info: "编号的候选个数，其余的展开候选面板查看")
-        }
-
-        DesignGroup(title: "预编辑") {
-          DesignToggleRow(title: "双拼显示原始按键", info: "关闭后显示按键对应的完整拼音或粤拼",
-                          isOn: storedTop("shuangpin_preedit_uses_raw", $shuangpinRaw))
-            .accessibilityIdentifier("shuangpinPreeditUsesRaw")
-          // 「双拼分隔」（#10717）：共享设置页「双拼预编辑」的第三档，只在显示原始按键时起作用，所以关掉上一项时不列出。
-          if shuangpinRaw {
-            DesignToggleRow(title: "原始按键按音节分隔", info: "在原始按键之间按音节加分隔符，例如自然码 nimf 显示为 ni'mf",
-                            isOn: storedTop("shuangpin_preedit_separated", $shuangpinSeparated))
-              .accessibilityIdentifier("shuangpinPreeditSeparated")
-          }
         }
 
         if MSIMEAppEdition.offers("quanpin") {
@@ -198,6 +190,12 @@ struct CandidateOptionsSettingsView: View {
       get: { candidateTransitionStyle },
       set: { candidateTransitionRaw = $0.rawValue }
     )
+  }
+
+  /// 当前缩放比例下候选栏的估算高度（基准 44pt 随「候选栏大小」比例缩放），供「标识高度」滑块对齐实际范围。
+  private var estimatedCandidateBarHeight: CGFloat {
+    let base: CGFloat = tablet ? 48 : 44
+    return (base * CGFloat(scalePercent) / 100.0).rounded()
   }
 
   private var sliderRange: ClosedRange<Double> {
@@ -330,9 +328,8 @@ struct CandidateOptionsSettingsView: View {
     fontFamily = preferences[CandidateFontPreference.familyKey] as? String ?? CandidateFontPreference.defaultFamily
     englishFamily = (preferences[CandidateFontPreference.englishFamilyKey] as? String).flatMap { $0.isEmpty ? nil : $0 }
     fontFamilies = CandidateFontPreference.families(in: preferences)
-    shuangpinRaw = preferences["shuangpin_preedit_uses_raw"] as? Bool ?? true
-    shuangpinSeparated = preferences["shuangpin_preedit_separated"] as? Bool ?? false
     wordCharacter = (preferences["word_character"] as? [String: Any])?["enabled"] as? Bool ?? wordCharacter
+    selectionConfig = CandidateSelectionPreference.current
   }
 
   /// 符号混输（`mixed_input.symbols`）默认开，共享文档只在关掉时才写这个键，所以缺键读作开，不沿用页面上的旧值。
@@ -492,51 +489,160 @@ private struct CloudCandidateServiceSettingsView: View {
   }
 }
 
-/// 候选词切换动画的紧凑预览条：切换样式时自动演播一次，轻点也可立即重放对比。
+/// 候选栏效果的紧凑预览条：实时展示「首位候选标识」与「候选词切换动画」，切换参数即刻刷新，轻点可立即重放动画。
 private struct CandidateTransitionPreviewRow: View {
   let style: CandidateTransitionStyle
+  let selectionConfig: CandidateSelectionConfiguration
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var batchIndex = 0
   @State private var revealed = true
   @State private var replayGeneration = 0
+  /// 记录旧一帧首选标识的几何矩形，用于在非形变样式中演播旧选中框退场替身。
+  @State private var exitGhostMarkerRect: CGRect?
+  @State private var exitGhostCellWidth: CGFloat = 0
+  @State private var exitGhostActive = false
+  @State private var exitGhostFaded = false
 
+  /// 两组示例词刻意错开单字/多字宽度，便于直观对比「形变」与各类位移动画及标识宽度模式的差异。
   private static let batches: [[String]] = [
-    ["你好", "世界", "顺畅", "输入"],
-    ["明天", "开心", "效率", "切换"],
+    ["你好", "输入法", "词", "流畅"],
+    ["明天见", "顺", "候选词", "切换"],
   ]
+  private static let previewBarHeight: CGFloat = 44
+  private static let previewFontSize: CGFloat = 17
+  private static let previewSkinDefaultRadius: CGFloat = CandidateSelectionConfiguration.defaultCornerRadius
 
   private var effectiveStyle: CandidateTransitionStyle {
     style.resolved(reduceMotion: reduceMotion)
+  }
+
+  private var physics: CandidateTransitionPhysics? {
+    CandidateTransitionPhysics.parameters(for: effectiveStyle)
   }
 
   private var words: [String] {
     Self.batches[batchIndex % Self.batches.count]
   }
 
+  private var previousWords: [String] {
+    Self.batches[(batchIndex + Self.batches.count - 1) % Self.batches.count]
+  }
+
+  private var previewTintColor: Color {
+    if let custom = selectionConfig.resolvedCustomColor {
+      return Color(uiColor: custom)
+    }
+    return MetasequoiaTheme.accent
+  }
+
+  private var currentFirstCellWidth: CGFloat {
+    estimatedChipWidth(words.first ?? "", isFirst: true)
+  }
+
+  private var previousFirstCellWidth: CGFloat {
+    estimatedChipWidth(previousWords.first ?? "", isFirst: true)
+  }
+
+  private var currentMarkerRect: CGRect? {
+    markerRect(for: words.first ?? "")
+  }
+
+  private var previousMarkerRect: CGRect? {
+    markerRect(for: previousWords.first ?? "")
+  }
+
+  private var displayedMarkerRect: CGRect? {
+    guard let current = currentMarkerRect else { return nil }
+    guard let physics, physics.selectionPillBehavior == .morphFrame, let previous = previousMarkerRect else {
+      return current
+    }
+    return revealed ? current : previous
+  }
+
   var body: some View {
     Button(action: replay) {
       HStack(spacing: 8) {
-        HStack(spacing: 12) {
-          ForEach(Array(words.enumerated()), id: \.offset) { index, word in
-            Text(word)
-              .font(.system(size: 16, weight: index == 0 ? .semibold : .regular))
-              .foregroundStyle(index == 0 ? MetasequoiaTheme.accent : Color.primary)
-              .padding(.horizontal, index == 0 ? 10 : 0)
-              .padding(.vertical, index == 0 ? 4 : 0)
-              .background {
-                if index == 0 {
-                  Capsule()
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
-                }
+        ZStack(alignment: .topLeading) {
+          // 独立浮于候选词下层的选中标识（与键盘扩展 `CandidateSelectionPillView` 同源公式）：
+          if exitGhostActive, let ghostRect = exitGhostMarkerRect,
+             let physics, physics.selectionPillBehavior != .morphFrame {
+            markerShape(for: ghostRect)
+              .opacity(exitGhostFaded ? 0 : 1)
+              .scaleEffect(exitGhostFaded ? physics.exit.toScale : 1)
+              .rotation3DEffect(
+                .radians(exitGhostFaded ? Double(physics.exit.flipAngleX) : 0),
+                axis: (x: 1, y: 0, z: 0),
+                perspective: 0.45
+              )
+              .offset(
+                x: ghostRect.minX + (exitGhostFaded ? physics.exit.resolvedTranslationX(forWidth: ghostRect.width) : 0),
+                y: ghostRect.minY + (exitGhostFaded ? physics.exit.resolvedTranslationY(forHeight: Self.previewBarHeight) : 0)
+              )
+              .animation(.easeOut(duration: physics.exit.duration), value: exitGhostFaded)
+              .allowsHitTesting(false)
+          }
+
+          if let rect = displayedMarkerRect {
+            markerShape(for: rect)
+              .opacity(pillOpacity)
+              .scaleEffect(pillScale)
+              .rotation3DEffect(
+                .radians(pillFlipAngleX),
+                axis: (x: 1, y: 0, z: 0),
+                perspective: 0.45
+              )
+              .offset(x: rect.minX + pillOffsetX, y: rect.minY + pillOffsetY)
+              .animation(pillSpringAnimation, value: revealed)
+              .allowsHitTesting(false)
+          }
+
+          // 旧一帧候选词退场残影层（与键盘扩展 `candidateWordExitGhost` 同源，覆盖形变 0.12s 淡出及各动态样式退场位移）。
+          if exitGhostActive, let physics {
+            HStack(spacing: 12) {
+              ForEach(Array(previousWords.enumerated()), id: \.offset) { index, word in
+                let chipWidth = estimatedChipWidth(word, isFirst: index == 0)
+                Text(word)
+                  .font(.system(size: Self.previewFontSize, weight: index == 0 ? .semibold : .regular))
+                  .foregroundStyle(wordForeground(isFirst: index == 0))
+                  .lineLimit(1)
+                  .frame(width: index == 0 ? exitGhostCellWidth : nil, height: Self.previewBarHeight)
+                  .opacity(exitGhostFaded ? 0 : 1)
+                  .scaleEffect(exitGhostFaded ? physics.exit.toScale : 1)
+                  .rotation3DEffect(
+                    .radians(exitGhostFaded ? Double(physics.exit.flipAngleX) : 0),
+                    axis: (x: 1, y: 0, z: 0),
+                    perspective: 0.45
+                  )
+                  .offset(
+                    x: exitGhostFaded ? physics.exit.resolvedTranslationX(forWidth: chipWidth) : 0,
+                    y: exitGhostFaded ? physics.exit.resolvedTranslationY(forHeight: Self.previewBarHeight) : 0
+                  )
+                  .animation(.easeOut(duration: physics.exit.duration), value: exitGhostFaded)
               }
-              .opacity(revealed ? 1 : startOpacity)
-              .animation(opacityAnimation(index: index), value: revealed)
-              .offset(x: revealed ? 0 : startOffsetX, y: revealed ? 0 : startOffsetY)
-              .scaleEffect(revealed ? 1 : startScale)
-              .animation(motionAnimation(index: index), value: revealed)
+            }
+            .allowsHitTesting(false)
+          }
+
+          HStack(spacing: 12) {
+            ForEach(Array(words.enumerated()), id: \.offset) { index, word in
+              Text(word)
+                .font(.system(size: Self.previewFontSize, weight: index == 0 ? .semibold : .regular))
+                .foregroundStyle(wordForeground(isFirst: index == 0))
+                .lineLimit(1)
+                .frame(width: index == 0 ? currentFirstCellWidth : nil, height: Self.previewBarHeight)
+                .opacity(revealed ? 1 : startOpacity)
+                .scaleEffect(x: revealed ? 1 : startScaleX(index: index), y: revealed ? 1 : startScaleY)
+                .rotation3DEffect(
+                  .radians(revealed ? 0 : startFlipAngleX),
+                  axis: (x: 1, y: 0, z: 0),
+                  perspective: 0.45
+                )
+                .offset(x: revealed ? 0 : startOffsetX(index: index), y: revealed ? 0 : startOffsetY)
+                .animation(springAnimation(index: index), value: revealed)
+            }
           }
         }
-        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Self.previewBarHeight, maxHeight: Self.previewBarHeight, alignment: .topLeading)
         .padding(.horizontal, 12)
         .background(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -554,66 +660,180 @@ private struct CandidateTransitionPreviewRow: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(PressFillButtonStyle())
-    .accessibilityLabel("预览候选词切换动画")
-    .accessibilityValue(style.title)
+    .accessibilityLabel("预览候选栏选中效果与切换动画")
+    .accessibilityValue("\(selectionConfig.style.title)，\(style.title)")
     .accessibilityIdentifier("candidateTransitionPreview")
     .onChange(of: style) { _, _ in
       replay()
     }
   }
 
-  private var startOffsetX: CGFloat {
-    effectiveStyle == .slide ? 22 : 0
+  private func wordForeground(isFirst: Bool) -> Color {
+    guard isFirst else { return .primary }
+    return selectionConfig.style == .text ? previewTintColor : .primary
+  }
+
+  @ViewBuilder
+  private func markerShape(for rect: CGRect) -> some View {
+    let cornerRadius = selectionConfig.resolvedCornerRadius(
+      for: rect.size,
+      skinDefault: Self.previewSkinDefaultRadius
+    )
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    switch selectionConfig.style {
+    case .text:
+      EmptyView()
+    case .underline:
+      shape
+        .fill(previewTintColor)
+        .frame(width: rect.width, height: rect.height)
+    case .capsule:
+      let fill: Color = selectionConfig.capsuleColorMode == .key
+        ? Color(uiColor: UIColor { traits in
+          traits.userInterfaceStyle == .dark ? UIColor(white: 1.0, alpha: 0.24) : .white
+        })
+        : previewTintColor.opacity(CandidateSelectionConfiguration.capsuleTintAlpha)
+      shape
+        .fill(fill)
+        .shadow(
+          color: selectionConfig.capsuleColorMode == .key ? .black.opacity(0.10) : .clear,
+          radius: 1.5,
+          x: 0,
+          y: 1
+        )
+        .frame(width: rect.width, height: rect.height)
+    case .outline:
+      shape
+        .strokeBorder(previewTintColor, lineWidth: selectionConfig.clampedLineWidth(for: .outline))
+        .frame(width: rect.width, height: rect.height)
+    }
+  }
+
+  private func markerRect(for word: String) -> CGRect? {
+    let cellWidth = estimatedChipWidth(word, isFirst: true)
+    let cellFrame = CGRect(x: 0, y: 0, width: cellWidth, height: Self.previewBarHeight)
+    return selectionConfig.markerFrame(
+      cellFrame: cellFrame,
+      textWidth: measuredTextWidth(word),
+      barHeight: Self.previewBarHeight
+    )
+  }
+
+  private func measuredTextWidth(_ word: String) -> CGFloat {
+    let font = UIFont.systemFont(ofSize: Self.previewFontSize, weight: .semibold)
+    return ceil((word as NSString).size(withAttributes: [.font: font]).width)
+  }
+
+  private var pillOpacity: Double {
+    guard let physics else { return 1 }
+    switch physics.selectionPillBehavior {
+    case .morphFrame:
+      return 1
+    case .syncWithSelectedWord:
+      return revealed ? 1 : 0
+    }
+  }
+
+  private var pillScale: CGFloat {
+    guard let physics, physics.selectionPillBehavior == .syncWithSelectedWord else { return 1 }
+    return revealed ? 1 : physics.fromScale
+  }
+
+  private var pillFlipAngleX: Double {
+    guard let physics, physics.selectionPillBehavior == .syncWithSelectedWord else { return 0 }
+    return revealed ? 0 : Double(physics.flipAngleX)
+  }
+
+  private var pillOffsetX: CGFloat {
+    guard let physics, physics.selectionPillBehavior == .syncWithSelectedWord else { return 0 }
+    return revealed ? 0 : physics.translationX
+  }
+
+  private var pillOffsetY: CGFloat {
+    guard let physics, physics.selectionPillBehavior == .syncWithSelectedWord else { return 0 }
+    return revealed ? 0 : physics.resolvedTranslationY(forHeight: Self.previewBarHeight)
+  }
+
+  private var pillSpringAnimation: Animation? {
+    guard revealed, let physics else { return nil }
+    switch physics.selectionPillBehavior {
+    case .morphFrame, .syncWithSelectedWord:
+      return .spring(
+        response: physics.effectiveResponse,
+        dampingFraction: Double(physics.effectiveDampingFraction)
+      )
+    }
+  }
+
+  private func estimatedChipWidth(_ word: String, isFirst: Bool) -> CGFloat {
+    measuredTextWidth(word) + (isFirst ? 22 : 0)
+  }
+
+  private func estimatedChipMidX(in list: [String], index: Int) -> CGFloat {
+    var cursor: CGFloat = 0
+    for i in 0..<index {
+      cursor += estimatedChipWidth(list[i], isFirst: i == 0) + 12
+    }
+    return cursor + estimatedChipWidth(list[index], isFirst: index == 0) * 0.5
+  }
+
+  private func startOffsetX(index: Int) -> CGFloat {
+    guard let physics else { return 0 }
+    if physics.usesMorph {
+      guard previousWords.indices.contains(index), words.indices.contains(index) else { return 0 }
+      return estimatedChipMidX(in: previousWords, index: index) - estimatedChipMidX(in: words, index: index)
+    }
+    return physics.translationX
   }
 
   private var startOffsetY: CGFloat {
-    switch effectiveStyle {
-    case .rise: return 20
-    case .drop: return -20
-    default: return 0
-    }
+    guard let physics else { return 0 }
+    return physics.resolvedTranslationY(forHeight: Self.previewBarHeight)
   }
 
-  private var startScale: CGFloat {
-    effectiveStyle == .scale ? 0.88 : 1
+  private func startScaleX(index: Int) -> CGFloat {
+    guard let physics else { return 1 }
+    if physics.usesMorph {
+      guard previousWords.indices.contains(index), words.indices.contains(index) else { return 1 }
+      let oldWidth = estimatedChipWidth(previousWords[index], isFirst: index == 0)
+      let newWidth = max(estimatedChipWidth(words[index], isFirst: index == 0), 1)
+      return max(oldWidth / newWidth, physics.morphMinScaleX)
+    }
+    return physics.fromScale
+  }
+
+  private var startScaleY: CGFloat {
+    guard let physics else { return 1 }
+    return physics.usesMorph ? 1 : physics.fromScale
+  }
+
+  private var startFlipAngleX: Double {
+    guard let physics else { return 0 }
+    return Double(physics.flipAngleX)
   }
 
   private var startOpacity: Double {
-    effectiveStyle == .none ? 1 : 0
+    guard let physics else { return 1 }
+    return physics.usesMorph ? Double(physics.morphFromOpacity) : 0
   }
 
-  private func opacityAnimation(index: Int) -> Animation? {
-    guard revealed else { return nil }
-    let delay = Double(index) * 0.008
-    switch effectiveStyle {
-    case .none:
-      return nil
-    case .fade:
-      return .timingCurve(0.22, 0.68, 0.28, 1.0, duration: 0.11).delay(delay)
-    case .rise, .drop, .slide, .scale:
-      return .timingCurve(0.22, 0.68, 0.28, 1.0, duration: 0.10).delay(delay)
-    }
-  }
-
-  private func motionAnimation(index: Int) -> Animation? {
-    guard revealed else { return nil }
-    let delay = Double(index) * 0.008
-    switch effectiveStyle {
-    case .none, .fade:
-      return nil
-    case .slide:
-      return .spring(response: 0.17, dampingFraction: 0.95).delay(delay)
-    case .scale:
-      return .spring(response: 0.15, dampingFraction: 0.86).delay(delay)
-    case .rise, .drop:
-      return .spring(response: 0.16, dampingFraction: 0.95).delay(delay)
-    }
+  private func springAnimation(index: Int) -> Animation? {
+    guard revealed, let physics else { return nil }
+    let delay = Double(min(index, physics.maxStaggerStep)) * physics.stagger
+    return .spring(
+      response: physics.effectiveResponse,
+      dampingFraction: Double(physics.effectiveDampingFraction)
+    ).delay(delay)
   }
 
   private func replay() {
-    batchIndex += 1
-    guard effectiveStyle != .none else {
+    let oldCellWidth = currentFirstCellWidth
+    let oldMarkerRect = currentMarkerRect
+    guard let physics, effectiveStyle != .none else {
+      batchIndex += 1
       revealed = true
+      exitGhostActive = false
+      exitGhostFaded = false
       return
     }
     replayGeneration &+= 1
@@ -621,11 +841,22 @@ private struct CandidateTransitionPreviewRow: View {
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
+      batchIndex += 1
       revealed = false
+      exitGhostCellWidth = oldCellWidth
+      exitGhostMarkerRect = oldMarkerRect
+      exitGhostActive = true
+      exitGhostFaded = false
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
       guard replayGeneration == current else { return }
       revealed = true
+      exitGhostFaded = true
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.02 + physics.exit.duration + 0.04) {
+      guard replayGeneration == current else { return }
+      exitGhostActive = false
+      exitGhostFaded = false
     }
   }
 }

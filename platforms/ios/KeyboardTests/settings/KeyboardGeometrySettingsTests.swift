@@ -80,6 +80,23 @@ final class KeyboardGeometrySettingsTests: XCTestCase {
     XCTAssertEqual(KeyboardLayoutPreference.heightAdjustment, 0)
   }
 
+  /// 「高度与间距 → 恢复默认」只重置高度、按键间距与行间距，不动隐藏中/英键与自定义快捷符号。
+  func testResetSpacingAndHeightPreservesOtherLayoutChoices() throws {
+    _ = MetasequoiaInputSessionBridge(stateRoot: state)
+    KeyboardLayoutPreference.hideLanguageKey = true
+    XCTAssertTrue(KeyboardLayoutPreference.saveQuickPunctuationSymbols(["，", "。", "！"], stateRoot: state))
+    XCTAssertTrue(KeyboardLayoutPreference.saveGeometry(
+      keySpacing: 5.3, rowSpacing: 5.5, heightAdjustment: 12, stateRoot: state))
+
+    XCTAssertTrue(KeyboardLayoutPreference.resetSpacingAndHeight(stateRoot: state))
+
+    XCTAssertEqual(KeyboardLayoutPreference.keySpacing, 6.0, accuracy: 0.01)
+    XCTAssertEqual(KeyboardLayoutPreference.rowSpacing, KeyboardLayoutPreference.defaultRowSpacing, accuracy: 0.01)
+    XCTAssertEqual(KeyboardLayoutPreference.heightAdjustment, 0.0, accuracy: 0.01)
+    XCTAssertTrue(KeyboardLayoutPreference.hideLanguageKey, "仅重置高度与间距不应改动隐藏中/英键")
+    XCTAssertEqual(KeyboardLayoutPreference.quickPunctuationSymbols, ["，", "。", "！"], "仅重置高度与间距不应清空快捷符号")
+  }
+
   /// `touch_voice_shortcut` 是 Android 的工具栏语音按钮，从别的设备同步过来。iOS 工具栏不放语音按钮，App 和键盘保存、恢复几何时都不碰它，免得盖掉或删掉 Android 上的选择。
   func testGeometryNeverTouchesTheAndroidToolbarVoiceButton() throws {
     let keyboard = MetasequoiaInputSessionBridge(stateRoot: state)

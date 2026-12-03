@@ -101,13 +101,13 @@ if [ "${MSIME_REQUIRE_WORDBOOKS:-0}" = 1 ]; then
     [ -f "$wordbooks_destination/$id.json" ] || { echo "MSIME_REQUIRE_WORDBOOKS=1 but $id.json, listed by resources/wordbook.lock.json, was not staged from $wordbooks_source; run python3 scripts/fetch_wordbooks.py first" >&2; exit 1; }
   done
 fi
-# 内置按键音包：resources/sound-packs 里 `mode = "keys"` 的包整目录（样本连同写着许可的 plugin.toml）放进键盘扩展的 sound-packs/，与 Android 的 assets/sound-packs 是同一批。键盘把这个目录作为 `sound_packs` 交给 `msime_client_key_sound_pack` 取校验过的样本路径，设置 App 从它内嵌的键盘扩展里找同一个目录列出音效、试听。旋律包和音乐包 iOS 不播，不打包：两个音乐包各 1.6 MB，键盘扩展的内存和体积都不该为用不到的东西付钱。
+# 内置按键音包：resources/sound-packs 里 `kind = "sound"` 且 `mode` 为 `"keys"` 或 `"sequence"`（旋律包）的目录（样本连同写着许可的 plugin.toml）放进键盘扩展的 sound-packs/。键盘把这个目录作为 `sound_packs` 交给 `msime_client_key_sound_pack` 取校验过的样本路径，设置 App 从它内嵌的键盘扩展里找同一个目录列出音效与试听。背景音乐包（`kind = "music"`，各 1.6 MB）iOS 不播，不打包。
 sound_packs_destination="$repo_root/target/ios/sound-packs"
 rm -rf "$sound_packs_destination"
 mkdir -p "$sound_packs_destination"
 for pack_dir in "$repo_root"/resources/sound-packs/*/; do
   grep -qx 'kind = "sound"' "$pack_dir/plugin.toml" || continue
-  grep -qx 'mode = "keys"' "$pack_dir/plugin.toml" || continue
+  grep -Eqx 'mode = "(keys|sequence)"' "$pack_dir/plugin.toml" || continue
   cp -R "${pack_dir%/}" "$sound_packs_destination/$(basename "$pack_dir")"
 done
 [ -f "$sound_packs_destination/default/plugin.toml" ] || { echo "the default key sound pack was not staged into $sound_packs_destination" >&2; exit 1; }
@@ -130,5 +130,17 @@ if compgen -G "$grammar_destination/*.gram" >/dev/null; then
   echo "grammar models staged: $grammar_destination"
 else
   echo "no bundled grammar models at $grammar_destination; grammar model requires on-demand download"
+fi
+# 可选的零拷贝 mmap 滑行词库与 421×421 音节 Bigram 表（msime-glide.bin），放在 EngineResources 旁的 glide-lexicon/ 兄弟目录以免破坏词库锁校验。
+glide_lexicon_source=${6:-$repo_root/target/glide-lexicon}
+glide_lexicon_destination="$repo_root/target/ios/glide-lexicon"
+mkdir -p "$glide_lexicon_destination"
+if [ -f "$glide_lexicon_source/msime-glide.bin" ]; then
+  cp "$glide_lexicon_source/msime-glide.bin" "$glide_lexicon_destination/msime-glide.bin"
+fi
+if [ -f "$glide_lexicon_destination/msime-glide.bin" ]; then
+  echo "glide lexicon staged: $glide_lexicon_destination/msime-glide.bin"
+else
+  echo "no bundled msime-glide.bin at $glide_lexicon_destination; glide will fall back to SQLite lazy buckets"
 fi
 echo "iOS resources staged from the pinned dictionary release: $destination"

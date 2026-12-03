@@ -15,6 +15,7 @@ private func msimeDeveloperStringFree(_ value: UnsafeMutablePointer<CChar>?)
 struct DeveloperOptionsView: View {
   @State private var logEnabled = false
   @State private var logSaveFailed = false
+  @State private var nineKeyTraceEnabled = false
   @State private var exporting = false
   @State private var exported: DiagnosticBundleFile?
   @State private var confirmsReset = false
@@ -35,6 +36,17 @@ struct DeveloperOptionsView: View {
           }
           .buttonStyle(PressFillButtonStyle())
           .accessibilityIdentifier("diagnosticLogLink")
+          DesignDivider()
+          DesignToggleRow(title: "录制九键滑行轨迹",
+                          info: "仅在本地记录九键滑行的手指坐标与候选结局，可在详情页导出 .jsonl；默认关闭，隐私模式下暂停",
+                          isOn: nineKeyTraceBinding)
+            .accessibilityIdentifier("developerNineKeyGlideTraceToggle")
+          DesignDivider()
+          NavigationLink(destination: NineKeyGlideTraceView()) {
+            DesignNavRowLabel(title: "九键滑行轨迹")
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("nineKeyGlideTraceLink")
         }
 
         DesignGroup(title: "数据") {
@@ -86,8 +98,20 @@ struct DeveloperOptionsView: View {
     }
   }
 
+  /// 与 `NineKeyGlideTraceView` 读写同一个 App Group 本地键，下次弹出键盘时生效。
+  private var nineKeyTraceBinding: Binding<Bool> {
+    Binding(
+      get: { nineKeyTraceEnabled },
+      set: { newValue in
+        nineKeyTraceEnabled = newValue
+        NineKeyGlideTraceRecorder.isPreferenceEnabled = newValue
+      }
+    )
+  }
+
   private func reload() {
     logEnabled = DiagnosticLog.isEnabled(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
+    nineKeyTraceEnabled = NineKeyGlideTraceRecorder.isPreferenceEnabled
   }
 
   private func export() {
@@ -226,25 +250,33 @@ private enum DeveloperDiagnostics {
                                            KeyboardLayoutPreference.oneHandedKey,
                                            KeyboardLayoutPreference.spaceVoiceKey, KeyboardLayoutPreference.swipeSymbolsKey,
                                            KeyboardLayoutPreference.swipeSymbolsDirectionKey, KeyboardLayoutPreference.letterCornerHintsKey,
-                                           NineKeySwipeDigits.mirrorKey] + KeyboardLayoutPreference.placementKeys),
+                                           NineKeySwipeDigits.mirrorKey]
+                                           + KeyboardLayoutPreference.placementKeys
+                                           + KeyboardLayoutPreference.touchEnhancementLocalKeys),
       // 「按音节回删」的文档字段由 restoreDefaults 恢复，这里删它的镜像及「仅滑行输入生效」本机开关。
       (InputSchemePreference.appGroupDefaults, [TouchBackspaceSyllablePreference.appGroupKey,
                                                 TouchBackspaceSyllablePreference.glideOnlyAppGroupKey]),
-      (KeyboardFeedbackPreference.defaults, [KeyboardFeedbackPreference.soundKey, KeyboardFeedbackPreference.hapticsKey,
-                                             KeyboardFeedbackPreference.strengthKey]),
+      (KeyboardFeedbackPreference.defaults,
+       [KeyboardFeedbackPreference.soundKey, KeyboardFeedbackPreference.keyPreviewKey]
+         + KeyboardFeedbackPreference.allHapticLocalKeys
+         + KeyboardFeedbackPreference.allSoundTuningLocalKeys
+         + KeyboardFeedbackPreference.allPressAnimationLocalKeys),
       (KeyboardPrivacyPreference.defaults, [KeyboardPrivacyPreference.incognitoKey]),
+      (InputSchemePreference.appGroupDefaults, [NineKeyGlideTraceRecorder.appGroupKey]),
       (TouchToolbarLocalPreference.defaults, TouchToolbarLocalPreference.keys),
       (ImeModeMemoryPreference.defaults, [ImeModeMemoryPreference.enabledKey, ImeModeMemoryPreference.lastChineseKey]),
       (EnglishSuggestionsPreference.defaults, [EnglishSuggestionsPreference.enabledKey]),
       (CloudCandidatePreference.defaults, [CloudCandidatePreference.key]),
       (CandidatePageSizePreference.defaults, [CandidatePageSizePreference.key]),
       (CandidateTransitionPreference.defaults, [CandidateTransitionPreference.key]),
+      (CandidateSelectionPreference.defaults, CandidateSelectionPreference.allLocalKeys),
       (CandidatePalette.defaults, [CandidatePalette.followsDesktopKey]),
     ]
     for (defaults, keys) in local {
       for key in keys { defaults.removeObject(forKey: key) }
     }
     HandwritingPreference.reset()
+    TouchOffsetTrainer.shared.reset()
     AppThemePalette.resetToDefault()
   }
 

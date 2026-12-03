@@ -83,14 +83,20 @@ enum ChineseInputScheme: String, CaseIterable {
     }
   }
 
-  /// 本版本是否提供这个入口：入口背后的方案在本版本里时提供。手写面板写出的是汉字，所以只在提供中文方案的版本里有（full、拼音版、五笔版），日文、越南文和藏文版没有。与 client-core 的 `Edition::offers_touch_scheme` 一致。
+  /// 属于双拼家族的方案（普通话双拼、九键双拼与粤语双拼）：iOS 端不提供双拼入口，历史持久化值在读取时安全回退至全拼。
+  var isShuangpinFamily: Bool {
+    shuangpinProfile != nil || self == .nineKeyShuangpin || self == .cantoneseShuangpin
+  }
+
+  /// 本版本是否提供这个入口：iOS 端不提供任何双拼方案，其余入口按版本表提供。手写面板写出的是汉字，只在提供中文方案的版本里有。
   var isOfferedByEdition: Bool {
+    if isShuangpinFamily { return false }
     guard self == .handwriting else { return MSIMEAppEdition.offers(engineScheme) }
     return Self.chineseEngineSchemes.contains(where: MSIMEAppEdition.offers)
   }
 
-  /// 写中文的方案（版本表里的方案名），与 client-core 的 `ChineseScheme::of` 相同；提供其中任何一个的版本才有手写。
-  static let chineseEngineSchemes = ["quanpin", "shuangpin", "wubi", "cantonese", "zhuyin", "stroke"]
+  /// 写中文的方案（版本表里的方案名），提供其中任何一个的版本才有手写。
+  static let chineseEngineSchemes = ["quanpin", "wubi", "cantonese", "zhuyin", "stroke"]
 
   /// 偏好里的方案本版本没有、或一个入口都没剩下时退回的入口：本版本默认方案的 26 键入口。full 是全拼 26 键，与引入版本之前相同。
   static var editionFallback: ChineseInputScheme { ChineseInputScheme(rawValue: MSIMEAppEdition.defaultScheme) ?? .quanpin }
@@ -440,15 +446,9 @@ enum InputSchemePreference {
     return offered.first { $0 != .handwriting } ?? .editionFallback
   }
 
-  /// 键盘「输入方式」面板里列出的方案：`schemes` 里的双拼只留一种，其余方案原样、按原顺序保留。
-  ///
-  /// 留下的那一种依次取：`selected` 本身是双拼且在 `schemes` 里时就是它；否则是共享文档 `shuangpin_profile`（`profile`，缺省或不认识时按小鹤，与 client-core 的缺省相同）对应的那一种；它不在 `schemes` 里时取 `schemes` 里第一种双拼。大多数人只用一种双拼，四种都列出来会把手写挤到第二页（#6450）；换双拼方案在 App 的「双拼」子菜单里。与 Android、鸿蒙的 `KeyboardScheme.pickerSchemes` 一致。
+  /// 键盘「输入方式」面板里列出的方案：过滤掉本版本不提供的方案（含全部双拼），其余方案按原顺序保留。
   static func pickerSchemes(_ schemes: [ChineseInputScheme], selected: ChineseInputScheme?, shuangpinProfile profile: String?) -> [ChineseInputScheme] {
-    let shuangpin = schemes.filter { $0.shuangpinProfile != nil }
-    let configured = ["ziranma", "microsoft", "shoudao"].contains(profile ?? "") ? profile : "xiaohe"
-    let kept = selected.flatMap { $0.shuangpinProfile != nil && schemes.contains($0) ? $0 : nil }
-      ?? shuangpin.first { $0.shuangpinProfile == configured } ?? shuangpin.first
-    return schemes.filter { $0.shuangpinProfile == nil || $0 == kept }
+    schemes.filter(\.isOfferedByEdition)
   }
 
   /// The language dictionary directory host-api reads: `language-dictionaries/` beside the bundle's EngineResources, or nil for a bundle without EngineResources. Only the keyboard extension and its test host carry them; the App bundle runs no Engine.
@@ -526,16 +526,18 @@ enum InputSchemePreference {
     var enabled: [ChineseInputScheme]
   }
 
-  /// 文档里记的选中入口（`touch_keyboard_schemes.selected`）；没有记过或值不认识时为 nil。
+  /// 文档里记的选中入口（`touch_keyboard_schemes.selected`）；没有记过、值不认识或本版本不提供（如历史遗留的双拼）时为 nil。
   static func selectedScheme(in document: [String: Any]?) -> ChineseInputScheme? {
     ((document?["touch_keyboard_schemes"] as? [String: Any])?["selected"] as? String)
       .flatMap(ChineseInputScheme.scheme(sharedIdentifier:))
+      .flatMap { $0.isOfferedByEdition ? $0 : nil }
   }
 
-  /// 文档里记的启用列表（`touch_keyboard_schemes.enabled`）；没有记过或一个都认不出时为 nil。
+  /// 文档里记的启用列表（`touch_keyboard_schemes.enabled`）；自动剔除本版本不提供的入口（含历史双拼），过滤后为空时返回 nil。
   static func enabledSchemes(in document: [String: Any]?) -> [ChineseInputScheme]? {
     let enabled = ((document?["touch_keyboard_schemes"] as? [String: Any])?["enabled"] as? [String] ?? [])
       .compactMap(ChineseInputScheme.scheme(sharedIdentifier:))
+      .filter(\.isOfferedByEdition)
     return enabled.isEmpty ? nil : enabled
   }
 
@@ -610,10 +612,13 @@ enum InputSchemePreference {
   /// Once the keyboard has recorded a scheme in the shared document it copies that selection over the App Group every time it appears, so a choice written only to the App Group was undone the next time the keyboard opened. The App Group is written after the document, and only when the document took the change.
   @discardableResult
   static func save(scheme: ChineseInputScheme, enabled: [ChineseInputScheme], stateRoot: URL? = nil) -> Bool {
-    guard let mapping = MetasequoiaInputSessionBridge.schemeMapping(scheme, enabledSchemes: enabled),
+    let filtered = ChineseInputScheme.allCases.filter { enabled.contains($0) && $0.isOfferedByEdition }
+    let resolvedEnabled = filtered.isEmpty ? [.editionFallback] : filtered
+    let resolvedScheme = resolvedEnabled.contains(scheme) ? scheme : resolvedEnabled[0]
+    guard let mapping = MetasequoiaInputSessionBridge.schemeMapping(resolvedScheme, enabledSchemes: resolvedEnabled),
           MetasequoiaInputSessionBridge.updateSharedPreferences(stateRoot: stateRoot, mapping) else { return false }
-    enabledSchemes = enabled
-    self.scheme = scheme
+    enabledSchemes = resolvedEnabled
+    self.scheme = resolvedScheme
     return true
   }
 

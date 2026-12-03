@@ -109,6 +109,70 @@ final class LokeyLayoutTests: XCTestCase {
     XCTAssertEqual(
       LokeyLayoutMetrics.keyboardHeight(topRow: standardTop, standardTopRow: standardTop, rows: 4, metrics: landscapeMetrics, hostTopPadding: 14),
       197.5, accuracy: 0.01)
+    // 自定义行距缩小（如 5.5pt，低于 Pro Max 默认 11pt）时按 (rows - 1) 道排距差值扣减总高，保持 45pt 键帽不被倒灌撑大。
+    XCTAssertEqual(
+      LokeyLayoutMetrics.keyboardHeight(topRow: standardTop, standardTopRow: standardTop, rows: 4, metrics: maxMetrics, hostTopPadding: 0, rowSpacing: 5.5),
+      252.0, accuracy: 0.01)
+    XCTAssertEqual(
+      LokeyLayoutMetrics.keyboardHeight(topRow: standardTop, standardTopRow: standardTop, rows: 4, metrics: maxMetrics, hostTopPadding: 6, rowSpacing: 5.5),
+      246.0, accuracy: 0.01)
+    XCTAssertEqual(
+      LokeyLayoutMetrics.keyboardHeight(topRow: standardTop, standardTopRow: standardTop, rows: 5, metrics: maxMetrics, hostTopPadding: 0, rowSpacing: 5.5),
+      302.5, accuracy: 0.01)
+  }
+
+  @MainActor
+  func testCustomRowSpacingKeepsLokeyKeyHeightAtFortyFiveWithoutBloating() throws {
+    let savedScheme = InputSchemePreference.scheme
+    let savedEnabled = InputSchemePreference.enabledSchemes
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedRowSpacing = KeyboardLayoutPreference.rowSpacing
+    let savedKeySpacing = KeyboardLayoutPreference.keySpacing
+    let savedHeightAdjustment = KeyboardLayoutPreference.heightAdjustment
+    defer {
+      _ = InputSchemePreference.update { selection in
+        selection.enabled = savedEnabled
+        selection.scheme = savedScheme
+      }
+      InputSchemePreference.scheme = savedScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = KeyboardLayoutPreference.saveGeometry(
+        keySpacing: savedKeySpacing,
+        rowSpacing: savedRowSpacing,
+        heightAdjustment: savedHeightAdjustment
+      )
+    }
+
+    _ = InputSchemePreference.update { selection in
+      selection.enabled = ChineseInputScheme.allCases
+      selection.scheme = .quanpin
+    }
+    InputSchemePreference.scheme = .quanpin
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: .lokey)
+    XCTAssertTrue(KeyboardLayoutPreference.saveGeometry(rowSpacing: 5.5, heightAdjustment: 0))
+
+    let controller = KeyboardViewController()
+    controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    controller.loadViewIfNeeded()
+    let requestedHeight = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: requestedHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    let settledHeight = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: settledHeight)
+    controller.view.layoutIfNeeded()
+
+    let descendants = allSubviews(in: controller.view)
+    let keyQ = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "q" } as? UIButton)
+    let keyA = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "a" } as? UIButton)
+    let frameQ = keyQ.convert(keyQ.bounds, to: controller.view)
+    let frameA = keyA.convert(keyA.bounds, to: controller.view)
+
+    XCTAssertEqual(settledHeight, 274.0, accuracy: 0.5, "Pro Max 6pt 顶距 + 28pt 常驻拼音行 + 5.5pt 自定义行距的总高应为 274pt")
+    XCTAssertEqual(frameQ.height, 45.0, accuracy: 0.5, "调小行距后 26 键键帽高度必须恒定保持 45pt，不得倒灌膨胀到 49pt")
+    XCTAssertEqual(frameA.height, 45.0, accuracy: 0.5)
+    XCTAssertEqual(frameA.minY - frameQ.maxY, 5.5, accuracy: 0.5, "相邻排实际间距应保持用户的 5.5pt 设置")
+    controller.viewDidDisappear(false)
   }
 
   // MARK: - 2. 26 键几何与底行对称度量
@@ -248,6 +312,27 @@ final class LokeyLayoutTests: XCTestCase {
       LokeyTopRowPassThroughPolicy.targetTopRowIndex(
         point: inBottomSeam, topRowFrames: topRowFrames, topBarFrame: topBarFrame,
         hitInteractiveControl: true, hitScrollableCandidateStrip: false))
+
+    // 5) 紧凑 31pt 顶栏下，底沿透传区按不超过顶栏高度 28%（约 8.68pt）收敛，保留上方约七成以上滑动/点选候选区。
+    let compactBarFrame = CGRect(x: 6.5, y: 0, width: 417, height: 31)
+    let compactTopRowFrames = (0..<10).map { i in
+      CGRect(x: 6.5 + CGFloat(i) * 42.325, y: 35.5, width: 36.075, height: 45)
+    }
+    XCTAssertNil(
+      LokeyTopRowPassThroughPolicy.targetTopRowIndex(
+        point: CGPoint(x: compactTopRowFrames[4].midX, y: 22.0),
+        topRowFrames: compactTopRowFrames,
+        topBarFrame: compactBarFrame,
+        hitInteractiveControl: false,
+        hitScrollableCandidateStrip: true))
+    XCTAssertEqual(
+      LokeyTopRowPassThroughPolicy.targetTopRowIndex(
+        point: CGPoint(x: compactTopRowFrames[4].midX, y: 26.0),
+        topRowFrames: compactTopRowFrames,
+        topBarFrame: compactBarFrame,
+        hitInteractiveControl: false,
+        hitScrollableCandidateStrip: true),
+      4)
   }
 
   // MARK: - 5. 真键盘视图集成验证
@@ -256,7 +341,8 @@ final class LokeyLayoutTests: XCTestCase {
   func testDefaultPhoneKeyboardRendersLokeyLayoutAndSymbolLayerAndHitRouting() throws {
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
-    let expectedHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+    let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -390,6 +476,7 @@ final class LokeyLayoutTests: XCTestCase {
 
       let controller = KeyboardViewController()
       let height = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
       let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: height))
       window.overrideUserInterfaceStyle = .light
       window.rootViewController = controller
@@ -408,7 +495,7 @@ final class LokeyLayoutTests: XCTestCase {
       let delete = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "letterDeleteKey" } as? KeyboardKeyButton)
       let enter = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "returnKey" } as? KeyboardKeyButton)
 
-      // 1) 浅色模式：字母键、功能键（含中/英键）与默认换行统一纯白 #FFFFFF，扁平无阴影、无描边、7pt 连续圆角、无缩放按压
+      // 1) 浅色模式：字母键、功能键（含中/英键）与默认换行统一 75% 透明纯白（对齐 iOS 27.1 官方 Liquid Glass），扁平无阴影、无描边、9pt 连续圆角、无缩放按压
       for key in [keyQ, toggle, language, shift, delete, enter] {
         let bg = try XCTUnwrap(key.configuration?.background.backgroundColor)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -416,7 +503,7 @@ final class LokeyLayoutTests: XCTestCase {
         XCTAssertEqual(r, 1.0, accuracy: 0.02, "\(themeId) light \(key.accessibilityIdentifier ?? "")")
         XCTAssertEqual(g, 1.0, accuracy: 0.02, "\(themeId) light \(key.accessibilityIdentifier ?? "")")
         XCTAssertEqual(b, 1.0, accuracy: 0.02, "\(themeId) light \(key.accessibilityIdentifier ?? "")")
-        XCTAssertEqual(a, 1.0, accuracy: 0.02, "\(themeId) light \(key.accessibilityIdentifier ?? "")")
+        XCTAssertEqual(a, 0.75, accuracy: 0.02, "\(themeId) light \(key.accessibilityIdentifier ?? "")")
         XCTAssertEqual(key.layer.shadowOpacity, 0, "\(themeId) Lokey 键帽不应绘制底部阴影")
         XCTAssertEqual(key.configuration?.background.strokeWidth ?? -1, 0, accuracy: 0.01)
         XCTAssertEqual(key.configuration?.cornerStyle, .fixed, "\(themeId) 键帽圆角应固定为 .fixed，避免小字号 Dynamic Type 缩水")
@@ -443,7 +530,7 @@ final class LokeyLayoutTests: XCTestCase {
         XCTAssertTrue(cornerLabel?.isHidden ?? true, "Lokey 样式下字母 \(ch) 不应显示角标标签")
       }
 
-      // 3) 切换深色模式：键帽统一透底 white 15.5%，激活 Shift 为实心纯白配黑色图标
+      // 3) 切换深色模式：键帽统一透底 white 16%，激活 Shift 为实心纯白配黑色图标
       window.overrideUserInterfaceStyle = .dark
       controller.overrideUserInterfaceStyle = .dark
       KeyboardTheme.reload(MetasequoiaInputSessionBridge.loadSharedPreferences(), dark: true, force: true)
@@ -455,7 +542,7 @@ final class LokeyLayoutTests: XCTestCase {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         bg.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)).getRed(&r, green: &g, blue: &b, alpha: &a)
         XCTAssertEqual(r, 1.0, accuracy: 0.02, "\(themeId) dark \(key.accessibilityIdentifier ?? "")")
-        XCTAssertEqual(a, 0.155, accuracy: 0.015, "\(themeId) dark alpha \(key.accessibilityIdentifier ?? "")")
+        XCTAssertEqual(a, 0.16, accuracy: 0.015, "\(themeId) dark alpha \(key.accessibilityIdentifier ?? "")")
         XCTAssertEqual(key.layer.shadowOpacity, 0)
       }
 
@@ -492,7 +579,8 @@ final class LokeyLayoutTests: XCTestCase {
     XCTAssertEqual(TouchTwentySixKeyStyle.lokey.title, "iOS 原生")
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
-    let expectedHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+    let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -531,7 +619,8 @@ final class LokeyLayoutTests: XCTestCase {
   func testLokeyEnglishContinuityAndLongPress123OpensSymbolPanel() throws {
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
-    let expectedHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+    let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -736,12 +825,16 @@ final class LokeyLayoutTests: XCTestCase {
 
   @MainActor
   func testLiquidGlassHostTopPaddingCompressesTopBarForTwentySixAndNineKey() throws {
-    // 1) 宿主顶距判定规则：safeAreaTop == 0 时默认返回 0（与 Lokey 0.9.5 正式版一致，避免在 0pt 宿主里压死顶栏），
-    //    仅在宿主通过 safeAreaTop 明确上报（>0.5pt）或测试注入时才扣减；横屏/iPad 始终不扣减。
+    // 1) 宿主顶距判定规则：iOS 26/27 竖屏键盘扩展在 safeAreaTop == 0 时默认补扣 defaultLiquidGlassHostTopPadding（6pt），
+    //    宿主明确上报更大值时按 [0, 17] 夹紧采信；横屏、iPad 与非扩展预览进程不强扣默认顶距。
     XCTAssertEqual(
       LokeyLayoutMetrics.resolvedHostTopPadding(
         safeAreaTop: 0, isPhonePortrait: true, isLiquidGlassKeyboard: true, isKeyboardExtensionProcess: true),
-      0.0, accuracy: 0.01)
+      LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding, accuracy: 0.01)
+    XCTAssertEqual(
+      LokeyLayoutMetrics.resolvedHostTopPadding(
+        safeAreaTop: 2, isPhonePortrait: true, isLiquidGlassKeyboard: true, isKeyboardExtensionProcess: true),
+      LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding, accuracy: 0.01)
     XCTAssertEqual(
       LokeyLayoutMetrics.resolvedHostTopPadding(
         safeAreaTop: 0, isPhonePortrait: false, isLiquidGlassKeyboard: true, isKeyboardExtensionProcess: true),
@@ -759,19 +852,37 @@ final class LokeyLayoutTests: XCTestCase {
         safeAreaTop: 24, isPhonePortrait: true, isLiquidGlassKeyboard: true, isKeyboardExtensionProcess: true),
       17.0, accuracy: 0.01)
 
-    // 2) 通用模式顶栏扣减：单行 42pt 压至 31pt，释义增量保留，缩小的候选栏不被反向撑大
+    // 2) 通用模式顶栏扣减：单行 42pt 按 6pt 压至 36pt、按 17pt 压至 31pt，释义增量保留，缩小的候选栏不被反向撑大
+    XCTAssertEqual(LokeyLayoutMetrics.compactGeneralTopRowHeight(baseTopRow: 42, standardTopRow: 42, hostTopPadding: 6), 36, accuracy: 0.01)
     XCTAssertEqual(LokeyLayoutMetrics.compactGeneralTopRowHeight(baseTopRow: 42, standardTopRow: 42, hostTopPadding: 17), 31, accuracy: 0.01)
     XCTAssertEqual(LokeyLayoutMetrics.compactGeneralTopRowHeight(baseTopRow: 56, standardTopRow: 42, hostTopPadding: 17), 45, accuracy: 0.01)
     XCTAssertEqual(LokeyLayoutMetrics.compactGeneralTopRowHeight(baseTopRow: 21, standardTopRow: 42, hostTopPadding: 17), 21, accuracy: 0.01)
 
-    // 3) 默认（safeAreaTop == 0）下 26 键保持完整 44pt 顶栏与 45pt 键高，不强压也不做负向光学上移
+    // 3) 非扩展默认（hostTopPadding == 0）下 26 键保持 44pt 顶栏与 45pt 键高，不偏移图标；候选按钮热区依然从 y=0 撑满整行
     let savedScheme = InputSchemePreference.scheme
-    defer { InputSchemePreference.scheme = savedScheme }
-    InputSchemePreference.scheme = .quanpin
+    let savedEnabled = InputSchemePreference.enabledSchemes
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    func selectScheme(_ scheme: ChineseInputScheme) {
+      _ = InputSchemePreference.update { selection in
+        selection.enabled = ChineseInputScheme.allCases
+        selection.scheme = scheme
+      }
+      InputSchemePreference.scheme = scheme
+    }
+    defer {
+      _ = InputSchemePreference.update { selection in
+        selection.enabled = savedEnabled
+        selection.scheme = savedScheme
+      }
+      InputSchemePreference.scheme = savedScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+    }
+    selectScheme(.quanpin)
     do {
       let controller = KeyboardViewController()
       controller.loadViewIfNeeded()
       let defaultHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
       controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: defaultHeight)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
@@ -779,20 +890,90 @@ final class LokeyLayoutTests: XCTestCase {
       let strip = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "candidateStrip" })
       let keyQ = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "q" } as? UIButton)
       let brand = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "moreShortcut" } as? KeyboardBrandMarkButton)
-      XCTAssertEqual(strip.bounds.height, 44.0, accuracy: 0.5, "默认 0pt 宿主顶距下 26 键顶栏应恢复 44pt")
+      XCTAssertEqual(strip.bounds.height, 72.0, accuracy: 0.5, "非扩展 0pt 顶距下 26 键顶栏（含 28pt 常驻拼音行）应为 72pt")
       XCTAssertEqual(keyQ.bounds.height, 45.0, accuracy: 0.5, "默认 26 键键帽高度应保持 45pt")
       XCTAssertEqual(brand.verticalOpticalOffset, 0.0, accuracy: 0.01)
       controller.viewDidDisappear(false)
     }
 
-    // 4) 当宿主明确上报 17pt 顶距时，26 键与 9 键顶栏压至 31pt、图标维持 1.0 全尺寸居中且 26 键键帽仍保持 45pt 不被压扁
+    // 4) iOS 26/27 扩展默认补扣（6pt）下：26 键与原生九键顶栏均常驻预留 28pt 拼音行（总高恒定 290.5pt / 289pt，打字前后零跳动，按键保持 45pt / 49pt）。
+    do {
+      selectScheme(.quanpin)
+      let controller = KeyboardViewController()
+      controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+      controller.loadViewIfNeeded()
+      let compactHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
+        - LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
+      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: compactHeight)
+      controller.viewWillAppear(false)
+      controller.view.layoutIfNeeded()
+
+      let descendants = allSubviews(in: controller.view)
+      let strip = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "candidateStrip" })
+      let keyQ = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "q" } as? UIButton)
+      let keyN = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "n" } as? UIButton)
+      let emoji = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "emojiShortcut" } as? KeyboardToolbarButton)
+      let brand = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "moreShortcut" } as? KeyboardBrandMarkButton)
+
+      let stripFrame = strip.convert(strip.bounds, to: controller.view)
+      XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5)
+      XCTAssertEqual(stripFrame.height, 66.0, accuracy: 0.5, "iOS 26/27 默认 6pt 补扣下 26 键顶栏（含 28pt 常驻拼音行）应为 66pt")
+      XCTAssertEqual(keyQ.bounds.height, 45.0, accuracy: 0.5, "26 键键帽高度应恒定保持 45pt")
+      XCTAssertEqual(emoji.verticalOpticalOffset, 0.0, accuracy: 0.01)
+      XCTAssertEqual(brand.verticalOpticalOffset, 0.0, accuracy: 0.01)
+
+      keyN.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+      XCTAssertEqual(controller.inlineMarkedText, "", "26 键中文未确认拼音不应写入宿主输入框")
+      let updatedDescendants = allSubviews(in: controller.view)
+      let topSpellingBar = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
+      XCTAssertFalse(topSpellingBar.isHidden, "26 键组字时候选上方应展示独立拼音行")
+      XCTAssertEqual(topSpellingBar.convert(topSpellingBar.bounds, to: controller.view).height, 28.0, accuracy: 0.5)
+      let firstChip = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden } as? UIButton)
+      let selectionPill = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden })
+      let chipFrame = firstChip.convert(firstChip.bounds, to: controller.view)
+      XCTAssertEqual(chipFrame.minY, 28.0, accuracy: 0.5, "候选词块顶部应紧贴 28pt 拼音行下方")
+      XCTAssertEqual(chipFrame.height, 38.0, accuracy: 0.5, "候选词块高度应撑满整个 38pt 候选行")
+      XCTAssertEqual(firstChip.configuration?.contentInsets, KeyboardViewController.candidateChipInsets)
+      XCTAssertEqual(selectionPill.frame.height, 29.0, accuracy: 1.0, "选中胶囊高度应保持 29pt")
+      let topEdgeHit = controller.view.hitTest(CGPoint(x: chipFrame.midX, y: chipFrame.minY + 0.5), with: nil)
+      XCTAssertTrue(
+        topEdgeHit === firstChip || topEdgeHit?.isDescendant(of: firstChip) == true,
+        "候选行顶沿 y=minY+0.5pt 必须直接命中 candidate-1，实际命中：\(String(describing: topEdgeHit))")
+      controller.viewDidDisappear(false)
+    }
+
+    do {
+      selectScheme(.nineKey)
+      TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+      let controller = KeyboardViewController()
+      controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+      controller.loadViewIfNeeded()
+      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: 289.0)
+      controller.viewWillAppear(false)
+      controller.view.layoutIfNeeded()
+      let descendants = allSubviews(in: controller.view)
+      let strip = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "candidateStrip" })
+      let topSpellingBar = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
+      let stripFrame = strip.convert(strip.bounds, to: controller.view)
+      XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5, "原生九键顶部贴紧 y=0，不再叠加 2pt 内边距")
+      XCTAssertEqual(stripFrame.height, 64.0, accuracy: 0.5, "原生九键常驻预留 28pt 拼音行后顶栏应为 64pt（36+28）")
+      XCTAssertTrue(topSpellingBar.isHidden, "空闲态隐藏拼音行内容")
+      XCTAssertEqual(topSpellingBar.bounds.height, 28.0, accuracy: 0.5, "空闲态仍保留 28pt 占位使键高不变且零跳动")
+      controller.viewDidDisappear(false)
+    }
+
+    // 5) 当宿主明确上报 17pt 顶距时，26 键与 9 键顶栏候选区压至 31pt（26 键与原生九键含分摊扣减后 24pt 拼音行即 55pt），且 26 键键帽仍保持 45pt 不被压扁
+    TouchKeyLayoutStyle.mirrored = savedStyle
     for scheme in [ChineseInputScheme.quanpin, .nineKey] {
-      InputSchemePreference.scheme = scheme
+      selectScheme(scheme)
       let controller = KeyboardViewController()
       controller.overrideHostTopPaddingForTesting = 17.0
       controller.loadViewIfNeeded()
-      let height: CGFloat = scheme == .quanpin ? 255.5 : 268.5
-      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: height)
+      let requestedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
+        ?? (scheme == .quanpin ? 279.5 : 268.5)
+      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: requestedHeight)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
 
@@ -803,12 +984,15 @@ final class LokeyLayoutTests: XCTestCase {
 
       let stripFrame = strip.convert(strip.bounds, to: controller.view)
       XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5, "\(scheme) 顶部应贴紧 y=0，不再叠加 2pt 内边距")
-      XCTAssertEqual(stripFrame.height, 31.0, accuracy: 0.5, "\(scheme) 17pt 宿主顶距下顶栏应压至 31pt")
-      XCTAssertEqual(emoji.contentScaleBaseline, 31.0, accuracy: 0.01)
-      XCTAssertEqual(KeyboardToolbarButton.contentScale(rowHeight: 31.0, baseline: emoji.contentScaleBaseline), 1.0, accuracy: 0.01)
-      XCTAssertEqual(emoji.verticalOpticalOffset, 0.0, accuracy: 0.01)
-      XCTAssertEqual(brand.contentScaleBaseline, 31.0, accuracy: 0.01)
-      XCTAssertEqual(brand.verticalOpticalOffset, 0.0, accuracy: 0.01)
+      let expectedStripHeight: CGFloat = (scheme == .quanpin || savedStyle.nineKey == .iosNative) ? 55.0 : 31.0
+      XCTAssertEqual(stripFrame.height, expectedStripHeight, accuracy: 0.5, "\(scheme) 17pt 宿主顶距下顶栏高度不符")
+      if expectedStripHeight == 31.0 {
+        XCTAssertEqual(emoji.contentScaleBaseline, 31.0, accuracy: 0.01)
+        XCTAssertEqual(KeyboardToolbarButton.contentScale(rowHeight: 31.0, baseline: emoji.contentScaleBaseline), 1.0, accuracy: 0.01)
+        XCTAssertEqual(emoji.verticalOpticalOffset, LokeyLayoutMetrics.compactTopBarOpticalOffset, accuracy: 0.01)
+        XCTAssertEqual(brand.contentScaleBaseline, 31.0, accuracy: 0.01)
+        XCTAssertEqual(brand.verticalOpticalOffset, LokeyLayoutMetrics.compactTopBarOpticalOffset, accuracy: 0.01)
+      }
       if scheme == .quanpin {
         let keyQ = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "q" } as? UIButton)
         XCTAssertEqual(keyQ.bounds.height, 45.0, accuracy: 0.5, "即使扣减 17pt 宿主顶距，26 键 4 排键帽也应保持 45pt 不被压扁")

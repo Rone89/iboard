@@ -157,7 +157,7 @@ final class CandidateStripRowTests: XCTestCase {
     XCTAssertEqual(try view("expandCandidates").transform, .identity)
   }
 
-  /// 验证候选网格快速测宽排布及展开过渡方法：300+ 候选用时可控且不漏项，过渡准备与提交后恢复正常透明度与裁剪标志。
+  /// 验证候选网格快速测宽排布及展开过渡方法：300+ 候选用时可控且不漏项，过渡准备与提交对齐 Y 键盘整面板透明度与位移动画参数。
   func testCandidatePanelGridFastLayoutAndExpandTransition() throws {
     let candidates = (0..<320).map { index in index % 17 == 0 ? "长候选词\(index)" : "词\(index)" }
     let annotations = candidates.indices.map { index in
@@ -182,20 +182,21 @@ final class CandidateStripRowTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(firstFrame.height, KeyboardCandidatePanelView.cellHeight)
     XCTAssertGreaterThan(annotatedFrame.height, firstFrame.height)
 
-    panel.prepareExpandTransition()
-    XCTAssertTrue(panel.clipsToBounds)
+    panel.prepareExpandTransition(reduceMotion: false)
+    XCTAssertFalse(panel.clipsToBounds)
     XCTAssertEqual(panel.alpha, 0)
-    XCTAssertNotEqual(collection.transform, .identity)
+    XCTAssertEqual(panel.transform.ty, KeyboardCandidatePanelView.hiddenTranslationY, accuracy: 0.001)
+    XCTAssertEqual(panel.transform.a, KeyboardCandidatePanelView.hiddenScale, accuracy: 0.001)
 
     panel.commitExpandTransition()
     XCTAssertEqual(panel.alpha, 1)
-    XCTAssertEqual(collection.transform, .identity)
+    XCTAssertEqual(panel.transform, .identity)
 
     panel.finishExpandTransition()
     XCTAssertFalse(panel.clipsToBounds)
   }
 
-  /// 验证候选面板上下边缘渐隐遮罩：短列表不加遮罩；长列表在顶部只模糊底部、中段上下同时渐隐、滚到底部时底部恢复清晰。
+  /// 对齐 Y 键盘：候选面板无论短列表或长列表滚动，均不叠加顶部/底部渐隐遮罩，保持纯透明透底显示。
   func testCandidatePanelTopAndBottomEdgeMaskFollowsScrollOffset() throws {
     let shortPanel = KeyboardCandidatePanelView(
       candidates: ["一", "二", "三", "四"], preedit: "yi",
@@ -203,7 +204,7 @@ final class CandidateStripRowTests: XCTestCase {
     shortPanel.frame = CGRect(x: 0, y: 0, width: 390, height: 220)
     shortPanel.layoutIfNeeded()
     let shortCollection = try XCTUnwrap(shortPanel.subviews.first { $0 is UICollectionView } as? UICollectionView)
-    XCTAssertNil(shortCollection.layer.mask, "未溢出的短候选列表不需要边缘渐隐遮罩")
+    XCTAssertNil(shortCollection.layer.mask)
 
     let longPanel = KeyboardCandidatePanelView(
       candidates: (0..<120).map { "词\($0)" }, preedit: "ci",
@@ -211,39 +212,11 @@ final class CandidateStripRowTests: XCTestCase {
     longPanel.frame = CGRect(x: 0, y: 0, width: 390, height: 220)
     longPanel.layoutIfNeeded()
     let longCollection = try XCTUnwrap(longPanel.subviews.first { $0 is UICollectionView } as? UICollectionView)
+    XCTAssertNil(longCollection.layer.mask)
 
-    func edgeAlphas(_ collection: UICollectionView) throws -> (top: CGFloat, bottom: CGFloat) {
-      let mask = try XCTUnwrap(collection.layer.mask as? CAGradientLayer)
-      XCTAssertEqual(mask.frame, collection.bounds)
-      let colors = try XCTUnwrap(mask.colors as? [CGColor])
-      return (colors.first!.alpha, colors.last!.alpha)
-    }
-
-    // 1. 初始停在顶部：顶边完全清晰（alpha = 1），底边渐隐（alpha = 0）。
-    let atTop = try edgeAlphas(longCollection)
-    XCTAssertEqual(atTop.top, 1, accuracy: 0.01)
-    XCTAssertEqual(atTop.bottom, 0, accuracy: 0.01)
-
-    // 2. 滚到中段：顶边与底边均带渐隐（alpha 均为 0），使用初版 22pt 五段过渡带。
     longCollection.setContentOffset(CGPoint(x: 0, y: 40), animated: false)
     longPanel.layoutIfNeeded()
-    let inMiddle = try edgeAlphas(longCollection)
-    XCTAssertEqual(inMiddle.top, 0, accuracy: 0.01)
-    XCTAssertEqual(inMiddle.bottom, 0, accuracy: 0.01)
-    let middleMask = try XCTUnwrap(longCollection.layer.mask as? CAGradientLayer)
-    let locations = try XCTUnwrap(middleMask.locations?.map(\.doubleValue))
-    // top: indices 0..4 (locations[4] = topFraction), bottom: indices 5..9 (locations[5] = 1 - bottomFraction)
-    XCTAssertEqual(locations.count, 10)
-    XCTAssertEqual(locations[4] * longCollection.bounds.height, 22.0, accuracy: 1.0)
-    XCTAssertEqual((1 - locations[5]) * longCollection.bounds.height, 22.0, accuracy: 1.0)
-
-    // 3. 滚到底部：顶边渐隐（alpha = 0），底边恢复清晰（alpha = 1）。
-    let maxOffsetY = max(0, longCollection.contentSize.height - longCollection.bounds.height)
-    longCollection.setContentOffset(CGPoint(x: 0, y: maxOffsetY), animated: false)
-    longPanel.layoutIfNeeded()
-    let atBottom = try edgeAlphas(longCollection)
-    XCTAssertEqual(atBottom.top, 0, accuracy: 0.01)
-    XCTAssertEqual(atBottom.bottom, 1, accuracy: 0.01)
+    XCTAssertNil(longCollection.layer.mask)
   }
 
   /// 打开候选面板后：候选栏仅保留视口内完整可见的候选词并锁定横滑，其余候选（含右侧未完整露出以及横滑前移出左侧的词）全部进入候选面板，面板不重复展示候选栏已有词，且点选面板候选能按全局索引精确上屏；收起面板后候选栏恢复完整分页与横滑。

@@ -84,9 +84,9 @@ enum SystemKeyboardTokens {
   static let background = drawsLiquidGlassKeyboard
     ? UIColor { traits in traits.userInterfaceStyle == .dark ? darkBackground : lightBackground }
     : NativeKeyboardTokens.background
-  /// iOS 27 Liquid Glass 键盘键帽：浅色使用官方 `#FDFEFF`，深色使用 17% 白色半透明叠层以透出底层毛玻璃。
-  static let lightKey = rgbColor(0xFDFEFF)
-  static let darkKey = UIColor(white: 1, alpha: 0.17)
+  /// iOS 27 Liquid Glass 键盘键帽：浅色采用 `75%` 透明 `#FDFEFF`（对齐官方 `UIKBColorWhite_Alpha75` 与 `ColorAdaptiveLight` 实测蓝底透色），深色采用 `16%` 白色半透明叠层（对齐 iOS 27.1 `ColorAdaptiveDark` 三底色实测拟合）以充分透出底层毛玻璃。
+  static let lightKey = rgbColor(0xFDFEFF, alpha: 0.75)
+  static let darkKey = UIColor(white: 1, alpha: 0.16)
   static let key = drawsLiquidGlassKeyboard
     ? UIColor { traits in traits.userInterfaceStyle == .dark ? darkKey : lightKey }
     : NativeKeyboardTokens.key

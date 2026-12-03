@@ -45,7 +45,7 @@ struct FuzzyPinyinSettingsView: View {
   var body: some View {
     Form {
       Section {
-        Label("全拼、九键与双拼均支持", systemImage: "info.circle")
+        Label("全拼与九键均支持", systemImage: "info.circle")
           .foregroundStyle(.secondary).accessibilityIdentifier("fuzzyPinyinAvailability")
       }
       Section {

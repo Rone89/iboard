@@ -1253,7 +1253,8 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertFalse(swiped(dy: 20, after: hold + 1), "in either direction")
   }
 
-  /// 密码框和只收数字的输入框里三类样式都退回标准底行，与 Android 的 `bottomRowStyle` 相同；顶部数字行照画。回到普通输入框时样式回来。
+  /// 只收数字的输入框（`numberPad` / `decimalPad` / `asciiCapableNumberPad` / `phonePad`）自动打开 `4×3` 数字键盘；
+  /// 手动切回字母层时三类改排底行的样式仍退回标准底行，顶部数字行照画；回到普通输入框时原样式回来。
   func testPasswordAndDigitFieldsKeepTheStandardRows() throws {
     XCTAssertTrue(KeyboardViewController.keepsStandardBottomRows(keyboardType: .default, secure: true, contentType: nil))
     for type in [UIKeyboardType.numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad] {
@@ -1274,10 +1275,18 @@ final class KeyLayoutStyleTests: XCTestCase {
     try layoutAtRequestedHeight(controller)
     let globe = controller.needsInputModeSwitchKey
     XCTAssertEqual(visibleBottomRow(controller).map(\.slot), TouchBottomRowLayout.twentySixKey(.longSpace, globe: globe).map(\.slot))
-    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
+    let numberDoc = UUID()
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: numberDoc)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertEqual(visibleBottomRow(controller).map(\.slot), TouchBottomRowLayout.numberPadNative(globe: globe).map(\.slot),
+                   "a digit-only field opens the 4x3 number pad automatically")
+    XCTAssertTrue(shown(try button("nineKey1", in: controller)))
+    // 手动返回字母层时，同框重复回调不打断用户选择，底行仍退回标准样式并保留补充/数字行。
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: numberDoc)
     try layoutAtRequestedHeight(controller)
     XCTAssertEqual(visibleBottomRow(controller).map(\.slot), TouchBottomRowLayout.twentySixKey(.standard, globe: globe).map(\.slot),
-                   "a digit-only field keeps the standard row")
+                   "returning to letters in a digit-only field keeps the standard row")
     XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolsShortcut" })
     XCTAssertTrue(shown(try view("numberRow", in: controller)), "the number row is not a bottom-row style")
     controller.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
@@ -1293,6 +1302,10 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertTrue(shown(try button("tallReturnKey", in: controller)))
     controller.applyInputContext(keyboardType: .decimalPad, documentIdentifier: UUID())
     try layoutAtRequestedHeight(controller)
+    XCTAssertEqual(visibleBottomRow(controller).map(\.slot), TouchBottomRowLayout.numberPadNative(globe: controller.needsInputModeSwitchKey).map(\.slot))
+    XCTAssertTrue(shown(try button("nineKey1", in: controller)))
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
     XCTAssertFalse(shown(try button("tallReturnKey", in: controller)))
     XCTAssertTrue(shown(try button("returnKey", in: controller)))
     XCTAssertTrue(shown(try button("nineKeyClosingMark", in: controller)))
@@ -1300,6 +1313,68 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(visibleBottomRow(controller).map(\.slot),
                    TouchBottomRowLayout.nineKey(.standard, globe: controller.needsInputModeSwitchKey).map(\.slot))
     controller.viewDidDisappear(false)
+  }
+
+  /// 「iOS 原生」九键（49 pt）与 26 键 Lokey 在只收数字输入框里自动打开 `4×3` 数字键盘，且维持紧凑总高不放大到「标准」52 pt 键高；
+  /// 在同框内手动切回字母层时仍保留「iOS 原生」形态，离开数字框后回到原字母键盘。
+  func testNumericFieldsKeepIOSNativeNineKeyAndLokeyHeightsWithoutEnlargingKeys() throws {
+    XCTAssertTrue(write(TouchKeyLayoutStyle(twentySixKey: .lokey, nineKey: .iosNative)))
+    select(.nineKey)
+    let nineController = keyboard()
+    nineController.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(nineController)
+    let baselineNineHeight = height(of: nineController)
+    let nativeKey1 = try button("iosNativeNineKey1", in: nineController)
+    XCTAssertTrue(shown(nativeKey1))
+    let baselineKeyHeight = nativeKey1.bounds.height
+
+    for type in [UIKeyboardType.asciiCapableNumberPad, .numberPad, .decimalPad, .phonePad] {
+      let digitDoc = UUID()
+      nineController.applyInputContext(keyboardType: type, documentIdentifier: digitDoc)
+      try layoutAtRequestedHeight(nineController)
+      XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5, "number pad keeps iosNative total height (\(type.rawValue))")
+      XCTAssertTrue(shown(try button("nineKey1", in: nineController)), "\(type.rawValue)")
+      XCTAssertEqual(try button("nineKey1", in: nineController).bounds.height,
+                     try button("nineKeyZero", in: nineController).bounds.height, accuracy: 0.5, "\(type.rawValue)")
+      XCTAssertLessThan(try button("nineKey1", in: nineController).bounds.height, 50.0, "\(type.rawValue)")
+      try button("layoutToggleButton", in: nineController).sendActions(for: .primaryActionTriggered)
+      try layoutAtRequestedHeight(nineController)
+      XCTAssertTrue(shown(try button("iosNativeNineKey1", in: nineController)), "staying in iosNative does not inflate to standard")
+      XCTAssertEqual(try button("iosNativeNineKey1", in: nineController).bounds.height, baselineKeyHeight, accuracy: 0.5)
+      XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5)
+    }
+
+    nineController.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(nineController)
+    XCTAssertTrue(shown(try button("iosNativeNineKey1", in: nineController)))
+    XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5)
+    nineController.viewDidDisappear(false)
+
+    select(.quanpin)
+    let lokeyController = keyboard()
+    lokeyController.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(lokeyController)
+    let baselineLokeyHeight = height(of: lokeyController)
+    let baselineQHeight = try XCTUnwrap(descendants(lokeyController.view).compactMap { $0 as? UIButton }.first {
+      $0.configuration?.title == "q" || $0.configuration?.title == "Q"
+    }).bounds.height
+
+    lokeyController.applyInputContext(keyboardType: .asciiCapableNumberPad, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(lokeyController)
+    XCTAssertTrue(shown(try button("nineKey1", in: lokeyController)))
+    XCTAssertEqual(visibleBottomRow(lokeyController).map(\.slot),
+                   TouchBottomRowLayout.numberPadNative(globe: lokeyController.needsInputModeSwitchKey).map(\.slot))
+    XCTAssertEqual(height(of: lokeyController), baselineLokeyHeight, accuracy: 0.5, "lokey keeps compact height on numeric pad")
+    XCTAssertEqual(try button("nineKey1", in: lokeyController).bounds.height,
+                   try button("nineKeyZero", in: lokeyController).bounds.height, accuracy: 0.5)
+    XCTAssertLessThanOrEqual(try button("nineKey1", in: lokeyController).bounds.height, baselineQHeight + 2.0)
+
+    lokeyController.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(lokeyController)
+    XCTAssertFalse(shown(try button("nineKey1", in: lokeyController)))
+    XCTAssertEqual(visibleBottomRow(lokeyController).map(\.slot),
+                   TouchBottomRowLayout.twentySixKey(.lokey, globe: lokeyController.needsInputModeSwitchKey).map(\.slot))
+    lokeyController.viewDidDisappear(false)
   }
 
   /// iPad 没开「数字行与 Tab 键」时与手机一样按「顶部数字行」画：26 键（iPad 自己的字母排法）、14 键和 18 键的字母层上方多一排 1 到 0，键盘高一排；开着时 26 键照旧是 iPad 的数字行和 Tab，14 键和 18 键仍按「顶部数字行」画。14 键和九键的样式在 iPad 上同样生效。
@@ -2576,8 +2651,12 @@ final class KeyLayoutStyleTests: XCTestCase {
     spelling.sendActions(for: .primaryActionTriggered)
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
 
-    // 按下 6（MNO）进入组字态：1 键切分词、右中切重输、候选词上方展示常驻预留的候选拼音条（高度与空闲态完全一致不跳动，键高不变），点按底部「选拼音」原地循环切换拼音，不展开面板
+    // 空闲态隐藏上方候选拼音条内容但常驻预留 28pt 拼音行高度（总裸高保持 289pt，组字前后高度和按键完全不跳动）；
+    // 按下 6（MNO）进入组字态：1 键切分词、右中切重输、候选词上方展示横向候选拼音条（下方九宫格键高保持 49pt 不变），点按底部「选拼音」原地循环切换拼音，不展开面板
     let idleHeight = height(of: controller)
+    let nativeTopSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
+    XCTAssertFalse(shown(nativeTopSpellingBar), "空闲态不应展示上方候选拼音条内容")
+    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "空闲态应常驻预留 28pt 顶部拼音行高度使总高恒定不跳动")
     let key6 = try button("iosNativeNineKey6", in: controller)
     key6.sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
@@ -2590,11 +2669,14 @@ final class KeyLayoutStyleTests: XCTestCase {
       composingHeight,
       idleHeight,
       accuracy: 0.5,
-      "原生九键常驻预留候选拼音行高度，进入组字态总高度保持恒定不跳动")
+      "原生九键顶栏常驻预留拼音行高度，组字态与空闲态总高必须完全一致不跳动")
     XCTAssertEqual(frame(numbers).height, rowHeight, accuracy: 1.5, "下方九宫格按键行高保持不变")
 
-    let nativeTopSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     XCTAssertTrue(shown(nativeTopSpellingBar), "原生九键组字态候选词上方应展示横向候选拼音条")
+    XCTAssertEqual(
+      frame(nativeTopSpellingBar).height,
+      KeyboardViewController.nativeNineKeyTopSpellingRowHeight,
+      accuracy: 0.5)
     let candidateScroll = try XCTUnwrap(descendants(controller.view).first {
       $0 is CandidateScrollView && !$0.isDescendant(of: nativeTopSpellingBar) && shown($0)
     })
@@ -2668,17 +2750,18 @@ final class KeyLayoutStyleTests: XCTestCase {
       .first { !$0.isHidden && $0.isSelected }?.configuration?.title
     XCTAssertNotEqual(nextSelectedTitle, firstSelectedTitle, "再次按选拼音应切换到下一个候选拼音")
 
-    // 点击顶栏收起箭头收起候选面板：仍在组字态，上方候选拼音条恢复展示且高度恒定；再点按重输清空组字、隐藏拼音条且高度恒定
+    // 点击顶栏收起箭头收起候选面板：仍在组字态，上方候选拼音条恢复展示与展开高度；再点按重输清空组字、隐藏拼音条并折叠回空闲高度
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
     XCTAssertFalse(shown(spellingBar))
     XCTAssertTrue(shown(nativeTopSpellingBar), "收起候选面板后仍在组字态，应恢复候选词上方拼音条")
-    XCTAssertEqual(height(of: controller), idleHeight, accuracy: 0.5)
+    XCTAssertEqual(height(of: controller), composingHeight, accuracy: 0.5)
     middle.sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
-    XCTAssertFalse(shown(nativeTopSpellingBar), "清空组字后上方候选拼音条隐藏")
-    XCTAssertEqual(height(of: controller), idleHeight, accuracy: 0.5, "清空组字后键盘总高度保持恒定")
+    XCTAssertFalse(shown(nativeTopSpellingBar), "清空组字后上方候选拼音条内容隐藏")
+    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "清空组字后顶部候选拼音行应继续保留 28pt 占位不跳动")
+    XCTAssertEqual(height(of: controller), idleHeight, accuracy: 0.5, "清空组字后键盘总高度全程保持一致")
     XCTAssertEqual(key1.configuration?.title, ",。?!")
     XCTAssertNil(middle.configuration?.title)
     XCTAssertNotNil(middle.configuration?.image)
@@ -3064,6 +3147,8 @@ final class KeyLayoutStyleTests: XCTestCase {
     let globe = controller.needsInputModeSwitchKey
     controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
     try layoutAtRequestedHeight(controller)
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
     XCTAssertEqual(visibleBottomRow(controller).map(\.slot),
                    TouchBottomRowLayout.languageBeforeSpace(TouchBottomRowLayout.twentySixKey(.standard, globe: globe)).map(\.slot),
                    "a digit-only field keeps the standard style with 中/英 on the left")
@@ -3187,6 +3272,107 @@ final class KeyLayoutStyleTests: XCTestCase {
     for (key, cell) in zip(keys, cells) {
       XCTAssertEqual(Double(key.bounds.width / total), cell.width / weights, accuracy: 0.01, cell.id, file: file, line: line)
     }
+  }
+
+  /// 「iOS 原生」九键数字模式与九键拼音共用 5×4 布局：左列 `拼音 / #@¥ / 双高 ABC`，中间 `1–9` + 底行 `.,: / 0 / 空格`，右列 `⌫ / 更多 / 双高回车`。
+  func testIOSNativeNineKeyNumericModeLayoutAndInteractions() throws {
+    let document = SidebarDocument()
+    try attach(document)
+    select(.nineKey)
+    XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
+    let controller = keyboard()
+    defer { controller.viewDidDisappear(false) }
+
+    try layoutAtRequestedHeight(controller)
+    let baselineHeight = height(of: controller)
+    let nativeView = try view("iosNativeNineKeyView", in: controller)
+    let numbers = try button("iosNativeNineKeyNumbers", in: controller)
+    let symbols = try button("iosNativeNineKeySymbols", in: controller)
+    let abc = try button("iosNativeNineKeyABC", in: controller)
+    let key1 = try button("iosNativeNineKey1", in: controller)
+    let key7 = try button("iosNativeNineKey7", in: controller)
+    let key8 = try button("iosNativeNineKey8", in: controller)
+    let key9 = try button("iosNativeNineKey9", in: controller)
+    let punctuation = try button("iosNativeNineKeySpelling", in: controller)
+    let zero = try button("iosNativeNineKey0", in: controller)
+    let space = try button("iosNativeNineKeySpace", in: controller)
+    let middle = try button("iosNativeNineKeyMiddle", in: controller)
+
+    XCTAssertTrue(shown(nativeView))
+    XCTAssertTrue(zero.isHidden)
+
+    // 切换到数字模式：保持同一视图与总高度，仅切换键面与底行 0 键显隐
+    numbers.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertTrue(shown(nativeView))
+    XCTAssertEqual(height(of: controller), baselineHeight, accuracy: 0.5)
+    XCTAssertEqual(numbers.configuration?.title, "拼音")
+    XCTAssertEqual(symbols.configuration?.title, "#@¥")
+    XCTAssertEqual(abc.configuration?.title, "ABC")
+    XCTAssertEqual(key1.configuration?.title, "1")
+    for digit in 2...9 {
+      XCTAssertEqual(try button("iosNativeNineKey\(digit)", in: controller).configuration?.title, "\(digit)")
+    }
+    XCTAssertEqual(punctuation.configuration?.title, ".,:")
+    XCTAssertFalse(zero.isHidden)
+    XCTAssertEqual(zero.configuration?.title, "0")
+    XCTAssertEqual(space.configuration?.title, "空格")
+    XCTAssertEqual(middle.configuration?.title, "更多")
+    XCTAssertNil(middle.configuration?.image)
+
+    // 底行 `.,:` / `0` / `空格` 与上排 `7` / `8` / `9` 等宽对齐
+    XCTAssertEqual(punctuation.bounds.width, key7.bounds.width, accuracy: 1.0)
+    XCTAssertEqual(zero.bounds.width, key8.bounds.width, accuracy: 1.0)
+    XCTAssertEqual(space.bounds.width, key9.bounds.width, accuracy: 1.0)
+
+    // 连续输入 `3` `.,:` `1` `4` 上屏 `3.14`
+    try button("iosNativeNineKey3", in: controller).sendActions(for: .primaryActionTriggered)
+    punctuation.sendActions(for: .primaryActionTriggered)
+    key1.sendActions(for: .primaryActionTriggered)
+    try button("iosNativeNineKey4", in: controller).sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(document.text, "3.14")
+
+    // 连续输入 `1` `2` `.,:` `.,:` `.,:` `3` `0` 上屏 `12:30`
+    key1.sendActions(for: .primaryActionTriggered)
+    try button("iosNativeNineKey2", in: controller).sendActions(for: .primaryActionTriggered)
+    punctuation.sendActions(for: .primaryActionTriggered)
+    punctuation.sendActions(for: .primaryActionTriggered)
+    punctuation.sendActions(for: .primaryActionTriggered)
+    try button("iosNativeNineKey3", in: controller).sendActions(for: .primaryActionTriggered)
+    zero.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(document.text, "3.1412:30")
+
+    // 点 `更多` 进入 `#+=` 符号层，再点底行返回键直接回到九键拼音模式
+    middle.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertFalse(shown(nativeView))
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertTrue(shown(nativeView))
+    XCTAssertTrue(zero.isHidden)
+    XCTAssertEqual(numbers.configuration?.title, "123")
+    XCTAssertEqual(punctuation.configuration?.title, "选拼音")
+    XCTAssertEqual(key1.configuration?.title, ",。?!")
+    XCTAssertEqual(try button("iosNativeNineKey2", in: controller).configuration?.title, "ABC")
+
+    // 再次进入数字模式后点 `拼音` 返回九键拼音模式
+    numbers.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertEqual(numbers.configuration?.title, "拼音")
+    numbers.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertTrue(zero.isHidden)
+    XCTAssertEqual(numbers.configuration?.title, "123")
+
+    // 再次进入数字模式后点 `ABC` 直接进入英文 26 键字母层
+    numbers.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    abc.sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    XCTAssertFalse(shown(nativeView))
+    XCTAssertTrue(descendants(controller.view).contains {
+      ($0 as? UIButton)?.configuration?.title == "q" && shown($0)
+    })
   }
 
   private func attach(_ controller: KeyboardViewController, _ name: String) {

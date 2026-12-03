@@ -35,8 +35,10 @@ final class LanguageSchemesTests: XCTestCase {
     defer { defaults.set(previous, forKey: InputSchemePreference.enabledSchemesKey) }
     defaults.removeObject(forKey: InputSchemePreference.enabledSchemesKey)
     let enabled = InputSchemePreference.enabledSchemes
-    // 全拼 14 键和 18 键同样要用户自己打开，与 client-core 的 `DEFAULT_ENABLED` 一致。
-    XCTAssertEqual(enabled, ChineseInputScheme.allCases.filter { ![.cantonese, .zhuyin, .vietnamese, .tibetan, .stroke, .fourteenKey, .nineKeyShuangpin, .eighteenKey, .cantoneseShuangpin].contains($0) })
+    // 全拼 14 键、18 键及小语种默认关闭，且 iOS 端不提供任何双拼方案。
+    XCTAssertEqual(enabled, ChineseInputScheme.allCases.filter {
+      $0.isOfferedByEdition && !ChineseInputScheme.optInSchemes.contains($0)
+    })
   }
 
   func testAMissingDictionaryHidesOnlyItsScheme() {

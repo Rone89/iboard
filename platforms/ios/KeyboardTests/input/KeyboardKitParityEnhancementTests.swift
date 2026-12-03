@@ -50,9 +50,25 @@ final class KeyboardKitParityEnhancementTests: XCTestCase {
   }
 
   func testBackspaceRepeatPolicyAccelerationAndWordDeletion() {
-    XCTAssertEqual(BackspaceRepeatPolicy.interval(forStep: 1), BackspaceRepeatPolicy.fastInterval)
-    XCTAssertEqual(BackspaceRepeatPolicy.interval(forStep: 15), BackspaceRepeatPolicy.fastInterval)
-    XCTAssertEqual(BackspaceRepeatPolicy.interval(forStep: 16), BackspaceRepeatPolicy.acceleratedInterval)
+    let step1 = BackspaceRepeatPolicy.interval(forStep: 1)
+    let step8 = BackspaceRepeatPolicy.interval(forStep: 8)
+    let step16 = BackspaceRepeatPolicy.interval(forStep: 16)
+    let step24 = BackspaceRepeatPolicy.interval(forStep: 24)
+    XCTAssertEqual(step1, BackspaceRepeatPolicy.startInterval, accuracy: 0.0001)
+    XCTAssertGreaterThan(step1, step8)
+    XCTAssertGreaterThan(step8, step16)
+    XCTAssertGreaterThan(step16, step24)
+    XCTAssertGreaterThanOrEqual(step24, BackspaceRepeatPolicy.floorInterval)
+
+    // 切入按词删除后主动放慢到 wordDeleteInterval（0.14s），防止误删整段。
+    XCTAssertEqual(BackspaceRepeatPolicy.interval(forStep: 18, deletesWord: true), BackspaceRepeatPolicy.wordDeleteInterval, accuracy: 0.0001)
+    XCTAssertGreaterThan(BackspaceRepeatPolicy.interval(forStep: 18, deletesWord: true), step16)
+
+    // 宿主 IPC 耗时漂移补偿：正常扣减耗时、超时保底 1ms、非有限值安全兜底。
+    XCTAssertEqual(BackspaceRepeatPolicy.compensatedDelay(targetInterval: 0.075, hostElapsed: 0.025), 0.050, accuracy: 0.0001)
+    XCTAssertEqual(BackspaceRepeatPolicy.compensatedDelay(targetInterval: 0.060, hostElapsed: 0.120), BackspaceRepeatPolicy.minimumScheduledDelay, accuracy: 0.0001)
+    XCTAssertEqual(BackspaceRepeatPolicy.compensatedDelay(targetInterval: 0.060, hostElapsed: -0.02), 0.060, accuracy: 0.0001)
+    XCTAssertEqual(BackspaceRepeatPolicy.compensatedDelay(targetInterval: 0.060, hostElapsed: .nan), 0.060, accuracy: 0.0001)
 
     XCTAssertFalse(BackspaceRepeatPolicy.deletesWord(step: 20, hasComposition: true, composesInPlace: false, isChineseMode: false, hasInk: false))
     XCTAssertFalse(BackspaceRepeatPolicy.deletesWord(step: 20, hasComposition: false, composesInPlace: false, isChineseMode: true, hasInk: false))
@@ -315,6 +331,157 @@ final class KeyboardKitParityEnhancementTests: XCTestCase {
   }
 
   @MainActor
+  func testCustomHapticsProfileQuantizationRoleOffsetAndDualPulse() {
+    // 5% 量化与边界钳制、非有限值兜底。
+    XCTAssertEqual(KeyboardHapticProfile.quantize(0.61, min: 0.05, max: 1.0), 0.60, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardHapticProfile.quantize(0.63, min: 0.05, max: 1.0), 0.65, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardHapticProfile.quantize(0.01, min: 0.05, max: 1.0), 0.05, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardHapticProfile.quantize(1.40, min: 0.05, max: 1.0), 1.00, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardHapticProfile.quantize(.nan, min: 0.05, max: 1.0), 0.05, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardHapticProfile.quantizedBucket(0.61), 12)
+    XCTAssertEqual(KeyboardHapticProfile.quantizedBucket(0.59), 12)
+
+    // 自定义 + 分键层次开启：空格比字母更强且更低沉，退格更利落，光标高锐度棘轮感。
+    let richCustom = KeyboardHapticProfile(
+      strength: .medium,
+      customEnabled: true,
+      customIntensity: 0.61,
+      customSharpness: 0.72,
+      richHaptics: true,
+      dualPulse: false
+    )
+    XCTAssertTrue(richCustom.usesCoreHaptics)
+    XCTAssertEqual(richCustom.displayTitle, "自定义")
+    let std = KeyboardHapticsEngine.pulses(for: richCustom, event: .key(.standard))
+    let space = KeyboardHapticsEngine.pulses(for: richCustom, event: .key(.space))
+    let backspace = KeyboardHapticsEngine.pulses(for: richCustom, event: .key(.backspace))
+    let cursor = KeyboardHapticsEngine.pulses(for: richCustom, event: .cursorTick)
+    XCTAssertEqual(std.count, 1)
+    XCTAssertEqual(std[0].intensity, 0.60, accuracy: 0.001)
+    XCTAssertEqual(std[0].sharpness, 0.70, accuracy: 0.001)
+    XCTAssertGreaterThan(space[0].intensity, std[0].intensity)
+    XCTAssertLessThan(space[0].sharpness, std[0].sharpness)
+    XCTAssertGreaterThan(backspace[0].sharpness, std[0].sharpness)
+    XCTAssertGreaterThan(cursor[0].sharpness, 0.80)
+
+    // 关闭分键层次：所有物理按键（字母/空格/回车/退格）保持完全一致的强度与锐度。
+    let flatCustom = KeyboardHapticProfile(
+      strength: .medium,
+      customEnabled: true,
+      customIntensity: 0.55,
+      customSharpness: 0.40,
+      richHaptics: false,
+      dualPulse: false
+    )
+    XCTAssertEqual(
+      KeyboardHapticsEngine.pulses(for: flatCustom, event: .key(.standard)),
+      KeyboardHapticsEngine.pulses(for: flatCustom, event: .key(.space))
+    )
+    XCTAssertEqual(
+      KeyboardHapticsEngine.pulses(for: flatCustom, event: .key(.standard)),
+      KeyboardHapticsEngine.pulses(for: flatCustom, event: .key(.backspace))
+    )
+
+    // 开启机械段落双脉冲：普通键在 0ms 与 12ms 输出两记脉冲，第二记更低沉柔和。
+    let dualCustom = KeyboardHapticProfile(
+      strength: .medium,
+      customEnabled: true,
+      customIntensity: 0.75,
+      customSharpness: 0.85,
+      richHaptics: true,
+      dualPulse: true
+    )
+    let dualStd = KeyboardHapticsEngine.pulses(for: dualCustom, event: .key(.standard))
+    XCTAssertEqual(dualStd.count, 2)
+    XCTAssertEqual(dualStd[0].relativeTime, 0, accuracy: 0.0001)
+    XCTAssertEqual(dualStd[1].relativeTime, KeyboardHapticsEngine.dualPulseOffset, accuracy: 0.0001)
+    XCTAssertLessThan(dualStd[1].intensity, dualStd[0].intensity)
+    XCTAssertLessThan(dualStd[1].sharpness, dualStd[0].sharpness)
+
+    // App Group 读写往返，并在结束时恢复原值。
+    let defaults = KeyboardFeedbackPreference.defaults
+    let keys = KeyboardFeedbackPreference.allHapticLocalKeys
+    let saved = keys.map { defaults.object(forKey: $0) }
+    defer {
+      for (key, value) in zip(keys, saved) {
+        if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+      }
+    }
+    defaults.set(KeyboardHapticStrength.light.rawValue, forKey: KeyboardFeedbackPreference.strengthKey)
+    defaults.set(true, forKey: KeyboardFeedbackPreference.customHapticsKey)
+    defaults.set(0.73, forKey: KeyboardFeedbackPreference.customIntensityKey)
+    defaults.set(0.32, forKey: KeyboardFeedbackPreference.customSharpnessKey)
+    defaults.set(false, forKey: KeyboardFeedbackPreference.richHapticsKey)
+    defaults.set(true, forKey: KeyboardFeedbackPreference.dualPulseKey)
+    let loaded = KeyboardFeedbackPreference.hapticProfile(in: defaults)
+    XCTAssertEqual(loaded.strength, .light)
+    XCTAssertTrue(loaded.customEnabled)
+    XCTAssertEqual(loaded.customIntensity, 0.75, accuracy: 0.0001)
+    XCTAssertEqual(loaded.customSharpness, 0.30, accuracy: 0.0001)
+    XCTAssertFalse(loaded.richHaptics)
+    XCTAssertTrue(loaded.dualPulse)
+  }
+
+  func testHapticsEngineQuantizedLRUCacheAndStaleDropPolicy() {
+    // 相近连续浮点量化后命中同一 PlayerCacheKey，防止拖动调参导致缓存爆炸。
+    let k1 = KeyboardHapticsEngine.PlayerCacheKey(
+      pulses: KeyboardHapticsEngine.quantize([.init(relativeTime: 0, intensity: 0.61, sharpness: 0.79)])
+    )
+    let k2 = KeyboardHapticsEngine.PlayerCacheKey(
+      pulses: KeyboardHapticsEngine.quantize([.init(relativeTime: 0, intensity: 0.59, sharpness: 0.81)])
+    )
+    XCTAssertEqual(k1, k2)
+
+    // 32 槽 LRU 淘汰：淘汰最久未使用的槽位，保留最近使用的槽位。
+    var cache: [KeyboardHapticsEngine.PlayerCacheKey: (value: Int, lastUse: TimeInterval)] = [:]
+    var oldestKey: KeyboardHapticsEngine.PlayerCacheKey?
+    for i in 0..<KeyboardHapticsEngine.maxCachedPlayers {
+      let bucket = Float(i % 21) / 20.0
+      let timeOffset = TimeInterval(i / 21) * 0.01
+      let key = KeyboardHapticsEngine.PlayerCacheKey(
+        pulses: KeyboardHapticsEngine.quantize([.init(relativeTime: timeOffset, intensity: bucket, sharpness: 0.5)])
+      )
+      if i == 0 { oldestKey = key }
+      cache[key] = (value: i, lastUse: Double(i))
+    }
+    XCTAssertEqual(cache.count, KeyboardHapticsEngine.maxCachedPlayers)
+    KeyboardHapticsEngine.evictLeastRecentlyUsed(in: &cache, capacity: KeyboardHapticsEngine.maxCachedPlayers)
+    XCTAssertEqual(cache.count, KeyboardHapticsEngine.maxCachedPlayers - 1)
+    if let oldestKey { XCTAssertNil(cache[oldestKey]) }
+
+    // 30ms 过期丢弃与序号覆盖策略。
+    XCTAssertFalse(KeyboardHapticsEngine.isStale(enqueuedAt: 10.000, now: 10.025))
+    XCTAssertTrue(KeyboardHapticsEngine.isStale(enqueuedAt: 10.000, now: 10.035))
+    XCTAssertTrue(KeyboardHapticsEngine.shouldDropQueuedRequest(sequence: 4, latestSequence: 5, enqueuedAt: 10.000, now: 10.005, isPreview: false))
+    XCTAssertFalse(KeyboardHapticsEngine.shouldDropQueuedRequest(sequence: 4, latestSequence: 5, enqueuedAt: 10.000, now: 10.005, isPreview: true))
+    XCTAssertTrue(KeyboardHapticsEngine.shouldDropQueuedRequest(sequence: 5, latestSequence: 5, enqueuedAt: 10.000, now: 10.040, isPreview: true))
+  }
+
+  func testHapticPadCoordinateMappingAndPreviewThrottle() {
+    let size = CGSize(width: 300, height: 180)
+    // 右上角为最高强度 + 最高锐度，左下角为最低强度（5%）+ 最低锐度（0%）。
+    let topRight = KeyboardHapticPadView.feel(at: CGPoint(x: size.width, y: 0), in: size)
+    XCTAssertEqual(topRight.intensity, 1.0, accuracy: 0.0001)
+    XCTAssertEqual(topRight.sharpness, 1.0, accuracy: 0.0001)
+
+    let bottomLeft = KeyboardHapticPadView.feel(at: CGPoint(x: 0, y: size.height), in: size)
+    XCTAssertEqual(bottomLeft.intensity, KeyboardHapticProfile.minCustomIntensity, accuracy: 0.0001)
+    XCTAssertEqual(bottomLeft.sharpness, 0.0, accuracy: 0.0001)
+
+    // 坐标往返映射一致。
+    let projected = KeyboardHapticPadView.point(intensity: 0.65, sharpness: 0.35, in: size)
+    let roundTrip = KeyboardHapticPadView.feel(at: projected, in: size)
+    XCTAssertEqual(roundTrip.intensity, 0.65, accuracy: 0.0001)
+    XCTAssertEqual(roundTrip.sharpness, 0.35, accuracy: 0.0001)
+
+    // 80ms 拖动预览节流：同桶不重复震，满 80ms 跨桶才触发。
+    XCTAssertTrue(KeyboardHapticPadView.shouldTriggerLivePreview(bucket: (12, 16), lastBucket: nil, now: 1.0, lastTime: -.infinity, isInitialTouch: true))
+    XCTAssertFalse(KeyboardHapticPadView.shouldTriggerLivePreview(bucket: (12, 16), lastBucket: (12, 16), now: 1.2, lastTime: 1.0, isInitialTouch: false))
+    XCTAssertFalse(KeyboardHapticPadView.shouldTriggerLivePreview(bucket: (13, 16), lastBucket: (12, 16), now: 1.05, lastTime: 1.0, isInitialTouch: false))
+    XCTAssertTrue(KeyboardHapticPadView.shouldTriggerLivePreview(bucket: (13, 16), lastBucket: (12, 16), now: 1.09, lastTime: 1.0, isInitialTouch: false))
+  }
+
+  @MainActor
   func testBrandMarkButtonRendersAdaptiveCommandIconForLightDarkAndActive() throws {
     XCTAssertEqual(KeyboardBrandMarkButton.symbolName, "command")
     let button = KeyboardBrandMarkButton(frame: CGRect(x: 0, y: 0, width: 42, height: 42))
@@ -368,9 +535,13 @@ final class KeyboardKitParityEnhancementTests: XCTestCase {
     let second = try XCTUnwrap(allSubviews(in: controller.view).first {
       $0.accessibilityIdentifier == "candidate-2" && !$0.isHidden
     } as? UIButton)
-    XCTAssertEqual(first.configuration?.background.cornerRadius, 15)
-    XCTAssertEqual(first.configuration?.background.strokeWidth, 0.5)
+    XCTAssertEqual(first.configuration?.background.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius)
+    XCTAssertEqual(first.configuration?.background.strokeWidth, 0, "选中框视觉已迁至独立 CandidateSelectionPillView 层")
     XCTAssertEqual(second.configuration?.background.strokeWidth, 0)
+    let pill = try XCTUnwrap(allSubviews(in: controller.view).first { $0 is CandidateSelectionPillView } as? CandidateSelectionPillView)
+    XCTAssertEqual(pill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
+    XCTAssertEqual(pill.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertEqual(pill.frame.height, 29, accuracy: 0.5)
     controller.viewDidDisappear(false)
   }
 

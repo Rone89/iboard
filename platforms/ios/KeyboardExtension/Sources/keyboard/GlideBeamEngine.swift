@@ -10,8 +10,9 @@ import CoreGraphics
 ///
 /// 职责只有一段：把滑行轨迹解成拼音读音。读音交给 `KeyboardViewController`
 /// 逐字母喂进水杉会话组字——候选、词库与学习全部保持会话原样，本结构不做
-/// 转换、不上屏。词典三件套是匹配集（`pinyin.wmcd` / `ngrams.wmcn` /
-/// `glide.wmdict`，同批源数据生成），在扩展包的 `glide-engine/` 里。
+/// 转换、不上屏。仅加载扩展包 `glide-engine/` 下的 `glide.wmdict`（2.38 MiB），
+/// 通过 `gk_load_pinyin_trie_only` 保留 `glide_tuning::pinyin()` 并跳过未使用的
+/// `pinyin.wmcd` / `ngrams.wmcn`，大幅降低扩展物理内存占用。
 ///
 /// 句柄纪律（头文件的约定）：句柄是受检令牌；`decode`/`candidate` 之类的
 /// 多调用事务由调用方串行——本类把加载、键位注册与解码全部排进一条串行
@@ -87,6 +88,12 @@ final class GlideBeamEngine {
   ///   - letters: 键位码点（a…z 的 ASCII），与 `frames` 一一对应。
   ///   - frames: 26 个字母键在手势视图里的布局矩形；中心与键宽注册给引擎，
   ///     几何没变时不重发。
+  /// GlideBeam 单条读音候选及其原始解码分数（由 `gk_candidate` 写出）。
+  struct ScoredReading: Equatable {
+    let reading: String
+    let score: Double
+  }
+
   /// 最近一次解码的分步结果（键位注册、候选数、首选候选字节量），测试与诊断读。
   private(set) var lastDecodeDiagnostics: (keysResult: Int32, decodeCount: Int32, candidateSize: Int32)?
 
@@ -96,8 +103,18 @@ final class GlideBeamEngine {
 
   /// 轨迹 → 至多 `limit` 条按分数排序的拼音读音候选（去重、纯小写字母）。
   func decodeReadings(samples: [GlideTyping.Sample], letters: [UInt32], frames: [CGRect], limit: Int = 5) -> [String] {
+    decodeScoredReadings(samples: samples, letters: letters, frames: frames, limit: limit).map(\.reading)
+  }
+
+  /// 轨迹 → 至多 `limit` 条带真实解码分数的拼音读音候选（去重、纯小写字母）。
+  func decodeScoredReadings(
+    samples: [GlideTyping.Sample],
+    letters: [UInt32],
+    frames: [CGRect],
+    limit: Int = 5
+  ) -> [ScoredReading] {
     queue.sync {
-      decodeReadingsLocked(samples: samples, letters: letters, frames: frames, limit: limit)
+      decodeScoredReadingsLocked(samples: samples, letters: letters, frames: frames, limit: limit)
     }
   }
 
@@ -109,8 +126,21 @@ final class GlideBeamEngine {
     limit: Int = 5,
     completion: @escaping @MainActor ([String]) -> Void
   ) {
+    decodeScoredReadingsAsync(samples: samples, letters: letters, frames: frames, limit: limit) { scored in
+      completion(scored.map(\.reading))
+    }
+  }
+
+  /// 异步解码：不阻塞主线程，完成后在主线程回调多条带真实解码分数的读音候选。
+  func decodeScoredReadingsAsync(
+    samples: [GlideTyping.Sample],
+    letters: [UInt32],
+    frames: [CGRect],
+    limit: Int = 5,
+    completion: @escaping @MainActor ([ScoredReading]) -> Void
+  ) {
     queue.async { [weak self] in
-      let readings = self?.decodeReadingsLocked(samples: samples, letters: letters, frames: frames, limit: limit) ?? []
+      let readings = self?.decodeScoredReadingsLocked(samples: samples, letters: letters, frames: frames, limit: limit) ?? []
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
           completion(readings)
@@ -119,7 +149,12 @@ final class GlideBeamEngine {
     }
   }
 
-  private func decodeReadingsLocked(samples: [GlideTyping.Sample], letters: [UInt32], frames: [CGRect], limit: Int) -> [String] {
+  private func decodeScoredReadingsLocked(
+    samples: [GlideTyping.Sample],
+    letters: [UInt32],
+    frames: [CGRect],
+    limit: Int
+  ) -> [ScoredReading] {
     guard let handle, letters.count == frames.count, frames.count >= 20, limit >= 1 else { return [] }
     var keys = [GKKeyC]()
     keys.reserveCapacity(letters.count)
@@ -169,20 +204,20 @@ final class GlideBeamEngine {
     lastDecodeDiagnostics = (keysResult, found, candidateSize)
     guard found > 0 else { return [] }
     var seen: Set<String> = []
-    var results: [String] = []
+    var results: [ScoredReading] = []
     for index in 0..<Int(found) {
-      guard let text = Self.candidate(handle, index),
-            !text.isEmpty,
-            text.utf8.allSatisfy({ (97...122).contains($0) }),
-            seen.insert(text).inserted else { continue }
-      results.append(text)
+      guard let item = Self.scoredCandidate(handle, index),
+            !item.reading.isEmpty,
+            item.reading.utf8.allSatisfy({ (97...122).contains($0) }),
+            seen.insert(item.reading).inserted else { continue }
+      results.append(item)
     }
     return results
   }
 
-  /// 读一个候选。`gk_candidate` 的 size 语义按 GlideKeyboard 的 WMEngine：
+  /// 读一个候选及其真实分数。`gk_candidate` 的 size 语义按 GlideKeyboard 的 WMEngine：
   /// 先用空缓冲量出含 NUL 的所需字节数，再按它取回。
-  private static func candidate(_ handle: OpaquePointer, _ index: Int) -> String? {
+  private static func scoredCandidate(_ handle: OpaquePointer, _ index: Int) -> ScoredReading? {
     var score: Double = 0
     let size = gkCandidate(handle, index, nil, 0, &score)
     guard size > 0 else { return nil }
@@ -190,24 +225,18 @@ final class GlideBeamEngine {
     let written = gkCandidate(handle, index, &buffer, Int(size), &score)
     guard written > 0 else { return nil }
     let valid = buffer.prefix(Int(written)).prefix { $0 != 0 }
-    return String(decoding: valid, as: UTF8.self)
+    let reading = String(decoding: valid, as: UTF8.self)
+    return ScoredReading(reading: reading, score: score.isFinite ? score : 0)
   }
 
   private func loadIfNeeded() {
     guard handle == nil else { return }
-    guard let dictionary = Self.asset("pinyin", "wmcd"),
-          let ngrams = Self.asset("ngrams", "wmcn"),
-          let glide = Self.asset("glide", "wmdict") else { return }
+    guard let glide = Self.asset("glide", "wmdict") else { return }
     guard let newHandle = gkEngineNew() else { return }
-    let loaded = dictionary.withUnsafeBytes { d in
-      ngrams.withUnsafeBytes { n in
-        glide.withUnsafeBytes { g in
-          gkLoadPinyinCompiled(newHandle, d.baseAddress, d.count,
-                               n.baseAddress, n.count, g.baseAddress, g.count)
-        }
-      }
+    let loaded = glide.withUnsafeBytes { g in
+      gkLoadPinyinTrieOnly(newHandle, g.baseAddress, g.count)
     }
-    // 成功时返回正数（GlideKeyboard 的 WMEngine 同样按 > 0 判定），负数为错误。
+    // 成功时返回词条数（正数），负数为错误。
     guard loaded > 0 else {
       gkEngineFree(newHandle)
       return
@@ -246,10 +275,8 @@ private func gkEngineNew() -> OpaquePointer?
 @_silgen_name("gk_engine_free")
 private func gkEngineFree(_ engine: OpaquePointer?)
 
-@_silgen_name("gk_load_pinyin_compiled")
-private func gkLoadPinyinCompiled(_ engine: OpaquePointer,
-                                  _ dictionary: UnsafeRawPointer?, _ dictionaryLength: Int,
-                                  _ ngrams: UnsafeRawPointer?, _ ngramsLength: Int,
+@_silgen_name("gk_load_pinyin_trie_only")
+private func gkLoadPinyinTrieOnly(_ engine: OpaquePointer,
                                   _ glide: UnsafeRawPointer?, _ glideLength: Int) -> Int32
 
 @_silgen_name("gk_set_keys")

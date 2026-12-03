@@ -251,11 +251,6 @@ targets:
     dependencies:
       - target: MSIMEKeyboardExtension
       - sdk: Security.framework
-      # 本地语音识别的 sherpa-onnx 运行时，只进主 App：键盘扩展的内存上限装不下任何一个模型。
-      # 构建前由 scripts/fetch_voice_runtime.py --platform ios 下载校验到 target/，不入库。
-      - framework: ../../target/voice-runtime/ios/SherpaOnnxC.xcframework
-        embed: true
-        codeSign: true
   MSIMEKeyboardExtension:
     type: app-extension
     platform: iOS
@@ -302,7 +297,7 @@ targets:
         buildPhase: resources
         type: folder
         optional: true
-      # Staged by stage-glide-engine.sh：GlideKeyboard（MIT）的 GlideBeam 滑行词典三件套
+      # Staged by stage-glide-engine.sh：GlideKeyboard（MIT）的 GlideBeam 滑行 trie（glide.wmdict）
       # （匹配集，SHA-256 锁在该脚本里）。未暂存时「GlideBeam」滑行引擎选项静默回退到水杉引擎。
       - path: ../../target/ios/glide-engine
         buildPhase: resources
@@ -334,6 +329,11 @@ targets:
         optional: true
       # 内置 octagram `.gram` 语法模型目录（默认放八股文·紧凑版 zh-hans-t-essay-bgw-compact.gram），放在 EngineResources 旁边以免破坏词库锁校验。
       - path: ../../target/ios/grammar-models
+        buildPhase: resources
+        type: folder
+        optional: true
+      # 零拷贝 mmap 滑行词库与 421×421 音节 Bigram 表（msime-glide.bin），放在 EngineResources 旁边的兄弟目录；未暂存时自动回退 SQLite 懒加载。
+      - path: ../../target/ios/glide-lexicon
         buildPhase: resources
         type: folder
         optional: true
@@ -410,6 +410,11 @@ targets:
         buildPhase: resources
         type: folder
         optional: true
+      # 同键盘扩展：零拷贝 mmap 滑行词库与音节 Bigram 表，供滑行测试验证。
+      - path: ../../target/ios/glide-lexicon
+        buildPhase: resources
+        type: folder
+        optional: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.msime.ios.keyboard-test-host
@@ -441,6 +446,7 @@ targets:
       - path: App/Services/SkinCommunityAPI.swift
       - path: App/Sources/dictionary/TauriPersonalDictionaryBridge.swift
       - path: App/Sources/settings/CandidateOptionsSettingsView.swift
+      - path: App/Sources/settings/CandidateSelectionSettingsSection.swift
       - path: App/Sources/settings/SettingsSaveFailure.swift
       - path: App/Sources/settings/SettingsScenePhaseReload.swift
       - path: App/Sources/settings/SharedPreferenceBinding.swift
@@ -465,6 +471,7 @@ targets:
       - path: App/Sources/app/ViewRequestTask.swift
       - path: App/Sources/app/DesignKit.swift
       - path: App/Sources/settings/IOSCloudSettings.swift
+      - path: App/Sources/keyboard/KeyboardHapticPadView.swift
       - path: App/Sources/keyboard/KeyboardChatHistoryPolicy.swift
       # 经 Rust 的账号与云端请求（#8201 迁移计划 4c），各自的测试在 KeyboardTests 里对着替身函数表跑。
       - path: App/Sources/keyboard/KeyboardChatModel.swift

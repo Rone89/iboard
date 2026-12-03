@@ -41,11 +41,11 @@ final class PluginCatalogTests: XCTestCase {
     ]
     let catalog = try XCTUnwrap(PluginCatalog(json: value))
     XCTAssertEqual(catalog.packages.count, 7, "认不出的类型不读")
-    XCTAssertEqual(catalog.unusedCount, 3)
+    XCTAssertEqual(catalog.unusedCount, 2, "只有音乐包和特效包用不上，旋律包现已支持")
     XCTAssertEqual(catalog.issues, [PluginIssue(kind: "wordbook", folder: "bad", reason: "坏了")])
     let groups = catalog.groups(missing: [])
     XCTAssertEqual(groups.map(\.kind), [.sound, .commandTable, .phraseTable, .symbolSet])
-    XCTAssertEqual(groups[0].packs.map(\.id), ["default"])
+    XCTAssertEqual(groups[0].packs.map(\.id), ["default", "twinkle", "my-melody"])
     XCTAssertEqual(groups[1].packs, [])
     XCTAssertEqual(catalog.package(kind: .phraseTable, id: "addr")?.phrases, [PluginPhraseRow(key: "dz", text: "北京")])
     XCTAssertEqual(catalog.package(kind: .symbolSet, id: "arrows")?.groups.first?.items, ["→"])
@@ -71,7 +71,7 @@ final class PluginCatalogTests: XCTestCase {
     XCTAssertEqual(marker(command, opens: false), "已启用 · 当前方案打不开 / 指令")
     XCTAssertEqual(marker(sound), "使用中")
     XCTAssertEqual(marker(sound, sound: false), "已选 · 按键音未开")
-    XCTAssertEqual(marker(helpcode), "用于全拼和双拼")
+    XCTAssertEqual(marker(helpcode), "用于全拼")
     preferences.commandMode = false
     preferences.quickPhraseMode = false
     XCTAssertEqual(marker(command), "已启用 · / 指令未开")
@@ -89,7 +89,7 @@ final class PluginCatalogTests: XCTestCase {
                    "设置 App 找不到内置音效包时也照样列出来")
   }
 
-  func testMissingSelectionsGroupUsesAndSpotMelodies() {
+  func testMissingSelectionsGroupUsesAndAllowMelodies() {
     let preferences = PluginPreferences(document: [
       "plugins": ["key_sound": ["pack": "tune"], "phrase_tables": ["gone"], "helpcode_pack_quanpin": "lost",
                   "helpcode_pack_shuangpin": "lost"],
@@ -98,11 +98,9 @@ final class PluginCatalogTests: XCTestCase {
     var tune = packages[0]
     tune.mode = "sequence"
     let missing = PluginCatalogPolicy.missingSelections(preferences, packages: [tune])
-    XCTAssertEqual(missing.map(\.key), ["sound/tune", "phrase_table/gone", "helpcode/lost"])
-    XCTAssertTrue(missing[0].mismatched)
-    XCTAssertEqual(missing[0].title, "tune（不可用）")
-    XCTAssertEqual(missing[2].uses, ["全拼辅助码", "双拼辅助码"])
-    XCTAssertEqual(missing[1].title, "gone（未找到）")
+    XCTAssertEqual(missing.map(\.key), ["phrase_table/gone", "helpcode/lost"], "已安装的旋律包可用，不再算作缺失或不可用")
+    XCTAssertEqual(missing[1].uses, ["全拼辅助码"])
+    XCTAssertEqual(missing[0].title, "gone（未找到）")
   }
 
   /// 启用排在已启用的之后，停用只去掉它；删除包后清掉选中、启用它的设置；`plugins` 里的其他键原样保留。
@@ -141,9 +139,9 @@ final class PluginCatalogTests: XCTestCase {
     XCTAssertEqual(PluginCatalogPolicy.importedNotice(music), "已导入短语表「地址」1.0.0。")
   }
 
-  /// 全拼、双拼一系的方案打得开 K 和 / 模式；五笔只能从符号键盘的 / 进 / 模式，没有本地输入菜单，进不了 K 模式；日语等方案都打不开。
+  /// 全拼一系的方案打得开 K 和 / 模式；五笔只能从符号键盘的 / 进 / 模式，没有本地输入菜单，进不了 K 模式；日语等方案都打不开。
   func testSchemesThatOpenTableModes() {
-    for scheme in [ChineseInputScheme.quanpin, .nineKey, .shuangpin, .microsoft, .fourteenKey, .eighteenKey, .nineKeyShuangpin] {
+    for scheme in [ChineseInputScheme.quanpin, .nineKey, .fourteenKey, .eighteenKey] {
       XCTAssertTrue(PluginCatalogPolicy.schemeOpensTableModes(scheme, kind: .phraseTable), scheme.rawValue)
       XCTAssertTrue(PluginCatalogPolicy.schemeOpensTableModes(scheme, kind: .commandTable), scheme.rawValue)
     }
@@ -153,7 +151,7 @@ final class PluginCatalogTests: XCTestCase {
       XCTAssertFalse(PluginCatalogPolicy.schemeOpensTableModes(scheme, kind: .commandTable), scheme.rawValue)
       XCTAssertNotNil(PluginCatalogPolicy.schemeTableModeNote(scheme, kind: .commandTable))
     }
-    XCTAssertEqual(PluginCatalogPolicy.schemeTableModeNote(.wubi, kind: .phraseTable)?.hasSuffix("切换到全拼或双拼后才能用。"), true)
+    XCTAssertEqual(PluginCatalogPolicy.schemeTableModeNote(.wubi, kind: .phraseTable)?.hasSuffix("切换到全拼后才能用。"), true)
   }
 
   /// 社区列表的「全部」里这台设备用不上的类型不显示，但下一页的偏移照样算上它们和 Rust 跳过的条目。

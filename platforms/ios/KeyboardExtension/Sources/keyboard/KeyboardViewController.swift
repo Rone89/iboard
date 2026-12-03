@@ -3,12 +3,16 @@ import CoreFoundation
 import UIKit
 
 @MainActor
-final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDelegate {
+final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDelegate, KeyboardViewServiceHostReadyObserver {
   private enum LetterCaseState: Equatable {
     case lowercase, shifted, capsLock
   }
 
+  /// 承载 `skinBackdrop` 的独立裁剪容器：仅裁切背景图负偏移露出的顶部区域，避免对根视图开 `clipsToBounds` 误裁第一排按键放大气泡。
+  private let skinBackdropClipContainer = UIView()
   private let skinBackdrop = KeyboardSkinBackgroundView()
+  private var skinBackdropTopConstraint: NSLayoutConstraint?
+  private var topBandCoordinator: KeyboardTopBandCoordinator?
   private var keyboardRoot: UIStackView?
   private var nineGrid: UIStackView?
   private var nineControls: UIStackView?
@@ -143,8 +147,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private let expandDivider = UIView()
   private let candidateStrip = CandidateStripRow()
   private var candidateStack: UIStackView { candidateStrip.stack }
+  /// 独立浮于候选词下层的选中框（对齐 Y 键盘 `marker`，支持形变平滑伸缩且连打保留动量，及其余样式联动入退场）。
+  private let candidateSelectionPill = CandidateSelectionPillView()
+  private var activeCandidateSelectionIndex: Int?
+  private var activeCandidateSelectionConverting = false
+  private var pendingPreviousStripSnapshot: CandidateStripSnapshot?
   private let candidateTransitionAnimator = CandidateStripTransitionAnimator()
   private var candidateTransitionStyle = CandidateTransitionPreference.style
+  private var candidateSelectionConfig = CandidateSelectionPreference.current
   private let candidateEmptySpacer = UIView()
   private struct CandidateButtonInputs: Equatable {
     let candidate: String
@@ -192,10 +202,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var undoDeleteRecord: BackspaceUndoRecord?
   /// 滑行过程中的只读实时预览数据：直接渲染到正式候选栏词块上，抬手后同帧平滑交接给会话候选，不再另盖独立预览条。
   private var activeGlideLivePreview: MetasequoiaGlidePreview?
-  private var glideLivePreviewGeneration: UInt64 = 0
-  private var glideLivePreviewInFlight = false
-  private var glideLivePreviewLastTime: TimeInterval = -.infinity
-  private var glideLivePreviewLastPoint: CGPoint?
+  private var glideLivePreviewCoalescer = GlideLivePreviewCoalescer()
   private var glideLivePreviewCanQuerySession = false
   private var glideEngineReleasePending = false
   private var glideUndoTracker = GlideUndoTracker()
@@ -210,13 +217,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
   private var chineseCommitUndo: ChineseCommitUndoRecord?
   private var activeChineseRawKeys = ""
-  /// 记录九键最近一笔滑行追加的数字串长度，供紧接着单按 ⌫ 一键退掉整笔（连滑时退回上一笔的 `'` 边界）。
-  private struct NineKeyGlideUndoRecord {
-    let expectedEditingText: String
-    let addedDigits: Int
-    let hadPrefix: Bool
-  }
+  /// 记录九键最近一笔滑行落地后的编辑态，供单按 ⌫ 经引擎 `segmentBackspace()` 原子逐笔撤销（兼容多笔词网格跨笔回溯）。
   private var nineKeyLastGlideUndo: NineKeyGlideUndoRecord?
+  /// 本次九键滑行调试录制序号，供紧随的选词、换拼音或删除撤回写入对应结局。
+  private var activeNineKeyTraceStrokeId: UInt64?
   private var englishTypingAssist = EnglishTypingAssistTracker()
   private let systemLexicon = SystemLexiconStore.shared
   private var visibleLexiconOverrides: [Int: String] = [:]
@@ -278,6 +282,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private let oneHandRow = UIStackView()
   /// 所有按键行，依次叠在顶栏下方。
   private let keyColumn = UIStackView()
+  /// 承载 `keyColumn` 的普通视图容器（拥有真实 `CALayer`），确保布局切换时的透明度与缩放动画正常渲染。
+  private let keyColumnContainer = UIView()
   private let oneHandGutter = KeyboardOneHandGutterView()
   /// 手机单手时侧栏占整行的 15%。
   private var oneHandGutterWidth: NSLayoutConstraint?
@@ -316,8 +322,37 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var candidatePanel: KeyboardCandidatePanelView?
   /// 收起候选面板时的瞬时视觉快照：模型态立即卸载面板、恢复按键可点，快照仅负责平滑淡出。
   private weak var closingCandidatePanelSnapshot: UIView?
+  /// 主键盘布局切换退场/入场动画器（防止九键与 26 键等切换时字符漂移与叠影）。
+  private let layoutTransitionAnimator = KeyboardLayoutTransitionAnimator()
+  private var lastLayoutVisualMode: KeyboardLayoutVisualMode?
   private var shouldAnimateCandidatePanel: Bool {
-    view.window != nil && !UIAccessibility.isReduceMotionEnabled
+    view.window != nil
+  }
+
+  /// 候选面板展开/收起与键区退场统一动画：正常动效对齐 Y 键盘 `0.36s` 弹簧（`damping: 0.9, velocity: 0`），减少动态效果时仅做 `0.16s` 透明度渐变。
+  private func animateCandidatePanelTransition(
+    animations: @escaping () -> Void,
+    completion: ((Bool) -> Void)? = nil
+  ) {
+    if UIAccessibility.isReduceMotionEnabled {
+      UIView.animate(
+        withDuration: KeyboardCandidatePanelView.reduceMotionFadeDuration,
+        delay: 0,
+        options: [.allowUserInteraction, .beginFromCurrentState],
+        animations: animations,
+        completion: completion
+      )
+    } else {
+      UIView.animate(
+        withDuration: KeyboardCandidatePanelView.transitionSpringDuration,
+        delay: 0,
+        usingSpringWithDamping: KeyboardCandidatePanelView.transitionSpringDamping,
+        initialSpringVelocity: KeyboardCandidatePanelView.transitionSpringVelocity,
+        options: [.allowUserInteraction, .beginFromCurrentState],
+        animations: animations,
+        completion: completion
+      )
+    }
   }
   /// 面板正在显示的那一代候选（已剔除候选栏上保留的可见词项），选择和长按菜单按它里面的全局序号定位。
   private var candidatePanelSnapshot: CandidatePanelSnapshot?
@@ -364,9 +399,26 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var cursorSwipeActive = false
   private var cursorSwipeHadMultipleTouches = false
   private var cursorSwipeDocument: UUID?
+  private var touchTargetTolerance: TouchTargetTolerance = .standard
+  private var adaptiveTouchOffsetEnabled = true
+  private var spaceCursorSensitivity: Double = 1.0
+  private var boardSwipeDismissEnabled = true
+  private var boardSwipeDismissTriggered = false
+  /// 个人触点偏移在线学习器；默认使用 App Group 共享单例，测试可注入隔离实例。
+  var touchOffsetTrainer: TouchOffsetTrainer = .shared
   private lazy var keyboardCursorPan: UIPanGestureRecognizer = {
     let pan = UIPanGestureRecognizer(target: self, action: #selector(handleKeyboardCursorPan(_:)))
     pan.name = "keyboardCursorPan"
+    pan.maximumNumberOfTouches = 1
+    pan.cancelsTouchesInView = true
+    pan.delaysTouchesBegan = false
+    pan.delaysTouchesEnded = false
+    pan.delegate = self
+    return pan
+  }()
+  private lazy var boardSwipeDismissPan: UIPanGestureRecognizer = {
+    let pan = UIPanGestureRecognizer(target: self, action: #selector(handleBoardSwipeDismissPan(_:)))
+    pan.name = "boardSwipeDismissPan"
     pan.maximumNumberOfTouches = 1
     pan.cancelsTouchesInView = true
     pan.delaysTouchesBegan = false
@@ -504,6 +556,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var didRepeatBackspace = false
   private var backspaceRepeatSteps = 0
   private var backspaceSwipeSession = BackspaceSwipeDeleteSession()
+  private var shiftChordSession = ShiftChordSession()
+  private var symbolSlideSession = SymbolSlideSession()
+  private weak var modifierSlideHoveredKey: KeyboardKeyButton?
   private let cursorSelectionFeedback = UISelectionFeedbackGenerator()
   private var spaceCursorDimmed = false
   private var renderedComposition = false
@@ -684,6 +739,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private weak var nineKeySidebarClosingMark: UIButton?
   /// 九键数字层符号栏第三排的 符；「右侧大回车」时 符 在符号栏下方的底行，这一个隐藏，运算符占满整条符号栏。
   private weak var numberPadSymbolsKey: UIButton?
+  /// `numberPadSymbolsKey` 与右列 ⌫ 的等高约束：隐藏该键时必须停用，避免 `UIStackView` 的零高隐藏约束反过来压扁九宫格。
+  private var numberPadSymbolsHeight: NSLayoutConstraint?
   /// 26 键「长空格」时 123 / #+= 层底行原来放表情或符号入口的那一格换成的逗号，上滑、下滑或长按输入句号。
   private var layerCommaButton: UIButton!
   private let nineKeyContainer = UIStackView()
@@ -838,8 +895,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   static let topRowMinimumHeight: CGFloat = 42
   /// 全拼 14 键在候选上方单独一行的读音行，以 12pt 显示拼写。
   static let readingRowHeight: CGFloat = 14
-  /// iOS 原生九键组字态在候选词上方动态展开的横向候选拼音行基准高度。
-  static let nativeNineKeyTopSpellingRowHeight: CGFloat = 32
+  /// iOS 原生九键组字态/滑行预览态在候选词上方动态展开的横向候选拼音行基准高度（空闲、联想与展开面板时折叠为 `0pt`，消除顶部死区）。
+  static let nativeNineKeyTopSpellingRowHeight: CGFloat = 28
   static func nativeNineKeyTopSpellingRowHeight(barScale: CGFloat = 1) -> CGFloat {
     round(nativeNineKeyTopSpellingRowHeight * barScale)
   }
@@ -939,6 +996,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var separateReadingRow: Bool { usesLetterGrid }
   /// 根视图在键盘外框（`keyboardFrameGuide`）里的内边距（`KeyboardFormFactor.padding`）：上、前、后、下。
   private var keyboardPaddingConstraints: [NSLayoutConstraint] = []
+  /// 键盘根视图底边上界约束：防止宿主给出高于目标高度的容器时底部强拉，多余高度留在下方安全区之前。
+  private var keyboardBottomBoundConstraint: NSLayoutConstraint?
+  /// 键盘根视图最大高度约束（优先级 999，高于底边贴齐 998，低于容器收缩上界 1000），避免多余容器高度拉伸按钮。
+  private var keyboardRootMaxHeightConstraint: NSLayoutConstraint?
   /// 键盘外框：整块键盘（工具栏或候选行、按键区和盖在按键上的面板）在键盘视图里占的地方。键盘调整收窄、平移或抬高时它离开视图的边，空出来的地方露出铺满视图的皮肤背景，点在那里不落到任何键上。
   private let keyboardFrameGuide = UILayoutGuide()
   /// 外框到视图的上、前、后、下距离，由 `applyKeyboardPlacement` 设置。
@@ -949,28 +1010,54 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 长按候选菜单的「朗读」；键盘收起时停下正在读的。
   private let readAloudSpeaker = ReadAloudSpeaker()
   private var wantedKeySoundPack: String?
-  private var keySoundGain = KeySoundPackPolicy.gain(volume: KeySoundPackPolicy.defaultVolume)
-  /// 按键振动的开关和档位都从这一个 App Group 实例读。`KeyboardFeedbackPreference.hapticsEnabled` 这类属性每读一次都新建一个 `UserDefaults`，原来开着振动时按下、松开一次键要建五六个，都压在触摸处理的主线程上。不把值缓存起来：App 的设置页里也有输入框，键盘开着时在那里改振动，下一下按键就要按新的来。
+  /// 按键音调音、振动的开关和档位都从这一个 App Group 实例读。`KeyboardFeedbackPreference.hapticsEnabled` 这类属性每读一次都新建一个 `UserDefaults`，原来开着振动时按下、松开一次键要建五六个，都压在触摸处理的主线程上。不把值缓存起来：App 的设置页里也有输入框，键盘开着时在那里改振动或音量音调，下一下按键就要按新的来。
   private let feedbackDefaults = KeyboardFeedbackPreference.defaults
   private var soundEnabled: Bool { KeyboardFeedbackPreference.soundEnabled(in: feedbackDefaults) }
+  private var keySoundTuning: KeyboardSoundTuning { KeyboardFeedbackPreference.soundTuning(in: feedbackDefaults) }
   private var hapticsEnabled: Bool { KeyboardFeedbackPreference.hapticsEnabled(in: feedbackDefaults) }
   private var hapticStrength: KeyboardHapticStrength { KeyboardFeedbackPreference.hapticStrength(in: feedbackDefaults) }
+  private var hapticProfile: KeyboardHapticProfile { KeyboardFeedbackPreference.hapticProfile(in: feedbackDefaults) }
   private let hapticsEngine = KeyboardHapticsEngine()
   private var feedbackStrength: KeyboardHapticStrength?
+  private var feedbackCustomEnabled: Bool?
+  private var feedbackStyle: UIImpactFeedbackGenerator.FeedbackStyle?
   private var feedbackGenerator: UIImpactFeedbackGenerator?
   private var keyFeedback: UIImpactFeedbackGenerator {
-    let strength = hapticStrength
-    if let feedbackGenerator, feedbackStrength == strength { return feedbackGenerator }
+    let profile = hapticProfile
+    let style = profile.fallbackImpactStyle
+    if let feedbackGenerator,
+       feedbackStrength == profile.strength,
+       feedbackCustomEnabled == profile.customEnabled,
+       feedbackStyle == style {
+      return feedbackGenerator
+    }
     let generator: UIImpactFeedbackGenerator
     if #available(iOS 17.5, *) {
       if let feedbackGenerator { view.removeInteraction(feedbackGenerator) }
-      generator = UIImpactFeedbackGenerator(style: strength.style, view: view)
+      generator = UIImpactFeedbackGenerator(style: style, view: view)
     } else {
-      generator = UIImpactFeedbackGenerator(style: strength.style)
+      generator = UIImpactFeedbackGenerator(style: style)
     }
-    feedbackStrength = strength
+    feedbackStrength = profile.strength
+    feedbackCustomEnabled = profile.customEnabled
+    feedbackStyle = style
     feedbackGenerator = generator
     return generator
+  }
+
+  /// CoreHaptics 未就绪、设备不支持或处于「跟随系统」档时，使用原生 `UIImpactFeedbackGenerator` 兜底。
+  private func triggerFallbackImpact(profile: KeyboardHapticProfile, overrideIntensity: CGFloat? = nil) {
+    let generator = keyFeedback
+    if !profile.usesCoreHaptics {
+      generator.impactOccurred()
+    } else if let overrideIntensity {
+      generator.impactOccurred(intensity: overrideIntensity)
+    } else if let intensity = profile.fallbackImpactIntensity {
+      generator.impactOccurred(intensity: intensity)
+    } else {
+      generator.impactOccurred()
+    }
+    generator.prepare()
   }
 
   private let letterRows = [
@@ -1059,6 +1146,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// UIKit 总在主线程上释放视图控制器，所以这里可以按主线程执行。根视图和整棵键盘视图随控制器一起释放，不用在这里摘。
   deinit {
     MainActor.assumeIsolated {
+      topBandCoordinator?.handleViewWillDisappear()
       // 会话随桥一起销毁；释放时还持着会话，说明它跳过了 `viewWillDisappear`，在那之前锁一直在手上（#10634）。
       if sessionPrepared, session.holdsSession { DiagnosticLog.shared.write("controller_released session_held=1") }
     }
@@ -1114,13 +1202,26 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     _ = applyInputScheme()
     applyLearningPreferences()
     view.backgroundColor = MetasequoiaTheme.keyboardBackground
+    configureTopBandCoordinator()
+    skinBackdropClipContainer.translatesAutoresizingMaskIntoConstraints = false
+    skinBackdropClipContainer.backgroundColor = .clear
+    skinBackdropClipContainer.isUserInteractionEnabled = false
+    skinBackdropClipContainer.isAccessibilityElement = false
+    skinBackdropClipContainer.clipsToBounds = true
+    view.insertSubview(skinBackdropClipContainer, at: 0)
     skinBackdrop.translatesAutoresizingMaskIntoConstraints = false
-    view.insertSubview(skinBackdrop, at: 0)
+    skinBackdropClipContainer.addSubview(skinBackdrop)
+    let backdropTop = skinBackdrop.topAnchor.constraint(equalTo: skinBackdropClipContainer.topAnchor)
+    skinBackdropTopConstraint = backdropTop
     NSLayoutConstraint.activate([
-      skinBackdrop.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      skinBackdrop.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      skinBackdrop.topAnchor.constraint(equalTo: view.topAnchor),
-      skinBackdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      skinBackdropClipContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      skinBackdropClipContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      skinBackdropClipContainer.topAnchor.constraint(equalTo: view.topAnchor),
+      skinBackdropClipContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      skinBackdrop.leadingAnchor.constraint(equalTo: skinBackdropClipContainer.leadingAnchor),
+      skinBackdrop.trailingAnchor.constraint(equalTo: skinBackdropClipContainer.trailingAnchor),
+      backdropTop,
+      skinBackdrop.bottomAnchor.constraint(equalTo: skinBackdropClipContainer.bottomAnchor),
     ])
     installKeyboard()
     let height = view.heightAnchor.constraint(equalToConstant:
@@ -1146,6 +1247,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 切到别的应用也是离开键盘调整的一种方式，与收起键盘一样按确认保存。
     NotificationCenter.default.addObserver(
       self, selector: #selector(saveKeyboardAdjustOnResign), name: .NSExtensionHostWillResignActive, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(handleHostDidBecomeActiveNotification), name: .NSExtensionHostDidBecomeActive, object: nil)
     // 宿主进了后台、扩展随时会被挂起，这时还持着会话就会带着 App Group 里的锁被挂起（#10634）。只记一行，真机验收时据此判断还有没有这条路径。
     NotificationCenter.default.addObserver(
       self, selector: #selector(noteSessionInBackground), name: .NSExtensionHostDidEnterBackground, object: nil)
@@ -1157,6 +1260,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     appearedInWindow = view.window != nil
+    topBandCoordinator?.handleViewDidAppear()
     // 到这里键盘已经画出第一帧，视图的位图缓冲和皮肤图片都已分配；`keyboard_built` 之前的几行量不到这部分。
     DiagnosticLog.shared.write("keyboard_shown \(DiagnosticLog.MemorySample.current().fields)")
     // UIKit may publish the document identifier and keyboard type one run-loop turn after the
@@ -1182,7 +1286,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if hapticsEnabled {
       DispatchQueue.main.async { [weak self] in
         guard let self, self.isPresented, self.hapticsEnabled else { return }
-        self.hapticsEngine.warmUp(strength: self.hapticStrength)
+        self.hapticsEngine.warmUp(profile: self.hapticProfile)
       }
     }
     // 收起之后才到的 `viewDidAppear` 不再开始维护：`viewWillDisappear` 已经停了定时器、放了锁，这里再开一轮会把锁重新取回来，而键盘已经不在屏幕上。
@@ -1250,6 +1354,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if adjustOverlay == nil {
       keyboardPlacement = KeyboardLayoutPreference.placement
       applyKeyboardPlacement()
+    }
+    topBandCoordinator?.syncHostStripBeforeLayout()
+    if adjustOverlay == nil {
       updatePreferredKeyboardHeight()
     }
     readToolbarPreferences()
@@ -1270,6 +1377,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     keyLayoutStyle = TouchKeyLayoutStyle.mirrored
     updateKeyboardLayoutIfNeeded()
     synchronizeInputSchemePreference()
+    if adjustOverlay == nil {
+      updatePreferredKeyboardHeight()
+    }
+    topBandCoordinator?.pushHeightOnViewWillAppear()
     synchronizeChineseOutputPreference()
     applyLearningPreferences(force: true, deferPronunciationDiskCheck: true)
     refreshPronunciationTableAsync()
@@ -1278,6 +1389,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     glideTypingEnabled = KeyboardLayoutPreference.glideTyping
     bilingualGlideEnabled = KeyboardLayoutPreference.bilingualGlide
     candidateTransitionStyle = CandidateTransitionPreference.style
+    let latestSelectionConfig = CandidateSelectionPreference.current
+    if latestSelectionConfig != candidateSelectionConfig {
+      candidateSelectionConfig = latestSelectionConfig
+      candidateButtonStyleRevision &+= 1
+    }
     #if GLIDE_ENGINE_LINKED
     if (!glideTypingEnabled || GlideEnginePreference.choice != .glidebeam) && GlideBeamEngine.shared.isReady {
       GlideBeamEngine.shared.releaseForMemoryPressure()
@@ -1368,6 +1484,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       || appliedKeySkinTraits != traitCollection || appliedLokeyKeycapStyle != usesLokeyKeycapStyle {
       applyKeyboardSkin()
     }
+    if adjustOverlay == nil {
+      updatePreferredKeyboardHeight()
+    }
+    topBandCoordinator?.handleViewIsAppearing()
   }
 
   /// 诊断日志里的耗时：从 `start`（`systemUptime`）到现在的整毫秒数。
@@ -1395,6 +1515,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     keySounds.trimVoicesForMemoryPressure()
     hapticsEngine.stop()
     KeyboardKeyButton.clearCachesForMemoryPressure()
+    touchOffsetTrainer.flush()
     invalidateCandidatePronunciations()
     #if GLIDE_ENGINE_LINKED
     if glideActive {
@@ -1444,6 +1565,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let directory = session.stateDirectory ?? MetasequoiaInputSessionBridge.sharedStateDirectory
     let enabled = DiagnosticLog.isEnabled(in: preferences) && !diagnosticLogSuppressed
     DiagnosticLog.shared.configure(directory: directory, enabled: enabled)
+    let traceEnabled = NineKeyGlideTraceRecorder.isPreferenceEnabled && !diagnosticLogSuppressed
+    NineKeyGlideTraceRecorder.shared.configure(directory: directory, enabled: traceEnabled)
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
     keyGeometryExportDirectory = enabled && directory.hasPrefix("/")
       ? URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("debug", isDirectory: true) : nil
@@ -1463,6 +1586,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     cursorSwipeEnabled = KeyboardLayoutPreference.cursorSwipe
     if !cursorSwipeEnabled { endKeyboardCursorSwipe() }
     keyboardCursorPan.isEnabled = cursorSwipeEnabled
+    touchTargetTolerance = KeyboardLayoutPreference.touchTargetTolerance
+    adaptiveTouchOffsetEnabled = KeyboardLayoutPreference.adaptiveTouchOffset
+    spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
+    boardSwipeDismissEnabled = KeyboardLayoutPreference.boardSwipeDismiss
+    boardSwipeDismissPan.isEnabled = boardSwipeDismissEnabled
+    if touchOffsetTrainer === TouchOffsetTrainer.shared {
+      touchOffsetTrainer.reload()
+    }
+    if let root = keyboardRoot as? KeyAreaStackView {
+      root.touchTargetTolerance = touchTargetTolerance
+    }
     for letter in letterButtons {
       (letter.button as? KeyboardKeyButton)?.swipesCornerHint = swipeSymbolsEnabled
       (letter.button as? KeyboardKeyButton)?.cornerHintSwipeDirection = swipeSymbolsDirection
@@ -1507,6 +1641,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if ownEditEcho.isEcho(at: ProcessInfo.processInfo.systemUptime) { return }
     clearUndoDeleteShortcut()
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -1598,6 +1733,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
+    layoutTransitionAnimator.cancelActiveTransition(on: keyColumnContainer)
+    topBandCoordinator?.handleViewWillDisappear()
     readAloudSpeaker.stop()
     candidateCanvasActive = false
     isPresented = false
@@ -1608,6 +1745,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     inputDeliveryEpoch &+= 1
     englishCorrectionRejectedPrefix = ""
     resetLetterCaseState()
+    touchOffsetTrainer.flush()
     DiagnosticLog.shared.write("focus_out")
     KeyboardUsageReporting.dismissed()
     replyModel.setText("")
@@ -1644,8 +1782,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     backspaceSwipeSession.cancel()
     clearUndoDeleteShortcut()
     stopGlideLivePreview()
-    candidateTransitionAnimator.reset(buttons: candidateStrip.buttons)
+    pendingPreviousStripSnapshot = nil
+    activeCandidateSelectionIndex = nil
+    candidateSelectionPill.isHidden = true
+    candidateTransitionAnimator.reset(buttons: candidateStrip.buttons, selectionPill: candidateSelectionPill)
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -1664,6 +1806,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     super.viewDidDisappear(animated)
     guard !isPresented else { return }
     hapticsEngine.stop()
+    keySounds.pauseImmediately()
     releaseDictionarySession()
     endLockActivityIfReleased()
   }
@@ -1732,14 +1875,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       keyboardFrameGuide.bottomAnchor.constraint(equalTo: view.bottomAnchor),
     ]
     NSLayoutConstraint.activate(keyboardFrameConstraints)
-    // 这些常量是设备形态的内边距，由 `applyKeyboardMetrics` 设置。
+    // 这些常量是设备形态的内边距，由 `applyKeyboardMetrics` 设置；底部贴齐设为 998 并在上方约束最大高度（999），
+    // 当宿主给的容器高度高于请求高度时，多余高度不会把按钮排撑大。
+    let bottomPull = root.bottomAnchor.constraint(equalTo: keyboardFrameGuide.bottomAnchor)
+    bottomPull.priority = .init(998)
+    let bottomBound = root.bottomAnchor.constraint(lessThanOrEqualTo: keyboardFrameGuide.bottomAnchor)
+    let maxRootHeight = root.heightAnchor.constraint(
+      lessThanOrEqualToConstant: expectedKeyboardRootHeight(for: preferredKeyboardHeight))
+    maxRootHeight.priority = .init(999)
     keyboardPaddingConstraints = [
       root.topAnchor.constraint(equalTo: keyboardFrameGuide.topAnchor),
       root.leadingAnchor.constraint(equalTo: keyboardFrameGuide.leadingAnchor),
       root.trailingAnchor.constraint(equalTo: keyboardFrameGuide.trailingAnchor),
-      root.bottomAnchor.constraint(equalTo: keyboardFrameGuide.bottomAnchor),
+      bottomPull,
     ]
-    NSLayoutConstraint.activate(keyboardPaddingConstraints)
+    keyboardBottomBoundConstraint = bottomBound
+    keyboardRootMaxHeightConstraint = maxRootHeight
+    NSLayoutConstraint.activate(keyboardPaddingConstraints + [bottomBound, maxRootHeight])
 
     let candidateStrip = makeCandidateStrip()
     root.addArrangedSubview(candidateStrip)
@@ -1772,7 +1924,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // Extra handwriting space belongs to the canvas, not enlarged Space/Return keys.
     handwritingActionHeight = actionRow.heightAnchor.constraint(equalToConstant: 44)
     installGlideTyping(on: root)
+    configureTouchHitTuning(on: root)
     root.addGestureRecognizer(keyboardCursorPan)
+    root.addGestureRecognizer(boardSwipeDismissPan)
     updateKeyboardLayout()
   }
 
@@ -1865,9 +2019,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         self?.showSymbolPanel()
       },
       onToggleLanguage: { [weak self] in
-        self?.clearNineKeyQuickSymbols(refreshStrip: true)
-        self?.countKeyPress(TypingKeyID.language)
-        self?.toggleInputMode()
+        guard let self else { return }
+        self.clearNineKeyQuickSymbols(refreshStrip: true)
+        self.countKeyPress(TypingKeyID.language)
+        if self.showsSymbols { self.showsSymbols = false }
+        self.toggleInputMode()
       },
       onKaomojiOrClear: { [weak self] in
         guard let self else { return }
@@ -1892,6 +2048,29 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
         guard self.hasComposition, !self.currentNineKeySpellings.isEmpty, !self.visibleCandidates.isEmpty else { return }
         self.cycleNineKeySpelling()
+      },
+      onNumericDigitTap: { [weak self] digit in
+        guard let self else { return }
+        if !self.nineKeyQuickSymbols.isEmpty {
+          let index = self.nineKeyQuickSymbols.indices.contains(self.nineKeyQuickSymbolIndex) ? self.nineKeyQuickSymbolIndex : 0
+          self.commitNineKeyQuickSymbol(at: index, playClick: false)
+        }
+        self.countKeyPress(self.numberPadKeyID(digit))
+        self.typeNumberPadText(String(digit))
+      },
+      onNumericPunctuationTap: { [weak self] in
+        guard let self else { return }
+        self.countKeyPress(TypingKeyID.punctuation)
+        if !self.nineKeyQuickSymbols.isEmpty {
+          self.cycleNineKeyQuickSymbol()
+        } else {
+          self.showNineKeyNumericQuickSymbols()
+        }
+      },
+      onMoreSymbols: { [weak self] in
+        self?.clearNineKeyQuickSymbols(refreshStrip: true)
+        self?.countKeyPress(TypingKeyID.layer)
+        self?.toggleMoreSymbols()
       }
     ))
     nativeView.isHidden = true
@@ -2089,6 +2268,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func installOneHandRow(in root: UIStackView) {
     keyColumn.axis = .vertical
     keyColumn.spacing = root.spacing
+    keyColumn.translatesAutoresizingMaskIntoConstraints = false
+    keyColumnContainer.clipsToBounds = false
+    keyColumnContainer.addSubview(keyColumn)
+    NSLayoutConstraint.activate([
+      keyColumn.leadingAnchor.constraint(equalTo: keyColumnContainer.leadingAnchor),
+      keyColumn.trailingAnchor.constraint(equalTo: keyColumnContainer.trailingAnchor),
+      keyColumn.topAnchor.constraint(equalTo: keyColumnContainer.topAnchor),
+      keyColumn.bottomAnchor.constraint(equalTo: keyColumnContainer.bottomAnchor),
+    ])
     oneHandRow.axis = .horizontal
     oneHandRow.alignment = .fill
     oneHandRow.distribution = .fill
@@ -2101,14 +2289,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     oneHandSideSpacer.isAccessibilityElement = false
     oneHandSideSpacer.accessibilityIdentifier = "oneHandSideSpacer"
     oneHandRow.addArrangedSubview(oneHandSideSpacer)
-    oneHandRow.addArrangedSubview(keyColumn)
+    oneHandRow.addArrangedSubview(keyColumnContainer)
     oneHandGutter.isHidden = true
     oneHandRow.addArrangedSubview(oneHandGutter)
     // 设为 required，且只在侧栏显示时生效：底行隐藏的键会打破它们可选的宽度权重，侧栏宽度如果也只是可选的，布局引擎会拿它和那些约束权衡，把按键压窄。
     oneHandGutterWidth = oneHandGutter.widthAnchor.constraint(equalTo: oneHandRow.widthAnchor, multiplier: KeyboardOneHandLayout.gutterRatio)
     oneHandGutterTabletWidth = oneHandGutter.widthAnchor.constraint(equalToConstant: 0)
     // 按键列的常量宽度也是 required，理由与上面侧栏的相同：字母行里 iPad 才画的键（Tab、iPad 的 ⌫ 和回车、行内 ，。、第二个 ⇧）隐藏时，它们按字母键宽度定的 999 宽度约束一直被 stack view 的零宽约束打破，字母越窄违反得越少；按键列的宽度若也是 999，布局引擎会把按键列压到字母键的下限（约 164pt），多出来的宽度都给了没有任何宽度约束的空白。空白只靠 stack view 的首尾相接定宽，窗口窄到放不下「块加间距」时（全宽 iPad 键盘实际不会这么窄，转屏的那一趟布局里可能短暂出现）由它让出那几 pt，不与这条约束冲突；多出来的宽度同样都给它。
-    keyColumnTabletWidth = keyColumn.widthAnchor.constraint(equalToConstant: 0)
+    keyColumnTabletWidth = keyColumnContainer.widthAnchor.constraint(equalToConstant: 0)
     oneHandSidePadWidth = oneHandSidePad.widthAnchor.constraint(equalToConstant: 0)
     oneHandGutter.onSwap = { [weak self] in
       guard let self else { return }
@@ -2213,7 +2401,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 模式变了键面也跟着变（`keyFaceFormFactor`），调用方随后要 `updateKeyboardLayoutIfNeeded`；`updateKeyboardLayout` 自己在排键面之前调用它。
   private func applyOneHanded() {
     // 方案在按键建好之前就已应用，那一步已经请求过布局。
-    guard keyColumn.superview === oneHandRow else { return }
+    guard keyColumnContainer.superview === oneHandRow else { return }
     let formFactor = formFactor
     // 升级前存下的单手模式只在手机形态的键盘上画过，第一次在全宽 iPad 键盘上画时按关闭处理，见 `KeyboardLayoutPreference.oneHandedDockedTabletKey`。
     if formFactor == .tablet && !splitKeyboardShown && oneHandedMode != .off {
@@ -2235,8 +2423,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let padShown = arrangement.padWidth > 0
     oneHandGutter.setKeysOnRight(mode == .right)
     let order: [UIView] = mode == .left
-      ? [keyColumn, oneHandGutter, oneHandSideSpacer, oneHandSidePad]
-      : [oneHandSidePad, oneHandSideSpacer, oneHandGutter, keyColumn]
+      ? [keyColumnContainer, oneHandGutter, oneHandSideSpacer, oneHandSidePad]
+      : [oneHandSidePad, oneHandSideSpacer, oneHandGutter, keyColumnContainer]
     for (index, item) in order.enumerated() where oneHandRow.arrangedSubviews.firstIndex(of: item) != index {
       oneHandRow.removeArrangedSubview(item)
       oneHandRow.insertArrangedSubview(item, at: index)
@@ -2330,6 +2518,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       return self.currentKeyLayout?.letters ?? []
     }
+    glideGesture.semicolonFrame = { [weak self] in
+      guard let self, self.typesShuangpinLetters else { return nil }
+      return self.currentKeyLayout?.semicolon
+    }
     glideGesture.allowsVerticalGlide = { [weak self] downKey, down, current in
       guard let self else { return true }
       // 九键滑行需要自由向上/向下跨排（如 7→4 打「是」、9→6 打「我」），始终允许纵滑起滑。
@@ -2349,6 +2541,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       guard let self else { return false }
       return ProcessInfo.processInfo.systemUptime - self.lastLetterTapTime < GlideTyping.rapidTypingWindow
     }
+    glideGesture.timeSinceLastTap = { [weak self] in
+      guard let self, self.lastLetterTapTime > 0 else { return nil }
+      return max(0, ProcessInfo.processInfo.systemUptime - self.lastLetterTapTime)
+    }
     glideGesture.shouldAbortBeforeStarting = { [weak self] downKey in
       guard let self else { return false }
       if self.nineKeyHoldCallout != nil { return true }
@@ -2361,25 +2557,32 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       guard let self, let root else { return }
       glideActive = true
       updateKeyHitSuppression()
+      // 空组字起滑即同步光标前文档上文：一方面保证实时预览与抬手提交共享一致语境、消除抬手候选跳变，
+      // 另一方面利用拖动期 150–400ms 窗口提前触发后台 ONNX 上文 KV-Cache 预热。
+      if !hasComposition { syncSurroundingContext() }
       beginGlideLivePreview()
       if hapticsEnabled {
-        if !hapticsEngine.play(strength: hapticStrength, event: .glideStart) {
-          if hapticStrength == .system {
-            keyFeedback.impactOccurred()
-          } else {
-            keyFeedback.impactOccurred(intensity: 0.45)
-          }
+        let profile = hapticProfile
+        if !hapticsEngine.play(profile: profile, event: .glideStart) {
+          triggerFallbackImpact(profile: profile, overrideIntensity: profile.usesCoreHaptics ? CGFloat(max(0.2, profile.effectiveIntensity * 0.65)) : nil)
         }
       }
-      // 选了 GlideBeam 就趁起手到抬手这一两秒预热词典；未就绪的第一笔会回退水杉引擎。
+      // 仅中文 26 键全拼且选中 GlideBeam 时趁起手到抬手预热词典；九键/双拼/英文绝不触发加载。
       #if GLIDE_ENGINE_LINKED
-      if GlideEnginePreference.choice == .glidebeam { GlideBeamEngine.shared.prepare() }
+      if GlideEnginePreference.shouldUseGlideBeam(
+        isChineseMode: isChineseMode,
+        inputScheme: inputScheme,
+        usesLetterGrid: usesLetterGrid,
+        isInLocalMode: isInLocalMode
+      ) {
+        GlideBeamEngine.shared.prepare()
+      }
       #endif
       root.bringSubviewToFront(glideTrail)
     }
     glideGesture.onMoved = { [weak self, weak glideGesture] samples in
       guard let self else { return }
-      glideTrail.draw(samples, predicted: glideGesture?.predictedPoints ?? [], color: KeyboardTheme.current.accent)
+      glideTrail.draw(samples, predicted: glideGesture?.predictedPoints ?? [], color: KeyboardTheme.current.glideTrailColor)
       if let frames = glideGesture?.currentFrames {
         if let first = samples.first, glideInflectionTracker.lastAnchoredKey == nil {
           glideInflectionTracker.reset(initialKey: GlideTyping.keyIndex(at: CGPoint(x: first.x, y: first.y), in: frames))
@@ -2406,6 +2609,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       typeGlide(cleanedSamples, frames: frames)
     }
     glideGesture.onCancelled = { [weak self] in self?.endGlide() }
+    glideGesture.onDropped = { [weak self] reason, samples, frames, pathLength in
+      guard let self, self.nineKeyGlideArmed else { return }
+      NineKeyGlideTraceBridge.recordDrop(
+        reason: reason, frames: frames, samples: samples, pathLength: pathLength, landscape: self.isLandscape)
+    }
     root.addGestureRecognizer(glideGesture)
   }
 
@@ -2449,12 +2657,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return GlideTyping.nineKeyFrames(from: digitFrames)
   }
 
-  /// 此刻按下的字母键或九键 2–9 键能否开始滑行：开关打开；显示全拼 26 键或拼音九键字母层；中文模式且不在本地模式/符号层。
+  /// 26 键纯英文滑行武装：开关打开、非中文模式、26 键字母层、非本地模式/符号/回复键盘。
+  private var englishGlideArmed: Bool {
+    glideTypingEnabled && !isChineseMode && !isInLocalMode && !showsSymbols
+      && !replyKeyboardShown && !usesLetterGrid
+      && glideLetterKeys.count == GlideTyping.letters.count
+      && !letterRowViews.isEmpty && letterRowViews.allSatisfy { !$0.isHidden }
+  }
+
+  /// 此刻按下的字母键或九键 2–9 键能否开始滑行：覆盖 26 键全拼、26 键双拼（含微软 `;`）、26 键纯英文与拼音九键。
   private var glideTypingArmed: Bool {
     if nineKeyGlideArmed { return true }
-    return glideTypingEnabled && isChineseMode && inputScheme == .quanpin && !isInLocalMode && !showsSymbols
+    if englishGlideArmed { return true }
+    return glideTypingEnabled && isChineseMode && (inputScheme == .quanpin || typesShuangpinLetters)
+      && !isInLocalMode && !showsSymbols
       && !replyKeyboardShown && letterCaseState == .lowercase && glideLetterKeys.count == GlideTyping.letters.count
-      && letterRowViews.allSatisfy { !$0.isHidden }
+      && !letterRowViews.isEmpty && letterRowViews.allSatisfy { !$0.isHidden }
   }
 
   /// 滑行结束：键区重新接受新的手指，轨迹抬手时淡出，被打断时直接清空；若滑行期间收到内存告警则在此补放 GlideBeam 词典句柄。
@@ -2477,14 +2695,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func beginGlideLivePreview() {
-    glideLivePreviewGeneration &+= 1
-    glideLivePreviewInFlight = false
-    glideLivePreviewLastTime = -.infinity
-    glideLivePreviewLastPoint = nil
+    glideLivePreviewCoalescer.reset()
+    session.cancelPendingGlidePreviews()
     glideInflectionTracker.reset()
-    // 只读 `"preview": true` 路径不改动会话组字态，因此连续滑行（`hasComposition == true`）期间同样可实时查询中文候选。
+    // 只读 `"preview": true` / `"english_only": true` 路径不改动会话组字态，因此连续滑行与英文滑行期间同样可实时查询候选。
     glideLivePreviewCanQuerySession = !hasPendingAsynchronousInput
-      && !isInLocalMode && isChineseMode && (inputScheme == .quanpin || inputScheme == .nineKey)
+      && !isInLocalMode
+      && (englishGlideArmed
+          || (isChineseMode && (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters)))
     candidateTransitionAnimator.beginGlideStroke()
     setGlideLivePreview(nil)
   }
@@ -2504,27 +2722,25 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       button.pulseGlideAnchor()
     }
     if hapticsEnabled {
-      if !hapticsEngine.play(strength: hapticStrength, event: .glideInflection) {
-        keyFeedback.impactOccurred(intensity: 0.25)
+      let profile = hapticProfile
+      if !hapticsEngine.play(profile: profile, event: .glideInflection) {
+        triggerFallbackImpact(profile: profile, overrideIntensity: profile.usesCoreHaptics ? CGFloat(max(0.15, profile.effectiveIntensity * 0.44)) : nil)
       }
     }
   }
 
-  /// 停止继续发起新的实时预览解码，但保留当前已显示的预览候选词，等待异步抬手解码结果在同一帧平滑接管候选栏。
+  /// 停止继续发起新的实时预览解码，并立即作废队列中尚未执行的旧只读预览让位于抬手提交；
+  /// 保留当前已显示的预览候选词，等待异步抬手解码结果在同一帧平滑接管候选栏。
   private func freezeGlideLivePreview() {
-    glideLivePreviewGeneration &+= 1
-    glideLivePreviewInFlight = false
-    glideLivePreviewLastTime = -.infinity
-    glideLivePreviewLastPoint = nil
+    glideLivePreviewCoalescer.reset()
+    session.cancelPendingGlidePreviews()
     glideLivePreviewCanQuerySession = false
   }
 
   /// 仅清空实时预览态而不立即触发空候选重绘，供抬手解码成功紧接着调用 `render(snapshot)` 同帧无缝接管，避免闪回或重复播动画。
   private func clearGlideLivePreviewState() {
-    glideLivePreviewGeneration &+= 1
-    glideLivePreviewInFlight = false
-    glideLivePreviewLastTime = -.infinity
-    glideLivePreviewLastPoint = nil
+    glideLivePreviewCoalescer.reset()
+    session.cancelPendingGlidePreviews()
     glideLivePreviewCanQuerySession = false
     activeGlideLivePreview = nil
   }
@@ -2567,74 +2783,103 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 节流后的滑行实时预览：不阻塞 120Hz 轨迹渲染，不写入宿主输入框，且仅在当前无未提交组字时原子查询会话候选。
+  /// 节流并自适应合并的滑行实时预览：
+  /// - 26 键常态 55ms（忙时 80ms）、九键常态 80ms（忙时 100ms），在途期间仅保留最新一帧轨迹；
+  /// - 一轮预览完成后自动消费期间合并的最新轨迹，抬手时立即作废所有排队旧预览让位于提交。
   private func scheduleGlideLivePreview(samples: [GlideTyping.Sample], frames: [CGRect], pathLength: CGFloat? = nil) {
     guard glideActive, glideTypingArmed, frames.count == GlideTyping.letters.count,
-          let last = samples.last else { return }
+          !samples.isEmpty else { return }
     let now = CACurrentMediaTime()
-    let lastPoint = CGPoint(x: last.x, y: last.y)
-    let deltaFromLast: CGFloat = glideLivePreviewLastPoint.map {
-      hypot(lastPoint.x - $0.x, lastPoint.y - $0.y)
-    } ?? .greatestFiniteMagnitude
-    let length = pathLength ?? GlideLivePreviewPolicy.pathLength(of: samples)
-    guard GlideLivePreviewPolicy.shouldDecode(
-      sampleCount: samples.count,
-      pathLength: length,
-      deltaFromLast: deltaFromLast,
-      now: now,
-      lastDecodeTime: glideLivePreviewLastTime,
-      inFlight: glideLivePreviewInFlight
+    guard glideLivePreviewCoalescer.submitOrCoalesce(
+      samples: samples,
+      frames: frames,
+      pathLength: pathLength,
+      now: now
     ) else { return }
 
-    glideLivePreviewLastTime = now
-    glideLivePreviewLastPoint = lastPoint
-    let generation = glideLivePreviewGeneration
+    let generation = glideLivePreviewCoalescer.generation
     let canQuerySession = glideLivePreviewCanQuerySession && !hasPendingAsynchronousInput
+    let landscape = isLandscape
+    let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
+
+    let completePreview: (MetasequoiaGlidePreview?) -> Void = { [weak self] preview in
+      guard let self, self.glideActive, self.glideLivePreviewCoalescer.generation == generation else { return }
+      let trailing = self.glideLivePreviewCoalescer.finishInFlight(
+        generation: generation,
+        now: CACurrentMediaTime()
+      )
+      if let preview, !preview.isEmpty {
+        self.setGlideLivePreview(preview)
+      }
+      if let trailing {
+        self.scheduleGlideLivePreview(
+          samples: trailing.samples,
+          frames: trailing.frames,
+          pathLength: trailing.pathLength
+        )
+      }
+    }
 
     #if GLIDE_ENGINE_LINKED
-    // GlideBeam 仅面向 26 键 QWERTY；九键拖动必须跳过 GlideBeam，走下方只读 `session.previewGlideAsync` 实时解出中文候选。
-    if inputScheme == .quanpin, GlideEnginePreference.choice == .glidebeam, GlideBeamEngine.shared.isReady {
-      glideLivePreviewInFlight = true
-      GlideBeamEngine.shared.decodeReadingsAsync(samples: samples, letters: GlideTyping.letterCodes, frames: frames, limit: 3) { [weak self] readings in
-        guard let self, self.glideActive, self.glideLivePreviewGeneration == generation else { return }
+    // GlideBeam 仅面向中文 26 键全拼；双拼、纯英文与九键拖动走下方只读 `session.previewGlideAsync` 快速预览档。
+    if GlideEnginePreference.shouldUseGlideBeam(
+      isChineseMode: isChineseMode,
+      inputScheme: inputScheme,
+      usesLetterGrid: usesLetterGrid,
+      isInLocalMode: isInLocalMode
+    ), GlideBeamEngine.shared.isReady {
+      let calibratedFrames = glideBeamCalibratedFrames(from: frames)
+      GlideBeamEngine.shared.decodeScoredReadingsAsync(
+        samples: samples, letters: GlideTyping.letterCodes, frames: calibratedFrames, limit: 3
+      ) { [weak self] scored in
+        guard let self, self.glideActive, self.glideLivePreviewCoalescer.generation == generation else { return }
+        let readings = scored.map(\.reading)
+        let scores = scored.map(\.score)
         guard let topReading = readings.first, !topReading.isEmpty else {
-          self.glideLivePreviewInFlight = false
+          completePreview(nil)
           return
         }
         if canQuerySession, let request = GlideTyping.request(
-          frames: frames, samples: samples, bilingual: false, readings: readings, preview: true
+          frames: frames,
+          samples: samples,
+          bilingual: false,
+          readings: readings,
+          readingScores: scores,
+          preview: true,
+          landscape: landscape
         ) {
-          self.session.previewGlideAsync(request, maxCandidates: self.candidatePageSize) { [weak self] preview in
-            guard let self, self.glideActive, self.glideLivePreviewGeneration == generation else { return }
-            self.glideLivePreviewInFlight = false
+          self.session.previewGlideAsync(request, maxCandidates: self.candidatePageSize) { preview in
             if let preview, !preview.isEmpty {
-              self.setGlideLivePreview(preview)
+              completePreview(preview)
             } else {
-              self.setGlideLivePreview(MetasequoiaGlidePreview(reading: topReading, candidates: Array(readings.prefix(3))))
+              completePreview(MetasequoiaGlidePreview(reading: topReading, candidates: Array(readings.prefix(3))))
             }
           }
         } else {
-          self.glideLivePreviewInFlight = false
-          self.setGlideLivePreview(MetasequoiaGlidePreview(reading: topReading, candidates: Array(readings.prefix(3))))
+          completePreview(MetasequoiaGlidePreview(reading: topReading, candidates: Array(readings.prefix(3))))
         }
       }
       return
     }
     #endif
 
-    // 拖动中的实时预览走只读 `"preview": true` 通道（不跑双语全词库扫描、也不触碰现有组字），连滑期间也能以 55ms 节拍实时刷新完整一页中文候选。
-    if canQuerySession, let request = GlideTyping.request(frames: frames, samples: samples, bilingual: false, preview: true) {
-      glideLivePreviewInFlight = true
-      session.previewGlideAsync(request, maxCandidates: candidatePageSize) { [weak self] preview in
-        guard let self, self.glideActive, self.glideLivePreviewGeneration == generation else { return }
-        self.glideLivePreviewInFlight = false
-        if let preview, !preview.isEmpty {
-          self.setGlideLivePreview(preview)
-        }
+    // 拖动中的实时预览走只读 `"preview": true` 快速档（不跑双语全词库扫描、也不触碰现有组字）。
+    if canQuerySession, let request = GlideTyping.request(
+      frames: frames,
+      samples: samples,
+      bilingual: false,
+      preview: true,
+      englishOnly: !isChineseMode,
+      semicolon: semicolonFrame,
+      landscape: landscape
+    ) {
+      session.previewGlideAsync(request, maxCandidates: candidatePageSize) { preview in
+        completePreview(preview)
       }
       return
     }
 
+    _ = glideLivePreviewCoalescer.finishInFlight(generation: generation, now: now)
     let keyPath = GlideLivePreviewPolicy.keyPathPreview(samples: samples, frames: frames)
     if !keyPath.isEmpty {
       setGlideLivePreview(MetasequoiaGlidePreview(reading: keyPath, candidates: []))
@@ -2698,23 +2943,84 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     else { endKeyboardCursorSwipe() }
   }
 
-  /// 异步 GlideBeam 解码代次，防止键盘收起或新输入到来后过期的异步结果覆盖当前会话。
+  /// 异步 GlideBeam/英文滑行解码代次，防止键盘收起或新输入到来后过期的异步结果覆盖当前会话。
   private var glideDecodeGeneration: UInt64 = 0
+  /// 纯英文 26 键滑行刚上屏的词与文档身份，供点击候选栏备选词时就地替换（支持缩略词与关闭自动纠错场景）。
+  private var lastEnglishGlideWord: (word: String, document: UUID?)?
+
+  /// 为 GlideBeam 外部引擎叠加当前姿态（竖屏/横屏）学到的个人键心偏移：
+  /// 优先采用 Rust `GlideKeyCalibrator` 学到的滑行专用偏移（与内置滑行引擎完全同源），尚未起效时退回点按 `touchOffsetTrainer` 补偿，并限幅在 ±0.35 键宽/键高内避免过偏。
+  private func glideBeamCalibratedFrames(from frames: [CGRect]) -> [CGRect] {
+    guard adaptiveTouchOffsetEnabled, !isCredentialField, !isVoiceOverRunning(),
+          frames.count == GlideTyping.letters.count,
+          !GlideTyping.isNineKeyFrames(frames) else {
+      return frames
+    }
+    let landscape = isLandscape
+    let rustGlideOffsets = session.cachedGlideCalibrationOffsets(landscape: landscape)
+    return frames.enumerated().map { index, frame in
+      let maxDX = frame.width * 0.35
+      let maxDY = frame.height * 0.35
+      let dx: CGFloat
+      let dy: CGFloat
+      if let rustGlideOffsets, index < rustGlideOffsets.count {
+        let g = rustGlideOffsets[index]
+        let gDX = CGFloat(g.dx) * frame.width
+        let gDY = CGFloat(g.dy) * frame.height
+        if abs(gDX) > 0.01 || abs(gDY) > 0.01 {
+          dx = min(max(gDX, -maxDX), maxDX)
+          dy = min(max(gDY, -maxDY), maxDY)
+        } else {
+          let key = String(GlideTyping.letters[index])
+          let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: landscape)
+          dx = min(max(tapBias.dx, -maxDX), maxDX)
+          dy = min(max(tapBias.dy, -maxDY), maxDY)
+        }
+      } else {
+        let key = String(GlideTyping.letters[index])
+        let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: landscape)
+        dx = min(max(tapBias.dx, -maxDX), maxDX)
+        dy = min(max(tapBias.dy, -maxDY), maxDY)
+      }
+      guard abs(dx) > 0.01 || abs(dy) > 0.01 else { return frame }
+      return frame.offsetBy(dx: dx, dy: dy)
+    }
+  }
+
+  /// 供测试读取当前会话在指定姿态下由 Rust 导出的 26 键滑行校准偏移。
+  func currentGlideCalibrationOffsets(landscape: Bool) -> [MetasequoiaInputSessionBridge.GlideCalibrationOffset]? {
+    session.glideCalibrationOffsets(landscape: landscape)
+  }
 
   /// 抬手：把这一笔交给 Engine，回应像轻点字母键那样渲染。Engine 不处理（方案或模式不对、解不出音节）时丢掉这一笔，一个键也不输入。
   private func typeGlide(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
     synchronizeInputSchemePreference()
+    if !hasComposition { syncSurroundingContext() }
+    if !isChineseMode {
+      typeEnglishGlide(samples, frames: frames)
+      return
+    }
     #if GLIDE_ENGINE_LINKED
-    // GlideBeam 仅面向 26 键 QWERTY，九键滑行直接交给 Rust 内置九键拼音音节解码器。
-    if inputScheme == .quanpin, GlideEnginePreference.choice == .glidebeam {
+    // GlideBeam 仅面向中文 26 键全拼；双拼与九键滑行直接交给 Rust 内置解码器。
+    if GlideEnginePreference.shouldUseGlideBeam(
+      isChineseMode: isChineseMode,
+      inputScheme: inputScheme,
+      usesLetterGrid: usesLetterGrid,
+      isInLocalMode: isInLocalMode
+    ) {
       if GlideBeamEngine.shared.isReady {
+        let calibratedFrames = glideBeamCalibratedFrames(from: frames)
         if asynchronousInputEnabled {
-          decodeGlideWithGlideBeamAsync(samples, frames: frames)
+          decodeGlideWithGlideBeamAsync(samples, frames: frames, calibratedFrames: calibratedFrames)
           return
         }
-        let readings = GlideBeamEngine.shared.decodeReadings(
-          samples: samples, letters: GlideTyping.letterCodes, frames: frames, limit: 5)
-        fallbackGlideToSession(samples, frames: frames, readings: readings)
+        let scored = GlideBeamEngine.shared.decodeScoredReadings(
+          samples: samples, letters: GlideTyping.letterCodes, frames: calibratedFrames, limit: 5)
+        fallbackGlideToSession(
+          samples,
+          frames: frames,
+          readings: scored.map(\.reading),
+          readingScores: scored.map(\.score))
         return
       }
       GlideBeamEngine.shared.prepare()
@@ -2723,30 +3029,51 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     fallbackGlideToSession(samples, frames: frames)
   }
 
-  private func fallbackGlideToSession(_ samples: [GlideTyping.Sample], frames: [CGRect], readings: [String] = []) {
+  private func fallbackGlideToSession(
+    _ samples: [GlideTyping.Sample],
+    frames: [CGRect],
+    readings: [String] = [],
+    readingScores: [Double] = []
+  ) {
+    let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
     guard glideTypingArmed,
           let request = GlideTyping.request(
             frames: frames,
             samples: samples,
-            bilingual: inputScheme == .quanpin && bilingualGlideEnabled,
-            readings: readings) else {
+            bilingual: (inputScheme == .quanpin || typesShuangpinLetters) && bilingualGlideEnabled,
+            readings: readings,
+            readingScores: readingScores,
+            semicolon: semicolonFrame,
+            landscape: isLandscape) else {
       stopGlideLivePreview()
       return
     }
     let digitsBefore = inputScheme == .nineKey ? currentNineKeyEditingText : ""
+    let traceLandscape = isLandscape
+    let traceStrokeId: UInt64? = (inputScheme == .nineKey && NineKeyGlideTraceRecorder.shared.isEnabled)
+      ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
+      : nil
+    let traceStartedAt = traceStrokeId != nil ? CFAbsoluteTimeGetCurrent() : 0
     let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot) -> Void = { [weak self] snapshot in
       guard let self else { return }
-      if self.inputScheme == .nineKey,
-         !snapshot.editingText.isEmpty,
-         snapshot.editingText.count > digitsBefore.count,
-         snapshot.editingText.hasPrefix(digitsBefore) {
-        self.nineKeyLastGlideUndo = NineKeyGlideUndoRecord(
-          expectedEditingText: snapshot.editingText,
-          addedDigits: snapshot.editingText.count - digitsBefore.count,
-          hadPrefix: !digitsBefore.isEmpty
+      if self.inputScheme == .nineKey {
+        self.nineKeyLastGlideUndo = NineKeyGlideUndoRecord.make(
+          digitsBefore: digitsBefore,
+          editingTextAfter: snapshot.editingText
         )
       } else {
         self.nineKeyLastGlideUndo = nil
+      }
+      if self.inputScheme == .nineKey {
+        self.activeNineKeyTraceStrokeId = NineKeyGlideTraceBridge.recordStroke(
+          strokeId: traceStrokeId,
+          frames: frames,
+          samples: samples,
+          landscape: traceLandscape,
+          digitsBefore: digitsBefore,
+          snapshot: snapshot,
+          startedAt: traceStartedAt
+        )
       }
     }
     if asynchronousInputEnabled {
@@ -2759,6 +3086,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           return
         }
         guard snapshot.isHandled else {
+          _ = NineKeyGlideTraceBridge.recordStroke(
+            strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
+            digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt)
           self.stopGlideLivePreview()
           return
         }
@@ -2771,6 +3101,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     let snapshot = session.glide(request)
     guard snapshot.isHandled else {
+      _ = NineKeyGlideTraceBridge.recordStroke(
+        strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
+        digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt)
       stopGlideLivePreview()
       return
     }
@@ -2780,23 +3113,135 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     recordNineKeyGlideUndo(snapshot)
   }
 
-  /// GlideBeam 异步多读音解码：在后台队列取 Top 5 读音候选，一次性随轨迹提交到共享 `msime_client_glide` 会话入口。
+  /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。
+  private func typeEnglishGlide(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
+    guard englishGlideArmed,
+          let request = GlideTyping.request(
+            frames: frames,
+            samples: samples,
+            preview: false,
+            englishOnly: true,
+            landscape: isLandscape) else {
+      stopGlideLivePreview()
+      return
+    }
+    if asynchronousInputEnabled {
+      glideDecodeGeneration &+= 1
+      let generation = glideDecodeGeneration
+      session.previewGlideAsync(request, maxCandidates: candidatePageSize) { [weak self] preview in
+        guard let self else { return }
+        guard self.glideDecodeGeneration == generation, !self.isChineseMode else {
+          self.stopGlideLivePreview()
+          return
+        }
+        self.commitEnglishGlidePreview(preview)
+      }
+      return
+    }
+    commitEnglishGlidePreview(session.englishGlide(request, maxCandidates: candidatePageSize))
+  }
+
+  private func applyEnglishGlideCasing(_ word: String, caseState: LetterCaseState) -> String {
+    switch caseState {
+    case .lowercase:
+      return word
+    case .shifted:
+      guard let first = word.first else { return word }
+      if first.isUppercase { return word }
+      return first.uppercased() + word.dropFirst()
+    case .capsLock:
+      return word.uppercased()
+    }
+  }
+
+  private func commitEnglishGlidePreview(_ preview: MetasequoiaGlidePreview?) {
+    guard let preview, !preview.reading.isEmpty else {
+      stopGlideLivePreview()
+      return
+    }
+    clearGlideLivePreviewState()
+    let caseState = letterCaseState
+    let committedWord = applyEnglishGlideCasing(preview.reading, caseState: caseState)
+    let alternatives: [String] = {
+      var list: [String] = [committedWord]
+      for candidate in preview.candidates {
+        let cased = applyEnglishGlideCasing(candidate, caseState: caseState)
+        if !cased.isEmpty && !list.contains(cased) {
+          list.append(cased)
+        }
+      }
+      return list
+    }()
+    let before = textDocumentProxy.documentContextBeforeInput ?? ""
+    let needsLeadingSpace: Bool = {
+      guard let lastScalar = before.unicodeScalars.last else { return false }
+      return CharacterSet.alphanumerics.contains(lastScalar)
+        || ".,!?;:)]}\"'".unicodeScalars.contains(lastScalar)
+    }()
+    let writtenText = (needsLeadingSpace ? " " : "") + committedWord
+    insertDirectText(writtenText)
+    if caseState == .shifted {
+      consumeOneShotShiftAfterCharacter()
+    }
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    glideUndoTracker.markGlideDecoded()
+    glideUndoTracker.recordCommittedIfFromGlide(
+      text: writtenText,
+      stillComposing: false,
+      document: document)
+    lastEnglishGlideWord = (committedWord, document)
+    englishSuggestionPrefix = committedWord
+    englishSuggestionDocument = document
+    englishSuggestionCorrected = false
+    updateCandidateStrip(preedit: "", candidates: alternatives)
+  }
+
+  /// 点击纯英文滑行候选栏中的备选词，就地替换刚滑入的英文词。
+  private func useEnglishGlideCandidate(at index: Int) -> Bool {
+    guard let tracked = lastEnglishGlideWord else { return false }
+    lastEnglishGlideWord = nil
+    guard visibleCandidates.indices.contains(index),
+          tracked.document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+          let before = textDocumentProxy.documentContextBeforeInput,
+          before.hasSuffix(tracked.word) else {
+      return false
+    }
+    let chosen = visibleCandidates[index]
+    if chosen != tracked.word {
+      for _ in 0..<tracked.word.count { deleteOwnBackward() }
+      insertDirectText(chosen)
+    }
+    updateCandidateStrip(preedit: "", candidates: [])
+    return true
+  }
+
+  /// GlideBeam 异步多读音解码：在后台队列取 Top 5 读音候选及真实分数，一次性随轨迹提交到共享 `msime_client_glide` 会话入口。
   /// 由 Rust 引擎统一完成 `'` 续滑分隔、个人词频/上文重排、次优读音候选合并、中英混合竞争与无果无缝回退，绝不误清已有组字。
   #if GLIDE_ENGINE_LINKED
-  private func decodeGlideWithGlideBeamAsync(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
+  private func decodeGlideWithGlideBeamAsync(
+    _ samples: [GlideTyping.Sample],
+    frames: [CGRect],
+    calibratedFrames: [CGRect]
+  ) {
     guard glideTypingArmed else {
       stopGlideLivePreview()
       return
     }
     glideDecodeGeneration &+= 1
     let generation = glideDecodeGeneration
-    GlideBeamEngine.shared.decodeReadingsAsync(samples: samples, letters: GlideTyping.letterCodes, frames: frames, limit: 5) { [weak self] readings in
+    GlideBeamEngine.shared.decodeScoredReadingsAsync(
+      samples: samples, letters: GlideTyping.letterCodes, frames: calibratedFrames, limit: 5
+    ) { [weak self] scored in
       guard let self else { return }
       guard self.glideDecodeGeneration == generation, self.glideTypingArmed else {
         self.stopGlideLivePreview()
         return
       }
-      self.fallbackGlideToSession(samples, frames: frames, readings: readings)
+      self.fallbackGlideToSession(
+        samples,
+        frames: frames,
+        readings: scored.map(\.reading),
+        readingScores: scored.map(\.score))
     }
   }
   #endif
@@ -3178,7 +3623,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     let symbolsHeight = symbols.heightAnchor.constraint(equalTo: delete.heightAnchor)
     symbolsHeight.priority = .init(999)
-    symbolsHeight.isActive = true
+    symbolsHeight.isActive = !symbols.isHidden
+    numberPadSymbolsHeight = symbolsHeight
     controls.widthAnchor.constraint(equalTo: sidebar.widthAnchor).isActive = true
     return nineKeyContainer
   }
@@ -3364,6 +3810,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateCandidateStrip(preedit: visiblePreedit, candidates: nineKeyQuickSymbols)
   }
 
+  /// 数字九宫格的 `.,:` 键：候选条展示常用数字标点并默认高亮 `.`，再点可循环高亮，点数字/空格自动确认上屏。
+  private func showNineKeyNumericQuickSymbols() {
+    playInputClick()
+    nineKeyQuickSymbols = [".", ",", ":", ";", "/", "-", "+", "*", "%", "@"]
+    nineKeyQuickSymbolIndex = 0
+    updateCandidateStrip(preedit: visiblePreedit, candidates: nineKeyQuickSymbols)
+  }
+
   /// 九键 1 键常用标点态下点按「选拼音」：将候选条高亮循环切到下一个符号并自动滚入视口。
   private func cycleNineKeyQuickSymbol() {
     guard !nineKeyQuickSymbols.isEmpty else { return }
@@ -3518,7 +3972,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let options = KeyActionCalloutView(options: optionTexts, skin: skin, onSelect: commit)
     options.onHighlightChanged = { [weak self] index in
       guard let self, index != nil, self.hapticsEnabled else { return }
-      if !self.hapticsEngine.play(strength: self.hapticStrength, event: .cursorTick) {
+      if !self.hapticsEngine.play(profile: self.hapticProfile, event: .cursorTick) {
         self.cursorSelectionFeedback.selectionChanged()
       }
     }
@@ -3664,7 +4118,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     candidateStack.spacing = 6
     candidateStack.translatesAutoresizingMaskIntoConstraints = false
     candidateScrollView.showsHorizontalScrollIndicator = false
+    candidateScrollView.addSubview(candidateSelectionPill)
     candidateScrollView.addSubview(candidateStack)
+    candidateScrollView.onLayoutSubviews = { [weak self] in
+      self?.syncCandidateSelectionPillGeometry(allowWhileMorphing: false)
+    }
 
     diagnosticLabel.font = .preferredFont(forTextStyle: .footnote)
     diagnosticLabel.textColor = MetasequoiaTheme.coneUIColor
@@ -3752,8 +4210,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let stripHeight = container.heightAnchor.constraint(
       equalToConstant: shownTopRowHeight)
     topRowHeightConstraint = stripHeight
-    let initialTopSpellingHeight: CGFloat = reservesNativeNineKeyTopSpellingRow
-      ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale)
+    let initialTopSpellingHeight: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
+      ? currentNativeTopSpellingRowHeight
       : 0
     let topSpellingHeight = nativeNineKeyTopSpellingBar.heightAnchor.constraint(equalToConstant: initialTopSpellingHeight)
     nativeNineKeyTopSpellingHeightConstraint = topSpellingHeight
@@ -3811,9 +4269,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       candidateStack.heightAnchor.constraint(
         equalTo: candidateScrollView.frameLayoutGuide.heightAnchor),
     ])
+    // 候选滚动区及右侧操作按钮均贴齐 `content` 整行高度（从 `y = 0` 撑满顶栏），消除候选词块上方数 pt 不可点死区。
+    let candidateScrollHeight = candidateScrollView.heightAnchor.constraint(equalTo: content.heightAnchor)
+    candidateScrollHeight.priority = .init(998)
     let spellingBarHeight = nineKeyStripSpellingBar.heightAnchor.constraint(equalTo: content.heightAnchor)
     spellingBarHeight.priority = .init(998)
-    spellingBarHeight.isActive = true
+    let expandHeight = expandCandidatesButton.heightAnchor.constraint(equalTo: content.heightAnchor)
+    expandHeight.priority = .init(998)
+    let closePredictionHeight = closePredictionButton.heightAnchor.constraint(equalTo: content.heightAnchor)
+    closePredictionHeight.priority = .init(998)
+    let exitLocalHeight = exitLocalModeButton.heightAnchor.constraint(equalTo: content.heightAnchor)
+    exitLocalHeight.priority = .init(998)
+    let hanjaHeight = hanjaButton.heightAnchor.constraint(equalTo: content.heightAnchor)
+    hanjaHeight.priority = .init(998)
+    NSLayoutConstraint.activate([
+      candidateScrollHeight, spellingBarHeight, expandHeight, closePredictionHeight, exitLocalHeight, hanjaHeight,
+    ])
     NSLayoutConstraint.activate(separateReadingRow ? separateReadingConstraints : inlineReadingConstraints)
     return container
   }
@@ -3854,6 +4325,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     collapse.isActive = false
     NSLayoutConstraint.deactivate(separate ? inlineReadingConstraints : separateReadingConstraints)
     NSLayoutConstraint.activate(separate ? separateReadingConstraints : inlineReadingConstraints)
+    updateNineKeyStripSpellingBar()
     topRowHeightConstraint?.constant = shownTopRowHeight
     applyKeyboardMetrics()
     updatePreferredKeyboardHeight()
@@ -4290,7 +4762,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         KeyboardFeedbackPreference.set(!KeyboardFeedbackPreference.hapticsEnabled,
                                        forKey: KeyboardFeedbackPreference.hapticsKey)
         if let self, hapticsEnabled {
-          hapticStrength.impact(keyFeedback)
+          let profile = hapticProfile
+          hapticsEngine.warmUp(profile: profile)
+          if !hapticsEngine.play(profile: profile, event: .key(.standard), isPreview: true) {
+            triggerFallbackImpact(profile: profile)
+          }
           prepareKeyFeedback()
         }
         self?.updateShortcutButtons()
@@ -4342,16 +4818,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       })
     }
     if KeyboardFeedbackPreference.hapticsAvailable {
-      let strength = KeyboardFeedbackPreference.hapticStrength
-      tools.append(KeyboardTool(id: "vibrationStrength", title: "振动强度 \(strength.title)", accessibilityLabel: "振动强度",
+      let profile = KeyboardFeedbackPreference.hapticProfile(in: feedbackDefaults)
+      tools.append(KeyboardTool(id: "vibrationStrength", title: "振动强度 \(profile.displayTitle)", accessibilityLabel: "振动强度",
                                 face: .icon(.vibrationStrength), enabled: KeyboardFeedbackPreference.hapticsEnabled,
-                                caption: strength.title) { [weak self] in
+                                caption: profile.displayTitle) { [weak self] in
         guard let self else { return }
         let strengths = KeyboardHapticStrength.allCases
-        let current = strengths.firstIndex(of: KeyboardFeedbackPreference.hapticStrength) ?? 0
+        let current = strengths.firstIndex(of: KeyboardFeedbackPreference.hapticStrength(in: feedbackDefaults)) ?? 0
         let next = strengths[(current + 1) % strengths.count]
         KeyboardFeedbackPreference.set(next.rawValue, forKey: KeyboardFeedbackPreference.strengthKey)
-        next.impact(keyFeedback)
+        KeyboardFeedbackPreference.set(false, forKey: KeyboardFeedbackPreference.customHapticsKey)
+        let nextProfile = KeyboardFeedbackPreference.hapticProfile(in: feedbackDefaults)
+        hapticsEngine.warmUp(profile: nextProfile)
+        if !hapticsEngine.play(profile: nextProfile, event: .key(.standard), isPreview: true) {
+          triggerFallbackImpact(profile: nextProfile)
+        }
         prepareKeyFeedback()
         updateShortcutButtons()
       })
@@ -4439,7 +4920,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let spellings = currentNineKeySpellings
     iosNativeNineKeyView?.updateState(composing: hasComposition, spellings: spellings)
     if nineKeyPanelUsesTopBarSpellings
-      || showsNativeNineKeyTopSpellingBar
+      || reservesTopPinyinRow
+      || showsNativeNineKeyTopSpellingRow
       || (nativeNineKeyTopSpellingHeightConstraint?.constant ?? 0) > 0 {
       updateNineKeyStripSpellingBar()
     }
@@ -4698,13 +5180,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       button.accessibilityIdentifier = "shiftButton"
       shiftButton = button
+      configureShiftChord(on: button)
       row.addArrangedSubview(button)
     }
     for letter in letters {
       let text = String(letter)
       let button = makeTouchKey(title: text, accessibilityLabel: text.uppercased()) { [weak self] key in
         self?.countKeyPress(TypingKeyID.character(text))
-        self?.handleCharacter(text, touchDown: key?.takeTouchDownLocation())
+        let record = key?.takeTouchDownRecord()
+        self?.handleCharacter(text, touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
       }
       (button as? KeyboardKeyButton)?.showsPressPreview = true
       (button as? KeyboardKeyButton)?.supportsRollover = true
@@ -4760,6 +5244,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       rightShift.accessibilityIdentifier = "rightShiftButton"
       rightShift.isHidden = true
       rightShiftButton = rightShift
+      configureShiftChord(on: rightShift)
       row.addArrangedSubview(rightShift)
       let rightShiftWidth = rightShift.widthAnchor.constraint(equalTo: keys[0].widthAnchor, multiplier: TabletLetterLayout.shiftWeight)
       rightShiftWidth.priority = .init(999)
@@ -4795,7 +5280,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 读屏标签随方案变化，由 `updateLetterCaseControls` 按当前方案写入。
       let key = makeTouchKey(title: ";", accessibilityLabel: inputScheme.semicolonFinalKeyAccessibilityLabel) { [weak self] key in
         self?.countKeyPress(TypingKeyID.character(";"))
-        self?.handleCharacter(";", touchDown: key?.takeTouchDownLocation())
+        let record = key?.takeTouchDownRecord()
+        self?.handleCharacter(";", touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
       }
       key.accessibilityIdentifier = "microsoftFinalKey"
       (key as? KeyboardKeyButton)?.showsPressPreview = true
@@ -5078,11 +5564,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// 数字九宫格此刻是否画着。26 键「长空格」也用它：数字九宫格底行（或「空格在右列」时右列）有空格，长按空格语音照常可用。
+  /// 只收数字的输入框（`prefersNumericPad`）在数字层统一提供 `4×3` 数字九宫格，不因用户主方案是 26 键/英文而退成符号页。
   private var numberPadShown: Bool {
     Self.drawsNumberPad(
       symbols: showsSymbols,
       moreSymbols: showsMoreSymbols,
-      nineKey: isChineseMode && !isInLocalMode && (inputScheme.isMandarinNineKey || inputScheme.isStroke)
+      nineKey: (isChineseMode && !isInLocalMode && (inputScheme.isMandarinNineKey || inputScheme.isStroke))
+        || KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
     )
   }
 
@@ -5134,35 +5622,61 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private static let isRunningInKeyboardExtension: Bool =
     Bundle.main.bundleURL.pathExtension == "appex"
 
-  /// 运行时读取宿主上报的顶部留白（pt，横屏与 iPad 不扣减）：
-  /// 仅采信非零 `safeAreaInsets.top`（或测试注入值），不再在 `safeAreaInsets.top == 0` 时强扣 `17pt`，
-  /// 避免在 Spotlight 等玻璃顶边与键盘视图重合的宿主中把顶栏和键帽压扁。
+  /// 运行时读取宿主顶部系统带留白（pt，横屏与 iPad 不扣减）：
+  /// - 测试注入值优先按 `[0, 17]` 夹紧；
+  /// - 真实键盘扩展在 iOS 26/27 竖屏手机上优先采信 `KeyboardTopBand` 对当前宿主 PID 的精确探测结果（`0 pt` 或 `17 pt`，若宿主同时上报非零 `safeAreaInsets.top` 取较大值）；
+  /// - 尚未判定该宿主或非扩展进程时，回退到 `LokeyLayoutMetrics.resolvedHostTopPadding`。
   private var measuredHostTopPadding: CGFloat {
     let isLiquidGlassOS = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
       && SystemKeyboardTokens.drawsLiquidGlassKeyboard
+    let phonePortrait = formFactor == .phone && !isLandscape
+    if overrideHostTopPaddingForTesting == nil,
+       phonePortrait,
+       let coordinator = topBandCoordinator,
+       coordinator.isPresentationHeightLocked,
+       let lockedPadding = coordinator.lockedHostTopPadding {
+      return lockedPadding
+    }
+    if overrideHostTopPaddingForTesting == nil,
+       Self.isRunningInKeyboardExtension,
+       isLiquidGlassOS,
+       phonePortrait,
+       let detectedStrip = topBandCoordinator?.resolvedStripHeight {
+      let safeAreaClamped = view.safeAreaInsets.top > 0.5
+        ? LokeyLayoutMetrics.clampedHostTopPadding(view.safeAreaInsets.top)
+        : 0
+      return max(detectedStrip, safeAreaClamped)
+    }
     return LokeyLayoutMetrics.resolvedHostTopPadding(
       safeAreaTop: view.safeAreaInsets.top,
-      isPhonePortrait: formFactor == .phone && !isLandscape,
+      isPhonePortrait: phonePortrait,
       isLiquidGlassKeyboard: isLiquidGlassOS,
       isKeyboardExtensionProcess: Self.isRunningInKeyboardExtension,
       overrideForTesting: overrideHostTopPaddingForTesting
     )
   }
 
-  /// 当前候选词块有效最小高度：跟随顶栏压缩夹紧至扣除原生九键候选拼音行后的候选区可用高度，避免 31pt 候选行下与底边约束冲突。
+  /// 当前候选词块有效最小高度：跟随顶栏压缩夹紧至扣除顶部拼音行预留高度后的候选区可用高度，避免 31pt 候选行下与底边约束冲突。
   private var effectiveCandidateChipMinimumHeight: CGFloat {
     let scaled = Self.candidateChipMinimumSize.height * candidateBarScale
-    let nativeTop = (reservesNativeNineKeyTopSpellingRow && candidatePanel == nil)
-      ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale)
+    let nativeTop = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
+      ? currentNativeTopSpellingRowHeight
       : 0
     let available = max(0, shownTopRowHeight - nativeTop)
     return available > 0 ? min(scaled, available) : scaled
   }
 
+  /// 当前是否处于 iOS 26/27 紧凑单行顶栏态（启用工具栏图标、单行候选文字与选中胶囊的轻度上移光学居中）。
+  private var usesCompactSingleLineTopBar: Bool {
+    measuredHostTopPadding > 0 && !separateReadingRow && !reservesTopPinyinRow && glossLineCount == 0
+  }
+
+  private var appliedCompactSingleLineTopBar = false
+  private var isRenderingCandidateStrip = false
+
   /// 在 iOS 26/27 顶栏压缩态下同步工具栏图标基准行高（31pt 不缩水）、视觉轻微上移以及候选词块最小高度约束。
   private func syncTopBarCompactChrome() {
-    let compact = measuredHostTopPadding > 0
-    let compactSingleLine = compact && !separateReadingRow && !reservesNativeNineKeyTopSpellingRow && glossLineCount == 0
+    let compactSingleLine = usesCompactSingleLineTopBar
     let baseline: CGFloat = compactSingleLine ? LokeyLayoutMetrics.minimumTopBarFloor : Self.topRowMinimumHeight
     let opticalOffset: CGFloat = compactSingleLine ? LokeyLayoutMetrics.compactTopBarOpticalOffset : 0
     for button in [emojiShortcut, phrasesShortcut, clipboardShortcut, skinShortcut, schemeButton, dismissShortcut] {
@@ -5175,14 +5689,24 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     for constraint in candidateChipHeightConstraints where abs(constraint.constant - chipMinHeight) > 0.01 {
       constraint.constant = chipMinHeight
     }
+    if appliedCompactSingleLineTopBar != compactSingleLine {
+      appliedCompactSingleLineTopBar = compactSingleLine
+      candidateButtonStyleRevision &+= 1
+      if stripShowsCandidates && !isRenderingCandidateStrip {
+        renderCandidateStrip()
+      }
+    }
   }
 
-  /// 「按键布局」此刻作用的样式：密码框和只收数字的输入框里三类键面都退回标准底行（`keepsStandardBottomRows`），与 Android 的 `bottomRowStyle` 相同；顶部数字行不受影响。
+  /// 「按键布局」此刻作用的样式：密码框和只收数字的输入框里底行快捷排布（长空格、逗号句号、表情、右侧大回车）退回标准底行（`keepsStandardBottomRows`），
+  /// 但「iOS 原生」（26 键 `lokey` / 9 键 `iosNative`）属于键面尺寸预设，不退回标准以免按钮在数字框里突然放大到 52 pt；顶部数字行不受影响。
   private var activeKeyLayoutStyle: TouchKeyLayoutStyle {
     guard Self.keepsStandardBottomRows(keyboardType: inputContext.keyboardType, secure: textDocumentProxy.isSecureTextEntry,
                                        contentType: textDocumentProxy.textContentType ?? nil) else { return keyLayoutStyle }
     // 「符」与「123」互换、数字键盘空格位置、左侧符号栏的两张表和中/英键在空格哪一边是键位习惯，不随输入框退回：标准底行同样有 符 和中/英，数字框里的数字键盘也按用户选的排法和符号表画。
-    return TouchKeyLayoutStyle(twentySixKey: .standard, nineKey: .standard, numberRow: keyLayoutStyle.numberRow,
+    let twentySix: TouchTwentySixKeyStyle = keyLayoutStyle.twentySixKey == .lokey ? .lokey : .standard
+    let nine: TouchNineKeyStyle = keyLayoutStyle.nineKey == .iosNative ? .iosNative : .standard
+    return TouchKeyLayoutStyle(twentySixKey: twentySix, nineKey: nine, numberRow: keyLayoutStyle.numberRow,
                                symbolFirst: keyLayoutStyle.symbolFirst, numberPadSpace: keyLayoutStyle.numberPadSpace,
                                nineKeySidebar: keyLayoutStyle.nineKeySidebar, digitSidebar: keyLayoutStyle.digitSidebar,
                                languageKeySide: keyLayoutStyle.languageKeySide)
@@ -5413,6 +5937,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
     ]
     layoutToggleButton = layoutToggle
+    configureLayoutToggleSlide(on: layoutToggle)
     nineKeySymbolsButton = makeKey(title: "符", accessibilityLabel: "符号", function: true) { [weak self] in
       self?.countKeyPress(TypingKeyID.symbol)
       self?.showSymbolPanel()
@@ -5594,6 +6119,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     tabletLayer.accessibilityIdentifier = "tabletLayerKey"
     tabletLayer.isHidden = true
     tabletLayerButton = tabletLayer
+    configureLayoutToggleSlide(on: tabletLayer)
     row.addArrangedSubview(tabletLayer)
     let dismiss = makeKey(title: TabletLetterLayout.dismissFace, accessibilityLabel: "收起键盘", function: true) { [weak self] in
       self?.dismissKeyboard()
@@ -5890,13 +6416,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// `touchDown` 是这一键按下时手指在键区里的位置（`KeyboardKeyButton.touchDownLocation`），只有 26 键的字母键和 `;` 的真实触摸才有；它只用于 26 键双拼的纠错计价（`TouchPointPolicy.sendsTouch`），其余情况照常输入这个字符。
-  private func handleCharacter(_ character: String, touchDown: CGPoint? = nil) {
+  /// `touchDown` 是这一键按下时手指在键区里的位置（`KeyboardKeyButton.touchDownLocation`），只有 26 键的字母键和 `;` 的真实触摸才有；它只用于 26 键双拼/全拼的纠错计价（`TouchPointPolicy.sendsTouch`）及脱敏触点偏心学习，其余情况照常输入这个字符。
+  private func handleCharacter(_ character: String, touchDown: CGPoint? = nil, isRealTouch: Bool = false) {
     if !glideActive, character.count == 1, let first = character.first,
        first.isASCII && (first.isLetter || (inputScheme == .nineKey && ("2"..."9").contains(character))) {
       lastLetterTapTime = ProcessInfo.processInfo.systemUptime
     }
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -5916,22 +6443,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // Korean sends the letter under the jamo on the key, in upper case for a tense consonant or an extra vowel, which is how the Engine tells ㄲ from ㄱ. The finished syllable, if this key started a new one, arrives as the snapshot's commit.
       if typesKorean, let key = DubeolsikKeyLayout.keyInput(for: character, shifted: letterCaseState != .lowercase) {
         render(session.handleCharacter(key, shifted: key != character))
-        if letterCaseState == .shifted {
-          letterCaseState = .lowercase
-          lastShiftTapTime = nil
-          updateLetterCaseControls()
-        }
+        consumeOneShotShiftAfterCharacter()
         return
       }
       // 越南语和藏文按 Shift 或大写锁定给出的大小写取字母，与英文一样：越南语的 Engine 在声调和元音符号里保留这个大小写，藏文威利转写的大写字母本身就是另一个字母（如 `T` 是 ཊ、`A` 是长元音）。
       if typesCasedLetters, let letter = character.first, letter.isLetter {
         let shifted = letterCaseState != .lowercase
         render(session.handleCharacter(shifted ? character.uppercased() : character, shifted: shifted))
-        if letterCaseState == .shifted {
-          letterCaseState = .lowercase
-          lastShiftTapTime = nil
-          updateLetterCaseControls()
-        }
+        consumeOneShotShiftAfterCharacter()
         return
       }
       // 中文 26 键等开启 ⇧ / 大写锁定时直接作为真实大写字母上屏（不切换到英文键盘）；若正在组字则先上屏当前首选结束组字。
@@ -5943,21 +6462,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           render(session.finishComposition())
         }
         insertDirectText(character.uppercased())
-        if letterCaseState == .shifted {
-          letterCaseState = .lowercase
-          lastShiftTapTime = nil
-          updateLetterCaseControls()
-        }
+        consumeOneShotShiftAfterCharacter()
         return
       }
       // 26 键双拼与 26 键全拼的字母（双拼含 `;`）带上按下点，引擎按落点给按错邻键的纠错计价。拿不到几何时退回不带落点，与 `sendActions` 和读屏的激活一样。几何要变时 `registeredKeyGeometryID` 先同步注册，排在此前已投递的按键之后、这一键之前。
       var touch: MetasequoiaInputSessionBridge.TouchPoint?
-      if let touchDown,
-         TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
-                                     quanpinLetters: typesQuanpinLetters, hasTouchDown: true,
-                                     voiceOver: isVoiceOverRunning()),
-         let geometryID = registeredKeyGeometryID() {
-        touch = .init(geometryID: geometryID, x: Float(touchDown.x), y: Float(touchDown.y))
+      if let touchDown {
+        let adjustedTouchDown = recordAndCompensateTouchOffset(
+          character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+        if TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
+                                       quanpinLetters: typesQuanpinLetters, hasTouchDown: true,
+                                       voiceOver: isVoiceOverRunning()),
+           let geometryID = registeredKeyGeometryID() {
+          touch = .init(geometryID: geometryID, x: Float(adjustedTouchDown.x), y: Float(adjustedTouchDown.y))
+        }
       }
       // 普通全拼九键数字、26 键全拼和 26 键双拼的字母交给会话线程查询，主线程只投递（#10031）；结果按投递顺序回到主线程，空格、删除、Shift、符号和焦点边界先排空此前的按键。
       if asynchronousInputEnabled, !isInLocalMode, typesAsynchronously(character) {
@@ -5979,14 +6497,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       render(session.handleCharacter(character))
     } else {
+      if let touchDown {
+        _ = recordAndCompensateTouchOffset(character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+      }
       let output = letterCaseState == .lowercase ? character : character.uppercased()
       insertDirectText(output)
       refreshEnglishSuggestions()
-      if letterCaseState == .shifted {
-        letterCaseState = .lowercase
-        lastShiftTapTime = nil
-        updateLetterCaseControls()
-      }
+      consumeOneShotShiftAfterCharacter()
     }
   }
 
@@ -6426,12 +6943,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   // Explicit UIKit-trait boundary also allows layout/state regression tests without a fake engine.
   func applyInputContext(keyboardType: UIKeyboardType, documentIdentifier: UUID) {
     let fieldChanged = inputContext.documentIdentifier != documentIdentifier || inputContext.keyboardType != keyboardType
+    let wasNumeric = KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
+    let isNumeric = KeyboardInputContext.prefersNumericPad(keyboardType)
     let language = inputContext.languageOverride(for: keyboardType, document: documentIdentifier,
                                                  isChinese: isChineseMode)
-    // 换了输入框：密码框和只收数字的框保留标准底行（`activeKeyLayoutStyle`），底行跟着输入框重算。
+    // 换了输入框：只收数字的框自动切换到 `4×3` 数字键盘，离开后恢复；同框重复回调不打断用户手动切回字母层。
     defer { if actionRow != nil { updateKeyboardLayoutIfNeeded() } }
     guard let chinese = language else {
       if fieldChanged {
+        if isNumeric {
+          inlineMarkedText = ""
+          if !session.dictionarySessionSuspended { render(discardComposition()) }
+          showsSymbols = true
+          showsMoreSymbols = false
+          updateCandidateStrip(preedit: "", candidates: [])
+        } else if wasNumeric {
+          showsSymbols = false
+        }
         resetLetterCaseState()
         updateAutomaticCapitalization()
       }
@@ -6444,7 +6972,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 会话挂起时（键盘出现之前，或已经收起）没有组字可丢，也没有会话可问；问了只会拿回「尚未准备完成」的诊断画在键盘上。
     if !session.dictionarySessionSuspended { render(discardComposition()) }
     isChineseMode = chinese
-    showsSymbols = false
+    showsSymbols = isNumeric
+    showsMoreSymbols = false
     letterCaseState = .lowercase
     isAutomaticShift = false
     lastShiftTapTime = nil
@@ -6456,6 +6985,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   private func toggleInputMode(rememberChoice: Bool = true) {
     englishCorrectionRejectedPrefix = ""
+    lastEnglishGlideWord = nil
     chineseCommitUndo = nil
     nineKeyLastGlideUndo = nil
     activeChineseRawKeys = ""
@@ -6503,13 +7033,213 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateLetterCaseControls()
   }
 
-  /// 失焦、外部光标改动或键盘收起时清除 Shift / 大写锁定状态。
+  /// 失焦、外部光标改动或键盘收起时清除 Shift / 大写锁定与修饰键滑选状态。
   private func resetLetterCaseState() {
+    clearModifierSlideHover()
+    shiftChordSession.reset()
+    if symbolSlideSession.isSlideActive {
+      symbolSlideSession.reset()
+      if showsSymbols {
+        showsSymbols = false
+        updateKeyboardLayout()
+      }
+    } else {
+      symbolSlideSession.reset()
+    }
     guard letterCaseState != .lowercase || isAutomaticShift || lastShiftTapTime != nil else { return }
     letterCaseState = .lowercase
     isAutomaticShift = false
     lastShiftTapTime = nil
     updateLetterCaseControls()
+  }
+
+  private func consumeOneShotShiftAfterCharacter() {
+    guard letterCaseState == .shifted else { return }
+    if shiftChordSession.noteTypedWhileHeld() { return }
+    letterCaseState = .lowercase
+    lastShiftTapTime = nil
+    updateLetterCaseControls()
+  }
+
+  private func shiftChordCaseKind(_ state: LetterCaseState) -> ShiftChordSession.CaseKind {
+    switch state {
+    case .lowercase: return .lowercase
+    case .shifted: return .shifted
+    case .capsLock: return .capsLock
+    }
+  }
+
+  private func letterCaseState(from kind: ShiftChordSession.CaseKind) -> LetterCaseState {
+    switch kind {
+    case .lowercase: return .lowercase
+    case .shifted: return .shifted
+    case .capsLock: return .capsLock
+    }
+  }
+
+  /// 为左右 `⇧` 挂接「双指按住 Shift 连续输入大写」与「单指从 Shift 滑到字母松手自动回小写」。
+  private func configureShiftChord(on button: UIButton) {
+    guard let key = button as? KeyboardKeyButton else { return }
+    key.onModifierSlideBegan = { [weak self] origin in
+      guard let self, !self.showsSymbols else { return }
+      self.clearModifierSlideHover()
+      if let preview = self.shiftChordSession.beginHold(
+        initialCase: self.shiftChordCaseKind(self.letterCaseState),
+        origin: origin
+      ) {
+        self.letterCaseState = self.letterCaseState(from: preview)
+        self.updateLetterCaseControls()
+      }
+    }
+    key.onModifierSlideMove = { [weak self] windowPoint in
+      guard let self, self.shiftChordSession.isHeld else { return false }
+      let hovered = self.hoveredModifierSlideLetterKey(at: windowPoint)
+      let active = self.shiftChordSession.updateSlide(to: windowPoint, overTargetKey: hovered != nil)
+      if active {
+        self.setModifierSlideHover(hovered)
+      }
+      return active
+    }
+    key.onModifierSlideEnd = { [weak self] windowPoint, cancelled in
+      guard let self else { return false }
+      let target = windowPoint.flatMap { self.hoveredModifierSlideLetterKey(at: $0) } ?? self.modifierSlideHoveredKey
+      self.clearModifierSlideHover()
+      let outcome = self.shiftChordSession.finishHold(hasSlideTarget: target != nil, cancelled: cancelled)
+      switch outcome {
+      case .normalTap(let restore):
+        self.letterCaseState = self.letterCaseState(from: restore)
+        return false
+      case .commitSlideAndRevert:
+        if let target {
+          self.letterCaseState = .shifted
+          target.sendActions(for: .primaryActionTriggered)
+        }
+        self.letterCaseState = .lowercase
+        self.isAutomaticShift = false
+        self.lastShiftTapTime = nil
+        self.updateLetterCaseControls()
+        return true
+      case .revertToLowercase:
+        self.letterCaseState = .lowercase
+        self.isAutomaticShift = false
+        self.lastShiftTapTime = nil
+        self.updateLetterCaseControls()
+        return true
+      case .restore(let previous):
+        self.letterCaseState = self.letterCaseState(from: previous)
+        self.updateLetterCaseControls()
+        return true
+      }
+    }
+  }
+
+  /// 为 `123` 键挂接「按住拖出临时切入符号层 → 松手输入符号并自动回字母层」（静止长按仍打开符号面板，轻点仍永久切层）。
+  private func configureLayoutToggleSlide(on button: UIButton) {
+    guard let key = button as? KeyboardKeyButton else { return }
+    key.onModifierSlideBegan = { [weak self] origin in
+      guard let self, !self.showsSymbols, !self.hasHandwritingInk else { return }
+      self.clearModifierSlideHover()
+      self.symbolSlideSession.begin(at: origin)
+    }
+    key.onModifierSlideMove = { [weak self] windowPoint in
+      guard let self, self.symbolSlideSession.isTracking else { return false }
+      let active = self.symbolSlideSession.update(to: windowPoint)
+      guard active else { return false }
+      if !self.showsSymbols {
+        self.showsSymbols = true
+        self.updateKeyboardLayout()
+        self.updateLetterCaseControls()
+        self.view.layoutIfNeeded()
+      }
+      self.setModifierSlideHover(self.hoveredModifierSlideSymbolKey(at: windowPoint))
+      return true
+    }
+    key.onModifierSlideEnd = { [weak self] windowPoint, cancelled in
+      guard let self else { return false }
+      let target = windowPoint.flatMap { self.hoveredModifierSlideSymbolKey(at: $0) } ?? self.modifierSlideHoveredKey
+      self.clearModifierSlideHover()
+      let outcome = self.symbolSlideSession.finish(hasTarget: target != nil, cancelled: cancelled)
+      switch outcome {
+      case .normalTap:
+        return false
+      case .commitAndReturnToLetters:
+        if let target {
+          target.sendActions(for: .primaryActionTriggered)
+        }
+        if self.showsSymbols {
+          self.showsSymbols = false
+          self.updateKeyboardLayout()
+          self.updateLetterCaseControls()
+        }
+        return true
+      case .returnToLettersOnly:
+        if self.showsSymbols {
+          self.showsSymbols = false
+          self.updateKeyboardLayout()
+          self.updateLetterCaseControls()
+        }
+        return true
+      }
+    }
+  }
+
+  private func hoveredModifierSlideLetterKey(at windowPoint: CGPoint) -> KeyboardKeyButton? {
+    let candidates = letterButtons.compactMap { entry -> KeyboardKeyButton? in
+      guard let key = entry.button as? KeyboardKeyButton,
+            !key.isHidden, key.isEnabled, key.alpha > 0.01,
+            let superview = key.superview, !superview.isHidden else { return nil }
+      return key
+    }
+    return nearestSlideKey(at: windowPoint, among: candidates)
+  }
+
+  private func hoveredModifierSlideSymbolKey(at windowPoint: CGPoint) -> KeyboardKeyButton? {
+    var candidates: [KeyboardKeyButton] = []
+    var rows: [UIView] = symbolLayerRowViews + symbolRowViews
+    if let extra = symbolExtraRowView { rows.append(extra) }
+    if !nineKeyContainer.isHidden { rows.append(contentsOf: nineKeyRows) }
+    for row in rows where !row.isHidden && row.alpha > 0.01 {
+      collectSlideSymbolKeys(in: row, into: &candidates)
+    }
+    return nearestSlideKey(at: windowPoint, among: candidates)
+  }
+
+  private func collectSlideSymbolKeys(in view: UIView, into result: inout [KeyboardKeyButton]) {
+    for subview in view.subviews where !subview.isHidden && subview.alpha > 0.01 && subview.isUserInteractionEnabled {
+      if let key = subview as? KeyboardKeyButton {
+        if key.isEnabled && !key.isFunctionKey && key !== symbolLayerToggle {
+          result.append(key)
+        }
+      } else {
+        collectSlideSymbolKeys(in: subview, into: &result)
+      }
+    }
+  }
+
+  private func nearestSlideKey(at point: CGPoint, among candidates: [KeyboardKeyButton]) -> KeyboardKeyButton? {
+    guard let root = keyboardRoot else { return nil }
+    var best: (key: KeyboardKeyButton, distance: CGFloat)?
+    for key in candidates {
+      let frame = KeyAreaStackView.layoutFrame(of: key, in: root)
+      guard !frame.isEmpty else { continue }
+      let distance = KeyGapRouting.distance(from: point, to: frame)
+      // 允许 6pt 键缝容差，拖过两键之间时不会闪烁断连。
+      guard distance <= 6, distance < (best?.distance ?? .infinity) else { continue }
+      best = (key, distance)
+    }
+    return best?.key
+  }
+
+  private func setModifierSlideHover(_ next: KeyboardKeyButton?) {
+    guard modifierSlideHoveredKey !== next else { return }
+    modifierSlideHoveredKey?.isHighlighted = false
+    modifierSlideHoveredKey = next
+    next?.isHighlighted = true
+  }
+
+  private func clearModifierSlideHover() {
+    modifierSlideHoveredKey?.isHighlighted = false
+    modifierSlideHoveredKey = nil
   }
 
   private func updateAutomaticCapitalization() {
@@ -6880,7 +7610,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         configuration.title = face
         configuration.image = enterImage
         configuration.titleTextAttributesTransformer = confirms ? Self.returnConfirmTransformer : Self.returnTitleTransformer
-        enter.configuration = configuration
+        UIView.performWithoutAnimation {
+          enter.configuration = configuration
+          enter.layoutIfNeeded()
+        }
         appliedReturnFontState = nil
       }
       if enter.accessibilityLabel != shownTitle { enter.accessibilityLabel = shownTitle }
@@ -6982,7 +7715,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         configuration.cornerStyle = .fixed
         configuration.background.cornerRadius = skin.design == nil ? IOSNativeNineKeyView.nativeCornerRadius : skin.cornerRadius
       }
-      enter.configuration = configuration
+      UIView.performWithoutAnimation {
+        enter.configuration = configuration
+        enter.layoutIfNeeded()
+      }
     }
   }
 
@@ -7166,15 +7902,32 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return languages
   }
 
-  /// 「iOS 原生」九键常驻预留候选拼音行高度（按方案与样式判断，空闲、组字、上屏联想、切 123/英文或展开候选面板时总高度全程恒定不跳动）。
-  private var reservesNativeNineKeyTopSpellingRow: Bool {
+  /// 当前输入状态是否关闭输入框内未确认拼音（不写入 `markedText`，改为在候选词上方独立拼音行展示）：
+  /// 14/18 键，以及非就地组字、非日语、非本地模式的中文输入（含 26 键与九键）均不在宿主输入框内插入未确认拼音。
+  private var suppressesInlineComposition: Bool {
+    if typesLetterGrid { return true }
+    guard isChineseMode, !isInLocalMode, !inputScheme.composesInPlace, !inputScheme.isJapanese else { return false }
+    return true
+  }
+
+  /// 候选词上方独立拼音行当前应当展示的未确认拼音读音（含滑行实时预览读音）。
+  private var topBarComposingReading: String {
+    if !activeGlidePreviewWords.isEmpty {
+      return activeGlideLivePreview?.reading ?? ""
+    }
+    guard hasComposition else { return "" }
+    return visibleCaretSpelling.map { visiblePhrasePrefix + $0 } ?? visiblePreedit
+  }
+
+  /// 当前方案与按键样式是否属于「iOS 原生」九键（仅该模式下在组字时于候选词上方展示可选拼音条）。
+  private var usesNativeNineKeyTopSpellingRow: Bool {
     inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
   }
 
-  /// iOS 原生九键组字态在常驻的上方候选拼音行里展示横向候选拼音（类似系统原生十键 `j | k | l`）；
+  /// iOS 原生九键组字态在上方候选拼音行里展示横向候选拼音（类似系统原生十键 `j | k | l`）；
   /// 展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容，避免与展开态顶栏拼音条重复。
   private var showsNativeNineKeyTopSpellingBar: Bool {
-    reservesNativeNineKeyTopSpellingRow
+    usesNativeNineKeyTopSpellingRow
       && stripShowsCandidates
       && hasComposition
       && isChineseMode
@@ -7187,29 +7940,123 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       && !currentNineKeySpellings.isEmpty
   }
 
+  /// 26 键中文输入（含滑行实时预览）及 iOS 原生九键滑行实时预览态：
+  /// 在候选词上方动态展开 `28pt` 拼音预览行展示当前未确认拼音；标准九键已有左侧竖排拼音栏，不额外展开顶部拼音行。
+  private var showsTopBarPinyinPreview: Bool {
+    guard !separateReadingRow,
+          stripShowsCandidates,
+          !nineKeyPanelUsesTopBarSpellings,
+          !showsSymbols,
+          visibleDiagnostic == nil,
+          nineKeyQuickSymbols.isEmpty,
+          !showsNativeNineKeyTopSpellingBar,
+          !(inputScheme.isMandarinNineKey && !usesNativeNineKeyTopSpellingRow) else {
+      return false
+    }
+    if !activeGlidePreviewWords.isEmpty {
+      return (usesNativeNineKeyTopSpellingRow || (isChineseMode && !isInLocalMode && !inputScheme.isJapanese))
+        && !(activeGlideLivePreview?.reading.isEmpty ?? true)
+    }
+    return hasComposition && suppressesInlineComposition && !topBarComposingReading.isEmpty
+  }
+
+  /// 当前方案与按键样式是否在顶栏常驻预留 28pt 拼音行空间（按方案与样式判断，空闲、组字、中英文与 123 切换全程高度恒定、按键不跳动）：
+  /// - iOS 原生九键（总裸高 289pt，键高保持 49pt）；
+  /// - 26 键中文方案（全拼、双拼、五笔、粤拼等，总裸高 290.5pt，键高保持 45pt）；
+  /// - 排除已有独立读音行的 14/18 键、已有左侧拼音栏的标准九键、以及就地组字/日语/笔画/手写/藏文方案。
+  private var reservesTopPinyinRow: Bool {
+    if usesNativeNineKeyTopSpellingRow { return true }
+    guard !separateReadingRow,
+          !inputScheme.isMandarinNineKey,
+          !inputScheme.composesInPlace,
+          !inputScheme.isJapanese,
+          !inputScheme.isStroke,
+          inputScheme != .handwriting,
+          !inputScheme.isTibetan else {
+      return false
+    }
+    return true
+  }
+
+  /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲、联想与展开面板时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 28pt 高度使按键零跳动）。
+  private var showsNativeNineKeyTopSpellingRow: Bool {
+    showsNativeNineKeyTopSpellingBar || showsTopBarPinyinPreview
+  }
+
   private var currentTopRowHeight: CGFloat {
     Self.topRowHeight(
       glossLines: glossLineCount, candidateScale: candidateFontScale, preeditScale: preeditFontScale,
       separateReadingRow: separateReadingRow, barScale: candidateBarScale)
-    + (reservesNativeNineKeyTopSpellingRow ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale) : 0)
+    + (reservesTopPinyinRow ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale) : 0)
   }
 
-  /// 实际画出的顶栏高度：iOS 26/27 竖屏下对 26 键与 9 键等所有模式统一扣减宿主顶部圆角留白（保底 31pt）并保留释义/缩放增量。
+  /// 计算指定 `hostTopPadding` 下实际生效的顶部拼音行高度（pt）：
+  /// 当 17 pt 顶部带超出候选栏保底（31 pt）的扣减余量时，由常驻拼音行分摊剩余扣减，确保 0 pt 与 17 pt 下总高恒定。
+  private func effectiveNativeTopSpellingRowHeight(forHostTopPadding hostTopPadding: CGFloat) -> CGFloat {
+    guard reservesTopPinyinRow else { return 0 }
+    let raw = Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale)
+    let nominalBaseTopBar: CGFloat
+    let savedTopInset: CGFloat
+    if lokeyStyleActive && usesPhoneCompactKeyHeight {
+      nominalBaseTopBar = currentLokeyMetrics.baseTopBarHeight
+      savedTopInset = 0
+    } else if iosNativeNineKeyHeightActive {
+      nominalBaseTopBar = Self.topRowHeight(glossLines: 0)
+      savedTopInset = hostTopPadding > 0 ? 2 : 0
+    } else {
+      nominalBaseTopBar = Self.topRowHeight(glossLines: 0)
+      savedTopInset = hostTopPadding > 0 ? formFactor.padding(landscape: isLandscape, largeScreen: phonePaddingLargeScreen).top : 0
+    }
+    let reduction = LokeyLayoutMetrics.topPinyinRowReduction(
+      hostTopPadding: hostTopPadding,
+      nominalBaseTopBar: nominalBaseTopBar,
+      savedTopInset: savedTopInset,
+      topPinyinRowHeight: raw
+    )
+    return max(0, raw - reduction)
+  }
+
+  private var currentNativeTopSpellingRowHeight: CGFloat {
+    effectiveNativeTopSpellingRowHeight(forHostTopPadding: measuredHostTopPadding)
+  }
+
+  /// 同步顶栏总高度与常驻拼音行高度约束。
+  private func syncTopRowAndSpellingHeights() {
+    if let topHeight = topRowHeightConstraint, abs(topHeight.constant - shownTopRowHeight) > 0.01 {
+      topHeight.constant = shownTopRowHeight
+    }
+    let targetSpelling: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
+      ? currentNativeTopSpellingRowHeight
+      : 0
+    if let spellingHeight = nativeNineKeyTopSpellingHeightConstraint, abs(spellingHeight.constant - targetSpelling) > 0.01 {
+      spellingHeight.constant = targetSpelling
+    }
+  }
+
+  /// 实际画出的顶栏高度：iOS 26/27 竖屏下对 26 键与 9 键等所有模式统一扣减宿主顶部圆角留白（保底 31pt）并保留释义/缩放增量，
+  /// 常驻拼音行在候选行触底后继续分摊剩余顶部带扣减量。
   private var shownTopRowHeight: CGFloat {
     let base = currentTopRowHeight
     let standard = Self.topRowHeight(glossLines: 0)
+    let topPinyin = reservesTopPinyinRow ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale) : 0
     if lokeyStyleActive && usesPhoneCompactKeyHeight {
       return LokeyLayoutMetrics.effectiveTopRowHeight(
         baseTopRow: base,
         standardTopRow: standard,
         metrics: currentLokeyMetrics,
-        hostTopPadding: measuredHostTopPadding
+        hostTopPadding: measuredHostTopPadding,
+        topPinyinRowHeight: topPinyin
       )
     }
+    let savedTopInset: CGFloat = measuredHostTopPadding > 0
+      ? (iosNativeNineKeyHeightActive ? 2 : formFactor.padding(landscape: isLandscape, largeScreen: phonePaddingLargeScreen).top)
+      : 0
     return LokeyLayoutMetrics.compactGeneralTopRowHeight(
       baseTopRow: base,
       standardTopRow: standard,
-      hostTopPadding: measuredHostTopPadding
+      hostTopPadding: measuredHostTopPadding,
+      savedTopInset: savedTopInset,
+      topPinyinRowHeight: topPinyin
     )
   }
 
@@ -7246,7 +8093,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     candidateFontScale = candidateScale
     updateCandidateCanvasMetrics()
-    topRowHeightConstraint?.constant = shownTopRowHeight
+    syncTopRowAndSpellingHeights()
     readingRowHeightConstraint?.constant = Self.readingRowHeight(preeditScale: preeditScale, barScale: barScale)
     syncTopBarCompactChrome()
     updatePreferredKeyboardHeight()
@@ -7344,6 +8191,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func selectInputScheme(_ scheme: ChineseInputScheme, persistShared: Bool = true) {
     guard InputSchemePreference.offeredSchemes.contains(scheme) else { return }
     if scheme == inputScheme { return }
+    let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
     let previous = inputScheme
     // 换到别的方案：「手写」图块记下的方案作废，图块自己在这之后重新记。
     schemeBeforeHandwriting = nil
@@ -7372,6 +8220,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // The Korean scheme reserves a line for the 훈음, so the strip height follows the scheme.
     applyCandidateGlossLayout()
     synchronizeReplyKeyboard()
+    if persistShared {
+      topBandCoordinator?.handleRequestedHeightChanged(
+        from: previousRequestedHeight,
+        to: keyboardHeightConstraint?.constant ?? 0
+      )
+    }
   }
 
   /// 工具栏「回复」按钮：面板开着就收起回到原键盘，没开就打开。
@@ -7755,6 +8609,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// while composing so a settings reload cannot interrupt Engine state.
   private func synchronizeSharedTouchPreferences() -> Bool {
     guard let preferences = session.sharedPreferences else { return false }
+    let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
     TouchShuangpinLayoutPreference.mirror(preferences)
     TouchWubiLayoutPreference.mirror(preferences)
     let previousTranslationSettings = InputHabitPreference.mirrored
@@ -7872,6 +8727,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateKeyboardLayoutIfNeeded()
     updateShortcutButtons()
     updatePreferredKeyboardHeight()
+    topBandCoordinator?.handleRequestedHeightChanged(
+      from: previousRequestedHeight,
+      to: keyboardHeightConstraint?.constant ?? 0
+    )
     scheduleCandidateGlosses()
     renderCandidateStrip()
     return translationSettingsChanged
@@ -7921,19 +8780,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     expandCandidatesButton.accessibilityIdentifier = "expandCandidates"
     expandCandidatesButton.isHidden = true
     let side = Self.expandButtonSide
-    let height = expandCandidatesButton.heightAnchor.constraint(equalToConstant: side)
-    // 低于 required：候选行可能比按钮稍矮，以行高为准。
-    height.priority = .init(999)
-    NSLayoutConstraint.activate([expandCandidatesButton.widthAnchor.constraint(equalToConstant: side), height])
+    expandCandidatesButton.widthAnchor.constraint(equalToConstant: side).isActive = true
     var closeConfiguration = configuration
     closeConfiguration.image = KeyboardIcon.candidateClose.image(pointSize: Self.expandIconSide)
     closePredictionButton.configuration = closeConfiguration
     closePredictionButton.accessibilityLabel = "关闭联想"
     closePredictionButton.accessibilityIdentifier = "closePrediction"
     closePredictionButton.isHidden = true
-    let closeHeight = closePredictionButton.heightAnchor.constraint(equalToConstant: side)
-    closeHeight.priority = .init(999)
-    NSLayoutConstraint.activate([closePredictionButton.widthAnchor.constraint(equalToConstant: side), closeHeight])
+    closePredictionButton.widthAnchor.constraint(equalToConstant: side).isActive = true
     expandDivider.isUserInteractionEnabled = false
     expandDivider.isAccessibilityElement = false
     expandDivider.accessibilityIdentifier = "expandCandidatesDivider"
@@ -7991,39 +8845,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let progress = min(1, max(0, recognizer.translationY / dragDistance))
         let shouldOpen = recognizer.state == .ended && (progress >= 0.22 || recognizer.velocityY >= 200)
         if shouldOpen {
-          UIView.animate(
-            withDuration: 0.22,
-            delay: 0,
-            options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-          ) {
+          animateCandidatePanelTransition(animations: {
             self.setKeyRowsExitState(hidden: true)
-          }
-          UIView.animate(
-            withDuration: 0.24,
-            delay: 0,
-            usingSpringWithDamping: 0.90,
-            initialSpringVelocity: 0.35,
-            options: [.allowUserInteraction, .beginFromCurrentState]
-          ) {
             self.updateExpandRotation()
             panel.commitExpandTransition()
-          } completion: { _ in
+          }, completion: { _ in
             panel.finishExpandTransition()
-          }
+          })
         } else {
-          UIView.animate(
-            withDuration: 0.20,
-            delay: 0,
-            options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-          ) {
+          animateCandidatePanelTransition(animations: {
             panel.applyInteractiveExpandProgress(0)
             self.setKeyRowsExitState(hidden: false)
             self.expandCandidatesButton.transform = .identity
-          } completion: { _ in
+          }, completion: { _ in
             guard self.candidatePanel === panel else { return }
             self.closeCandidatePanel(animated: false)
             self.setKeyRowsCovered(false)
-          }
+          })
         }
       default:
         break
@@ -8090,35 +8928,29 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       if interactive {
         view.layoutIfNeeded()
         UIView.performWithoutAnimation {
+          self.syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
           panel.applyInteractiveExpandProgress(0)
           setKeyRowsInteractiveExpandProgress(0)
         }
       } else if animateExpand {
-        // 先完成一次几何布局再驱动内部位移与透明度渐变，避免动画首帧掉帧或重排抖动。
+        // 先完成一次几何布局与选中胶囊同步，再用单次统一弹簧动画驱动面板与键区景深，对齐 Y 键盘展开节奏。
         view.layoutIfNeeded()
         UIView.performWithoutAnimation {
+          self.syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
           panel.prepareExpandTransition()
         }
-        UIView.animate(
-          withDuration: 0.22,
-          delay: 0,
-          options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-        ) {
+        animateCandidatePanelTransition(animations: {
           self.setKeyRowsExitState(hidden: true)
-        }
-        UIView.animate(
-          withDuration: 0.26,
-          delay: 0,
-          usingSpringWithDamping: 0.90,
-          initialSpringVelocity: 0.35,
-          options: [.allowUserInteraction, .beginFromCurrentState]
-        ) {
           self.updateExpandRotation()
           panel.commitExpandTransition()
-        } completion: { _ in
+        }, completion: { _ in
           panel.finishExpandTransition()
-        }
+        })
       } else {
+        view.layoutIfNeeded()
+        UIView.performWithoutAnimation {
+          self.syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
+        }
         updateExpandRotation()
       }
       // 收起时候选条只查了自己那一页的释义，网格里其余候选的释义在打开时补查，用的就是上面刚读出的这份完整列表。
@@ -8234,6 +9066,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if keptOffsets != nil, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
+    syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
   }
 
   private func keptPanelGlobalIndices(for snapshot: CandidatePanelSnapshot, keptOffsets: Set<Int>) -> Set<UInt64> {
@@ -8315,7 +9148,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// 同步顶部候选栏里「普通候选条 / 展开面板横向选拼音条 / 原生九键上方候选拼音条 / 占位空白」的显示与动态顶栏高度。
-  private func updateNineKeyStripSpellingBar() {
+  @discardableResult
+  private func updateNineKeyStripSpellingBar() -> Bool {
     let skin = KeyboardTheme.current
     let showsGlidePreview = !activeGlidePreviewWords.isEmpty
     let usesTopBarSpellings = !showsGlidePreview && nineKeyPanelUsesTopBarSpellings
@@ -8339,18 +9173,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       rawSelectedIndex: rawSelectedIndex,
       rawSpellings: currentNineKeySpellings)
 
-    let targetNativeTopHeight: CGFloat = (reservesNativeNineKeyTopSpellingRow && candidatePanel == nil)
-      ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale)
+    let showTopBarPinyinPreview = showsTopBarPinyinPreview
+    let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
+    let targetNativeTopHeight: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
+      ? currentNativeTopSpellingRowHeight
       : 0
-    let previewReading = showsGlidePreview ? (activeGlideLivePreview?.reading ?? "") : ""
-    let showNativeGlidePreviewReading = reservesNativeNineKeyTopSpellingRow
-      && candidatePanel == nil
-      && showsGlidePreview
-      && !previewReading.isEmpty
-    let showNativeTopBar = showNativeTopSpellings || showNativeGlidePreviewReading
-    if showNativeGlidePreviewReading {
+    if showTopBarPinyinPreview {
       nativeNineKeyTopSpellingBar.showPreviewReading(
-        previewReading,
+        topBarComposingReading,
         skin: skin,
         palette: candidatePalette)
       let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
@@ -8361,6 +9191,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeNineKeyTopSpellingBar.update(
         items: displayedItems,
         selectedIndex: selectedSpellingIndex,
+        readingPrefix: suppressesInlineComposition ? topBarComposingReading : nil,
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
@@ -8382,7 +9213,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeNineKeyTopSpellingHeightConstraint?.constant = targetNativeTopHeight
     }
     let targetTopRowHeight = shownTopRowHeight
-    if topRowHeightConstraint?.constant != targetTopRowHeight || topSpellingHeightChanged {
+    let topRowHeightChanged = topRowHeightConstraint?.constant != targetTopRowHeight || topSpellingHeightChanged
+    if topRowHeightChanged {
       topRowHeightConstraint?.constant = targetTopRowHeight
       syncTopBarCompactChrome()
       updatePreferredKeyboardHeight()
@@ -8410,6 +9242,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if candidateEmptySpacer.isHidden != hideSpacer {
       candidateEmptySpacer.isHidden = hideSpacer
     }
+    return topRowHeightChanged
   }
 
   /// 在当前九键候选拼音列表里原地循环切换到下一项（不提前锁定跳段，不展开面板）。
@@ -8518,7 +9351,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
        let snapshot = panel.snapshotView(afterScreenUpdates: false) {
       clearClosingCandidatePanelSnapshot()
       let wrapper = UIView(frame: panel.frame)
-      wrapper.clipsToBounds = true
+      wrapper.clipsToBounds = false
+      wrapper.backgroundColor = .clear
       wrapper.isUserInteractionEnabled = false
       wrapper.accessibilityElementsHidden = true
       snapshot.frame = wrapper.bounds
@@ -8526,13 +9360,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       containerSuperview.insertSubview(wrapper, aboveSubview: panel)
       closingCandidatePanelSnapshot = wrapper
       snapshotContainer = wrapper
-      UIView.animate(
-        withDuration: 0.20,
-        delay: 0,
-        options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-      ) {
-        self.setKeyRowsExitState(hidden: false)
-      }
     } else if !animated {
       clearClosingCandidatePanelSnapshot()
     }
@@ -8553,33 +9380,31 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       updateNineKeyStripSpellingBar()
     }
     if shouldAnimateClose {
-      UIView.animate(
-        withDuration: 0.18,
-        delay: 0,
-        options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-      ) {
+      let exitTransform = KeyboardCandidatePanelView.hiddenPanelTransform(
+        reduceMotion: UIAccessibility.isReduceMotionEnabled
+      )
+      animateCandidatePanelTransition(animations: {
+        self.setKeyRowsExitState(hidden: false)
         self.updateExpandRotation()
-      }
-    } else {
-      updateExpandRotation()
-    }
-    UIAccessibility.post(notification: .layoutChanged, argument: expandCandidatesButton)
-    if wasNineKeyPanel && clearingNineKeyFilter { clearNineKeyFilter() }
-    if let snapshotContainer, let snapshot = snapshotContainer.subviews.first {
-      UIView.animate(
-        withDuration: 0.16,
-        delay: 0,
-        options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-      ) {
-        snapshot.alpha = 0
-        snapshot.transform = CGAffineTransform(translationX: 0, y: -14)
-      } completion: { [weak self, weak snapshotContainer] _ in
+        if let snapshot = snapshotContainer?.subviews.first {
+          snapshot.alpha = 0
+          snapshot.transform = exitTransform
+        }
+      }, completion: { [weak self, weak snapshotContainer] _ in
         snapshotContainer?.removeFromSuperview()
         if self?.closingCandidatePanelSnapshot === snapshotContainer {
           self?.closingCandidatePanelSnapshot = nil
         }
+      })
+    } else {
+      updateExpandRotation()
+      snapshotContainer?.removeFromSuperview()
+      if closingCandidatePanelSnapshot === snapshotContainer {
+        closingCandidatePanelSnapshot = nil
       }
     }
+    UIAccessibility.post(notification: .layoutChanged, argument: expandCandidatesButton)
+    if wasNineKeyPanel && clearingNineKeyFilter { clearNineKeyFilter() }
   }
 
   private func updateExpandControl() {
@@ -8672,14 +9497,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let title = isInLocalMode && visiblePreedit == localModeTrigger
       ? (modeName ?? visiblePreedit)
       : (idle ? (isChineseMode ? "iBoard" : "英文输入") : visiblePreedit)
-    // 拼写写进输入框（`showInlineComposition`），候选栏不再重复画它，也不在左上角保留编辑笔图标，避免挤占候选宽度。日语读音和就地组字的方案不是拼写，照常画；全拼 14 键不写输入框，读音仍单独一行画在候选上面。
-    let style: CandidatePreeditStyle = separateReadingRow ? .pinyin : .empty
-    // A caret moved into the spelling is drawn even under 「不显示」: the next key acts at that caret, and a hidden one leaves no way to tell where.
-    let drawnTitle = idle || title != visiblePreedit || !inputScheme.hasSpellingCaret
-      ? title
-      : visibleCaretSpelling.map { visiblePhrasePrefix + $0 } ?? style.title(
-        composition: visiblePreedit, phrasePrefix: visiblePhrasePrefix,
-        localModeName: isInLocalMode ? modeName : nil)
+    // 未确认拼音已改在候选词上方独立拼音行或宿主输入框中展示，候选栏左侧不再重复占位，也不在左上角保留编辑笔图标。
+    // 日语读音、就地组字以及无顶部拼音行的标准九键（已关闭输入框内 `markedText`）照常在候选栏左侧显示；14/18 键在单独的 `separateReadingRow` 上展示读音。
+    let showsTopPinyinRow = showsNativeNineKeyTopSpellingRow
+    let showsInlineCandidateReading = suppressesInlineComposition && !showsTopPinyinRow && !separateReadingRow
+    let style: CandidatePreeditStyle = (separateReadingRow || showsInlineCandidateReading) ? .pinyin : .empty
+    let drawnTitle = showsTopPinyinRow
+      ? ""
+      : (idle || title != visiblePreedit || !inputScheme.hasSpellingCaret
+          ? title
+          : visibleCaretSpelling.map { visiblePhrasePrefix + $0 } ?? style.title(
+            composition: visiblePreedit, phrasePrefix: visiblePhrasePrefix,
+            localModeName: isInLocalMode ? modeName : nil))
     if var configuration = preeditButton.configuration {
       configuration.title = drawnTitle
       configuration.image = nil
@@ -8928,6 +9757,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let lokeyProfile: LokeyScreenProfile
     /// 网址或邮箱语境会调整底行独立句点与常用标点键面。
     let urlOrEmailContext: UIKeyboardType
+    /// 只收数字的输入框语境：26 键等非九键方案的 123 层在其中改为呈现 `4×3` 数字九宫格。
+    let numericPadContext: Bool
   }
 
   /// 字母键面只有在这些输入变化时才需要重写。候选变化不会影响键面，连续打字时可以复用上一次配置。
@@ -8959,7 +9790,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       split: wantsSplitKeyboard, keyStyle: activeKeyLayoutStyle, numberRowFits: numberRowFits,
       landscape: isLandscape, largeScreen: phonePaddingLargeScreen,
       lokeyProfile: currentLokeyProfile,
-      urlOrEmailContext: KeyboardContextBottomPolicy.showsIndependentPeriodKey(keyboardType: inputContext.keyboardType) ? inputContext.keyboardType : .default)
+      urlOrEmailContext: KeyboardContextBottomPolicy.showsIndependentPeriodKey(keyboardType: inputContext.keyboardType) ? inputContext.keyboardType : .default,
+      numericPadContext: KeyboardInputContext.prefersNumericPad(inputContext.keyboardType))
   }
 
   private var toolbarEmojiAvailable: Bool {
@@ -9104,6 +9936,57 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func updateKeyboardLayout() {
+    let nextVisualMode = currentKeyboardLayoutVisualMode()
+    let shouldAnimateSwitch = view.window != nil
+      && isPresented
+      && lastLayoutVisualMode != nil
+      && lastLayoutVisualMode != nextVisualMode
+      && keyColumnContainer.bounds.width > 1
+      && keyColumnContainer.bounds.height > 1
+    if shouldAnimateSwitch {
+      layoutTransitionAnimator.performTransition(in: view, targetView: keyColumnContainer) {
+        applyKeyboardLayoutBody()
+      }
+    } else {
+      UIView.performWithoutAnimation {
+        applyKeyboardLayoutBody()
+      }
+    }
+    lastLayoutVisualMode = nextVisualMode
+  }
+
+  /// 计算当前主键盘布局的视觉模式签名，用于判断是否需要触发布局切换动画。
+  private func currentKeyboardLayoutVisualMode() -> KeyboardLayoutVisualMode {
+    let kana = isChineseMode && inputScheme == .japaneseNineKey && !isInLocalMode && !showsSymbols
+    if kana { return .kana }
+    let writes = isChineseMode && inputScheme == .handwriting && !showsSymbols && !isInLocalMode
+    if writes { return .handwriting }
+    let dachen = isChineseMode && inputScheme.isZhuyin && !isInLocalMode
+    if dachen && !showsSymbols { return .zhuyin }
+    let strokes = isChineseMode && inputScheme.isStroke && !isInLocalMode
+    if strokes && !showsSymbols { return .stroke }
+    let fourteenKey = typesLetterGrid && !showsSymbols
+    if fourteenKey {
+      return letterGrid == .eighteenKey ? .eighteenKey : .fourteenKey
+    }
+    let numberPad = numberPadShown
+    if numberPad { return .numberPad }
+    let nineKey = isChineseMode && inputScheme.isMandarinNineKey && !isInLocalMode
+    let nineKeyFrame = (nineKey && !showsSymbols) || (strokes && !showsSymbols) || numberPad
+    if nineKeyFrame {
+      let iosNative = inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
+      return iosNative ? .iosNativeNineKey : .nineKey
+    }
+    if Self.drawsSymbolLayer(symbols: showsSymbols, numberPad: numberPad, dachen: dachen) {
+      return .symbolLayer
+    }
+    if showsSymbols {
+      return .legacySymbols
+    }
+    return .letterRows
+  }
+
+  private func applyKeyboardLayoutBody() {
     ensureAlternateLetterRows()
     // 分离与否先定下来：iPad 画横屏分离式键盘时单手让位，单手又决定下面各处按哪种键面画（`keyFaceFormFactor`）。是否分离只看方案、层和设备形态，不看键面。
     splitKeyboardShown = wantsSplitKeyboard
@@ -9189,14 +10072,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 数字页复用三列网格，原方案与 Engine 的组码布局不变；改排 iOS 原生的 4×3：左栏和右列整体隐藏，
     // 底行换成原生的 返回 |（🌐）| 0 | ⌫（`TouchBottomRowLayout.numberPadNative`），三排网格加底行正好四排等高。
     let nineKeyDigits = numberPad
-    // 「iOS 原生」十键样式：仅作用于拼音九键字母层，整块 5×4 对称网格替代九键容器与底行。
-    let iosNativeNineKey = nineKeyFrame && !numberPad && inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
+    // 「iOS 原生」十键样式：同时承载拼音九键字母层与非纯数字框的 5×4 数字层，整块对称网格替代九键容器与底行。
+    let iosNativeNineKey = nineKeyFrame && isChineseMode && !isInLocalMode
+      && inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
+      && !KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
     if iosNativeNineKey {
       ensureIOSNativeNineKeyLayout()
     } else if nineKeyFrame {
       ensureNineKeyLayout()
     }
     iosNativeNineKeyView?.isHidden = !iosNativeNineKey
+    iosNativeNineKeyView?.setNumericMode(numberPad)
     iosNativeNineKeyView?.setGlobeShown(needsInputModeSwitchKey)
     iosNativeNineKeyView?.updateState(composing: hasComposition, spellings: currentNineKeySpellings)
     updateNineKeyStripSpellingBar()
@@ -9241,9 +10127,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 「中/英键放在空格左边」（`touch_language_key_side`）：手机底行（26 键一族、14/18 键、大千、手写）和九键外框（字母层、数字层、借来的数字九宫格、右侧大回车）在其余排法之后把中/英排到空格左边；iPad 全尺寸底行、123 / #+= 层不动，隐藏了中/英键时不起作用。
       let languageLeft = activeKeyLayoutStyle.languageKeySide == .left && showsLanguage && (style == .phone || style == .nineKey)
       let styledSlots = Set(styledRow?.map(\.slot) ?? [])
-      // 数字层改排原生底排后左栏整体隐藏，栏里的 符 一并标记隐藏；字母层的 符 照常显示。
+      // 数字层改排原生底排后左栏整体隐藏，栏里的 符 一并标记隐藏并停用其等高约束；字母层的 符 照常显示。
       let sidebarSymbols = !numberPad
       if numberPadSymbolsKey?.isHidden == sidebarSymbols { numberPadSymbolsKey?.isHidden = !sidebarSymbols }
+      if numberPadSymbolsHeight?.isActive != sidebarSymbols { numberPadSymbolsHeight?.isActive = sidebarSymbols }
       nineKeyPunctuationRowShown = style == .nineKey && styledSlots.contains(.comma)
       arrangeActionRow(style, commaSecondary: style == .phone && letterRowsShown, numberPad: numberPad, styled: styledRow,
                        tallReturn: tallReturn, symbolFirst: symbolLayer ? symbolLayerSymbolFirst : activeKeyLayoutStyle.symbolFirst,
@@ -9395,7 +10282,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         for (slot, key) in optionalKeys where key?.isHidden == styledSlots.contains(slot) {
           key?.isHidden = !styledSlots.contains(slot)
         }
-        let usesExactLokeyRow = lokeyStyleActive && !split && !styledSlots.contains(.comma) && !styledSlots.contains(.period)
+        let usesExactLokeyRow = lokeyStyleActive && !numberPad && !split && !styledSlots.contains(.comma) && !styledSlots.contains(.period)
           && !styledSlots.contains(.symbols)
         if usesExactLokeyRow {
           lokeyActionWidthConstraints = buildLokeyActionWidths(styledRow)
@@ -9762,8 +10649,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         caretLetterOffset: GlideCompositionOriginTracker.caretLetterOffset(in: visibleCaretSpelling)
       )
     )
-    // 26 键滑行输入的词语与组字走逐字/按音节回删；九键无按音节回删，单按 ⌫ 可一次退掉刚滑完的最后整笔（连滑只退到上一笔分隔处）。
+    // 26 键中文滑行组字走逐字/按音节回删；纯英文滑行刚上屏整词紧接着轻点 ⌫ 时一次删掉整个滑行英文词（含智能前置空格）。
+    let pendingEnglishGlideUndo: String? = !isChineseMode
+      ? glideUndoTracker.consumeCommittedUndo(
+        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      : nil
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     playInputClick(.backspace)
     if !nineKeyQuickSymbols.isEmpty && !hasComposition {
       clearNineKeyQuickSymbols(refreshStrip: true)
@@ -9773,6 +10666,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if !hasComposition { pairedPunctuation.clear() }
     if !isChineseMode {
       nineKeyLastGlideUndo = nil
+      if let undone = pendingEnglishGlideUndo {
+        for _ in 0..<undone.count { deleteOwnBackward() }
+        updateAutomaticCapitalization()
+        refreshEnglishSuggestions()
+        return
+      }
       let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
       if englishTypingAssist.consumeDoubleSpacePeriodUndo(
         beforeCursor: textDocumentProxy.documentContextBeforeInput,
@@ -9794,21 +10693,39 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
        !hadBrowsedNineKeySpelling,
        let glideUndo = nineKeyLastGlideUndo {
       nineKeyLastGlideUndo = nil
-      if glideUndo.expectedEditingText == currentNineKeyEditingText,
-         glideUndo.addedDigits >= 2 {
-        if !glideUndo.hadPrefix {
-          render(session.cancel())
+      if let strokeId = activeNineKeyTraceStrokeId {
+        activeNineKeyTraceStrokeId = nil
+        NineKeyGlideTraceRecorder.shared.recordOutcome(strokeId: strokeId, action: "rejected")
+      }
+      if glideUndo.expectedEditingText == currentNineKeyEditingText {
+        // 优先走引擎原子按笔退格（单次 FFI 弹出最后一笔、记入避重并保留前序多笔词网格笔段）；
+        // 退完仍有剩余笔段时刷新 `nineKeyLastGlideUndo`，支持连续单按 ⌫ 逐笔撤完。
+        let popped = session.segmentBackspace()
+        if popped.isHandled {
+          render(popped)
+          if !popped.editingText.isEmpty {
+            nineKeyLastGlideUndo = NineKeyGlideUndoRecord.make(
+              digitsBefore: "",
+              editingTextAfter: popped.editingText
+            )
+          }
           return
         }
-        var restored = session.handleBackspace()
-        for _ in 1..<glideUndo.addedDigits {
-          restored = session.handleBackspace()
+        if glideUndo.addedDigits >= 2 {
+          if !glideUndo.hadPrefix {
+            render(session.cancel())
+            return
+          }
+          var restored = session.handleBackspace()
+          for _ in 1..<glideUndo.addedDigits {
+            restored = session.handleBackspace()
+          }
+          if restored.preedit.hasSuffix("'") {
+            restored = session.handleBackspace()
+          }
+          render(restored)
+          return
         }
-        if restored.preedit.hasSuffix("'") {
-          restored = session.handleBackspace()
-        }
-        render(restored)
-        return
       }
     } else if !hadBrowsedNineKeySpelling {
       nineKeyLastGlideUndo = nil
@@ -9881,6 +10798,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   @objc private func repeatBackspace() {
+    let repeatStartedAt = CACurrentMediaTime()
     glideUndoTracker.clearAll()
     chineseCommitUndo = nil
     nineKeyLastGlideUndo = nil
@@ -9897,7 +10815,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         backspaceRepeatTimer?.invalidate()
         backspaceRepeatTimer = nil
       } else {
-        scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps))
+        let target = BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps)
+        scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.compensatedDelay(
+          targetInterval: target, hostElapsed: CACurrentMediaTime() - repeatStartedAt))
       }
       return
     }
@@ -9906,7 +10826,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if composesInPlace {
       didRepeatBackspace = true
       handleBackspace()
-      scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps))
+      let target = BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps)
+      scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.compensatedDelay(
+        targetInterval: target, hostElapsed: CACurrentMediaTime() - repeatStartedAt))
       return
     }
     if editsCompositionBySyllable {
@@ -9917,7 +10839,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         backspaceRepeatTimer?.invalidate()
         backspaceRepeatTimer = nil
       } else {
-        scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps))
+        let target = BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps)
+        scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.compensatedDelay(
+          targetInterval: target, hostElapsed: CACurrentMediaTime() - repeatStartedAt))
       }
       return
     }
@@ -9930,18 +10854,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     }
     didRepeatBackspace = true
-    if BackspaceRepeatPolicy.deletesWord(
+    let deletesWord = BackspaceRepeatPolicy.deletesWord(
       step: backspaceRepeatSteps,
       hasComposition: hasComposition,
       composesInPlace: composesInPlace,
       isChineseMode: isChineseMode,
       hasInk: hasHandwritingInk
-    ) {
+    )
+    if deletesWord {
       deleteWordBackward()
     } else {
       handleBackspace()
     }
-    scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps))
+    let target = BackspaceRepeatPolicy.interval(forStep: backspaceRepeatSteps, deletesWord: deletesWord)
+    scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.compensatedDelay(
+      targetInterval: target, hostElapsed: CACurrentMediaTime() - repeatStartedAt))
   }
 
   private func deleteWordBackward() {
@@ -9956,7 +10883,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     refreshEnglishSuggestions()
   }
 
-  /// 退格键左滑删除手势：组字中一次清掉整段组字，非组字时按词/中文短句分块回删并在工具栏露出「撤销删除」胶囊。
+  /// 退格键左滑删除手势：组字中一次清掉整段组字，非组字时按距离渐进升级删除粒度（词/短句 → 整句 → 整行），
+  /// 支持右拉刹车停删并在工具栏露出「撤销删除」胶囊。
   @objc private func handleBackspaceSwipePan(_ pan: UIPanGestureRecognizer) {
     let translationX = pan.translation(in: view).x
     switch pan.state {
@@ -9966,13 +10894,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
       backspaceSwipeSession.begin(at: translationX, document: document)
     case .changed:
-      let steps = backspaceSwipeSession.advance(to: translationX)
-      for _ in 0..<steps {
-        performBackspaceSwipeDeleteStep()
+      let blocks = backspaceSwipeSession.advanceBlocks(to: translationX)
+      for block in blocks {
+        performBackspaceSwipeDeleteStep(granularity: block)
       }
     case .ended:
       if backspaceSwipeSession.shouldTriggerFlickOnEnd(at: translationX, velocityX: pan.velocity(in: view).x) {
-        performBackspaceSwipeDeleteStep()
+        performBackspaceSwipeDeleteStep(granularity: .word)
       }
       let record = backspaceSwipeSession.finish(allowsUndoRecord: !isCredentialField)
       if let record {
@@ -9988,8 +10916,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  private func performBackspaceSwipeDeleteStep() {
+  private func performBackspaceSwipeDeleteStep(granularity: BackspaceSwipeDeleteBlock = .word) {
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -10002,8 +10931,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       render(discardComposition())
       return
     }
-    guard let chunk = BackspaceSwipeDeletePolicy.chunkToDelete(beforeCursor: textDocumentProxy.documentContextBeforeInput),
-          !chunk.isEmpty else { return }
+    guard let chunk = BackspaceSwipeDeletePolicy.chunkToDelete(
+      beforeCursor: textDocumentProxy.documentContextBeforeInput,
+      granularity: granularity
+    ), !chunk.isEmpty else { return }
     pairedPunctuation.clear()
     showInlineComposition("")
     for _ in 0..<chunk.count {
@@ -10047,18 +10978,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if let wantedKeySoundPack, keySounds.loaded == nil {
       keySounds.want(wantedKeySoundPack)
     }
+    let secure = (soundClass != .standard || keySounds.loaded?.isMelody == true) && isCredentialField
     let playback = KeySoundPackPolicy.playback(
       soundEnabled: soundEnabled, wanted: wantedKeySoundPack, loaded: keySounds.loaded,
-      keyClass: soundClass, secure: soundClass != .standard && isCredentialField)
+      keyClass: soundClass, secure: secure)
     switch playback {
     case .silent: break
     case .system: UIDevice.current.playInputClick()
-    case .sample(let file): if !keySounds.play(file, gain: keySoundGain) { UIDevice.current.playInputClick() }
+    case .sample:
+      if !keySounds.play(keyClass: soundClass, secure: secure, tuning: keySoundTuning) {
+        UIDevice.current.playInputClick()
+      }
     }
     if hapticsEnabled {
-      if !hapticsEngine.play(strength: hapticStrength, event: hapticEvent) {
-        hapticStrength.impact(keyFeedback)
-        keyFeedback.prepare()
+      let profile = hapticProfile
+      if !hapticsEngine.play(profile: profile, event: hapticEvent) {
+        triggerFallbackImpact(profile: profile)
       }
     }
   }
@@ -10081,6 +11016,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let velocity = pan.velocity(in: view)
       return cursorSwipeAllowed && !cursorMovement.isActive
         && velocity.x.isFinite && velocity.y.isFinite && abs(velocity.x) > abs(velocity.y)
+    }
+    if gestureRecognizer.name == "boardSwipeDismissPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
+      guard nineKeyHoldPopup == nil, !shiftChordSession.isHeld, !symbolSlideSession.isTracking else { return false }
+      return BoardSwipeDismissPolicy.shouldBegin(
+        velocity: pan.velocity(in: view),
+        enabled: boardSwipeDismissEnabled,
+        hasComposition: hasComposition,
+        isGliding: glideActive,
+        isMovingCursor: cursorMovement.isActive,
+        isInLocalMode: isInLocalMode,
+        hasHandwritingInk: hasHandwritingInk
+      )
     }
     if gestureRecognizer.name == "spaceVoiceHold" {
       return (spaceVoiceArmed || (!spaceVoiceEnabled && !hasHandwritingInk)) && !cursorMovement.isActive
@@ -10115,6 +11062,34 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return !touched.isDescendant(of: closePredictionButton)
         && !touched.isDescendant(of: exitLocalModeButton)
         && !touched.isDescendant(of: hanjaButton)
+    }
+    if gestureRecognizer.name == "boardSwipeDismissPan" {
+      guard boardSwipeDismissEnabled, !hasComposition, !glideActive, !cursorMovement.isActive,
+            !hasHandwritingInk, !replyKeyboardShown,
+            nineKeyHoldPopup == nil, !shiftChordSession.isHeld, !symbolSlideSession.isTracking,
+            let root = keyboardRoot as? KeyAreaStackView,
+            let touched = touch.view, touched.isDescendant(of: root),
+            !root.gapRoutingExclusions.contains(where: { touched.isDescendant(of: $0) }),
+            !(japaneseKeys.map { touched.isDescendant(of: $0) } ?? false) else { return false }
+      var node: UIView? = touched
+      while let current = node, current !== root {
+        if current is UIScrollView { return false }
+        if let key = current as? KeyboardKeyButton {
+          // 开启下滑角标或滑行输入武装时，避让可触发对应手势的字母/九键，防止抢走垂直滑行或下滑符号。
+          if glideTypingArmed && !key.isFunctionKey && !spaceKeys.contains(where: { $0 === key }) {
+            return false
+          }
+          if swipeSymbolsEnabled && swipeSymbolsDirection == .down && key.cornerHint != nil {
+            return false
+          }
+          if key.nineKeySwipeDigit != nil && NineKeySwipeDigits.mirrored != .off {
+            return false
+          }
+          break
+        }
+        node = current.superview
+      }
+      return true
     }
     guard gestureRecognizer.name == "keyboardCursorPan" else { return true }
     guard cursorSwipeEnabled, let root = keyboardRoot as? KeyAreaStackView,
@@ -10168,6 +11143,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     guard offset != 0 else { return }
     clearUndoDeleteShortcut()
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -10196,7 +11172,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     switch state {
     case .began:
-      cursorMovement.begin(at: position, document: document)
+      cursorMovement.begin(at: position, document: document, sensitivity: spaceCursorSensitivity)
       // While spelling, the drag edits the spelling: the caret walks through the pinyin as ← / → do in the Windows composition, and typing or backspace then acts there. A Japanese reading keeps ending the composition, because its conversion owns the space key.
       // A Korean syllable, a Zhuyin conversion and a Vietnamese word have no caret inside them either, so the drag finishes them and moves the document caret.
       // 14 键、18 键（全拼、双拼、五笔）的拼写是各组的组码字母（`editing_text`），读音行显示的是引擎给的读音，光标走进组码会把读音换成 `bug|ao` 这样的组码，所以与 Android 一样先结束组字（上屏首选），再移动文档光标。
@@ -10209,11 +11185,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         configuration.image = nil
         space.configuration = configuration
       }
-      setSpaceCursorDimmed(true)
+      setSpaceCursorDimmed(true, activeSpace: space as? KeyboardKeyButton)
       if hapticsEnabled {
         cursorSelectionFeedback.prepare()
-        if !hapticsEngine.play(strength: hapticStrength, event: .glideStart) {
-          hapticStrength.impact(keyFeedback)
+        let profile = hapticProfile
+        if !hapticsEngine.play(profile: profile, event: .glideStart) {
+          triggerFallbackImpact(profile: profile)
         }
       }
     case .changed:
@@ -10226,7 +11203,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         moveCursor(by: steps)
       }
       if steps != 0 && hapticsEnabled {
-        if !hapticsEngine.play(strength: hapticStrength, event: .cursorTick) {
+        if !hapticsEngine.play(profile: hapticProfile, event: .cursorTick) {
           cursorSelectionFeedback.selectionChanged()
         }
       }
@@ -10242,16 +11219,99 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 空格轨道板拖动期间适度淡出周围按键，仅保留正在拖动的空格视觉聚焦。
-  private func setSpaceCursorDimmed(_ dimmed: Bool) {
+  /// 空格轨道板拖动期间适度淡出周围按键并施加轻柔压陷缩放，仅保留正在拖动的空格视觉聚焦与轨道板锁定态。
+  private func setSpaceCursorDimmed(_ dimmed: Bool, activeSpace: KeyboardKeyButton? = nil) {
+    let targetSpace = dimmed ? (activeSpace ?? (spaceButton as? KeyboardKeyButton)) : nil
+    for key in spaceKeys.compactMap({ $0 as? KeyboardKeyButton }) {
+      key.isCursorTrackpadActive = dimmed && (key === targetSpace)
+    }
     guard spaceCursorDimmed != dimmed else { return }
     spaceCursorDimmed = dimmed
     let targetAlpha: CGFloat = dimmed ? 0.28 : 1
+    let targetTransform: CGAffineTransform = (dimmed && !UIAccessibility.isReduceMotionEnabled)
+      ? CGAffineTransform(scaleX: 0.985, y: 0.985)
+      : .identity
     let rows: [UIView] = ([numberRowView, symbolExtraRowView] as [UIView?]).compactMap { $0 }
       + letterRowViews + symbolRowViews + symbolLayerRowViews
     let actionSiblings = (actionRow?.arrangedSubviews ?? []).filter { $0 !== spaceButton && $0 !== splitSpaceButton }
     UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-      for view in rows + actionSiblings { view.alpha = targetAlpha }
+      for view in rows + actionSiblings {
+        view.alpha = targetAlpha
+        view.transform = targetTransform
+      }
+    }
+  }
+
+  /// 挂接个人触点偏移在线学习器与命中容差档位到键区根视图。
+  private func configureTouchHitTuning(on root: KeyAreaStackView) {
+    root.touchTargetTolerance = touchTargetTolerance
+    root.virtualKeyOffset = { [weak self] control, frame in
+      guard let self, self.adaptiveTouchOffsetEnabled,
+            !self.isCredentialField, !self.isVoiceOverRunning(),
+            let key = self.learnedTouchOffsetKey(for: control) else { return .zero }
+      return self.touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: self.isLandscape)
+    }
+  }
+
+  private func learnedTouchOffsetKey(for control: UIControl) -> String? {
+    if control === microsoftFinalKey { return ";" }
+    guard let entry = letterButtons.first(where: { $0.button === control }) else { return nil }
+    return entry.lowercase
+  }
+
+  /// 记录真实手指落点偏差（脱敏相对均值），并返回扣除系统偏心后的补偿落点供空间纠错引擎使用。
+  private func recordAndCompensateTouchOffset(
+    character: String,
+    touchDown: CGPoint,
+    isRealTouch: Bool
+  ) -> CGPoint {
+    let keyButton: UIButton? = character == ";"
+      ? microsoftFinalKey
+      : letterButtons.first(where: { $0.lowercase == character })?.button
+    guard adaptiveTouchOffsetEnabled, !isCredentialField, !isVoiceOverRunning(),
+          let root = keyboardRoot as? KeyAreaStackView,
+          let keyButton else {
+      return touchDown
+    }
+    let keyFrame = KeyAreaStackView.layoutFrame(of: keyButton, in: root)
+    guard !keyFrame.isEmpty else { return touchDown }
+    let landscape = isLandscape
+    let compensated = touchOffsetTrainer.compensatedTouchPoint(
+      touchDown, forKey: character, keyFrame: keyFrame, landscape: landscape)
+    if isRealTouch {
+      touchOffsetTrainer.record(key: character, touchPoint: touchDown, keyFrame: keyFrame, landscape: landscape)
+    }
+    return compensated
+  }
+
+  /// 键盘区快速下滑收起键盘手势回调。
+  @objc private func handleBoardSwipeDismissPan(_ pan: UIPanGestureRecognizer) {
+    let translation = pan.translation(in: view)
+    let velocity = pan.velocity(in: view)
+    let downwardCornerActive = swipeSymbolsEnabled && swipeSymbolsDirection == .down
+    switch pan.state {
+    case .began:
+      boardSwipeDismissTriggered = false
+    case .changed, .ended:
+      guard !boardSwipeDismissTriggered else { return }
+      if BoardSwipeDismissPolicy.shouldDismiss(
+        translation: translation,
+        velocity: velocity,
+        downwardCornerSwipeActive: downwardCornerActive
+      ) {
+        boardSwipeDismissTriggered = true
+        if hapticsEnabled {
+          let profile = hapticProfile
+          if !hapticsEngine.play(profile: profile, event: .glideStart) {
+            triggerFallbackImpact(profile: profile)
+          }
+        }
+        dismissKeyboard()
+      }
+    case .cancelled, .failed:
+      boardSwipeDismissTriggered = false
+    default:
+      break
     }
   }
 
@@ -10402,6 +11462,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                              cursorSuffix: String? = nil, continuesComposition: Bool = false) {
     clearUndoDeleteShortcut()
     glideUndoTracker.clearAll()
+    lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
@@ -10663,6 +11724,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       insertOwnText(writtenText, source: source,
                     replacingComposition: snapshot.commitText != nil, cursorSuffix: suffix,
                     continuesComposition: !snapshot.preedit.isEmpty)
+      if snapshot.commitText != nil, let strokeId = activeNineKeyTraceStrokeId {
+        activeNineKeyTraceStrokeId = nil
+        NineKeyGlideTraceRecorder.shared.recordOutcome(strokeId: strokeId, action: "committed", word: writtenText)
+      }
       if snapshot.commitText != nil {
         session.invalidateSurroundingContextCache()
       }
@@ -10699,6 +11764,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       if !committingFromGlide { glideUndoTracker.clearActiveGlideComposition() }
       glideOriginTracker.clear()
       nineKeyLastGlideUndo = nil
+      if compositionOrigin != .glide, let strokeId = activeNineKeyTraceStrokeId {
+        activeNineKeyTraceStrokeId = nil
+        NineKeyGlideTraceRecorder.shared.recordOutcome(strokeId: strokeId, action: "cleared")
+      }
       activeChineseRawKeys = ""
     } else {
       chineseCommitUndo = nil
@@ -10747,8 +11816,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let spellingCaret = inputScheme.hasSpellingCaret && !wubiGrid
     visibleCaretSpelling = spellingCaret ? snapshot.editingTextWithCaret : nil
     let japaneseReading = inputScheme.isJapanese && !snapshot.reading.isEmpty ? snapshot.reading : nil
-    // 全拼 14 键的组字是组码字母（`buguo`），写进输入框对用户没有意义，与 Android 一样不在输入框里标记，只显示在读音行上。英文模式和本地输入模式画 26 键，组字照常标记。九键的 `preedit` 是数字串（`64426`），写进输入框的是和读音行同一个 `shownPreedit`，即 Engine 给的拼音读音（`ni'hao`）。
-    showInlineComposition(hasComposition && !typesLetterGrid
+    // 26 键、九键及 14/18 键的中文输入不在宿主输入框内写入未确认拼音（`markedText`），统一改在候选词上方独立拼音行展示；
+    // 英文模式、本地输入模式、日语与就地组字（韩语/注音/越南语）仍按原规则写入 `markedText`。
+    showInlineComposition(hasComposition && !suppressesInlineComposition
       ? InlineCompositionPolicy.markedText(
         inPlace: isChineseMode && inputScheme.composesInPlace, style: .pinyin,
         drawsKeysAsGlyphs: isChineseMode && inputScheme.drawsKeysAsGlyphs, phrasePrefix: snapshot.phrasePrefix, preedit: shownPreedit,
@@ -10871,6 +11941,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       snapshot = session.chooseNineKeySpelling(at: index)
     }
     if snapshot.isHandled {
+      if let strokeId = activeNineKeyTraceStrokeId {
+        NineKeyGlideTraceRecorder.shared.recordOutcome(
+          strokeId: strokeId, action: "spelling", index: idx, spelling: chosen, preedit: snapshot.preedit)
+      }
       if let chosen,
          snapshot.nineKeySpellings == previousSpellings
            || (NineKeySpellingCyclePolicy.isLetter(chosen) && snapshot.nineKeySpellings.contains(chosen)) {
@@ -10901,6 +11975,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       snapshot = session.browseNineKeySpelling(at: index)
     }
     if snapshot.isHandled {
+      if let strokeId = activeNineKeyTraceStrokeId {
+        NineKeyGlideTraceRecorder.shared.recordOutcome(
+          strokeId: strokeId, action: "spelling", index: idx, spelling: chosen, preedit: snapshot.preedit)
+      }
       if let chosen, snapshot.nineKeySpellings == previousSpellings {
         lastChosenNineKeySpelling = (chosen, previousSpellings, snapshot.preedit, true, wasSingleDigit)
       } else {
@@ -10955,6 +12033,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // it was showing no longer describes anything.
     // A horizontal offset belongs to the previous matches, just like the page index.
     // Cancel deceleration as well so it cannot hide the new leading candidate.
+    pendingPreviousStripSnapshot = candidateTransitionAnimator.captureStripSnapshot(
+      buttons: candidateStrip.buttons,
+      pill: candidateSelectionPill,
+      selectedIndex: activeCandidateSelectionIndex,
+      in: candidateScrollView
+    )
     if candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
@@ -11011,6 +12095,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func renderCandidateStrip() {
+    isRenderingCandidateStrip = true
+    defer { isRenderingCandidateStrip = false }
+    let previousStripSnapshot = pendingPreviousStripSnapshot
+      ?? candidateTransitionAnimator.captureStripSnapshot(
+        buttons: candidateStrip.buttons,
+        pill: candidateSelectionPill,
+        selectedIndex: activeCandidateSelectionIndex,
+        in: candidateScrollView
+      )
+    pendingPreviousStripSnapshot = nil
     let previewWords = activeGlidePreviewWords
     let showsGlidePreview = !previewWords.isEmpty
     exitLocalModeButton.isHidden = showsGlidePreview || !isInLocalMode
@@ -11022,6 +12116,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     compositionContainer?.canvasVisible = showsCandidates && candidateCanvasActive
     syncTopStripVisibility()
     updatePreeditButton()
+    // 先同步原生九键顶栏拼音行显隐/高度与紧凑顶栏光学样式，再更新词块与选中胶囊，避免词块内边距与胶囊几何滞后一帧。
+    let topRowHeightChanged = updateNineKeyStripSpellingBar()
     // 邮箱后缀不分页：二十个全排在候选条上横向滚动，与 Android 一样。
     refreshDecorationWords()
     let page = showsGlidePreview
@@ -11032,6 +12128,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let activeQuickSymbolIndex = (!showsGlidePreview && visibleEmailSuffixes.isEmpty && !nineKeyQuickSymbols.isEmpty)
       ? (nineKeyQuickSymbols.indices.contains(nineKeyQuickSymbolIndex) ? nineKeyQuickSymbolIndex : 0)
       : nil
+    let selectedOffset: Int? = page.isEmpty ? nil : (activeQuickSymbolIndex ?? 0)
     if showsGlidePreview, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
@@ -11044,8 +12141,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var missingPronunciations: [String] = []
     defer { if !showsGlidePreview, !missingPronunciations.isEmpty { requestCandidatePronunciations(missingPronunciations) } }
     var updatedAnyChip = false
+    var visibilityChanged = false
     for (offset, chip) in candidateStrip.buttons.enumerated() {
       let hidden = offset >= page.count || (!showsGlidePreview && (expandedStripKeptOffsets.map { !$0.contains(offset) } ?? false))
+      if chip.isHidden != hidden { visibilityChanged = true }
       candidateStrip.setHidden(hidden, at: offset)
       guard offset < page.count else {
         candidateButtonInputs[offset] = nil
@@ -11116,20 +12215,59 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       candidateButtonInputs[offset] = inputs
       updatedAnyChip = true
     }
-    if updatedAnyChip {
+    let selectionChanged = activeCandidateSelectionIndex != selectedOffset
+    activeCandidateSelectionIndex = selectedOffset
+    let selectionNeedsVisibleMarker = !(candidatePalette?.usesKeyboardStyle ?? true) || candidateSelectionConfig.style.showsMarker
+    if updatedAnyChip || visibilityChanged || selectionChanged || topRowHeightChanged || (selectedOffset != nil && selectionNeedsVisibleMarker && candidateSelectionPill.isHidden) {
       UIView.performWithoutAnimation {
+        if topRowHeightChanged, let container = compositionContainer, container.bounds.width > 0 {
+          container.layoutIfNeeded()
+        }
         candidateStack.layoutIfNeeded()
+        if candidateScrollView.bounds.width > 0 {
+          candidateScrollView.layoutIfNeeded()
+        }
       }
     }
-    updateNineKeyStripSpellingBar()
+    let selectedConverting = !showsGlidePreview && visibleEmailSuffixes.isEmpty
+      && selectedOffset.map { japaneseConversionIndex == $0 } ?? false
+    activeCandidateSelectionConverting = selectedConverting
+    let pillStyle = currentSelectionPillStyle(converting: selectedConverting, skin: skin)
+    UIView.performWithoutAnimation {
+      candidateSelectionPill.apply(pillStyle, traits: traitCollection)
+    }
+    let stripVisibleForTransition = showsCandidates && !candidateScrollView.isHidden
+    let transitionSuppressed = !showsGlidePreview && (expandedStripKeptOffsets != nil || candidatePanel != nil)
+    let deferPillFrameForMorph = candidateTransitionAnimator.shouldDeferPillFrameForActiveMorph(
+      pill: candidateSelectionPill,
+      style: candidateTransitionStyle,
+      stripVisible: stripVisibleForTransition,
+      suppressed: transitionSuppressed
+    )
+    let targetPillFrame = resolvedSelectionPillTargetFrame()
+    if let targetPillFrame {
+      UIView.performWithoutAnimation {
+        candidateSelectionPill.isHidden = false
+        if !deferPillFrameForMorph && candidateSelectionPill.frame != targetPillFrame {
+          candidateSelectionPill.frame = targetPillFrame
+          candidateSelectionPill.layoutIfNeeded()
+        }
+      }
+    } else {
+      candidateSelectionPill.isHidden = true
+    }
     candidateTransitionAnimator.animateIfNeeded(
       words: page,
       buttons: candidateStrip.buttons,
       scrollView: candidateScrollView,
       style: candidateTransitionStyle,
-      stripVisible: showsCandidates && !candidateScrollView.isHidden,
-      suppressed: !showsGlidePreview && (expandedStripKeptOffsets != nil || candidatePanel != nil),
-      isGlidePreview: showsGlidePreview
+      stripVisible: stripVisibleForTransition,
+      suppressed: transitionSuppressed,
+      isGlidePreview: showsGlidePreview,
+      selectionPill: candidateSelectionPill,
+      selectedIndex: selectedOffset,
+      previousStripSnapshot: previousStripSnapshot,
+      targetPillFrame: targetPillFrame
     )
     updateExpandControl()
 
@@ -11442,7 +12580,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     guard CandidateGlossPreference.enabled, glossesCandidates,
           !isInLocalMode, !visibleCandidates.isEmpty, visibleEmailSuffixes.isEmpty,
           let resources = session.candidateGlossResources(), !resources.isEmpty else {
-      let hadVisibleGlosses = !visibleCandidateGlosses.isEmpty || !candidateTargetGlosses.isEmpty
+      let hadVisibleGlosses = visibleCandidateGlosses.contains(where: { !$0.isEmpty }) || !candidateTargetGlosses.isEmpty
       if candidateGlossRequestedGeneration != nil || hadVisibleGlosses {
         candidateGlossEpoch &+= 1
         candidateGlossRequestedGeneration = nil
@@ -11588,6 +12726,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   // the index is the engine position the chip selects. The expand panel already showed bare text.
   /// 候选词块的内边距：两侧各 11，与设计稿的词块一致。
   static let candidateChipInsets = NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
+  /// iOS 26/27 紧凑单行顶栏下的候选词块内边距：保持整格从 `y = 0` 可点，同时文字光学上移 2pt，与工具栏图标对齐。
+  static let compactCandidateChipInsets = NSDirectionalEdgeInsets(top: 2, leading: 11, bottom: 6, trailing: 11)
   /// 词块的最小尺寸，让单字候选也足够好点。
   static let candidateChipMinimumSize = CGSize(width: 30, height: 34)
   static let candidateChipRadius: CGFloat = 9
@@ -11675,6 +12815,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     }
     if !isChineseMode {
+      if useEnglishGlideCandidate(at: index) { return }
       useEnglishSuggestion(at: index)
       return
     }
@@ -11684,12 +12825,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     }
     guard visibleCandidateEngineIndices.indices.contains(index) else { return }
+    if let strokeId = activeNineKeyTraceStrokeId {
+      activeNineKeyTraceStrokeId = nil
+      NineKeyGlideTraceRecorder.shared.recordOutcome(
+        strokeId: strokeId, action: "selected", index: index, word: visibleCandidates[index])
+    }
     applyPanelAwareSelection {
       if visibleCandidateIdentities.indices.contains(index), let identity = visibleCandidateIdentities[index] {
         return session.selectCandidate(generation: identity.generation, globalIndex: identity.index)
       }
       return session.selectCandidate(at: UInt(visibleCandidateEngineIndices[index]))
     }
+    session.refreshGlideCalibrationOffsetsAsync(landscape: isLandscape)
   }
 
   private func candidateColumnWidth() -> CGFloat {
@@ -11721,6 +12868,96 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
+  /// 计算独立选中框（`candidateSelectionPill`）的填充、圆角、描边与桌面主题竖条配置。
+  private func currentSelectionPillStyle(converting: Bool, skin: KeyboardTheme) -> CandidateSelectionPillView.Style {
+    if let palette = candidatePalette, !palette.usesKeyboardStyle {
+      return CandidateSelectionPillView.Style(
+        backgroundColor: converting ? palette.selected.withAlphaComponent(0.35)
+          : (candidateCanvasSkin?.panelLoaded != true ? palette.hover : palette.selected),
+        cornerRadius: candidatePalette?.layout?.itemRadius ?? candidateCanvasSkin?.itemCornerRadius ?? 9,
+        borderWidth: palette.layout?.borderWidth ?? 1,
+        borderColor: palette.border,
+        barColor: palette.showSelectedBar ? (palette.selectedBar ?? palette.accent) : nil,
+        barLayout: palette.layout,
+        barFontSize: Self.candidateChipFontSize * candidateFontScale
+      )
+    }
+    return CandidateSelectionRenderer.pillStyle(
+      config: candidateSelectionConfig,
+      converting: converting,
+      skin: skin,
+      fontSize: Self.candidateChipFontSize * candidateFontScale
+    )
+  }
+
+  /// 计算选中词块对应的标识矩形；键盘配色模式下委托 `CandidateSelectionRenderer` 按首位候选标识参数计算，桌面主题模式沿用按钮外框。
+  private func selectionPillFrame(for button: KeyboardKeyButton, rawFrame: CGRect, converting: Bool) -> CGRect? {
+    guard (candidatePalette?.usesKeyboardStyle ?? true) else {
+      return rawFrame
+    }
+    let visibleBarHeight = candidateScrollView.bounds.height > 1 ? candidateScrollView.bounds.height : rawFrame.height
+    // 无释义单行候选条下（无论上方是否展开拼音行），统一还原宿主顶部留白并对齐到 26 键基准栏高，
+    // 保证九键与 26 键在默认尺寸下的选中胶囊高度与比例完全一致（默认约 29pt）。
+    let barHeight: CGFloat
+    if glossLineCount == 0 {
+      let restored = measuredHostTopPadding > 0
+        ? visibleBarHeight + measuredHostTopPadding
+        : visibleBarHeight
+      let unifiedBaseline = LokeyGridMetrics.forProfile(.maxPortrait).baseTopBarHeight * candidateBarScale
+      let singleLineCeiling = max(
+        Self.candidateRowHeight(candidateScale: candidateFontScale, barScale: candidateBarScale),
+        unifiedBaseline
+      )
+      barHeight = min(max(restored, unifiedBaseline), singleLineCeiling)
+    } else {
+      barHeight = visibleBarHeight
+    }
+    let fallbackFont = Self.candidateChipFont(scale: candidateFontScale, families: candidateFontFamilies, weight: .semibold)
+    return CandidateSelectionRenderer.pillFrame(
+      config: candidateSelectionConfig,
+      converting: converting,
+      button: button,
+      rawFrame: rawFrame,
+      barHeight: barHeight,
+      glossLineCount: glossLineCount,
+      compactTopBar: usesCompactSingleLineTopBar,
+      fallbackFont: fallbackFont
+    )
+  }
+
+  /// 计算当前选中词块在 `candidateScrollView` 内对应的独立选中框目标矩形。
+  private func resolvedSelectionPillTargetFrame() -> CGRect? {
+    guard let selectedIndex = activeCandidateSelectionIndex,
+          stripShowsCandidates,
+          !candidateScrollView.isHidden,
+          candidateStrip.buttons.indices.contains(selectedIndex) else {
+      return nil
+    }
+    let selectedButton = candidateStrip.buttons[selectedIndex]
+    guard !selectedButton.isHidden else { return nil }
+    let rawFrame = selectedButton.convert(selectedButton.bounds, to: candidateScrollView)
+    guard rawFrame.width > 0.5, rawFrame.height > 0.5 else { return nil }
+    return selectionPillFrame(for: selectedButton, rawFrame: rawFrame, converting: activeCandidateSelectionConverting)
+  }
+
+  /// 将独立选中框几何同步到当前选中词块在 `candidateScrollView` 内的精确位置与尺寸。
+  private func syncCandidateSelectionPillGeometry(allowWhileMorphing: Bool) {
+    guard let targetFrame = resolvedSelectionPillTargetFrame() else {
+      candidateSelectionPill.isHidden = true
+      return
+    }
+    if !allowWhileMorphing && candidateTransitionAnimator.isMorphingSelectionPill(candidateSelectionPill, toward: targetFrame) {
+      return
+    }
+    UIView.performWithoutAnimation {
+      candidateSelectionPill.isHidden = false
+      if candidateSelectionPill.frame != targetFrame {
+        candidateSelectionPill.frame = targetFrame
+        candidateSelectionPill.layoutIfNeeded()
+      }
+    }
+  }
+
   private func updateCandidateButton(
     _ button: KeyboardKeyButton, candidate: String, hint: String, hintSpoken: String? = nil, reading: String? = nil, glosses: [String],
     pronunciation: String? = nil,
@@ -11732,28 +12969,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let primarySelected = isPrimarySelected ?? (number == 1)
     let annotationColor = (primarySelected || converting ? candidatePalette?.selectedTranslation : nil) ?? candidatePalette?.secondary ?? skin.secondary
     if let palette = candidatePalette, !palette.usesKeyboardStyle {
-      // canvas 首选用选中色，其余透明；既有桌面配色保留「首选高亮」取色器的 hover 语义。
-      configuration.background.customView = primarySelected && palette.showSelectedBar
-        ? CandidateSelectionBarView(color: palette.selectedBar ?? palette.accent, layout: palette.layout,
-                                    fontSize: Self.candidateChipFontSize * candidateFontScale) : nil
-      configuration.background.backgroundColor = converting ? palette.selected.withAlphaComponent(0.35)
-        : primarySelected ? (candidateCanvasSkin?.panelLoaded != true ? palette.hover : palette.selected)
+      // 首选词块的选中底色、描边与左侧竖条交由下层独立浮层 `candidateSelectionPill` 承接，按钮本身保持透明，避免与形变/淡入动画耦合。
+      configuration.background.customView = nil
+      configuration.background.backgroundColor = primarySelected ? .clear
+        : converting ? palette.selected.withAlphaComponent(0.35)
         : candidateCanvasSkin?.panelLoaded != true ? palette.surface : .clear
       configuration.background.cornerRadius = candidatePalette?.layout?.itemRadius ?? candidateCanvasSkin?.itemCornerRadius ?? 9
-      configuration.background.strokeWidth = palette.layout?.borderWidth ?? 1
-      configuration.background.strokeColor = palette.border
+      configuration.background.strokeWidth = primarySelected ? 0 : (palette.layout?.borderWidth ?? 1)
+      configuration.background.strokeColor = primarySelected ? nil : palette.border
       configuration.baseForegroundColor = palette.text
       button.layer.shadowOpacity = 0
     } else {
-      // 设计稿的候选条：当前首选词块（空格会上屏的那个）放在按键颜色的底块上，其余直接放在键盘上；日语转换时标出当前所在的词块。
-      // 原生 Liquid Glass 皮肤下，当前首选与转换中的词块升级为胶囊圆角配 0.5pt 高光描边，与工具栏胶囊视觉统一。
+      // 首选选中底块/胶囊由下层独立 `candidateSelectionPill` 绘制；非首选词块仅在日语转换中带辅助高亮，其余直接落在键盘上。
       configuration.background.customView = nil
-      configuration.background.backgroundColor = converting ? skin.accent.withAlphaComponent(0.22)
-        : primarySelected ? skin.keyBackground : .clear
-      let isNativeGlassCapsule = skin.isNative && (primarySelected || converting)
-      configuration.background.cornerRadius = isNativeGlassCapsule ? 15 : Self.candidateChipRadius
-      configuration.background.strokeWidth = isNativeGlassCapsule ? 0.5 : 0
-      configuration.background.strokeColor = isNativeGlassCapsule ? skin.calloutBorder : nil
+      configuration.background.backgroundColor = (!primarySelected && converting) ? skin.accent.withAlphaComponent(0.22) : .clear
+      configuration.background.cornerRadius = CandidateSelectionConfiguration.defaultCornerRadius
+      configuration.background.strokeWidth = 0
+      configuration.background.strokeColor = nil
       button.layer.shadowOpacity = 0
     }
     let annotation = hint
@@ -11772,10 +13004,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let onSelectedFill = candidatePalette != nil && primarySelected
     let captionColor = confidentCorrection
       ? (onSelectedFill ? candidatePalette?.selectedTranslation ?? candidatePalette?.selectedText : nil) ?? accent : annotationColor
-    configuration.baseForegroundColor = pinned || selected
-      ? (selected ? candidatePalette?.selectedText : nil) ?? accent
-      : confidentCorrection ? (onSelectedFill ? candidatePalette?.selectedText : nil) ?? accent
-      : (primarySelected ? candidatePalette?.selectedText : nil) ?? candidatePalette?.text ?? skin.keyForeground
+    configuration.baseForegroundColor = CandidateSelectionRenderer.foregroundColor(
+      config: candidateSelectionConfig,
+      skin: skin,
+      palette: candidatePalette,
+      primarySelected: primarySelected,
+      pinned: pinned,
+      confidentCorrection: confidentCorrection
+    )
     // 在线占位行画成次要色，和真候选区分开（#6888）。
     if aiPlaceholder { configuration.baseForegroundColor = annotationColor }
     // The 훈음 is drawn whole, like an inline hint was, so the chip widens to it rather than cutting it to the gloss column; the glosses under it fit that width.
@@ -11826,7 +13062,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       configuration.attributedTitle = title
     }
-    configuration.contentInsets = candidatePalette?.layout?.chipInsets(fontSize: candidateFont.pointSize, fallback: Self.candidateChipInsets) ?? Self.candidateChipInsets
+    let defaultInsets = (usesCompactSingleLineTopBar && lines.isEmpty)
+      ? Self.compactCandidateChipInsets
+      : Self.candidateChipInsets
+    configuration.contentInsets = candidatePalette?.layout?.chipInsets(fontSize: candidateFont.pointSize, fallback: defaultInsets) ?? defaultInsets
     // 被手指按过的词块，UIKit 之后再套用 configuration 会给标题挂 0.25s 的淡入淡出（`CATransition` fade），同一个位置上新旧两个词叠着渐变。候选按 #10330 立即呈现，换字放在不带动画的块里做完，外层 `renderCandidateStrip` 统一触发一次 `candidateStack.layoutIfNeeded()` 消除逐钮同步布局。
     UIView.performWithoutAnimation {
       button.configuration = configuration
@@ -12419,7 +13658,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       configuration.background.cornerRadius = 0
       configuration.background.strokeWidth = 0
       button.configuration = configuration
-      button.layer.shadowOpacity = 0
+      if let keyButton = button as? KeyboardKeyButton {
+        keyButton.setRestingShadow(color: nil, opacity: 0, radius: 0, offset: .zero)
+      } else {
+        button.layer.shadowOpacity = 0
+      }
       return
     }
     configuration.background.customView = nil
@@ -12428,10 +13671,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     configuration.background.strokeWidth = lokeyVisual ? 0 : skin.borderWidth
     configuration.background.strokeColor = lokeyVisual ? .clear : skin.borderColor
     button.configuration = configuration
-    button.layer.shadowColor = skin.shadowColor.resolvedColor(with: button.traitCollection).cgColor
-    button.layer.shadowOpacity = lokeyVisual ? 0 : (skin.hasShadow ? 1 : 0)
-    button.layer.shadowRadius = lokeyVisual ? 0 : skin.shadowRadius
-    button.layer.shadowOffset = lokeyVisual ? .zero : CGSize(width: 0, height: skin.shadowOffset)
+    let shadowColor = skin.shadowColor.resolvedColor(with: button.traitCollection).cgColor
+    let shadowOpacity: Float = lokeyVisual ? 0 : (skin.hasShadow ? 1 : 0)
+    let shadowRadius: CGFloat = lokeyVisual ? 0 : skin.shadowRadius
+    let shadowOffset: CGSize = lokeyVisual ? .zero : CGSize(width: 0, height: skin.shadowOffset)
+    if let keyButton = button as? KeyboardKeyButton {
+      keyButton.setRestingShadow(color: shadowColor, opacity: shadowOpacity, radius: shadowRadius, offset: shadowOffset)
+    } else {
+      button.layer.shadowColor = shadowColor
+      button.layer.shadowOpacity = shadowOpacity
+      button.layer.shadowRadius = shadowRadius
+      button.layer.shadowOffset = shadowOffset
+    }
   }
 
   override func viewDidLayoutSubviews() {
@@ -12460,20 +13711,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 单手或分离在上面变了，收窄随之生效或失效。
     applyKeyboardPlacement()
     applyKeyboardMetrics()
-    if let topHeight = topRowHeightConstraint, abs(topHeight.constant - shownTopRowHeight) > 0.01 {
-      topHeight.constant = shownTopRowHeight
-    }
+    syncTopRowAndSpellingHeights()
     syncTopBarCompactChrome()
     updatePreferredKeyboardHeight()
+    topBandCoordinator?.handleViewDidLayoutSubviews()
     updateKeyboardAdjustOverlay()
   }
 
   override func viewSafeAreaInsetsDidChange() {
     super.viewSafeAreaInsetsDidChange()
     applyKeyboardMetrics()
-    if let topHeight = topRowHeightConstraint, abs(topHeight.constant - shownTopRowHeight) > 0.01 {
-      topHeight.constant = shownTopRowHeight
-    }
+    syncTopRowAndSpellingHeights()
     syncTopBarCompactChrome()
     updatePreferredKeyboardHeight()
   }
@@ -12590,37 +13838,59 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 用户调整之前的键盘高度：Lokey 26 键样式按 7 档分档总高并扣减 iOS 26 `hostTopPadding`，其余由内边距、顶栏与各排按键累加而成。
-  private var preferredKeyboardHeight: CGFloat {
+  /// 用户调整之前的键盘高度：按指定 `hostTopPadding` 计算（`0` 为未扣减完整高度，`17` 为带顶部系统带时的实际高度）。
+  private func preferredKeyboardHeight(forHostTopPadding hostTopPadding: CGFloat) -> CGFloat {
+    let baseTop = currentTopRowHeight
+    let standardTop = Self.topRowHeight(glossLines: 0)
+    let topPinyin = reservesTopPinyinRow ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale) : 0
     if lokeyStyleActive && usesPhoneCompactKeyHeight {
       let rows = formFactor.keyRows(
         numberRow: showsKeyboardNumberRow, handwriting: false,
         landscape: isLandscape, phoneNumberRow: showsPhoneNumberRow)
       return LokeyLayoutMetrics.keyboardHeight(
-        topRow: currentTopRowHeight,
-        standardTopRow: Self.topRowHeight(glossLines: 0),
+        topRow: baseTop,
+        standardTopRow: standardTop,
         rows: rows,
         metrics: currentLokeyMetrics,
-        hostTopPadding: measuredHostTopPadding
+        hostTopPadding: hostTopPadding,
+        rowSpacing: keyRowSpacing,
+        topPinyinRowHeight: topPinyin
       )
     }
+    let defaultTopInset = formFactor.padding(landscape: isLandscape, largeScreen: phonePaddingLargeScreen).top
+    let savedTopInset: CGFloat = hostTopPadding > 0
+      ? (iosNativeNineKeyHeightActive ? 2 : (lokeyStyleActive ? 0 : defaultTopInset))
+      : 0
+    let resolvedTopRow = LokeyLayoutMetrics.compactGeneralTopRowHeight(
+      baseTopRow: baseTop,
+      standardTopRow: standardTop,
+      hostTopPadding: hostTopPadding,
+      savedTopInset: savedTopInset,
+      topPinyinRowHeight: topPinyin
+    )
     if iosNativeNineKeyHeightActive {
       let rowSpacing = effectiveIOSNativeNineKeyRowSpacing
       let keyBlock = KeyboardHeightPercent.keyBlockHeight(
         keyHeight: IOSNativeNineKeyView.nativeRowHeight,
         rows: 4,
         rowSpacing: rowSpacing)
-      let insets = currentKeyboardPadding
-      return max(120, insets.top + shownTopRowHeight
-        + (shownTopRowHeight > 0 ? currentTopRowGap : 0)
-        + keyBlock + insets.bottom)
+      let topInset: CGFloat = hostTopPadding > 0 ? 0 : 2
+      return max(120, topInset + resolvedTopRow
+        + (resolvedTopRow > 0 ? currentTopRowGap : 0)
+        + keyBlock + 4)
     }
     let baseHeight = formFactor.keyboardHeight(
-      topRow: shownTopRowHeight, rowSpacing: keyRowSpacing,
+      topRow: resolvedTopRow, rowSpacing: keyRowSpacing,
       landscape: isLandscape, handwriting: isHandwritingVisible, numberRow: showsKeyboardNumberRow,
       letterKeys: usesPhoneCompactKeyHeight, phoneNumberRow: showsPhoneNumberRow, largeScreen: isLargeScreen)
-    let savedTopInset = max(0, formFactor.padding(landscape: isLandscape, largeScreen: phonePaddingLargeScreen).top - currentKeyboardPadding.top)
-    return max(120, baseHeight - savedTopInset)
+    let effectiveTopInset: CGFloat = hostTopPadding > 0 ? 0 : (lokeyStyleActive ? 0 : defaultTopInset)
+    let resolvedSavedTopInset = max(0, defaultTopInset - effectiveTopInset)
+    return max(120, baseHeight - resolvedSavedTopInset)
+  }
+
+  /// 用户调整之前的键盘高度：Lokey 26 键样式按 7 档分档总高并扣减 iOS 26/27 `hostTopPadding`，其余由内边距、顶栏与各排按键累加而成。
+  private var preferredKeyboardHeight: CGFloat {
+    preferredKeyboardHeight(forHostTopPadding: measuredHostTopPadding)
   }
 
   /// 手机上画着「按键布局」的顶部数字行，或者数字和符号页上替它占位的补充行：键盘多一排高。
@@ -12634,10 +13904,108 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       || zhuyinRowViews.first?.isHidden == false
   }
 
-  /// 键盘视图的高度：键盘本身（默认高度加用户的高度调整），再加键盘调整的底部抬高。抬高为 0 时与原来一样。
+  /// 计算键盘根视图的目标高度（扣除当前设备形态的上下内边距），确保多余宿主高度不会把按钮撑大。
+  private func expectedKeyboardRootHeight(for visiblePreferred: CGFloat) -> CGFloat {
+    let padding = currentKeyboardPadding
+    return max(120, visiblePreferred + sharedKeyboardHeightAdjustment - padding.top - padding.bottom)
+  }
+
+  /// 键盘视图的高度：键盘本身（默认高度加用户的高度调整），再加键盘调整的底部抬高与兜底 `heightNudge`，
+  /// 同步刷新 `preferredContentSize`、`KeyboardInputView.targetKeyboardHeight` 与 `skinBackdrop` 负偏移裁切量。
   private func updatePreferredKeyboardHeight() {
-    let adjustedHeight = preferredKeyboardHeight + sharedKeyboardHeightAdjustment + keyboardFrame.bottomLift
+    let visiblePreferred = preferredKeyboardHeight
+    let expectedRootHeight = expectedKeyboardRootHeight(for: visiblePreferred)
+    let nudge = topBandCoordinator?.heightGuard.heightNudge ?? 0
+    let adjustedHeight = visiblePreferred + sharedKeyboardHeightAdjustment + keyboardFrame.bottomLift + nudge
     if keyboardHeightConstraint?.constant != adjustedHeight { keyboardHeightConstraint?.constant = adjustedHeight }
+    if let maxRootHeight = keyboardRootMaxHeightConstraint, abs(maxRootHeight.constant - expectedRootHeight) > 0.01 {
+      maxRootHeight.constant = expectedRootHeight
+    }
+    if let rootInputView = viewIfLoaded as? KeyboardInputView {
+      rootInputView.targetKeyboardHeight = adjustedHeight
+    }
+    let targetPreferredSize = CGSize(width: 0, height: adjustedHeight)
+    if abs(preferredContentSize.height - targetPreferredSize.height) > 0.01
+      || abs(preferredContentSize.width - targetPreferredSize.width) > 0.01 {
+      preferredContentSize = targetPreferredSize
+    }
+    let uncompensatedHeight = preferredKeyboardHeight(forHostTopPadding: 0)
+    let topCut = max(0, uncompensatedHeight - visiblePreferred)
+    if let backdropTop = skinBackdropTopConstraint, abs(backdropTop.constant - (-topCut)) > 0.01 {
+      backdropTop.constant = -topCut
+    }
+  }
+
+  /// 同步刷新指标、顶栏/拼音行高度与首帧目标高度，供 `topBandCoordinator` 的状态变更与 `hostReady` 共用。
+  private func applyTopBandMetricsAndHeight() {
+    guard isViewLoaded else { return }
+    applyKeyboardMetrics()
+    syncTopRowAndSpellingHeights()
+    syncTopBarCompactChrome()
+    updatePreferredKeyboardHeight()
+  }
+
+  /// 构造并接线 iOS 26/27 顶部系统带与 ViewService 高度协调器（幂等，支持 `hostReady` 先于 `viewDidLoad` 触发）。
+  private func configureTopBandCoordinator() {
+    guard topBandCoordinator == nil else { return }
+    let coordinator = KeyboardTopBandCoordinator(controller: self)
+    coordinator.isPortraitPhone = { [weak self] in
+      guard let self else { return false }
+      return self.formFactor == .phone && !self.isLandscape
+    }
+    coordinator.isPresented = { [weak self] in
+      self?.isPresented == true
+    }
+    coordinator.isAdjustOverlayOpen = { [weak self] in
+      self?.adjustOverlay != nil
+    }
+    coordinator.isSecureInputField = { [weak self] in
+      self?.textDocumentProxy.isSecureTextEntry == true
+    }
+    coordinator.currentHostTopPadding = { [weak self] in
+      self?.measuredHostTopPadding ?? 0
+    }
+    coordinator.currentRequestedHeight = { [weak self] in
+      self?.keyboardHeightConstraint?.constant ?? 0
+    }
+    coordinator.expectedHeightsForEarlyCheck = { [weak self] in
+      guard let self else { return [] }
+      let extra = self.sharedKeyboardHeightAdjustment + self.keyboardFrame.bottomLift
+      return [
+        self.preferredKeyboardHeight + extra,
+        self.preferredKeyboardHeight(forHostTopPadding: 0) + extra,
+        self.preferredKeyboardHeight(forHostTopPadding: KeyboardTopBandClassifier.systemStripHeight) + extra
+      ]
+    }
+    coordinator.onStripHeightChanged = { [weak self] in
+      self?.applyTopBandMetricsAndHeight()
+    }
+    coordinator.onEnsurePreferredHeightApplied = { [weak self] in
+      self?.applyTopBandMetricsAndHeight()
+    }
+    coordinator.onApplyHeightNudge = { [weak self] _ in
+      guard let self, self.isViewLoaded else { return }
+      self.updatePreferredKeyboardHeight()
+      self.view.setNeedsUpdateConstraints()
+      self.view.setNeedsLayout()
+    }
+    coordinator.onDismissForLeave = { [weak self] in
+      self?.dismissKeyboard()
+    }
+    coordinator.currentLayoutGeometry = { [weak self] in
+      guard let self, self.isViewLoaded else { return (-1, -1, -1, -1) }
+      let rootRect = self.keyboardRoot.map { $0.convert($0.bounds, to: self.view) }
+      let barRect = self.compositionContainer.map { $0.convert($0.bounds, to: self.view) }
+      return (rootRect?.minY ?? -1, rootRect?.height ?? -1, barRect?.minY ?? -1, barRect?.height ?? -1)
+    }
+    topBandCoordinator = coordinator
+    coordinator.prepareOnViewDidLoad()
+  }
+
+  /// ViewService 宿主通道就绪回调：若早于 `viewDidLoad` 到达先拉起视图装载与诊断配置，再于首帧呈现前推高。
+  func handleViewServiceHostReady() {
+    loadViewIfNeeded()
+    topBandCoordinator?.handleViewServiceHostReady()
   }
 
   /// 此刻键盘调整的哪些项生效（`KeyboardAdjustCapabilities`）：iPhone 横屏和 iPad 上的手机形态不抬高、不收窄；单手模式和分离式键盘不收窄。
@@ -12683,6 +14051,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     keyboardPaddingConstraints[1].constant = padding.leading
     keyboardPaddingConstraints[2].constant = -padding.trailing
     keyboardPaddingConstraints[3].constant = -padding.bottom
+    keyboardBottomBoundConstraint?.constant = -padding.bottom
+    let expectedRootHeight = expectedKeyboardRootHeight(for: preferredKeyboardHeight)
+    if let maxRootHeight = keyboardRootMaxHeightConstraint, abs(maxRootHeight.constant - expectedRootHeight) > 0.01 {
+      maxRootHeight.constant = expectedRootHeight
+    }
     (root as? KeyAreaStackView)?.outerHitInsets = UIEdgeInsets(top: 0, left: padding.leading, bottom: padding.bottom, right: padding.trailing)
     root.setCustomSpacing(currentTopRowGap, after: topRow)
   }
@@ -12868,6 +14241,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 面板替换回复面板的方式与替换按键相同。
     if replyKeyboardShown { closeReplyKeyboard() }
     keyAreaPanel = panel
+    // 面板展示期间放开最大高度上限以铺满宿主给定容器，避免把功能面板缩成小块。
+    keyboardRootMaxHeightConstraint?.isActive = false
     panel.accessibilityViewIsModal = false
     panel.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(panel)
@@ -12905,13 +14280,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     setKeyRowsInteractiveExpandProgress(hidden ? 1 : 0)
   }
 
-  /// 按 `0...1` 交互下拉进度同步键区各行的透明度与下沉缩放。
+  /// 按 `0...1` 交互下拉进度同步键区各行的透明度与原地缩放景深（对齐 Y 键盘 `0.97` 缩放）。
   private func setKeyRowsInteractiveExpandProgress(_ progress: CGFloat) {
     let clamped = min(1, max(0, progress))
-    let scale = 1 - 0.03 * clamped
-    let transform = clamped == 0
-      ? .identity
-      : CGAffineTransform(translationX: 0, y: 12 * clamped).scaledBy(x: scale, y: scale)
+    let transform = KeyboardCandidatePanelView.coveredKeyRowsTransform(
+      progress: clamped,
+      reduceMotion: UIAccessibility.isReduceMotionEnabled
+    )
     for row in coveredKeyRowViews() {
       row.alpha = 1 - clamped
       row.transform = transform
@@ -13101,7 +14476,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   @objc private func saveKeyboardAdjustOnResign() {
+    topBandCoordinator?.handleHostWillResignActive()
     closeKeyboardAdjust()
+  }
+
+  @objc private func handleHostDidBecomeActiveNotification() {
+    topBandCoordinator?.handleHostDidBecomeActive()
   }
 
   /// 粤拼和粤语双拼的词库是繁体：在这两个方案下，简繁按钮切换的是粤拼自己的输出字形（`cantonese_simplified_output`，繁转简在 Engine 里做），全局简繁开关不动，切回普通话方案时仍是原来的字形。
@@ -13130,6 +14510,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   @objc private func noteSessionInBackground() {
     DiagnosticLog.shared.write("host_background session_held=\(session.holdsSession ? 1 : 0) presented=\(isPresented ? 1 : 0)")
+    topBandCoordinator?.handleHostDidEnterBackground()
   }
 
   private func selectTraditionalOutput(_ traditional: Bool) {
@@ -13372,17 +14753,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     if keyAreaPanel != nil {
       keyAreaPanel = nil
+      keyboardRootMaxHeightConstraint?.isActive = true
       let fadeKeysIn = animateCandidatePanel && closingCandidatePanelSnapshot != nil
       setKeyRowsCovered(false, hidesImmediately: !fadeKeysIn)
-      if fadeKeysIn {
-        UIView.animate(
-          withDuration: 0.16,
-          delay: 0,
-          options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
-        ) {
-          self.setKeyRowsAlpha(1)
-        }
-      }
     }
     updateToolbarActiveState()
   }
@@ -13626,8 +14999,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// iPad 旋转时 size class 不变，trait 观察器不会被叫到；转完再核对一次分离式键盘（viewDidLayoutSubviews 通常已经处理过）。
   override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
     super.viewWillTransition(to: size, with: coordinator)
+    topBandCoordinator?.isTransitioningSize = true
     coordinator.animate(alongsideTransition: nil) { [weak self] _ in
       guard let self else { return }
+      self.topBandCoordinator?.isTransitioningSize = false
       updateKeyboardLayoutIfNeeded()
       updateSplitKeyboardIfNeeded()
       closePickerBuiltForOtherOrientation()
@@ -13641,10 +15016,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if rows(pickerLandscape) != rows(isLandscape) { closeKeyboardPicker() }
   }
 
-  /// 按当前的按键音开关、完全访问和共享偏好（`plugins.key_sound` 的包和音量）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
+  /// 按当前的按键音开关、完全访问和共享偏好（`plugins.key_sound.pack`）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
   private func synchronizeKeySoundPack() {
     let preferences = session.sharedPreferences
-    keySoundGain = KeySoundPackPolicy.gain(volume: KeySoundPackPolicy.volume(in: preferences))
     wantedKeySoundPack = KeySoundPackPolicy.wantedPack(
       soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: preferences)
     keySounds.want(wantedKeySoundPack)
@@ -13667,24 +15041,28 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     emitKeyFeedback(keyClass)
   }
 
-  /// 按键音按 `KeySoundPackPolicy.playback` 出声：有完全访问、选中的包已经加载好时播包里这一类按键的样本，密码框里一律播普通键的；否则退回系统按键声。开着振动时同时振一下。
+  /// 按键音按 `KeySoundPackPolicy.playback` 出声：有完全访问、选中的包已经加载好时播包里这一类按键的样本（旋律包按音序逐音变调），密码框里一律统一普通键且不推进旋律；否则退回系统按键声。开着振动时同时振一下。
   private func emitKeyFeedback(_ keyClass: KeySoundClass) {
     if let wantedKeySoundPack, keySounds.loaded == nil {
       keySounds.want(wantedKeySoundPack)
     }
-    // 普通键在密码框里外都播同一个样本，只有空格、回车和退格才需要问一下输入框。
+    // 普通键在非旋律包时密码框里外播同一个样本；空格/回车/退格与旋律包需检查密码框防泄密。
+    let secure = (keyClass != .standard || keySounds.loaded?.isMelody == true) && isCredentialField
     let playback = KeySoundPackPolicy.playback(
       soundEnabled: soundEnabled, wanted: wantedKeySoundPack, loaded: keySounds.loaded,
-      keyClass: keyClass, secure: keyClass != .standard && isCredentialField)
+      keyClass: keyClass, secure: secure)
     switch playback {
     case .silent: break
     case .system: UIDevice.current.playInputClick()
-    case .sample(let file): if !keySounds.play(file, gain: keySoundGain) { UIDevice.current.playInputClick() }
+    case .sample:
+      if !keySounds.play(keyClass: keyClass, secure: secure, tuning: keySoundTuning) {
+        UIDevice.current.playInputClick()
+      }
     }
     if hapticsEnabled {
-      if !hapticsEngine.play(strength: hapticStrength, event: .key(keyClass)) {
-        hapticStrength.impact(keyFeedback)
-        keyFeedback.prepare()
+      let profile = hapticProfile
+      if !hapticsEngine.play(profile: profile, event: .key(keyClass)) {
+        triggerFallbackImpact(profile: profile)
       }
     }
   }

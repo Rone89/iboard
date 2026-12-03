@@ -5,14 +5,26 @@ import UIKit
 /// 键是排在 `UIStackView` 里的一个个独立按钮，行内的键间距、行与行之间的行距，以及居中字母行两侧的 `layoutMargins` 都不属于任何按钮。落在这些地方的触摸由 stack view 自己接住然后丢掉，快打时手指常常正好落在两键之间，于是这一键就没了。这里只决定命中归属，不改布局和绘制，与 Android 的 `KeyboardKeyArea` 是同一件事。
 enum KeyGapRouting {
   /// `frames` 里离 `point` 最近、且距离不超过 `reach` 的那一个的下标；一样近时取靠前的那个，空矩形不参与。
-  static func nearest(to point: CGPoint, in frames: [CGRect], reach: CGFloat) -> Int? {
+  /// 当提供 `virtualOffsets` 时，将每个键的虚拟判定框按用户个人触点习惯微移后再测距，使键缝分割线贴合个人落点分布。
+  static func nearest(to point: CGPoint, in frames: [CGRect], reach: CGFloat, virtualOffsets: [CGVector]? = nil) -> Int? {
     var best: (index: Int, distance: CGFloat)?
     for (index, frame) in frames.enumerated() where !frame.isEmpty {
-      let distance = distance(from: point, to: frame)
+      let effectiveFrame: CGRect
+      if let offsets = virtualOffsets, offsets.indices.contains(index), offsets[index] != .zero {
+        effectiveFrame = frame.offsetBy(dx: offsets[index].dx, dy: offsets[index].dy)
+      } else {
+        effectiveFrame = frame
+      }
+      let distance = distance(from: point, to: effectiveFrame)
       guard distance <= reach, distance < (best?.distance ?? .infinity) else { continue }
       best = (index, distance)
     }
     return best?.index
+  }
+
+  /// 按用户设置的命中区容差档位缩放键缝吸附半径。
+  static func effectiveReach(baseReach: CGFloat, tolerance: TouchTargetTolerance) -> CGFloat {
+    max(0, baseReach * tolerance.reachScale)
   }
 
   /// `point` 到 `frame` 的最短距离，在矩形里面为 0。
@@ -74,6 +86,10 @@ final class KeyAreaStackView: UIStackView {
   var suppressesKeyHits = false
   /// Lokey 26 键样式下的顶排防吞点直通与组字态边缘防误触路由器；非 Lokey 样式时不起作用。
   var lokeyTouchRouter: LokeyTouchHitRouter?
+  /// 命中区容差档位（精准 / 标准 / 宽容），默认标准与既有像素行为完全一致。
+  var touchTargetTolerance: TouchTargetTolerance = .standard
+  /// 按键个人落点偏心查询闭包（输入控件与它在当前容器下的布局矩形，返回虚拟中心偏移 pt）。
+  var virtualKeyOffset: ((UIControl, CGRect) -> CGVector)?
 
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
     let expanded = CGRect(
@@ -115,13 +131,20 @@ final class KeyAreaStackView: UIStackView {
       .map { gap.customSpacing(after: $0) }
       .filter { $0 != UIStackView.spacingUseDefault && $0.isFinite }
       .max() ?? 0
-    let baseReach = KeyGapRouting.reach(
+    let rawBaseReach = KeyGapRouting.reach(
       spacing: max(gap.spacing, maxCustomSpacing), axis: gap.axis,
       margins: gap.isLayoutMarginsRelativeArrangement ? gap.layoutMargins : nil)
+    let baseReach = KeyGapRouting.effectiveReach(baseReach: rawBaseReach, tolerance: touchTargetTolerance)
     let local = convert(point, to: gap)
-    let outerPadding = max(12, max(outerHitInsets.left, max(outerHitInsets.right, outerHitInsets.bottom)) + 2)
+    let outerPadding = max(
+      touchTargetTolerance.outerEdgePadding,
+      max(outerHitInsets.left, max(outerHitInsets.right, outerHitInsets.bottom)) + 2
+    )
     let reach = KeyGapRouting.outerEdgeReach(at: local, in: frames, baseReach: baseReach, edgePadding: outerPadding)
-    guard let index = KeyGapRouting.nearest(to: local, in: frames, reach: reach) else { return fallback }
+    let offsets: [CGVector]? = virtualKeyOffset.map { resolver in
+      zip(keys, frames).map { resolver($0, $1) }
+    }
+    guard let index = KeyGapRouting.nearest(to: local, in: frames, reach: reach, virtualOffsets: offsets) else { return fallback }
     // 顶栏和第一排之间的间隔比行距还窄时，整段间隔都在第一排的够得着范围内；离候选栏这类非键区域更近的点仍然不交给键，空隙两侧各归一半。
     let keyDistance = KeyGapRouting.distance(from: local, to: frames[index])
     let closerToExcluded = gapRoutingExclusions.contains { excluded in
@@ -189,5 +212,143 @@ final class KeyAreaStackView: UIStackView {
     let frame = CGRect(
       x: key.center.x - size.width / 2, y: key.center.y - size.height / 2, width: size.width, height: size.height)
     return superview.convert(frame, to: container)
+  }
+}
+
+/// Shift 组合键与按住滑选状态机（支持双指按住 Shift 连打大写 + 单指从 Shift 拖到字母松手自动回小写）。
+struct ShiftChordSession: Equatable {
+  enum CaseKind: Equatable {
+    case lowercase
+    case shifted
+    case capsLock
+  }
+
+  enum HoldOutcome: Equatable {
+    /// 未触发组合键或滑选：还原按下前状态，交由按钮常规点按/双击锁定逻辑处理。
+    case normalTap(restore: CaseKind)
+    /// 单指从 Shift 滑到目标字母松手：提交该大写字母并回落小写。
+    case commitSlideAndRevert
+    /// 按住 Shift 期间另一指输入了字母：松手直接回落小写，不再翻转 Shift。
+    case revertToLowercase
+    /// 手势被系统取消或滑出空白处放弃：恢复按下前状态。
+    case restore(CaseKind)
+  }
+
+  /// 单指从 Shift 拖出触发字母滑选的最小位移（pt）。
+  static let slideActivationDistance: CGFloat = 18
+
+  private(set) var isHeld = false
+  private(set) var initialCase: CaseKind = .lowercase
+  private(set) var didTypeDuringHold = false
+  private(set) var didSlide = false
+  private var origin: CGPoint = .zero
+
+  /// 按下 Shift：若当前为小写，立即返回 `.shifted` 预览大写键面。
+  @discardableResult
+  mutating func beginHold(initialCase: CaseKind, origin: CGPoint) -> CaseKind? {
+    isHeld = true
+    self.initialCase = initialCase
+    didTypeDuringHold = false
+    didSlide = false
+    self.origin = origin
+    return initialCase == .lowercase ? .shifted : nil
+  }
+
+  /// 按住 Shift 期间另一根手指输入了字母：返回 `true` 表示保持大写直到 Shift 松手。
+  @discardableResult
+  mutating func noteTypedWhileHeld() -> Bool {
+    guard isHeld else { return false }
+    didTypeDuringHold = true
+    return true
+  }
+
+  /// 单指从 Shift 拖动：位移达标或进入目标字母键后切入滑选模式。
+  @discardableResult
+  mutating func updateSlide(to point: CGPoint, overTargetKey: Bool) -> Bool {
+    guard isHeld, point.x.isFinite, point.y.isFinite else { return false }
+    if !didSlide {
+      let moved = hypot(point.x - origin.x, point.y - origin.y)
+      if overTargetKey || moved >= Self.slideActivationDistance {
+        didSlide = true
+      }
+    }
+    return didSlide
+  }
+
+  /// Shift 松手或被取消时裁决最终大小写与是否消费点按事件。
+  mutating func finishHold(hasSlideTarget: Bool, cancelled: Bool) -> HoldOutcome {
+    guard isHeld else { return .normalTap(restore: initialCase) }
+    let initial = initialCase
+    let typed = didTypeDuringHold
+    let slid = didSlide
+    reset()
+    if cancelled {
+      return typed ? .revertToLowercase : .restore(initial)
+    }
+    if slid {
+      return hasSlideTarget ? .commitSlideAndRevert : (typed ? .revertToLowercase : .restore(initial))
+    }
+    if typed {
+      return .revertToLowercase
+    }
+    return .normalTap(restore: initial)
+  }
+
+  mutating func reset() {
+    isHeld = false
+    initialCase = .lowercase
+    didTypeDuringHold = false
+    didSlide = false
+    origin = .zero
+  }
+}
+
+/// `123` 切层键按住滑选符号状态机（按住 `123` 拖出即临时展开符号层，松手输入符号并自动切回字母层）。
+struct SymbolSlideSession: Equatable {
+  enum EndOutcome: Equatable {
+    /// 未拖出阈值：按普通点按永久切换 `123` 层。
+    case normalTap
+    /// 拖到符号/数字键松手：提交该键并自动回到字母层。
+    case commitAndReturnToLetters
+    /// 拖出后在空白处松手或取消：不输入字符，切回字母层。
+    case returnToLettersOnly
+  }
+
+  /// 从 `123` 键拖出激活临时符号层的最小位移（pt）。
+  static let slideActivationDistance: CGFloat = 18
+
+  private(set) var isTracking = false
+  private(set) var isSlideActive = false
+  private var origin: CGPoint = .zero
+
+  mutating func begin(at origin: CGPoint) {
+    isTracking = true
+    isSlideActive = false
+    self.origin = origin
+  }
+
+  /// 拖动超过阈值后激活临时符号滑选并返回 `true`。
+  @discardableResult
+  mutating func update(to point: CGPoint) -> Bool {
+    guard isTracking, point.x.isFinite, point.y.isFinite else { return false }
+    if !isSlideActive && hypot(point.x - origin.x, point.y - origin.y) >= Self.slideActivationDistance {
+      isSlideActive = true
+    }
+    return isSlideActive
+  }
+
+  mutating func finish(hasTarget: Bool, cancelled: Bool) -> EndOutcome {
+    guard isTracking else { return .normalTap }
+    let active = isSlideActive
+    reset()
+    guard active else { return .normalTap }
+    if cancelled || !hasTarget { return .returnToLettersOnly }
+    return .commitAndReturnToLetters
+  }
+
+  mutating func reset() {
+    isTracking = false
+    isSlideActive = false
+    origin = .zero
   }
 }

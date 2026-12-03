@@ -97,13 +97,13 @@ final class SchemeDocumentSettingsTests: XCTestCase {
     XCTAssertEqual(ChineseInputScheme.wubi.shortLabel, "五笔 86")
   }
 
-  // ---- App Group 镜像落后于文档（#4288）：镜像记着双拼，文档里是用户后来选的全拼 ----
+  // ---- App Group 镜像落后于文档（#4288）：镜像记着九键，文档里是用户后来选的全拼 ----
 
-  /// 文档选的是全拼、启用全拼双拼和手写；镜像还停在双拼，启用列表里没有手写。
+  /// 文档选的是全拼、启用全拼、九键和手写；镜像还停在九键，启用列表里没有手写。
   private func makeMirrorStale() throws {
-    XCTAssertTrue(InputSchemePreference.save(scheme: .quanpin, enabled: [.quanpin, .shuangpin, .handwriting], stateRoot: state))
-    InputSchemePreference.enabledSchemes = [.quanpin, .shuangpin]
-    InputSchemePreference.scheme = .shuangpin
+    XCTAssertTrue(InputSchemePreference.save(scheme: .quanpin, enabled: [.quanpin, .nineKey, .handwriting], stateRoot: state))
+    InputSchemePreference.enabledSchemes = [.quanpin, .nineKey]
+    InputSchemePreference.scheme = .nineKey
     let document = try XCTUnwrap(MetasequoiaInputSessionBridge.loadSharedPreferences(stateRoot: state))
     XCTAssertEqual(InputSchemePreference.selectedScheme(in: document), .quanpin)
   }
@@ -118,19 +118,19 @@ final class SchemeDocumentSettingsTests: XCTestCase {
     XCTAssertEqual(InputSchemePreference.enabledSchemes, enabled, "镜像没有跟上文档", file: file, line: line)
   }
 
-  /// 设置页开关一个入口（手写页的开关、输入页每个方案旁的开关）只改启用列表，不能把镜像里的双拼写回文档。
+  /// 设置页开关一个入口（手写页的开关、输入页每个方案旁的开关）只改启用列表，不能把镜像里的旧方案写回文档。
   func testTogglingASchemeKeepsTheDocumentsSelectionOverAStaleMirror() throws {
     try makeMirrorStale()
     XCTAssertTrue(InputSchemePreference.setEnabled(.handwriting, false, stateRoot: state))
-    try assertDocumentSelection(.quanpin, enabled: [.quanpin, .shuangpin])
+    try assertDocumentSelection(.quanpin, enabled: [.quanpin, .nineKey])
     XCTAssertTrue(InputSchemePreference.setEnabled(.wubi, true, stateRoot: state))
-    try assertDocumentSelection(.quanpin, enabled: [.quanpin, .shuangpin, .wubi])
+    try assertDocumentSelection(.quanpin, enabled: [.quanpin, .nineKey, .wubi])
   }
 
   /// 停用文档里选中的入口时换成第一个启用的入口，与键盘和 `schemeMapping` 的回退一致；最后一个入口停不掉。
   func testDisablingTheSelectedSchemeFallsBackAndTheLastOneStays() throws {
-    XCTAssertTrue(InputSchemePreference.save(scheme: .shuangpin, enabled: [.quanpin, .shuangpin], stateRoot: state))
-    XCTAssertTrue(InputSchemePreference.setEnabled(.shuangpin, false, stateRoot: state))
+    XCTAssertTrue(InputSchemePreference.save(scheme: .nineKey, enabled: [.quanpin, .nineKey], stateRoot: state))
+    XCTAssertTrue(InputSchemePreference.setEnabled(.nineKey, false, stateRoot: state))
     try assertDocumentSelection(.quanpin, enabled: [.quanpin])
     XCTAssertFalse(InputSchemePreference.setEnabled(.quanpin, false, stateRoot: state))
     try assertDocumentSelection(.quanpin, enabled: [.quanpin])
@@ -139,11 +139,11 @@ final class SchemeDocumentSettingsTests: XCTestCase {
   /// 点方案名只改选中的入口，文档里的启用列表不被镜像里过时的列表覆盖。
   func testSelectingASchemeKeepsTheDocumentsEnabledList() throws {
     try makeMirrorStale()
-    XCTAssertTrue(InputSchemePreference.select(.shuangpin, stateRoot: state))
-    try assertDocumentSelection(.shuangpin, enabled: [.quanpin, .shuangpin, .handwriting])
+    XCTAssertTrue(InputSchemePreference.select(.nineKey, stateRoot: state))
+    try assertDocumentSelection(.nineKey, enabled: [.quanpin, .nineKey, .handwriting])
     // 还没启用的入口被选中时一并启用（欢迎页的方案卡片）。
     XCTAssertTrue(InputSchemePreference.select(.wubi, stateRoot: state))
-    try assertDocumentSelection(.wubi, enabled: [.quanpin, .shuangpin, .wubi, .handwriting])
+    try assertDocumentSelection(.wubi, enabled: [.quanpin, .nineKey, .wubi, .handwriting])
   }
 
   /// 云端同步：上传取文档里的方案；应用云端方案时保留文档里的启用列表。
@@ -152,16 +152,38 @@ final class SchemeDocumentSettingsTests: XCTestCase {
     let document = try XCTUnwrap(MetasequoiaInputSessionBridge.loadSharedPreferences(stateRoot: state))
     let current = InputSchemePreference.current(in: document)
     XCTAssertEqual(current.scheme, .quanpin)
-    XCTAssertEqual(Set(current.enabled), [.quanpin, .shuangpin, .handwriting])
+    XCTAssertEqual(Set(current.enabled), [.quanpin, .nineKey, .handwriting])
     // 文档还没记过选择时，键盘按镜像行事，上传的也是镜像里的。
-    XCTAssertEqual(InputSchemePreference.current(in: [:]).scheme, .shuangpin)
+    XCTAssertEqual(InputSchemePreference.current(in: [:]).scheme, .nineKey)
 
     var written: InputSchemePreference.Selection?
     XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences(stateRoot: state) { document in
-      written = InputSchemePreference.write({ $0.scheme = .shuangpin }, into: &document)
+      written = InputSchemePreference.write({ $0.scheme = .nineKey }, into: &document)
     })
     InputSchemePreference.mirror(try XCTUnwrap(written))
-    try assertDocumentSelection(.shuangpin, enabled: [.quanpin, .shuangpin, .handwriting])
+    try assertDocumentSelection(.nineKey, enabled: [.quanpin, .nineKey, .handwriting])
+  }
+
+  /// 历史版本持久化过的双拼配置在读取和写回时均安全过滤并回退到全拼 26 键，不崩溃且不暴露双拼入口。
+  func testLegacySavedShuangpinPreferencesSafelyFallBackToQuanpin() throws {
+    for legacyID in ["xiaohe", "ziranma", "microsoft", "shoudao", "nine_key_shuangpin", "cantonese_shuangpin"] {
+      let legacyDoc: [String: Any] = [
+        "touch_keyboard_schemes": ["selected": legacyID, "enabled": [legacyID, "quanpin", "wubi"]],
+      ]
+      XCTAssertNil(InputSchemePreference.selectedScheme(in: legacyDoc), legacyID)
+      XCTAssertEqual(InputSchemePreference.enabledSchemes(in: legacyDoc), [.quanpin, .wubi], legacyID)
+    }
+    let onlyShuangpinDoc: [String: Any] = [
+      "touch_keyboard_schemes": ["selected": "xiaohe", "enabled": ["xiaohe", "ziranma"]],
+    ]
+    XCTAssertNil(InputSchemePreference.selectedScheme(in: onlyShuangpinDoc))
+    XCTAssertNil(InputSchemePreference.enabledSchemes(in: onlyShuangpinDoc))
+
+    XCTAssertTrue(InputSchemePreference.save(scheme: .shuangpin, enabled: [.shuangpin], stateRoot: state))
+    try assertDocumentSelection(.quanpin, enabled: [.quanpin])
+
+    let picker = InputSchemePreference.pickerSchemes([.quanpin, .shuangpin, .ziranma, .wubi], selected: .shuangpin, shuangpinProfile: "xiaohe")
+    XCTAssertEqual(picker, [.quanpin, .wubi])
   }
 
   /// 新建的键盘先按文档里的方案画出来，并把它抄进镜像，不等后台重载。
@@ -174,8 +196,8 @@ final class SchemeDocumentSettingsTests: XCTestCase {
         for key in keys { document[key] = previous[key] }
       }
     }
-    XCTAssertTrue(InputSchemePreference.save(scheme: .quanpin, enabled: [.quanpin, .shuangpin]))
-    InputSchemePreference.scheme = .shuangpin
+    XCTAssertTrue(InputSchemePreference.save(scheme: .quanpin, enabled: [.quanpin, .nineKey]))
+    InputSchemePreference.scheme = .nineKey
 
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
@@ -225,7 +247,7 @@ final class SchemeDocumentSettingsTests: XCTestCase {
       InputSchemePreference.enabledSchemes = previousMirror.1
     }
     for (scheme, layout, nineKey) in [(ChineseInputScheme.fourteenKey, "fourteen_key", false), (.eighteenKey, "eighteen_key", false),
-                                      (.nineKey, "nine_key", true), (.nineKeyShuangpin, "nine_key_shuangpin", false), (.quanpin, "twenty_six_key", false)] {
+                                      (.nineKey, "nine_key", true), (.quanpin, "twenty_six_key", false)] {
       XCTAssertTrue(InputSchemePreference.select(scheme), "\(scheme)")
       let settings = try RustSettingsExport.settings()
       XCTAssertEqual(settings["input.schema"] as? String, "quanpin", "\(scheme)")

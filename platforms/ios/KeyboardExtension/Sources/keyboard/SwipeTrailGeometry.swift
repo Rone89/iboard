@@ -29,6 +29,14 @@ struct SwipeTrailGeometry {
   static let minSpacing: CGFloat = 2
   /// 法线分母的下限，守住退化的笔尖。
   static let normalEpsilon: CGFloat = 0.001
+  /// 预测触点相对最后真实采样点的最大视觉超前距离（pt），避免急停或折返时笔尖过冲回弹。
+  static let maxPredictedLead: CGFloat = 18
+  /// 预测步进方向与真实移动方向的最小余弦（约 70°），过滤急转弯时的错误外推。
+  static let predictedDirectionCosineThreshold: CGFloat = 0.35
+  /// 允许输出预测超前的最小近期真实位移（pt），手指停驻时不外推。
+  static let predictedMinimumMotionLength: CGFloat = 3
+  /// 最后一步位移低于该值视为手指正在停驻，跳过预测超前。
+  static let predictedStationaryStepThreshold: CGFloat = 0.5
 
   private(set) var points: [CGPoint] = []
 
@@ -180,6 +188,65 @@ struct SwipeTrailGeometry {
       current = next
     }
     return current
+  }
+
+  /// 对系统预测触点做距离上限裁剪与方向一致性过滤：
+  /// - 保留顺畅滑行时 1–2 帧的视觉跟手超前（总计不超过 `maxDistance`）；
+  /// - 手指停驻或最后一步几乎静止时不外推，消除急刹过冲；
+  /// - 预测方向相对真实末端切向偏折超过约 70°（`cos < 0.35`）时截断，避免折返拐角冒出回勾尖刺。
+  static func clampedPredictedPoints(
+    _ predicted: [CGPoint],
+    after realPoints: [CGPoint],
+    maxDistance: CGFloat = maxPredictedLead
+  ) -> [CGPoint] {
+    guard !predicted.isEmpty, realPoints.count >= 2, maxDistance > 0 else { return [] }
+    let anchor = realPoints[realPoints.count - 1]
+    guard anchor.x.isFinite, anchor.y.isFinite else { return [] }
+
+    let immediatePrev = realPoints[realPoints.count - 2]
+    let immediateStep = hypot(anchor.x - immediatePrev.x, anchor.y - immediatePrev.y)
+    guard immediateStep.isFinite, immediateStep >= Self.predictedStationaryStepThreshold else { return [] }
+
+    var refIndex = realPoints.count - 2
+    var vx = anchor.x - realPoints[refIndex].x
+    var vy = anchor.y - realPoints[refIndex].y
+    var vLen = hypot(vx, vy)
+    while refIndex > 0, vLen < Self.predictedMinimumMotionLength {
+      refIndex -= 1
+      vx = anchor.x - realPoints[refIndex].x
+      vy = anchor.y - realPoints[refIndex].y
+      vLen = hypot(vx, vy)
+    }
+    guard vLen.isFinite, vLen >= Self.predictedMinimumMotionLength else { return [] }
+    let headingX = vx / vLen
+    let headingY = vy / vLen
+
+    var result: [CGPoint] = []
+    result.reserveCapacity(predicted.count)
+    var cursor = anchor
+    var remaining = maxDistance
+
+    for candidate in predicted {
+      guard candidate.x.isFinite, candidate.y.isFinite else { continue }
+      let dx = candidate.x - cursor.x
+      let dy = candidate.y - cursor.y
+      let stepLen = hypot(dx, dy)
+      guard stepLen >= 1.0 else { continue }
+      let alignment = (dx * headingX + dy * headingY) / stepLen
+      guard alignment >= Self.predictedDirectionCosineThreshold else { break }
+
+      if stepLen <= remaining {
+        result.append(candidate)
+        cursor = candidate
+        remaining -= stepLen
+        if remaining < 1.0 { break }
+      } else {
+        let ratio = remaining / stepLen
+        result.append(CGPoint(x: cursor.x + dx * ratio, y: cursor.y + dy * ratio))
+        break
+      }
+    }
+    return result
   }
 
   /// 填充的色带路径，构造步骤与参照的重画完全一致（0x1004846cc）：左边缘

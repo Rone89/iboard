@@ -6,25 +6,30 @@ import XCTest
 final class KeyGapRoutingTests: XCTestCase {
   private var savedLayout: [String: Any] = [:]
   private var savedTwentySixStyle: Any?
+  private var savedNineKeyStyle: Any?
   private var savedMirroredStyle = TouchKeyLayoutStyle.mirrored
   private let layoutKeys = [KeyboardLayoutPreference.keySpacingKey, KeyboardLayoutPreference.rowSpacingKey]
 
   override func setUp() {
     super.setUp()
     enableAllInputSchemes()
-    // 别的用例改过的键距会留在 App Group 里；这里按默认间距量空隙，并固定 26 键为标准样式测试通用缝隙路由（Lokey 专属路由由 LokeyLayoutTests 覆盖）。
+    // 别的用例改过的键距会留在 App Group 里；这里按默认间距量空隙，并固定 26 键与九键为标准样式测试通用缝隙路由（Lokey / 原生九键专属路由由各自测试覆盖）。
     savedLayout = [:]
     for key in layoutKeys {
       savedLayout[key] = KeyboardLayoutPreference.defaults.object(forKey: key)
       KeyboardLayoutPreference.defaults.removeObject(forKey: key)
     }
     savedMirroredStyle = TouchKeyLayoutStyle.mirrored
-    savedTwentySixStyle = MetasequoiaInputSessionBridge.loadSharedPreferences()?[TouchKeyLayoutStyle.twentySixKeyDocumentKey]
+    let doc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    savedTwentySixStyle = doc?[TouchKeyLayoutStyle.twentySixKeyDocumentKey]
+    savedNineKeyStyle = doc?[TouchKeyLayoutStyle.nineKeyDocumentKey]
     _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
       doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = TouchTwentySixKeyStyle.standard.rawValue
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.standard.rawValue
     }
     var style = TouchKeyLayoutStyle.mirrored
     style.twentySixKey = .standard
+    style.nineKey = .standard
     TouchKeyLayoutStyle.mirrored = style
   }
 
@@ -35,6 +40,7 @@ final class KeyGapRoutingTests: XCTestCase {
     }
     _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
       doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = savedTwentySixStyle
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedNineKeyStyle
     }
     TouchKeyLayoutStyle.mirrored = savedMirroredStyle
     super.tearDown()
@@ -372,5 +378,259 @@ final class KeyGapRoutingTests: XCTestCase {
     XCTAssertTrue(hit(CGPoint(x: returnFrame.midX, y: returnFrame.maxY + 2), in: controller) === returnKey)
     let strip = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidateStrip" })
     XCTAssertFalse(hit(CGPoint(x: 1, y: frame(strip, in: controller).midY), in: controller) === qKey)
+  }
+
+  // MARK: - Shift 组合/滑选与 123 滑选符号
+
+  func testShiftChordAndSymbolSlideStateMachines() {
+    // 1. 双指按住 Shift 连续输入大写，松手回落小写且吞掉按钮常规点击。
+    var chord = ShiftChordSession()
+    XCTAssertEqual(chord.beginHold(initialCase: .lowercase, origin: CGPoint(x: 20, y: 200)), .shifted)
+    XCTAssertTrue(chord.noteTypedWhileHeld())
+    XCTAssertEqual(chord.finishHold(hasSlideTarget: false, cancelled: false), .revertToLowercase)
+
+    // 2. 轻点 Shift 未输入也未滑出：交回普通点按/双击锁定流程。
+    XCTAssertEqual(chord.beginHold(initialCase: .lowercase, origin: CGPoint(x: 20, y: 200)), .shifted)
+    XCTAssertEqual(chord.finishHold(hasSlideTarget: false, cancelled: false), .normalTap(restore: .lowercase))
+
+    // 3. 单指从 Shift 拖到字母键松手：提交该大写字母并回落小写。
+    XCTAssertEqual(chord.beginHold(initialCase: .lowercase, origin: CGPoint(x: 20, y: 200)), .shifted)
+    XCTAssertFalse(chord.updateSlide(to: CGPoint(x: 28, y: 200), overTargetKey: false))
+    XCTAssertTrue(chord.updateSlide(to: CGPoint(x: 50, y: 180), overTargetKey: true))
+    XCTAssertEqual(chord.finishHold(hasSlideTarget: true, cancelled: false), .commitSlideAndRevert)
+
+    // 4. 滑到空白处松手或系统取消：还原按下前状态。
+    XCTAssertEqual(chord.beginHold(initialCase: .capsLock, origin: CGPoint(x: 20, y: 200)), nil)
+    XCTAssertTrue(chord.updateSlide(to: CGPoint(x: 60, y: 150), overTargetKey: false))
+    XCTAssertEqual(chord.finishHold(hasSlideTarget: false, cancelled: false), .restore(.capsLock))
+
+    // 5. 123 滑选符号状态机。
+    var symbolSlide = SymbolSlideSession()
+    symbolSlide.begin(at: CGPoint(x: 20, y: 240))
+    XCTAssertFalse(symbolSlide.update(to: CGPoint(x: 28, y: 235)))
+    XCTAssertEqual(symbolSlide.finish(hasTarget: false, cancelled: false), .normalTap)
+
+    symbolSlide.begin(at: CGPoint(x: 20, y: 240))
+    XCTAssertTrue(symbolSlide.update(to: CGPoint(x: 60, y: 180)))
+    XCTAssertEqual(symbolSlide.finish(hasTarget: true, cancelled: false), .commitAndReturnToLetters)
+
+    symbolSlide.begin(at: CGPoint(x: 20, y: 240))
+    XCTAssertTrue(symbolSlide.update(to: CGPoint(x: 60, y: 180)))
+    XCTAssertEqual(symbolSlide.finish(hasTarget: true, cancelled: true), .returnToLettersOnly)
+  }
+
+  func testShiftHoldChordingAndLayoutToggleSlideOnKeyboard() throws {
+    let previous = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = previous }
+    let controller = self.controller(.quanpin)
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight))
+    window.addSubview(controller.view)
+    controller.view.layoutIfNeeded()
+    let area = try XCTUnwrap(descendants(controller.view).first { $0 is KeyAreaStackView } as? KeyAreaStackView)
+    let shift = try XCTUnwrap(try key("shiftButton", in: controller) as? KeyboardKeyButton)
+    let keyA = try XCTUnwrap(try key("字母 A", in: controller) as? KeyboardKeyButton)
+    let keyB = try XCTUnwrap(try key("字母 B", in: controller) as? KeyboardKeyButton)
+
+    // 按住 Shift 瞬间键帽立即切大写，按住期间连续点按 A、B 均保持大写状态，松手后自动回落小写。
+    let shiftFrame = KeyAreaStackView.layoutFrame(of: shift, in: area)
+    let shiftOrigin = CGPoint(x: shiftFrame.midX, y: shiftFrame.midY)
+    shift.onModifierSlideBegan?(shiftOrigin)
+    XCTAssertEqual(keyA.accessibilityLabel, "大写 A")
+    keyA.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(keyB.accessibilityLabel, "大写 B", "按住 Shift 期间输入首个字母后应继续保持大写")
+    keyB.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(shift.onModifierSlideEnd?(shiftOrigin, false), true, "组合输入结束后松手应消费点击不再反转 Shift")
+    XCTAssertEqual(keyA.accessibilityLabel, "字母 A", "松开 Shift 后自动回到小写")
+
+    // 单指从 Shift 直接滑到字母 A：滑过时高亮目标键，松手后自动回落小写并清除高亮。
+    let keyAFrame = KeyAreaStackView.layoutFrame(of: keyA, in: area)
+    let keyACenter = CGPoint(x: keyAFrame.midX, y: keyAFrame.midY)
+    shift.onModifierSlideBegan?(shiftOrigin)
+    XCTAssertEqual(shift.onModifierSlideMove?(keyACenter), true)
+    XCTAssertTrue(keyA.isHighlighted, "从 Shift 滑到字母 A 上方应高亮预览该字母")
+    XCTAssertEqual(shift.onModifierSlideEnd?(keyACenter, false), true)
+    XCTAssertFalse(keyA.isHighlighted)
+    XCTAssertEqual(keyA.accessibilityLabel, "字母 A")
+
+    // 按住 123 并拖出超过 18pt：自动懒建并展开 123 符号层，滑到数字键 1 上方高亮预览，松手后自动回到字母层。
+    let toggle = try XCTUnwrap(try key("layoutToggleButton", in: controller) as? KeyboardKeyButton)
+    let toggleFrame = KeyAreaStackView.layoutFrame(of: toggle, in: area)
+    let toggleOrigin = CGPoint(x: toggleFrame.midX, y: toggleFrame.midY)
+    toggle.onModifierSlideBegan?(toggleOrigin)
+    let movedPoint = CGPoint(x: toggleOrigin.x + 30, y: toggleOrigin.y - 60)
+    XCTAssertEqual(toggle.onModifierSlideMove?(movedPoint), true)
+    XCTAssertTrue(keyA.isHidden || (keyA.superview?.isHidden ?? false), "拖出 123 后应临时切换到符号层")
+    let symbolOne = try XCTUnwrap(descendants(controller.view).first {
+      guard let button = $0 as? KeyboardKeyButton, !button.isHidden, !(button.superview?.isHidden ?? true) else { return false }
+      return button.configuration?.title == "1"
+    } as? KeyboardKeyButton)
+    let oneFrame = KeyAreaStackView.layoutFrame(of: symbolOne, in: area)
+    let oneCenter = CGPoint(x: oneFrame.midX, y: oneFrame.midY)
+    XCTAssertEqual(toggle.onModifierSlideMove?(oneCenter), true)
+    XCTAssertTrue(symbolOne.isHighlighted, "拖到 123 层数字键 1 上方应高亮该键")
+    XCTAssertEqual(toggle.onModifierSlideEnd?(oneCenter, false), true)
+    XCTAssertFalse(symbolOne.isHighlighted)
+    XCTAssertFalse(keyA.isHidden || (keyA.superview?.isHidden ?? false), "松手提交符号后应自动切回字母层")
+  }
+
+  // MARK: - 触点偏心学习、命中容差、光标灵敏度与下滑收起
+
+  func testTouchOffsetTrainerLearnsClampsPersistsAndResetsPerOrientation() throws {
+    let suiteName = "TouchOffsetTrainerTests.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let trainer = TouchOffsetTrainer(defaults: defaults, storageKey: "test.offset.profile")
+    let keyFrame = CGRect(x: 100, y: 100, width: 40, height: 50)
+
+    // 前 4 次样本低于激活门槛（5 次），偏移应为 0。
+    for _ in 0..<4 {
+      trainer.record(key: "a", touchPoint: CGPoint(x: keyFrame.midX + 12, y: keyFrame.midY - 10),
+                     keyFrame: keyFrame, landscape: false)
+    }
+    XCTAssertEqual(trainer.offset(forKey: "a", keyFrame: keyFrame, landscape: false), .zero)
+
+    // 异常大偏离（> 0.65 键宽）应被直接忽略，不计入样本数。
+    trainer.record(key: "a", touchPoint: CGPoint(x: keyFrame.midX + 40, y: keyFrame.midY),
+                   keyFrame: keyFrame, landscape: false)
+    XCTAssertEqual(trainer.totalSampleCount, 4)
+
+    // 再记满至 20 次向右 +0.30、向下 -0.25 偏心，应激活且硬夹紧到 ±18%。
+    for _ in 0..<16 {
+      trainer.record(key: "a", touchPoint: CGPoint(x: keyFrame.midX + 12, y: keyFrame.midY - 12.5),
+                     keyFrame: keyFrame, landscape: false)
+    }
+    let portraitBias = trainer.offset(forKey: "a", keyFrame: keyFrame, landscape: false)
+    XCTAssertEqual(portraitBias.dx, keyFrame.width * CGFloat(TouchOffsetTrainer.maxClampedOffset), accuracy: 0.2)
+    XCTAssertEqual(portraitBias.dy, -keyFrame.height * CGFloat(TouchOffsetTrainer.maxClampedOffset), accuracy: 0.2)
+    // 横屏桶独立，不受竖屏学习影响。
+    XCTAssertEqual(trainer.offset(forKey: "a", keyFrame: keyFrame, landscape: true), .zero)
+
+    // 补偿函数从原始触点中扣除系统偏心，使其回到键心附近。
+    let rawPoint = CGPoint(x: keyFrame.midX + portraitBias.dx, y: keyFrame.midY + portraitBias.dy)
+    let compensated = trainer.compensatedTouchPoint(rawPoint, forKey: "a", keyFrame: keyFrame, landscape: false)
+    XCTAssertEqual(compensated.x, keyFrame.midX, accuracy: 0.01)
+    XCTAssertEqual(compensated.y, keyFrame.midY, accuracy: 0.01)
+
+    // 持久化重读一致，重置后清零。
+    trainer.flush()
+    let reloaded = TouchOffsetTrainer(defaults: defaults, storageKey: "test.offset.profile")
+    XCTAssertEqual(reloaded.totalSampleCount, 20)
+    XCTAssertEqual(reloaded.offset(forKey: "a", keyFrame: keyFrame, landscape: false).dx, portraitBias.dx, accuracy: 0.01)
+    reloaded.reset()
+    XCTAssertEqual(reloaded.totalSampleCount, 0)
+    XCTAssertEqual(reloaded.offset(forKey: "a", keyFrame: keyFrame, landscape: false), .zero)
+  }
+
+  func testTouchTargetToleranceVirtualOffsetsCursorSensitivityAndBoardDismissPolicy() {
+    // 命中容差缩放。
+    XCTAssertEqual(KeyGapRouting.effectiveReach(baseReach: 10, tolerance: .precise), 7.8, accuracy: 0.01)
+    XCTAssertEqual(KeyGapRouting.effectiveReach(baseReach: 10, tolerance: .standard), 10.0, accuracy: 0.01)
+    XCTAssertEqual(KeyGapRouting.effectiveReach(baseReach: 10, tolerance: .tolerant), 12.8, accuracy: 0.01)
+
+    // 虚拟键心偏移向右挪动左侧键的判定边界后，原本靠近右键的缝隙点归给左键。
+    let left = CGRect(x: 0, y: 0, width: 30, height: 40)
+    let right = CGRect(x: 36, y: 0, width: 30, height: 40)
+    let probe = CGPoint(x: 34.5, y: 20)
+    XCTAssertEqual(KeyGapRouting.nearest(to: probe, in: [left, right], reach: 6), 1)
+    XCTAssertEqual(
+      KeyGapRouting.nearest(to: probe, in: [left, right], reach: 6, virtualOffsets: [CGVector(dx: 4, dy: 0), .zero]),
+      0
+    )
+
+    // 光标滑动灵敏度：默认 1.0x 为 12pt/步，高灵敏度步距更短、低灵敏度步距更长。
+    XCTAssertEqual(SpaceCursorMovement.stepDistance(forSensitivity: 1.0), 12, accuracy: 0.01)
+    XCTAssertLessThan(SpaceCursorMovement.stepDistance(forSensitivity: 1.8), 7)
+    XCTAssertEqual(SpaceCursorMovement.stepDistance(forSensitivity: 0.6), 20, accuracy: 0.01)
+    var fastCursor = SpaceCursorMovement()
+    let doc = UUID()
+    fastCursor.begin(at: 0, document: doc, sensitivity: 1.8)
+    XCTAssertGreaterThanOrEqual(fastCursor.advance(to: 24, document: doc), 3)
+    var slowCursor = SpaceCursorMovement()
+    slowCursor.begin(at: 0, document: doc, sensitivity: 0.6)
+    XCTAssertEqual(slowCursor.advance(to: 24, document: doc), 1)
+
+    // 下滑收起键盘裁决：垂直速度与向下占比达标才放行，组字/滑行/光标中一律拦截。
+    XCTAssertTrue(BoardSwipeDismissPolicy.shouldBegin(
+      velocity: CGPoint(x: 40, y: 600), enabled: true, hasComposition: false,
+      isGliding: false, isMovingCursor: false, isInLocalMode: false, hasHandwritingInk: false))
+    XCTAssertFalse(BoardSwipeDismissPolicy.shouldBegin(
+      velocity: CGPoint(x: 40, y: 600), enabled: true, hasComposition: true,
+      isGliding: false, isMovingCursor: false, isInLocalMode: false, hasHandwritingInk: false))
+    XCTAssertFalse(BoardSwipeDismissPolicy.shouldBegin(
+      velocity: CGPoint(x: 400, y: 600), enabled: true, hasComposition: false,
+      isGliding: false, isMovingCursor: false, isInLocalMode: false, hasHandwritingInk: false))
+    XCTAssertTrue(BoardSwipeDismissPolicy.shouldDismiss(
+      translation: CGPoint(x: 10, y: 62), velocity: CGPoint(x: 10, y: 550), downwardCornerSwipeActive: false))
+    XCTAssertFalse(BoardSwipeDismissPolicy.shouldDismiss(
+      translation: CGPoint(x: 10, y: 62), velocity: CGPoint(x: 10, y: 550), downwardCornerSwipeActive: true))
+    XCTAssertTrue(BoardSwipeDismissPolicy.shouldDismiss(
+      translation: CGPoint(x: 10, y: 84), velocity: CGPoint(x: 10, y: 550), downwardCornerSwipeActive: true))
+
+    // 新增本机触控偏好读写与恢复。
+    let defaults = KeyboardLayoutPreference.defaults
+    let keys = KeyboardLayoutPreference.touchEnhancementLocalKeys
+    let saved = keys.map { defaults.object(forKey: $0) }
+    defer {
+      for (k, v) in zip(keys, saved) {
+        if let v { defaults.set(v, forKey: k) } else { defaults.removeObject(forKey: k) }
+      }
+    }
+    KeyboardLayoutPreference.touchTargetTolerance = .tolerant
+    KeyboardLayoutPreference.adaptiveTouchOffset = false
+    KeyboardLayoutPreference.spaceCursorSensitivity = 1.5
+    KeyboardLayoutPreference.boardSwipeDismiss = false
+    XCTAssertEqual(KeyboardLayoutPreference.touchTargetTolerance, .tolerant)
+    XCTAssertFalse(KeyboardLayoutPreference.adaptiveTouchOffset)
+    XCTAssertEqual(KeyboardLayoutPreference.spaceCursorSensitivity, 1.5, accuracy: 0.001)
+    XCTAssertFalse(KeyboardLayoutPreference.boardSwipeDismiss)
+  }
+
+  func testKeyboardTouchOffsetRoutingShiftsRealKeyGapAndRespectsAdaptiveToggle() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let savedAdaptive = KeyboardLayoutPreference.adaptiveTouchOffset
+    let savedTolerance = KeyboardLayoutPreference.touchTargetTolerance
+    let suiteName = "test.touch.offset.vc.\(UUID().uuidString)"
+    let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer {
+      InputSchemePreference.scheme = previousScheme
+      KeyboardLayoutPreference.adaptiveTouchOffset = savedAdaptive
+      KeyboardLayoutPreference.touchTargetTolerance = savedTolerance
+      isolatedDefaults.removePersistentDomain(forName: suiteName)
+    }
+
+    let trainer = TouchOffsetTrainer(defaults: isolatedDefaults, storageKey: "profile")
+    KeyboardLayoutPreference.adaptiveTouchOffset = true
+    KeyboardLayoutPreference.touchTargetTolerance = .standard
+
+    let controller = self.controller(.quanpin)
+    controller.touchOffsetTrainer = trainer
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight))
+    window.addSubview(controller.view)
+    controller.view.layoutIfNeeded()
+    controller.viewWillAppear(false)
+
+    let root = try XCTUnwrap(descendants(controller.view).first { $0 is KeyAreaStackView } as? KeyAreaStackView)
+    let q = try XCTUnwrap(try key("字母 Q", in: controller) as? KeyboardKeyButton)
+    let w = try XCTUnwrap(try key("字母 W", in: controller) as? KeyboardKeyButton)
+    let qFrame = KeyAreaStackView.layoutFrame(of: q, in: root)
+    let wFrame = KeyAreaStackView.layoutFrame(of: w, in: root)
+    // 缝隙中略偏 w 一侧的点：未学习前归属 w。
+    let probe = CGPoint(x: wFrame.minX - (wFrame.minX - qFrame.maxX) * 0.25, y: qFrame.midY)
+    XCTAssertTrue(root.hitTest(probe, with: nil) === w)
+
+    // 连续记录 q 键系统性偏右后，虚拟判定中心右移，同一缝隙点应归属 q。
+    for _ in 0..<20 {
+      trainer.record(key: "q", touchPoint: CGPoint(x: qFrame.midX + qFrame.width * 0.25, y: qFrame.midY),
+                     keyFrame: qFrame, landscape: false)
+    }
+    XCTAssertTrue(root.hitTest(probe, with: nil) === q)
+
+    // 关闭自适应触点学习并重载偏好后，立即回退几何中分，不再偏移。
+    KeyboardLayoutPreference.adaptiveTouchOffset = false
+    KeyboardLayoutPreference.touchTargetTolerance = .tolerant
+    controller.viewWillAppear(false)
+    XCTAssertEqual(root.touchTargetTolerance, .tolerant)
+    XCTAssertTrue(root.hitTest(probe, with: nil) === w)
   }
 }

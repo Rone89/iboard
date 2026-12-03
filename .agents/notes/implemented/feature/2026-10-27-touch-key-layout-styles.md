@@ -188,6 +188,8 @@ Android 的拼音九键（含九键双拼）右列 ！ 原本上滑输入 0、�
 - 「按键布局」的九键组判定：Android 按 `QUANPIN_NINE_KEY`、`NINE_KEY_SHUANGPIN`、`STROKE` 判断；鸿蒙的 `touchKeyLayoutGroups` 把 shuangpin 也算进九键组。只有双拼的版本里鸿蒙列 9 键组、Android 不列；现有版本表里没有这种版本，实际不受影响，本次没改。
 
 > **2026-11-19 更新**：iBoard fork 在 iOS 端退役了按键布局样式——数字层在 iOS 改排原生 4×3 底排，空格位置与数字侧栏在 iOS 不再消费。见 [iBoard 键盘面照 iOS 原生收紧](../simplification/2026-11-19-ios-native-key-surface-trim.md)。
+>
+> **2026-12-03 更新**：iOS 端面对只收数字的 `UIKeyboardType`（`numberPad`、`decimalPad`、`asciiCapableNumberPad`、`phonePad`）会在切入新焦点时自动切换到 `4×3` 数字九宫格（与 Android `directNumberPad()` 一致，用户可在同框内点返回键回到字母层而不被重复回调覆盖，离开后恢复字母层），同时 `activeKeyLayoutStyle` 对 `lokey`（26 键）与 `iosNative`（9 键）这两种键面尺寸预设保持原紧凑键高、不再在数字框或密码框里退回放大到 `52 pt` 标准九键；其余改排底行快捷项的样式（长空格、逗号句号、表情、右侧大回车）在手动切回字母层或密码框里仍退回标准底行。见 [iOS 26/27 键盘顶部 17 pt 系统带精确探测与首帧防高度跳变](2026-12-02-ios-top-band-height-sync.md)。
 
 ## Alternatives considered
 

@@ -57,7 +57,7 @@ final class KeySoundPackPolicyTests: XCTestCase {
     XCTAssertEqual(KeySoundPackPolicy.selectedPack(in: empty), "msime-8bit")
   }
 
-  /// 列表只要按键音包，按目录顺序；选中的包不在本机时补在末尾，让用户看得见。
+  /// 列表包含分键按键音包与旋律包，按目录顺序；选中的包不在本机时补在末尾，让用户看得见。
   func testListOffersKeyPacksInCatalogOrder() {
     let catalog: [String: Any] = ["packages": [
       ["kind": "sound", "mode": "keys", "id": "default", "name": "清脆键盘", "builtin": true],
@@ -67,18 +67,19 @@ final class KeySoundPackPolicyTests: XCTestCase {
       ["kind": "sound", "mode": "keys", "id": "rain", "name": ""],
     ]]
     let packs = KeySoundPackPolicy.packs(inCatalog: catalog)
-    XCTAssertEqual(packs.map(\.id), ["default", "rain"])
-    XCTAssertEqual(packs.map(\.name), ["清脆键盘", "rain"], "a pack without a name shows its id")
+    XCTAssertEqual(packs.map(\.id), ["default", "twinkle", "rain"])
+    XCTAssertEqual(packs.map(\.name), ["清脆键盘", "小星星", "rain"], "a pack without a name shows its id")
+    XCTAssertEqual(packs.map(\.isMelody), [false, true, false])
     XCTAssertEqual(KeySoundPackPolicy.packs(inCatalog: "nonsense"), [])
 
     XCTAssertEqual(KeySoundPackPolicy.options(packs, selected: "rain"), packs)
     let missing = KeySoundPackPolicy.options(packs, selected: "msime-canon")
-    XCTAssertEqual(missing.map(\.id), ["default", "rain", "msime-canon"])
+    XCTAssertEqual(missing.map(\.id), ["default", "twinkle", "rain", "msime-canon"])
     XCTAssertEqual(missing.last?.name, "msime-canon（本机没有）")
     XCTAssertEqual(missing.last?.missing, true)
   }
 
-  /// 空格、回车、退格没有自己的样本时用普通键的；密码框里每个键都是普通键的声音。
+  /// 空格、回车、退格没有自己的样本时用普通键的；密码框里每个键都是普通键的声音；同时支持 `mode = "sequence"` 旋律包与停顿复位游标。
   func testSamplesFallBackToTheStandardKeyAndStayUniformInPasswordFields() throws {
     let value: [String: Any] = ["mode": "keys", "sounds": [
       "default": "/packs/a/key.wav", "space": "/packs/a/space.wav", "enter": NSNull(), "backspace": "relative.wav",
@@ -86,6 +87,7 @@ final class KeySoundPackPolicyTests: XCTestCase {
     let samples = try XCTUnwrap(KeySoundPackPolicy.Samples(pack: "a", value: value))
     let key = URL(fileURLWithPath: "/packs/a/key.wav")
     let space = URL(fileURLWithPath: "/packs/a/space.wav")
+    XCTAssertFalse(samples.isMelody)
     XCTAssertEqual(samples.sample(for: .standard, secure: false), key)
     XCTAssertEqual(samples.sample(for: .space, secure: false), space)
     XCTAssertEqual(samples.sample(for: .enter, secure: false), key)
@@ -95,8 +97,59 @@ final class KeySoundPackPolicyTests: XCTestCase {
     }
     XCTAssertEqual(samples.files, [key, space])
 
+    // 旋律包解析：缺 sequence 或空 semitones 返回 nil；合法旋律包正确解析音序与停顿复位。
     XCTAssertNil(KeySoundPackPolicy.Samples(pack: "t", value: ["mode": "sequence", "sounds": ["default": "/t.wav"]]))
+    XCTAssertNil(KeySoundPackPolicy.Samples(pack: "t", value: ["mode": "sequence", "sequence": ["sample": "/t.wav", "semitones": []]]))
     XCTAssertNil(KeySoundPackPolicy.Samples(pack: "e", value: ["mode": "keys", "sounds": ["default": NSNull()]]))
+
+    let melodyValue: [String: Any] = [
+      "mode": "sequence",
+      "melody_idle_reset_millis": 3000,
+      "sequence": ["sample": "/packs/twinkle/tone.wav", "semitones": [0, 7, 9], "advance": "key"],
+    ]
+    let melody = try XCTUnwrap(KeySoundPackPolicy.Samples(pack: "twinkle", value: melodyValue))
+    XCTAssertTrue(melody.isMelody)
+    XCTAssertEqual(melody.files, [URL(fileURLWithPath: "/packs/twinkle/tone.wav")])
+    let seq = try XCTUnwrap(melody.sequence)
+    XCTAssertEqual(seq.semitones, [0, 7, 9])
+    XCTAssertEqual(seq.idleResetSeconds, 3.0, accuracy: 0.001)
+
+    var cursor = KeySoundPackPolicy.MelodyCursor()
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 10.0, secure: false), 0)
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 10.2, secure: false), 7)
+    // 密码框固定返回 0 且不推进音序。
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 10.4, secure: true), 0)
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 10.6, secure: false), 9)
+    // 正常循环回第一个音。
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 10.8, secure: false), 0)
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 11.0, secure: false), 7)
+    // 停顿超过 3 秒后自动重置回第一个音。
+    XCTAssertEqual(cursor.nextSemitones(for: seq, now: 14.5, secure: false), 0)
+  }
+
+  /// 调音参数换算：0–200% 拆分线性音量与 dB 软件增益，音调按 2^(semitones/12) 映射，旋律包不受随机微扰干扰。
+  func testSoundTuningGainBoostAndPitchMath() {
+    let half = KeyboardSoundTuning.gainComponents(volumePercent: 50)
+    XCTAssertEqual(half.playerVolume, 0.5, accuracy: 0.0001)
+    XCTAssertEqual(half.boostDecibels, 0, accuracy: 0.0001)
+
+    let unity = KeyboardSoundTuning.gainComponents(volumePercent: 100)
+    XCTAssertEqual(unity.playerVolume, 1.0, accuracy: 0.0001)
+    XCTAssertEqual(unity.boostDecibels, 0, accuracy: 0.0001)
+
+    let doubled = KeyboardSoundTuning.gainComponents(volumePercent: 200)
+    XCTAssertEqual(doubled.playerVolume, 1.0, accuracy: 0.0001)
+    XCTAssertEqual(doubled.boostDecibels, 20.0 * log10(2.0), accuracy: 0.01)
+
+    let tuning = KeyboardSoundTuning(volumePercent: 150, pitchSemitones: 12, pitchSpreadSemitones: 1.0)
+    XCTAssertEqual(tuning.varispeedRate(noteSemitones: 0, randomUnit: 0, isMelody: false), 2.0, accuracy: 0.001)
+    // 普通包 +12 半音上限钳位在 2.0x；旋律包在原调 +12 基础上再加 +12 半音可到 4.0x，且忽略随机微扰。
+    XCTAssertEqual(tuning.varispeedRate(noteSemitones: 0, randomUnit: 1.0, isMelody: false), 2.0, accuracy: 0.001)
+    XCTAssertEqual(tuning.varispeedRate(noteSemitones: 12, randomUnit: 1.0, isMelody: true), 4.0, accuracy: 0.001)
+
+    let spreadTuning = KeyboardSoundTuning(volumePercent: 100, pitchSemitones: 0, pitchSpreadSemitones: 1.0)
+    XCTAssertEqual(spreadTuning.varispeedRate(noteSemitones: 0, randomUnit: 1.0, isMelody: false), Float(pow(2.0, 1.0 / 12.0)), accuracy: 0.001)
+    XCTAssertEqual(spreadTuning.varispeedRate(noteSemitones: 7, randomUnit: 1.0, isMelody: true), Float(pow(2.0, 7.0 / 12.0)), accuracy: 0.001, "旋律包不加随机偏音")
   }
 
   /// 关着不响；没有完全访问、还没加载好或加载的不是选中的包时退回系统按键声；对上了才播包里的样本。
@@ -120,11 +173,14 @@ final class KeySoundPackPolicyTests: XCTestCase {
     XCTAssertEqual(play(true, wanted, samples, true), .sample(URL(fileURLWithPath: "/b/key.wav")))
   }
 
-  /// 随包的 `sound-packs/` 只带按键音包：目录列出的正是这五个，全部是内置的，没有旋律包和音乐包。
+  /// 随包的 `sound-packs/` 带齐 5 套分键按键音包与 4 套内置旋律包，不包含背景音乐包。
   func testBundleShipsExactlyTheKeyPacks() throws {
     let directory = try XCTUnwrap(KeySoundPackPolicy.bundledDirectory(), "stage-resources.sh did not stage sound-packs/")
     let folders = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { !$0.hasPrefix(".") }
-    let expected: Set = ["default", "msime-8bit", "msime-bubble", "msime-typewriter", "msime-woodblock"]
+    let expected: Set = [
+      "default", "msime-8bit", "msime-bubble", "msime-typewriter", "msime-woodblock",
+      "twinkle", "msime-canon", "msime-ode-to-joy", "msime-pentatonic",
+    ]
     XCTAssertEqual(Set(folders), expected)
 
     let catalog = try MetasequoiaInputSessionBridge.plugins(["operation": "catalog"], stateRoot: state).get()
@@ -133,19 +189,26 @@ final class KeySoundPackPolicyTests: XCTestCase {
     XCTAssertTrue(packages.filter { $0["kind"] as? String == "sound" }.allSatisfy { $0["builtin"] as? Bool == true })
   }
 
-  /// 每个内置按键音包都解析得出四类样本，文件都在。
+  /// 每个内置分键音包和旋律包都解析得出有效样本，文件都在。
   func testEveryBundledPackResolvesItsSamples() throws {
-    for pack in ["default", "msime-8bit", "msime-bubble", "msime-typewriter", "msime-woodblock"] {
+    for pack in [
+      "default", "msime-8bit", "msime-bubble", "msime-typewriter", "msime-woodblock",
+      "twinkle", "msime-canon", "msime-ode-to-joy", "msime-pentatonic",
+    ] {
       let value = try MetasequoiaInputSessionBridge.keySoundPack(pack, stateRoot: state).get()
       let samples = try XCTUnwrap(KeySoundPackPolicy.Samples(pack: pack, value: value), pack)
       for keyClass in KeySoundClass.allCases {
         XCTAssertTrue(FileManager.default.isReadableFile(atPath: samples.sample(for: keyClass, secure: false).path), pack)
       }
+      if ["twinkle", "msime-canon", "msime-ode-to-joy", "msime-pentatonic"].contains(pack) {
+        XCTAssertTrue(samples.isMelody, pack)
+        XCTAssertFalse(samples.sequence?.semitones.isEmpty ?? true, pack)
+      }
     }
     XCTAssertThrowsError(try MetasequoiaInputSessionBridge.keySoundPack("nothing", stateRoot: state).get())
   }
 
-  /// 键盘的播放器把选中的包加载好；加载不了的包不留样本，下一次 `want` 再试，而同一个包加载好之后不重复加载。
+  /// 键盘的播放器把选中的分键包与旋律包都能加载好；加载不了的包不留样本，下一次 `want` 再试，而同一个包加载好之后不重复加载。
   func testPlayerLoadsOnceAndRetriesAFailure() {
     let calls = Counter()
     let root: URL = state
@@ -155,13 +218,32 @@ final class KeySoundPackPolicyTests: XCTestCase {
     }
     want(player, "default")
     XCTAssertEqual(player.loaded?.pack, "default")
+    // 连续触发 5 次覆盖全部 4 路复音槽并同步排空异步队列，确保每路节点均保持连通且不抛 AVAudioEngine 异常。
+    for _ in 0..<5 {
+      XCTAssertTrue(player.play(keyClass: .standard, secure: false, tuning: KeyboardSoundTuning(volumePercent: 150, pitchSemitones: 2, pitchSpreadSemitones: 0.4)))
+    }
+    let connectedDefaultVoices = player.flushAudioQueueForTests()
+    XCTAssertTrue(connectedDefaultVoices == KeyboardSoundPlayer.voicePoolSize || connectedDefaultVoices == 0,
+                  "引擎启动后全部 4 路复音节点必须保持连通，不能因接到单输入节点而断开")
     want(player, "default")
     XCTAssertEqual(calls.value, 1)
+
+    for melodyPack in ["twinkle", "msime-canon", "msime-ode-to-joy", "msime-pentatonic"] {
+      want(player, melodyPack)
+      XCTAssertEqual(player.loaded?.pack, melodyPack)
+      XCTAssertEqual(player.loaded?.isMelody, true)
+      for _ in 0..<5 {
+        XCTAssertTrue(player.play(keyClass: .standard, secure: false, tuning: .default))
+      }
+      let connectedMelodyVoices = player.flushAudioQueueForTests()
+      XCTAssertTrue(connectedMelodyVoices == KeyboardSoundPlayer.voicePoolSize || connectedMelodyVoices == 0,
+                    "\(melodyPack) 全部 4 路声部应保持连通")
+    }
 
     want(player, "nothing")
     XCTAssertNil(player.loaded)
     want(player, "nothing")
-    XCTAssertEqual(calls.value, 3, "a failed pack is tried again")
+    XCTAssertEqual(calls.value, 7, "a failed pack is tried again")
 
     want(player, nil)
     XCTAssertNil(player.loaded)

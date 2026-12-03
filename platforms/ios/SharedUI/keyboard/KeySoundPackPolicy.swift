@@ -50,22 +50,26 @@ enum KeySoundPackPolicy {
 
   // MARK: - 列表
 
-  /// 音效列表里的一项。
+  /// 音效列表里的一项（支持 `keys` 分键按键音包与 `sequence` 旋律包）。
   struct Pack: Equatable, Identifiable {
     let id: String
     let name: String
+    /// 是否为逐音变调的旋律包（`mode = "sequence"`）。
+    var isMelody = false
     /// 选中的包不在本机的目录里（例如旧版本选过、后来被删掉的包）：列出来让用户看得见当前选择，键盘这时退回系统按键音。
     var missing = false
   }
 
-  /// `msime_client_plugins` 的 `catalog` 里能当按键音播放的包：`kind = "sound"` 且 `mode = "keys"`，按目录给出的顺序（client-services 把内置包排在前面）。旋律包要逐音变调，iOS 不播，不列。没有名字的包用 id 显示；读不懂的 value 得到空列表。
+  /// `msime_client_plugins` 的 `catalog` 里能当按键音播放的包：`kind = "sound"` 且 `mode` 为 `"keys"` 或 `"sequence"`，按目录给出的顺序（client-services 把内置包排在前面）。没有名字的包用 id 显示；读不懂的 value 得到空列表。
   static func packs(inCatalog value: Any) -> [Pack] {
     guard let packages = (value as? [String: Any])?["packages"] as? [[String: Any]] else { return [] }
     return packages.compactMap { package in
-      guard package["kind"] as? String == "sound", package["mode"] as? String == "keys",
+      guard package["kind"] as? String == "sound",
+            let mode = package["mode"] as? String,
+            mode == "keys" || mode == "sequence",
             let id = package["id"] as? String, !id.isEmpty else { return nil }
       let name = package["name"] as? String ?? ""
-      return Pack(id: id, name: name.isEmpty ? id : name)
+      return Pack(id: id, name: name.isEmpty ? id : name, isMelody: mode == "sequence")
     }
   }
 
@@ -77,33 +81,70 @@ enum KeySoundPackPolicy {
 
   // MARK: - 样本
 
-  /// 一个按键音包里四类按键的样本。由 `msime_client_key_sound_pack` 的 value 读出：只接受 `mode = "keys"` 且有普通键样本的包，空格、回车和退格没有自己的样本时用普通键的。
-  struct Samples: Equatable {
+  /// 一个按键音包的样本定义：支持 `mode = "keys"`（普通键/空格/回车/退格）与 `mode = "sequence"`（单采样按半音阶序列逐音变调）。
+  struct Samples: Equatable, Sendable {
+    struct SequenceSpec: Equatable, Sendable {
+      static let defaultIdleResetSeconds: TimeInterval = 3.0
+
+      let sample: URL
+      let semitones: [Int]
+      let advanceOnCommitOnly: Bool
+      let idleResetSeconds: TimeInterval
+    }
+
     let pack: String
     let standard: URL
     let space: URL?
     let enter: URL?
     let backspace: URL?
+    let sequence: SequenceSpec?
 
-    init(pack: String, standard: URL, space: URL? = nil, enter: URL? = nil, backspace: URL? = nil) {
+    var isMelody: Bool { sequence != nil }
+
+    init(pack: String, standard: URL, space: URL? = nil, enter: URL? = nil, backspace: URL? = nil,
+         sequence: SequenceSpec? = nil) {
       self.pack = pack
       self.standard = standard
       self.space = space
       self.enter = enter
       self.backspace = backspace
+      self.sequence = sequence
     }
 
-    /// `value` 是 `msime_client_key_sound_pack` 应答里的 value；不是按键音包、没有普通键样本或路径不是绝对路径时为 nil。
+    /// `value` 是 `msime_client_key_sound_pack` 应答里的 value；支持 `mode = "keys"` 与 `mode = "sequence"`，缺核心样本或路径非绝对路径时返回 nil。
     init?(pack: String, value: Any) {
-      guard let value = value as? [String: Any], value["mode"] as? String == "keys",
-            let sounds = value["sounds"] as? [String: Any],
-            let standard = Self.file(sounds["default"]) else { return nil }
-      self.init(pack: pack, standard: standard, space: Self.file(sounds["space"]),
-                enter: Self.file(sounds["enter"]), backspace: Self.file(sounds["backspace"]))
+      guard let value = value as? [String: Any], let mode = value["mode"] as? String else { return nil }
+      switch mode {
+      case "keys":
+        guard let sounds = value["sounds"] as? [String: Any],
+              let standard = Self.file(sounds["default"]) else { return nil }
+        self.init(pack: pack, standard: standard, space: Self.file(sounds["space"]),
+                  enter: Self.file(sounds["enter"]), backspace: Self.file(sounds["backspace"]))
+      case "sequence":
+        guard let rawSeq = value["sequence"] as? [String: Any],
+              let sample = Self.file(rawSeq["sample"]),
+              let rawNotes = rawSeq["semitones"] as? [Any] else { return nil }
+        let semitones = rawNotes.compactMap { SharedNumber.strictInt($0) }
+          .map { Swift.min(24, Swift.max(-24, $0)) }
+        guard !semitones.isEmpty else { return nil }
+        let advanceOnCommitOnly = (rawSeq["advance"] as? String) == "commit"
+        let resetMillis = SharedNumber.strictInt(value["melody_idle_reset_millis"]) ?? 3000
+        let idleResetSeconds = max(0.5, TimeInterval(resetMillis) / 1000.0)
+        let spec = SequenceSpec(
+          sample: sample,
+          semitones: semitones,
+          advanceOnCommitOnly: advanceOnCommitOnly,
+          idleResetSeconds: idleResetSeconds
+        )
+        self.init(pack: pack, standard: sample, sequence: spec)
+      default:
+        return nil
+      }
     }
 
     /// 这一类按键播哪个样本。密码框里每个键都播普通键的声音：空格、回车和删除的声音不同，会让旁人听出密码里按了哪些键（与 HarmonyOS 的 `touchKeyClass` 相同）。
     func sample(for keyClass: KeySoundClass, secure: Bool) -> URL {
+      if let sequence { return sequence.sample }
       if secure { return standard }
       switch keyClass {
       case .standard: return standard
@@ -115,6 +156,7 @@ enum KeySoundPackPolicy {
 
     /// 要加载的文件，每个只出现一次，按普通键、空格、回车、退格的顺序。
     var files: [URL] {
+      if let sequence { return [sequence.sample] }
       var seen: [URL] = []
       for keyClass in KeySoundClass.allCases {
         let file = sample(for: keyClass, secure: false)
@@ -126,6 +168,29 @@ enum KeySoundPackPolicy {
     private static func file(_ value: Any?) -> URL? {
       guard let path = value as? String, path.hasPrefix("/") else { return nil }
       return URL(fileURLWithPath: path)
+    }
+  }
+
+  /// 旋律包音序游标：记录当前音符位置与上次演奏时间，停顿超过 `idleResetSeconds` 自动回到第一个音。
+  struct MelodyCursor: Equatable, Sendable {
+    private(set) var step = 0
+    private(set) var lastPlayedAt: TimeInterval?
+
+    mutating func reset() {
+      step = 0
+      lastPlayedAt = nil
+    }
+
+    /// 取出本次按键的半音偏移并推进游标；密码框固定返回 `0` 且不推进音序，防止旁听推测密码长度。
+    mutating func nextSemitones(for sequence: Samples.SequenceSpec, now: TimeInterval, secure: Bool) -> Double {
+      guard !sequence.semitones.isEmpty, !secure else { return 0 }
+      if let last = lastPlayedAt, now - last >= sequence.idleResetSeconds {
+        step = 0
+      }
+      let note = sequence.semitones[step % sequence.semitones.count]
+      step = (step + 1) % sequence.semitones.count
+      lastPlayedAt = now
+      return Double(note)
     }
   }
 

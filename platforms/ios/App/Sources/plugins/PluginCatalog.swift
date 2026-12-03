@@ -85,8 +85,8 @@ struct PluginPackage: Equatable, Identifiable, Sendable {
 
   var isMelody: Bool { kind == .sound && mode == "sequence" }
 
-  /// 这台设备用得上这个包：手机上起作用的那几种，音效包只算按键音效。
-  var usedOnPhone: Bool { PluginKind.phoneOrder.contains(kind) && !isMelody }
+  /// 这台设备用得上这个包：手机上起作用的那几种（音效包同时支持分键音与旋律包）。
+  var usedOnPhone: Bool { PluginKind.phoneOrder.contains(kind) }
 
   /// 类型显示名：旋律音效包是「音效包·旋律」，与 `packKindLabel` 相同。
   var kindLabel: String { isMelody ? "音效包·旋律" : kind.label }
@@ -255,9 +255,9 @@ struct PluginMissingSelection: Equatable, Identifiable, Sendable {
 
 /// 列表标记、启用与选用、删除后的清理和失败提示。
 enum PluginCatalogPolicy {
-  /// 当前方案能不能打开这一种表的模式。引擎只在全拼、双拼和五笔下打开 K 和 / 模式（`opens_table_modes`）；iOS 没有 Shift+K，K 模式只能从本地输入菜单进，而这个菜单只在全拼和双拼一系（含九键、14 键、18 键和手写）里有，五笔下没有；/ 模式在五笔下仍能从符号键盘的 `/` 进。
+  /// 当前方案能不能打开这一种表的模式。引擎只在全拼和五笔下打开对应模式；K 模式从本地输入菜单进，五笔下没有；/ 模式在五笔下仍能从符号键盘的 `/` 进。
   static func schemeOpensTableModes(_ scheme: ChineseInputScheme, kind: PluginKind) -> Bool {
-    let pinyin = (scheme.engineScheme == "quanpin" || scheme.engineScheme == "shuangpin") && scheme.writesChinese
+    let pinyin = scheme.engineScheme == "quanpin" && scheme.writesChinese
     return pinyin || (kind == .commandTable && scheme == .wubi)
   }
 
@@ -265,8 +265,8 @@ enum PluginCatalogPolicy {
   static func schemeTableModeNote(_ scheme: ChineseInputScheme, kind: PluginKind) -> String? {
     guard !schemeOpensTableModes(scheme, kind: kind) else { return nil }
     return kind == .commandTable
-      ? "当前输入方案「\(scheme.title)」打不开指令（/ 模式），切换到全拼、双拼或五笔后才能用。"
-      : "当前输入方案「\(scheme.title)」打不开快捷短语（K 模式），切换到全拼或双拼后才能用。"
+      ? "当前输入方案「\(scheme.title)」打不开指令（/ 模式），切换到全拼或五笔后才能用。"
+      : "当前输入方案「\(scheme.title)」打不开快捷短语（K 模式），切换到全拼后才能用。"
   }
 
   /// 列表行尾的标记：正在用的按键音效包是「使用中」，按键音关着时是「已选 · 按键音未开」；启用的短语表、指令表标出排位，方案打不开或模式关着时先说这个；辅助码表标出用在哪个方案上。与 `packMarker` 相同，iOS 没有上屏音和成就音效，所以按键音效包只看按键音开关。
@@ -275,7 +275,7 @@ enum PluginCatalogPolicy {
     let schemeOpens = schemeOpensTableModes(scheme, kind: pack.kind)
     switch pack.kind {
     case .sound:
-      guard !pack.isMelody, preferences.keySoundPack == pack.id else { return nil }
+      guard preferences.keySoundPack == pack.id else { return nil }
       return soundEnabled ? "使用中" : "已选 · 按键音未开"
     case .commandTable:
       guard let position = preferences.commandTables.firstIndex(of: pack.id) else { return nil }
@@ -292,11 +292,9 @@ enum PluginCatalogPolicy {
     }
   }
 
-  /// 辅助码表用在哪个方案上：「用于全拼」「用于双拼」「用于全拼和双拼」，都没用时为 nil。
+  /// 辅助码表是否用于全拼；未用于全拼时为 nil。
   static func helpcodeUses(_ preferences: PluginPreferences, id: String) -> String? {
-    let schemes = [preferences.helpcodeQuanpin == id ? "全拼" : nil, preferences.helpcodeShuangpin == id ? "双拼" : nil]
-      .compactMap { $0 }
-    return schemes.isEmpty ? nil : "用于\(schemes.joined(separator: "和"))"
+    preferences.helpcodeQuanpin == id ? "用于全拼" : nil
   }
 
   /// 选中但已不在目录里的包。只在读到了目录之后才有意义；内置音效包随包带着，找不到时（设置 App 没找到键盘扩展里的 `sound-packs`）也照样列出来。
@@ -313,11 +311,10 @@ enum PluginCatalogPolicy {
         missing.append(PluginMissingSelection(kind: kind, id: id, uses: [use], mismatched: mismatched))
       }
     }
-    add(.sound, preferences.keySoundPack, "当前音效包", keys: true)
+    add(.sound, preferences.keySoundPack, "当前音效包")
     for id in preferences.commandTables { add(.commandTable, id, "已启用的指令表") }
     for id in preferences.phraseTables { add(.phraseTable, id, "已启用的短语表") }
     add(.helpcode, preferences.helpcodeQuanpin, "全拼辅助码")
-    add(.helpcode, preferences.helpcodeShuangpin, "双拼辅助码")
     return missing
   }
 

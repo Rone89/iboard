@@ -170,11 +170,15 @@ final class NineKeyStripSpellingBar: UIView {
   private let itemIdentifierPrefix: String
   private let showsSeparators: Bool
   private let stack = UIStackView()
+  private let readingPrefixLabel = UILabel()
+  private let readingPrefixDivider = UIView()
   private let previewLabel = UILabel()
   private var buttons: [KeyboardKeyButton] = []
   private var separators: [UIView] = []
   private var appliedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = []
   private(set) var appliedSelectedIndex: Int?
+  private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
+  private var scrollLeadingAfterPrefixConstraint: NSLayoutConstraint?
 
   init(
     accessibilityIdentifier: String = "nineKeyStripSpellingBar",
@@ -205,6 +209,22 @@ final class NineKeyStripSpellingBar: UIView {
     stack.translatesAutoresizingMaskIntoConstraints = false
     scrollView.addSubview(stack)
 
+    readingPrefixLabel.isHidden = true
+    readingPrefixLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
+    readingPrefixLabel.lineBreakMode = .byTruncatingHead
+    readingPrefixLabel.isUserInteractionEnabled = false
+    readingPrefixLabel.accessibilityIdentifier = "\(accessibilityIdentifier)_readingPrefix"
+    readingPrefixLabel.setContentHuggingPriority(.required, for: .horizontal)
+    readingPrefixLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+    readingPrefixLabel.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(readingPrefixLabel)
+
+    readingPrefixDivider.isHidden = true
+    readingPrefixDivider.isUserInteractionEnabled = false
+    readingPrefixDivider.accessibilityElementsHidden = true
+    readingPrefixDivider.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(readingPrefixDivider)
+
     previewLabel.isHidden = true
     previewLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
     previewLabel.lineBreakMode = .byTruncatingHead
@@ -213,14 +233,32 @@ final class NineKeyStripSpellingBar: UIView {
     previewLabel.translatesAutoresizingMaskIntoConstraints = false
     addSubview(previewLabel)
 
+    let leadingEdge = scrollView.leadingAnchor.constraint(equalTo: leadingAnchor)
+    let leadingAfterPrefix = scrollView.leadingAnchor.constraint(equalTo: readingPrefixDivider.trailingAnchor, constant: 4)
+    scrollLeadingToEdgeConstraint = leadingEdge
+    scrollLeadingAfterPrefixConstraint = leadingAfterPrefix
+
+    let dividerWidth = readingPrefixDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0))
+    let dividerHeight = readingPrefixDivider.heightAnchor.constraint(equalToConstant: 14)
+    dividerHeight.priority = .defaultHigh
+    let prefixMaxWidth = readingPrefixLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
+    prefixMaxWidth.priority = .defaultHigh
+
     let stackHeight = stack.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
     stackHeight.priority = .init(998)
     NSLayoutConstraint.activate([
-      scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+      leadingEdge,
       scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
       scrollView.topAnchor.constraint(equalTo: topAnchor),
       scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-      previewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+      readingPrefixLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+      readingPrefixLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+      prefixMaxWidth,
+      readingPrefixDivider.leadingAnchor.constraint(equalTo: readingPrefixLabel.trailingAnchor, constant: 8),
+      readingPrefixDivider.centerYAnchor.constraint(equalTo: centerYAnchor),
+      dividerWidth,
+      dividerHeight,
+      previewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
       previewLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
       previewLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
       stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
@@ -234,13 +272,23 @@ final class NineKeyStripSpellingBar: UIView {
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  /// 滑行拖动实时预览态：在常驻顶栏行里直接展示当前解出的实时拼音串（不拦截触摸），抬手后无缝切回可选拼音按钮。
+  /// 切换九键左侧当前完整未确认拼音前缀的显示状态与约束。
+  private func setReadingPrefixVisible(_ visible: Bool) {
+    if readingPrefixLabel.isHidden == visible { readingPrefixLabel.isHidden = !visible }
+    if readingPrefixDivider.isHidden == visible { readingPrefixDivider.isHidden = !visible }
+    scrollLeadingToEdgeConstraint?.isActive = !visible
+    scrollLeadingAfterPrefixConstraint?.isActive = visible
+  }
+
+  /// 26 键输入 / 滑行实时预览态：在候选词上方行里直接展示当前未确认拼音串（不拦截触摸），空态自动折叠归零。
   func showPreviewReading(
     _ reading: String,
     skin: KeyboardTheme,
     palette: CandidatePalette?
   ) {
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
+    readingPrefixLabel.text = nil
+    setReadingPrefixVisible(false)
     previewLabel.text = reading
     previewLabel.textColor = usesDesktopPalette
       ? (palette?.preeditText ?? palette?.secondary ?? skin.secondary)
@@ -249,8 +297,10 @@ final class NineKeyStripSpellingBar: UIView {
     if !scrollView.isHidden { scrollView.isHidden = true }
   }
 
-  /// 退出滑行实时预览态：隐藏并清空拼音预览标签，恢复常规候选拼音滚动条。
+  /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条。
   func clearPreviewReading() {
+    readingPrefixLabel.text = nil
+    setReadingPrefixVisible(false)
     previewLabel.text = nil
     if !previewLabel.isHidden { previewLabel.isHidden = true }
     if scrollView.isHidden { scrollView.isHidden = false }
@@ -260,12 +310,28 @@ final class NineKeyStripSpellingBar: UIView {
   func update(
     items: [NineKeySpellingCyclePolicy.DisplayedItem],
     selectedIndex: Int? = nil,
+    readingPrefix: String? = nil,
     skin: KeyboardTheme,
     palette: CandidatePalette?,
     canvasLoaded: Bool
   ) {
     if !previewLabel.isHidden { previewLabel.isHidden = true }
     if scrollView.isHidden { scrollView.isHidden = false }
+    let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
+    let separatorColor: UIColor = usesDesktopPalette
+      ? (palette?.border ?? skin.hairline)
+      : skin.keyForeground.withAlphaComponent(0.20)
+    if let readingPrefix, !readingPrefix.isEmpty {
+      readingPrefixLabel.text = readingPrefix
+      readingPrefixLabel.textColor = usesDesktopPalette
+        ? (palette?.preeditText ?? palette?.secondary ?? skin.secondary)
+        : skin.keyForeground.withAlphaComponent(0.84)
+      readingPrefixDivider.backgroundColor = separatorColor
+      setReadingPrefixVisible(true)
+    } else {
+      readingPrefixLabel.text = nil
+      setReadingPrefixVisible(false)
+    }
     let listChanged = appliedItems != items
     let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
     let selectionChanged = appliedSelectedIndex != validSelected
@@ -289,10 +355,6 @@ final class NineKeyStripSpellingBar: UIView {
     let insets = showsSeparators
       ? NSDirectionalEdgeInsets(top: 2, leading: 13, bottom: 2, trailing: 13)
       : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
-    let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
-    let separatorColor: UIColor = usesDesktopPalette
-      ? (palette?.border ?? skin.hairline)
-      : skin.keyForeground.withAlphaComponent(0.20)
 
     UIView.performWithoutAnimation {
       for (index, button) in buttons.enumerated() {

@@ -87,6 +87,20 @@ final class KeyboardKeyButton: UIButton {
   /// 以这个透明度叠在底色上的黑色，看起来就是设计稿的 `brightness(.86)`。
   static let keyPressShade: CGFloat = 0.14
   static let pressDuration: TimeInterval = 0.06
+  /// 极快盲打时键帽按下高亮的最小视觉保持时长（秒），参考 Y 键盘 `minimumFlash`：
+  /// 仅延迟视觉复原、绝不延迟输入上屏与声振，避免 30ms 内抬手的轻点在屏幕上“一帧闪没”。
+  static let minimumPressFlashDuration: TimeInterval = 0.055
+
+  /// 计算松手时键帽视觉高亮还需补足的最小保持时长（秒）。
+  static func remainingPressFlashDelay(
+    pressBeganAt: CFTimeInterval,
+    now: CFTimeInterval,
+    minimumDuration: TimeInterval = minimumPressFlashDuration
+  ) -> TimeInterval {
+    guard pressBeganAt > 0, now.isFinite, minimumDuration > 0 else { return 0 }
+    let elapsed = max(0, now - pressBeganAt)
+    return max(0, minimumDuration - elapsed)
+  }
 
   override var isHighlighted: Bool {
     didSet {
@@ -96,19 +110,161 @@ final class KeyboardKeyButton: UIButton {
     }
   }
 
-  /// 按住时叠在按键底色上的黑色。它是按钮的子图层，不属于 configuration 的背景，所以逐键改写背景的皮肤处理（`applyKeyboardSkin`）不会把它丢掉。
+  private struct WeakKeyRef {
+    weak var button: KeyboardKeyButton?
+  }
+
+  private struct RestingShadow {
+    var color: CGColor?
+    var opacity: Float
+    var radius: CGFloat
+    var offset: CGSize
+  }
+
+  /// 按住时叠在按键底色上的黑色/白色压暗提亮层。它是按钮的子图层，不属于 configuration 的背景，所以逐键改写背景的皮肤处理（`applyKeyboardSkin`）不会把它丢掉。
   private var pressShade: CAShapeLayer?
   private var appliedPressShadeBounds = CGRect.zero
   private var appliedPressShadeRadius: CGFloat = -1
+  /// 「玻璃微光」/「果冻弹润」/「空格轨道板」按需懒加载的径向内高光与细边提亮层（零常驻 Metal 纹理，用完归零透明度）。
+  private var pressGlowLayer: CAGradientLayer?
+  private var pressGlowMaskLayer: CAShapeLayer?
+  private var pressRimLayer: CAShapeLayer?
   /// `.opacity` 调暗之前按钮的 alpha，松手时恢复。
   private var restingAlpha: CGFloat?
+  /// 按钮静止态投影基准（由 `decorateKey` 经 `setRestingShadow` 写入，按压时动态收紧制造下沉纵深感）。
+  private var restingShadow: RestingShadow?
+  private var currentShadowCollapseFactor: CGFloat = 0
+  /// 本次按压高亮起始时间（用于 `minimumPressFlashDuration` 视觉保底）。
+  private var pressHighlightBeganAt: CFTimeInterval = 0
+  private var pendingPressReleaseWork: DispatchWorkItem?
+  /// 本次按压是否由真实触摸 `beginTracking` 触发（用于弹泡最小驻留同步，不改变程序化高亮切换的同步行为）。
+  private var pressInitiatedByTouch = false
+  /// 本次按压的归一化横向落点（`-1` 最左 ~ `+1` 最右），供空格偏心 3D 倾角与玻璃内高光中心定位。
+  var pressNormalizedTouchX: CGFloat = 0
+  /// 仅供单元测试显式开启弹泡最小驻留校验。
+  var forcesMinimumPreviewHoldForTesting = false
+  /// 当前是否处于视觉按压态及其规格（供组合变换与邻键微推互斥判定）。
+  private var isVisuallyPressed = false
+  private var currentPressedSpec: KeyboardPressTransformSpec?
+  /// 当前图层是否应用了带透视 `m34` 的 3D 变换（避免与 `UIView.transform` 混用）。
+  private var hasActive3DTransform = false
+  /// 由相邻按键触发的横向微推偏移与来源键（弱引用防止快打连按互相覆盖）。
+  private var neighborNudgeOffsetX: CGFloat = 0
+  private weak var neighborNudgeSource: KeyboardKeyButton?
+  private var nudgedNeighbors: [WeakKeyRef] = []
+
+  /// 空格键是否正处于光标轨道板拖拽态（由 `KeyboardViewController.setSpaceCursorDimmed` 同步）。
+  var isCursorTrackpadActive = false {
+    didSet {
+      guard isCursorTrackpadActive != oldValue else { return }
+      applyCursorTrackpadVisuals(animated: window != nil && animatesPressFeedback)
+    }
+  }
+
+  /// 更新按钮静止态投影参数（皮肤刷新时调用），若按键正处于按下状态则同步维持当前收紧比例。
+  func setRestingShadow(color: CGColor?, opacity: Float, radius: CGFloat, offset: CGSize) {
+    restingShadow = RestingShadow(color: color, opacity: opacity, radius: radius, offset: offset)
+    layer.shadowColor = color
+    layer.shadowOpacity = opacity
+    if currentShadowCollapseFactor > 0, opacity > 0 {
+      setShadowCollapse(currentShadowCollapseFactor, duration: 0)
+    } else {
+      layer.shadowRadius = radius
+      layer.shadowOffset = offset
+    }
+  }
+
+  /// 供测试与内部查询当前邻键横向偏移量。
+  var activeNeighborNudgeOffsetX: CGFloat { neighborNudgeOffsetX }
 
   private func updatePressFeedback() {
+    pendingPressReleaseWork?.cancel()
+    pendingPressReleaseWork = nil
     let pressed = isHighlighted && isEnabled
     guard window != nil else {
       resetPressFeedback()
       return
     }
+    let usesMinimumFlash = animatesPressFeedback && (pressFeedback == .key || pressFeedback == .lokeyKey)
+    if pressed {
+      pressHighlightBeganAt = usesMinimumFlash ? CACurrentMediaTime() : 0
+      applyPressFeedbackVisuals(pressed: true)
+      return
+    }
+    let remaining = usesMinimumFlash
+      ? Self.remainingPressFlashDelay(pressBeganAt: pressHighlightBeganAt, now: CACurrentMediaTime())
+      : 0
+    pressHighlightBeganAt = 0
+    if remaining > 0.002 {
+      let work = DispatchWorkItem { [weak self] in
+        guard let self, self.window != nil, !(self.isHighlighted && self.isEnabled) else { return }
+        self.pendingPressReleaseWork = nil
+        self.applyPressFeedbackVisuals(pressed: false)
+      }
+      pendingPressReleaseWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    } else {
+      applyPressFeedbackVisuals(pressed: false)
+    }
+  }
+
+  private var isRaisedKeyMaterial: Bool {
+    (configuration?.background.customView as? SkinKeySurfaceView)?.design.normalized.keyMaterial == .raised
+  }
+
+  private func applyPressFeedbackVisuals(pressed: Bool) {
+    if pressFeedback == .key {
+      let style = KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
+      if pressed {
+        let spec = KeyboardPressTransformSpec.resolve(
+          style: style,
+          keySize: bounds.size,
+          role: pressSoundClass,
+          normalizedTouchX: pressNormalizedTouchX,
+          isRaisedMaterial: isRaisedKeyMaterial
+        )
+        isVisuallyPressed = true
+        currentPressedSpec = spec
+        applyComposedKeyTransform(duration: 0, damping: 1, velocity: 0)
+        setPressShade(spec.shadeOpacity, duration: 0)
+        setPressGlow(spec.glowOpacity, rimOpacity: spec.rimOpacity, duration: 0)
+        setShadowCollapse(spec.shadowCollapseFactor, duration: 0)
+        if style.supportsNeighborNudge,
+           !sitsInScrollableContent,
+           KeyboardFeedbackPreference.neighborNudgeEnabled(in: Self.sharedFeedbackDefaults) {
+          applyNeighborNudges(style: style)
+        }
+      } else {
+        let releaseSpec = currentPressedSpec ?? KeyboardPressTransformSpec.resolve(
+          style: style,
+          keySize: bounds.size,
+          role: pressSoundClass,
+          normalizedTouchX: 0,
+          isRaisedMaterial: isRaisedKeyMaterial
+        )
+        isVisuallyPressed = false
+        currentPressedSpec = nil
+        pressNormalizedTouchX = 0
+        clearNeighborNudges(releaseSpec: releaseSpec)
+        if isCursorTrackpadActive {
+          applyCursorTrackpadVisuals(animated: animatesPressFeedback)
+          return
+        }
+        let duration = animatesPressFeedback ? releaseSpec.releaseDuration : 0
+        applyComposedKeyTransform(
+          duration: duration,
+          damping: releaseSpec.releaseDamping,
+          velocity: releaseSpec.releaseVelocity
+        )
+        setPressShade(0, duration: duration)
+        setPressGlow(0, rimOpacity: 0, duration: duration)
+        setShadowCollapse(0, duration: duration)
+      }
+      return
+    }
+
+    isVisuallyPressed = pressed
+    currentPressedSpec = nil
     let scale: CGFloat, shade: CGFloat
     var opacity: CGFloat?
     switch pressFeedback {
@@ -140,6 +296,8 @@ final class KeyboardKeyButton: UIButton {
     let duration = (pressed || !animatesPressFeedback) ? 0 : KeyPressMotion.duration(for: pressFeedback)
     KeyPressMotion.animate(self, scale: scale, duration: duration)
     setPressShade(shade, duration: duration)
+    setPressGlow(0, rimOpacity: 0, duration: duration)
+    setShadowCollapse(0, duration: duration)
     if let opacity {
       if duration == 0 {
         layer.removeAnimation(forKey: "opacity")
@@ -149,6 +307,346 @@ final class KeyboardKeyButton: UIButton {
           self.alpha = opacity
         }
       }
+    }
+  }
+
+  private func applyCursorTrackpadVisuals(animated: Bool) {
+    guard window != nil else {
+      if !isCursorTrackpadActive { resetPressFeedback() }
+      return
+    }
+    let style = KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
+    let spec = KeyboardPressTransformSpec.spaceCursorDragSpec(style: style)
+    let duration: TimeInterval = animated ? (isCursorTrackpadActive ? 0.12 : spec.releaseDuration) : 0
+    if isCursorTrackpadActive {
+      pressNormalizedTouchX = 0
+      applyComposedKeyTransform(duration: duration, damping: 0.90, velocity: 0.2)
+      setPressShade(spec.shadeOpacity, duration: duration)
+      setPressGlow(spec.glowOpacity, rimOpacity: spec.rimOpacity, duration: duration)
+      setShadowCollapse(spec.shadowCollapseFactor, duration: duration)
+    } else if !isVisuallyPressed {
+      applyComposedKeyTransform(
+        duration: duration,
+        damping: spec.releaseDamping,
+        velocity: spec.releaseVelocity
+      )
+      setPressShade(0, duration: duration)
+      setPressGlow(0, rimOpacity: 0, duration: duration)
+      setShadowCollapse(0, duration: duration)
+    }
+  }
+
+  /// 统一合成按键自身按压形变（2D 缩放/位移与空格 3D 倾角）、光标轨道板锁定态及邻键横向微推，避免不同效果互相踩踏变换矩阵。
+  private func applyComposedKeyTransform(duration: TimeInterval, damping: CGFloat, velocity: CGFloat) {
+    guard !UIAccessibility.isReduceMotionEnabled, window != nil else {
+      layer.removeAnimation(forKey: "transform")
+      layer.transform = CATransform3DIdentity
+      transform = .identity
+      hasActive3DTransform = false
+      return
+    }
+    let scaleX: CGFloat
+    let scaleY: CGFloat
+    let tx: CGFloat
+    let ty: CGFloat
+    let tiltY: CGFloat
+    if isCursorTrackpadActive {
+      let spec = KeyboardPressTransformSpec.spaceCursorDragSpec(
+        style: KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
+      )
+      scaleX = spec.scaleX
+      scaleY = spec.scaleY
+      tx = spec.translateX
+      ty = spec.translateY
+      tiltY = 0
+    } else if isVisuallyPressed, let spec = currentPressedSpec {
+      scaleX = spec.scaleX
+      scaleY = spec.scaleY
+      tx = spec.translateX
+      ty = spec.translateY
+      tiltY = spec.tiltYRadians
+    } else {
+      scaleX = 1
+      scaleY = 1
+      tx = neighborNudgeOffsetX
+      ty = 0
+      tiltY = 0
+    }
+
+    if abs(tiltY) > 0.0001 {
+      var target3D = CATransform3DIdentity
+      target3D.m34 = -1.0 / 520.0
+      target3D = CATransform3DTranslate(target3D, tx, ty, 0)
+      target3D = CATransform3DRotate(target3D, tiltY, 0, 1, 0)
+      target3D = CATransform3DScale(target3D, scaleX, scaleY, 1)
+      hasActive3DTransform = true
+      KeyPressMotion.animate3D(self, transform: target3D, duration: duration, damping: damping, velocity: velocity)
+      return
+    }
+
+    let isIdentity = scaleX == 1 && scaleY == 1 && tx == 0 && ty == 0
+    let target2D = isIdentity
+      ? CGAffineTransform.identity
+      : CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY, tx: tx, ty: ty)
+    if hasActive3DTransform {
+      let target3D = CATransform3DMakeAffineTransform(target2D)
+      KeyPressMotion.animate3D(self, transform: target3D, duration: duration, damping: damping, velocity: velocity)
+      hasActive3DTransform = false
+      if duration == 0 {
+        layer.transform = CATransform3DIdentity
+        UIView.performWithoutAnimation { self.transform = target2D }
+      }
+      return
+    }
+    KeyPressMotion.animate(self, transform: target2D, duration: duration, damping: damping, velocity: velocity)
+  }
+
+  private func setShadowCollapse(_ factor: CGFloat, duration: TimeInterval) {
+    let clamped = min(1, max(0, factor))
+    if restingShadow == nil, layer.shadowOpacity > 0 {
+      restingShadow = RestingShadow(
+        color: layer.shadowColor,
+        opacity: layer.shadowOpacity,
+        radius: layer.shadowRadius,
+        offset: layer.shadowOffset
+      )
+    }
+    guard let rest = restingShadow, rest.opacity > 0 else {
+      currentShadowCollapseFactor = 0
+      return
+    }
+    currentShadowCollapseFactor = clamped
+    let targetOffset = CGSize(
+      width: rest.offset.width,
+      height: rest.offset.height * (1 - 0.80 * clamped)
+    )
+    let targetRadius = rest.radius * (1 - 0.50 * clamped)
+    let effectiveDuration = UIAccessibility.isReduceMotionEnabled ? 0 : duration
+    if effectiveDuration == 0 {
+      layer.removeAnimation(forKey: "msime.shadowOffset")
+      layer.removeAnimation(forKey: "msime.shadowRadius")
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      layer.shadowOffset = targetOffset
+      layer.shadowRadius = targetRadius
+      CATransaction.commit()
+      return
+    }
+    let fromOffset = layer.presentation()?.shadowOffset ?? layer.shadowOffset
+    let fromRadius = layer.presentation()?.shadowRadius ?? layer.shadowRadius
+    let offsetAnim = CABasicAnimation(keyPath: "shadowOffset")
+    offsetAnim.fromValue = NSValue(cgSize: fromOffset)
+    offsetAnim.toValue = NSValue(cgSize: targetOffset)
+    offsetAnim.duration = effectiveDuration
+    offsetAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    let radiusAnim = CABasicAnimation(keyPath: "shadowRadius")
+    radiusAnim.fromValue = fromRadius
+    radiusAnim.toValue = targetRadius
+    radiusAnim.duration = effectiveDuration
+    radiusAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    layer.shadowOffset = targetOffset
+    layer.shadowRadius = targetRadius
+    CATransaction.commit()
+    layer.add(offsetAnim, forKey: "msime.shadowOffset")
+    layer.add(radiusAnim, forKey: "msime.shadowRadius")
+  }
+
+  private func setPressGlow(_ glowOpacity: CGFloat, rimOpacity: CGFloat, duration: TimeInterval) {
+    let wantsGlow = glowOpacity > 0.001 && hasVisibleFill
+    let wantsRim = rimOpacity > 0.001 && hasVisibleFill
+    let hasGlow = (pressGlowLayer?.opacity ?? 0) > 0.001
+    let hasRim = (pressRimLayer?.opacity ?? 0) > 0.001
+    guard wantsGlow || wantsRim || hasGlow || hasRim else { return }
+
+    let isDarkSurface = pressShadeFillColor == .white
+    if wantsGlow || hasGlow {
+      let glow = pressGlowLayer ?? {
+        let g = CAGradientLayer()
+        g.type = .radial
+        g.opacity = 0
+        g.locations = [0, 0.58, 1]
+        pressGlowLayer = g
+        return g
+      }()
+      if wantsGlow {
+        let accent = KeyboardTheme.current.accent.resolvedColor(with: traitCollection)
+        glow.colors = isDarkSurface
+          ? [
+              UIColor.white.withAlphaComponent(0.55).cgColor,
+              accent.withAlphaComponent(0.20).cgColor,
+              UIColor.clear.cgColor,
+            ]
+          : [
+              UIColor.white.withAlphaComponent(0.92).cgColor,
+              accent.withAlphaComponent(0.22).cgColor,
+              UIColor.clear.cgColor,
+            ]
+        let centerX = min(0.82, max(0.18, 0.5 + pressNormalizedTouchX * 0.24))
+        glow.startPoint = CGPoint(x: centerX, y: 0.36)
+        glow.endPoint = CGPoint(x: centerX + 0.68, y: 1.18)
+        if layer.sublayers?.last !== glow { layer.addSublayer(glow) }
+        layoutPressGlowAndRim()
+      }
+      CATransaction.begin()
+      if duration == 0 {
+        CATransaction.setDisableActions(true)
+        glow.removeAnimation(forKey: "opacity")
+      }
+      CATransaction.setAnimationDuration(duration)
+      CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+      glow.opacity = wantsGlow ? Float(glowOpacity) : 0
+      CATransaction.commit()
+    }
+
+    if wantsRim || hasRim {
+      let rim = pressRimLayer ?? {
+        let r = CAShapeLayer()
+        r.fillColor = nil
+        r.lineWidth = 0.85
+        r.opacity = 0
+        pressRimLayer = r
+        return r
+      }()
+      if wantsRim {
+        let accent = KeyboardTheme.current.accent.resolvedColor(with: traitCollection)
+        rim.strokeColor = (isDarkSurface
+          ? UIColor.white.withAlphaComponent(0.65)
+          : accent.withAlphaComponent(0.42)).cgColor
+        if layer.sublayers?.last !== rim { layer.addSublayer(rim) }
+        layoutPressGlowAndRim()
+      }
+      CATransaction.begin()
+      if duration == 0 {
+        CATransaction.setDisableActions(true)
+        rim.removeAnimation(forKey: "opacity")
+      }
+      CATransaction.setAnimationDuration(duration)
+      CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+      rim.opacity = wantsRim ? Float(rimOpacity) : 0
+      CATransaction.commit()
+    }
+  }
+
+  private func layoutPressGlowAndRim() {
+    let background = configuration?.background
+    let surface = background?.customView as? SkinKeySurfaceView
+    let insets = background?.backgroundInsets ?? .zero
+    let rect = bounds.inset(by: UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing))
+    guard rect.width > 1, rect.height > 1 else { return }
+
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if let surface {
+      let design = surface.design.normalized
+      let depth: CGFloat = design.keyMaterial == .raised ? 3 * surface.scale : 0
+      let face = rect.insetBy(dx: surface.scale, dy: surface.scale).inset(by: UIEdgeInsets(top: 0, left: 0, bottom: depth, right: 0))
+      let shape = design.keyShape ?? .rounded
+      let radius = min(design.cornerRadius * surface.scale, min(face.width, face.height) / 2)
+      let path = SkinKeySurfaceView.path(in: face, shape: shape, radius: radius).cgPath
+      if let glow = pressGlowLayer {
+        if shape == .rounded || shape == .capsule {
+          glow.mask = nil
+          glow.frame = face
+          glow.cornerRadius = shape == .capsule ? min(face.width, face.height) / 2 : max(radius, 0)
+          glow.cornerCurve = .continuous
+          glow.masksToBounds = true
+        } else {
+          glow.frame = bounds
+          glow.cornerRadius = 0
+          glow.masksToBounds = false
+          let mask = pressGlowMaskLayer ?? CAShapeLayer()
+          mask.frame = bounds
+          mask.path = path
+          pressGlowMaskLayer = mask
+          glow.mask = mask
+        }
+      }
+      if let rim = pressRimLayer {
+        rim.frame = bounds
+        rim.path = path
+      }
+    } else {
+      let radius = background?.cornerRadius ?? KeyboardTheme.current.cornerRadius
+      let clamped = max(min(radius, min(rect.width, rect.height) / 2), 0)
+      if let glow = pressGlowLayer {
+        glow.mask = nil
+        glow.frame = rect
+        glow.cornerRadius = clamped
+        glow.cornerCurve = .continuous
+        glow.masksToBounds = true
+      }
+      if let rim = pressRimLayer {
+        rim.frame = bounds
+        let rimRect = rect.insetBy(dx: 0.45, dy: 0.45)
+        rim.path = UIBezierPath(roundedRect: rimRect, cornerRadius: max(clamped - 0.45, 0)).cgPath
+      }
+    }
+    CATransaction.commit()
+  }
+
+  private func applyNeighborNudges(style: KeyboardPressStyle) {
+    clearNeighborNudges(releaseSpec: nil)
+    guard !UIAccessibility.isReduceMotionEnabled,
+          let stack = superview as? UIStackView, stack.axis == .horizontal else { return }
+    let siblings = stack.arrangedSubviews.compactMap { view -> KeyboardKeyButton? in
+      guard !view.isHidden, let button = view as? KeyboardKeyButton, button.pressFeedback == .key else { return nil }
+      return button
+    }
+    guard let index = siblings.firstIndex(where: { $0 === self }) else { return }
+    for distance in 1...2 {
+      if index - distance >= 0 {
+        let offset = KeyboardPressTransformSpec.neighborNudgeOffset(style: style, distance: distance, direction: -1)
+        if offset != 0 {
+          let neighbor = siblings[index - distance]
+          neighbor.receiveNeighborNudge(offsetX: offset, from: self)
+          nudgedNeighbors.append(WeakKeyRef(button: neighbor))
+        }
+      }
+      if index + distance < siblings.count {
+        let offset = KeyboardPressTransformSpec.neighborNudgeOffset(style: style, distance: distance, direction: 1)
+        if offset != 0 {
+          let neighbor = siblings[index + distance]
+          neighbor.receiveNeighborNudge(offsetX: offset, from: self)
+          nudgedNeighbors.append(WeakKeyRef(button: neighbor))
+        }
+      }
+    }
+  }
+
+  private func clearNeighborNudges(releaseSpec: KeyboardPressTransformSpec?) {
+    guard !nudgedNeighbors.isEmpty else { return }
+    let targets = nudgedNeighbors
+    nudgedNeighbors.removeAll(keepingCapacity: true)
+    let duration = releaseSpec.map { max($0.releaseDuration, 0.16) } ?? 0
+    let damping = releaseSpec.map { min($0.releaseDamping, 0.80) } ?? 1
+    let velocity = releaseSpec.map { max($0.releaseVelocity, 0.35) } ?? 0
+    for ref in targets {
+      ref.button?.releaseNeighborNudge(from: self, duration: duration, damping: damping, velocity: velocity)
+    }
+  }
+
+  private func receiveNeighborNudge(offsetX: CGFloat, from source: KeyboardKeyButton) {
+    guard window != nil, !UIAccessibility.isReduceMotionEnabled else { return }
+    neighborNudgeSource = source
+    neighborNudgeOffsetX = offsetX
+    if !isVisuallyPressed && !isCursorTrackpadActive {
+      applyComposedKeyTransform(duration: animatesPressFeedback ? 0.05 : 0, damping: 1.0, velocity: 0)
+    }
+  }
+
+  private func releaseNeighborNudge(
+    from source: KeyboardKeyButton,
+    duration: TimeInterval,
+    damping: CGFloat,
+    velocity: CGFloat
+  ) {
+    guard neighborNudgeSource === source else { return }
+    neighborNudgeSource = nil
+    neighborNudgeOffsetX = 0
+    if !isVisuallyPressed && !isCursorTrackpadActive {
+      applyComposedKeyTransform(duration: animatesPressFeedback ? duration : 0, damping: damping, velocity: velocity)
     }
   }
 
@@ -259,15 +757,49 @@ final class KeyboardKeyButton: UIButton {
     CATransaction.commit()
   }
 
-  /// 一次清掉按下留下的所有痕迹：变换、遮罩和调暗的 alpha。
+  /// 一次清掉按下留下的所有痕迹：变换、3D 倾角、遮罩、微光、阴影收紧、邻键微推和调暗的 alpha。
   private func resetPressFeedback() {
+    pendingPressReleaseWork?.cancel()
+    pendingPressReleaseWork = nil
+    pressHighlightBeganAt = 0
+    isVisuallyPressed = false
+    currentPressedSpec = nil
+    pressInitiatedByTouch = false
+    pressNormalizedTouchX = 0
+    neighborNudgeOffsetX = 0
+    neighborNudgeSource = nil
+    clearNeighborNudges(releaseSpec: nil)
     layer.removeAllAnimations()
+    layer.transform = CATransform3DIdentity
     transform = .identity
+    hasActive3DTransform = false
     if let shade = pressShade {
       shade.removeAllAnimations()
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       shade.opacity = 0
+      CATransaction.commit()
+    }
+    if let glow = pressGlowLayer {
+      glow.removeAllAnimations()
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      glow.opacity = 0
+      CATransaction.commit()
+    }
+    if let rim = pressRimLayer {
+      rim.removeAllAnimations()
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      rim.opacity = 0
+      CATransaction.commit()
+    }
+    if let rest = restingShadow {
+      currentShadowCollapseFactor = 0
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      layer.shadowOffset = rest.offset
+      layer.shadowRadius = rest.radius
       CATransaction.commit()
     }
     if let resting = restingAlpha {
@@ -299,12 +831,15 @@ final class KeyboardKeyButton: UIButton {
     if window == nil {
       if Self.activeRolloverKey === self { Self.activeRolloverKey = nil }
       committedByRollover = false
+      isCursorTrackpadActive = false
       resetPressFeedback()
       removePressPreview()
       resetCornerHint()
       _ = nineKeySwipe.finish()
       restoreNineKeySwipeFace()
+      modifierSlideActive = false
       touchDownLocation = nil
+      touchDownFromRealTouch = false
       pressFedBack = false
     }
   }
@@ -359,12 +894,31 @@ final class KeyboardKeyButton: UIButton {
   var recordsTouchDown = false
 
   /// 这一次触摸按下时手指在键区（`KeyAreaStackView`）坐标里的位置：落在键距里被 `KeyGapRouting` 归给这个键的触摸也是手指的真实位置，不受按下缩放影响。松手输入时由按键的动作取走（`takeTouchDownLocation`）；触摸取消、改输角标或结束后都清掉，不会留给之后没有触摸的激活（`sendActions`、读屏）。
-  var touchDownLocation: CGPoint?
+  var touchDownLocation: CGPoint? {
+    didSet {
+      if touchDownLocation == nil { touchDownFromRealTouch = false }
+    }
+  }
+  /// 最近一次 `touchDownLocation` 是否来自真实手指 `beginTracking`（区分程序化 `sendActions` 测试注入，避免合成点污染个人触点学习）。
+  private(set) var touchDownFromRealTouch = false
 
   /// 取走并清掉这一次的按下点。
   func takeTouchDownLocation() -> CGPoint? {
-    defer { touchDownLocation = nil }
+    defer {
+      touchDownLocation = nil
+      touchDownFromRealTouch = false
+    }
     return touchDownLocation
+  }
+
+  /// 取走按下点及是否来自真实触摸的标记。
+  func takeTouchDownRecord() -> (point: CGPoint, isRealTouch: Bool)? {
+    defer {
+      touchDownLocation = nil
+      touchDownFromRealTouch = false
+    }
+    guard let point = touchDownLocation else { return nil }
+    return (point, touchDownFromRealTouch)
   }
 
   // MARK: - 双指快打防颠倒（Key Rollover）
@@ -483,6 +1037,19 @@ final class KeyboardKeyButton: UIButton {
   /// 当前这次触摸已经判出九键滑动。
   var nineKeySwipeGesture: NineKeySwipePolicy.Gesture { nineKeySwipe.gesture }
 
+  /// 修饰键/切层键（`⇧`、`123`）按住组合与跨键滑选钩子（坐标统一在 `KeyAreaStackView` 键区坐标系下）：
+  /// - `onModifierSlideBegan`：按下时上报键区坐标；
+  /// - `onModifierSlideMove`：拖动时上报键区坐标，返回 `true` 表示进入跨键滑选模式并接管后续拖动；
+  /// - `onModifierSlideEnd`：抬手或取消时回调 `(keyAreaPoint, cancelled)`，返回 `true` 表示已消费本次按压（取消按钮自身点按动作）。
+  var onModifierSlideBegan: ((CGPoint) -> Void)?
+  var onModifierSlideMove: ((CGPoint) -> Bool)?
+  var onModifierSlideEnd: ((CGPoint?, Bool) -> Bool)?
+  private var modifierSlideActive = false
+
+  private func modifierSlideLocation(of touch: UITouch) -> CGPoint {
+    touch.location(in: keyArea)
+  }
+
   /// 被跟踪的手指按下的位置，用窗口坐标，免得按下缩放扭曲滑动距离。
   private var cornerHintDown: CGPoint = .zero
   /// 按下时的触摸时间戳（`UITouch.timestamp`），`cornerHintSwipesEitherWay` 用它判断这次触摸是否已经归长按。
@@ -495,13 +1062,30 @@ final class KeyboardKeyButton: UIButton {
       Self.flushActiveRollover(except: self)
     }
     committedByRollover = false
+    modifierSlideActive = false
+    // 必须在 `super.beginTracking` 触发 `isHighlighted = true` 之前记录触点横向位置与真实触摸标记。
+    if bounds.width > 1 {
+      let normalized = (touch.location(in: self).x / bounds.width) * 2 - 1
+      pressNormalizedTouchX = min(1, max(-1, normalized))
+    } else {
+      pressNormalizedTouchX = 0
+    }
+    pressInitiatedByTouch = true
     let began = super.beginTracking(touch, with: event)
+    if !began {
+      pressInitiatedByTouch = false
+      pressNormalizedTouchX = 0
+    }
     resetCornerHint()
     touchDownLocation = began && recordsTouchDown ? keyArea.map { touch.location(in: $0) } : nil
+    touchDownFromRealTouch = touchDownLocation != nil
     restoreNineKeySwipeFace()
     _ = nineKeySwipe.finish()
     if began, nineKeySwipeDigit != nil { nineKeySwipe.begin(y: touch.location(in: nil).y) }
-    if began { registerActiveRolloverForPress() }
+    if began {
+      registerActiveRolloverForPress()
+      onModifierSlideBegan?(modifierSlideLocation(of: touch))
+    }
     guard began, cornerHint != nil else { return began }
     cornerHintDown = touch.location(in: nil)
     cornerHintDownTime = touch.timestamp
@@ -517,6 +1101,21 @@ final class KeyboardKeyButton: UIButton {
   }
 
   override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+    if let move = onModifierSlideMove {
+      let active = move(modifierSlideLocation(of: touch))
+      if active {
+        if !modifierSlideActive {
+          modifierSlideActive = true
+          for hold in gestureRecognizers ?? [] where hold is UILongPressGestureRecognizer {
+            let enabled = hold.isEnabled
+            hold.isEnabled = false
+            hold.isEnabled = enabled
+          }
+          isHighlighted = false
+        }
+        return true
+      }
+    }
     if nineKeySwipe.gesture == .letters {
       onNineKeySwipeDrag?(touch.location(in: nil), false)
       return true
@@ -543,6 +1142,10 @@ final class KeyboardKeyButton: UIButton {
   }
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    if modifierSlideActive {
+      if let touch = touches.first { _ = onModifierSlideMove?(modifierSlideLocation(of: touch)) }
+      return
+    }
     if nineKeySwipe.gesture == .letters {
       if let touch = touches.first { onNineKeySwipeDrag?(touch.location(in: nil), false) }
       return
@@ -567,6 +1170,16 @@ final class KeyboardKeyButton: UIButton {
 
   private func endTouches(_ touches: Set<UITouch>, with event: UIEvent?) {
     if Self.activeRolloverKey === self { Self.activeRolloverKey = nil }
+    if let endHandler = onModifierSlideEnd {
+      let wasSlide = modifierSlideActive
+      modifierSlideActive = false
+      if endHandler(touches.first.map { modifierSlideLocation(of: $0) }, false) || wasSlide {
+        super.touchesCancelled(touches, with: event)
+        resetCornerHint()
+        touchDownLocation = nil
+        return
+      }
+    }
     if committedByRollover {
       committedByRollover = false
       resetCornerHint()
@@ -607,6 +1220,10 @@ final class KeyboardKeyButton: UIButton {
   override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
     if Self.activeRolloverKey === self { Self.activeRolloverKey = nil }
     committedByRollover = false
+    if let endHandler = onModifierSlideEnd {
+      modifierSlideActive = false
+      _ = endHandler(nil, true)
+    }
     // 触摸被滑行输入、横滑移光标或长按接管，或被系统取消时，什么也不输入；已经换成数字的键面还原。
     let wasLetters = nineKeySwipe.finish() == .letters
     restoreNineKeySwipeFace()
@@ -679,6 +1296,8 @@ final class KeyboardKeyButton: UIButton {
   private static let sharedFeedbackDefaults = KeyboardFeedbackPreference.defaults
   /// 复用按键放大预览视图（最多保留 4 个供多指连打），避免每次按键都重新分配 `UIView`/`CAShapeLayer`/`UILabel`。
   private static var previewPool: [KeyPressPreviewView] = []
+  /// 当前正处于 55ms 最小驻留倒计时的弹泡所属按键；切按新键或内存告警时立即回收，防止重叠或残留。
+  private static var pendingPreviewReleaseButtons: [WeakKeyRef] = []
   /// 当前缓存池中的空闲预览视图数量（供内存告警测试断言）。
   static var previewPoolCount: Int { previewPool.count }
   /// 按 `(皮肤, 明暗模式)` 缓存解析好的预览气泡颜色，避免每次按下都新建 3 个动态 `UIColor` 闭包。
@@ -693,22 +1312,52 @@ final class KeyboardKeyButton: UIButton {
 
   /// 内存告警或挂起前清空按键放大预览复用池与解析色缓存，归还常驻图层内存。
   static func clearCachesForMemoryPressure() {
+    dismissPendingPressPreviews(except: nil)
     previewPool.removeAll(keepingCapacity: false)
     cachedPreviewPalette = nil
   }
 
+  /// 立即收起其余按键尚未结束驻留的预览气泡并归还复用池，避免极快连打时多个弹泡重叠。
+  private static func dismissPendingPressPreviews(except incoming: KeyboardKeyButton?) {
+    guard !pendingPreviewReleaseButtons.isEmpty else { return }
+    let refs = pendingPreviewReleaseButtons
+    pendingPreviewReleaseButtons.removeAll(keepingCapacity: true)
+    for ref in refs {
+      guard let button = ref.button else { continue }
+      if button === incoming {
+        pendingPreviewReleaseButtons.append(ref)
+        continue
+      }
+      button.removePressPreviewImmediate()
+    }
+  }
+
   private weak var cachedPreviewHost: UIView?
+  private var pressPreviewBeganAt: CFTimeInterval = 0
+  private var pendingPreviewReleaseWork: DispatchWorkItem?
 
   private func updatePressPreview() {
+    let previewEnabled = KeyboardFeedbackPreference.keyPreviewEnabled(in: Self.sharedFeedbackDefaults)
     guard showsPressPreview, isHighlighted, isEnabled,
           traitCollection.userInterfaceIdiom == .phone,
-          KeyboardFeedbackPreference.keyPreviewEnabled(in: Self.sharedFeedbackDefaults),
+          previewEnabled,
           let title = previewTitleOverride ?? configuration?.title, !title.isEmpty,
           let host = pressPreviewHost else {
-      removePressPreview()
+      if !previewEnabled || !isEnabled || window == nil {
+        pressInitiatedByTouch = false
+        removePressPreviewImmediate()
+      } else {
+        scheduleOrRemovePressPreview()
+      }
       return
     }
+    pendingPreviewReleaseWork?.cancel()
+    pendingPreviewReleaseWork = nil
+    Self.dismissPendingPressPreviews(except: self)
+    let wasAlreadyShowing = pressPreview != nil
     let preview = pressPreview ?? Self.previewPool.popLast() ?? KeyPressPreviewView()
+    preview.layer.removeAllAnimations()
+    preview.alpha = 1
     if preview.superview !== host {
       preview.removeFromSuperview()
       host.addSubview(preview)
@@ -737,9 +1386,16 @@ final class KeyboardKeyButton: UIButton {
     // 取未经变换的 frame：按键可能已经缩放到一半。
     let key = superview?.convert(untransformedFrame, to: host) ?? convert(bounds, to: host)
     let footRadius = configuration?.background.cornerRadius ?? KeyPressPreviewView.bottomRadius
+    let pressStyle: KeyboardPressStyle = pressFeedback == .lokeyKey
+      ? .crisp
+      : KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
     preview.show(title, key: key, wide: KeyPressPreviewView.isWide(key: bounds.width, letter: rowLetterWidth),
                  fill: palette.fill, border: palette.border, text: palette.text, monospaced: palette.monospaced,
-                 bottomRadius: footRadius, lokey: usesLokeyPreviewStyle)
+                 bottomRadius: footRadius, lokey: usesLokeyPreviewStyle,
+                 pressStyle: pressStyle, animatePopIn: animatesPressFeedback && !wasAlreadyShowing)
+    if !wasAlreadyShowing {
+      pressPreviewBeganAt = CACurrentMediaTime()
+    }
     pressPreview = preview
   }
 
@@ -758,11 +1414,71 @@ final class KeyboardKeyButton: UIButton {
     return minimum.isFinite ? minimum : bounds.width
   }
 
-  private func removePressPreview() {
+  private func scheduleOrRemovePressPreview() {
+    let initiatedByTouch = pressInitiatedByTouch || forcesMinimumPreviewHoldForTesting
+    pressInitiatedByTouch = false
+    guard pressPreview != nil else {
+      pressPreviewBeganAt = 0
+      return
+    }
+    let remaining = (initiatedByTouch && animatesPressFeedback)
+      ? Self.remainingPressFlashDelay(pressBeganAt: pressPreviewBeganAt, now: CACurrentMediaTime())
+      : 0
+    pressPreviewBeganAt = 0
+    guard remaining > 0.002 else {
+      removePressPreviewImmediate()
+      return
+    }
+    pendingPreviewReleaseWork?.cancel()
+    Self.pendingPreviewReleaseButtons.removeAll { $0.button == nil || $0.button === self }
+    Self.pendingPreviewReleaseButtons.append(WeakKeyRef(button: self))
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.pendingPreviewReleaseWork = nil
+      Self.pendingPreviewReleaseButtons.removeAll { $0.button == nil || $0.button === self }
+      guard !(self.isHighlighted && self.isEnabled) else { return }
+      self.fadeOutAndRecyclePressPreview()
+    }
+    pendingPreviewReleaseWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+  }
+
+  private func fadeOutAndRecyclePressPreview() {
     guard let preview = pressPreview else { return }
+    let pressStyle = KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
+    guard !UIAccessibility.isReduceMotionEnabled, pressStyle != .crisp, window != nil else {
+      removePressPreviewImmediate()
+      return
+    }
+    UIView.animate(
+      withDuration: 0.04,
+      delay: 0,
+      options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut],
+      animations: { preview.alpha = 0 },
+      completion: { [weak self, weak preview] finished in
+        guard let self, let preview, self.pressPreview === preview else { return }
+        if finished || !(self.isHighlighted && self.isEnabled) {
+          self.removePressPreviewImmediate()
+        }
+      }
+    )
+  }
+
+  private func removePressPreview() {
+    removePressPreviewImmediate()
+  }
+
+  private func removePressPreviewImmediate() {
+    pendingPreviewReleaseWork?.cancel()
+    pendingPreviewReleaseWork = nil
+    pressPreviewBeganAt = 0
+    Self.pendingPreviewReleaseButtons.removeAll { $0.button == nil || $0.button === self }
+    guard let preview = pressPreview else { return }
+    preview.layer.removeAllAnimations()
+    preview.alpha = 1
     preview.removeFromSuperview()
     pressPreview = nil
-    if Self.previewPool.count < 4 {
+    if Self.previewPool.count < 4, !Self.previewPool.contains(where: { $0 === preview }) {
       Self.previewPool.append(preview)
     }
   }
@@ -895,7 +1611,8 @@ final class KeyPressPreviewView: UIView {
   var text: String? { label.text }
 
   func show(_ title: String, key: CGRect, wide: Bool, fill: UIColor, border: UIColor, text: UIColor, monospaced: Bool,
-            bottomRadius: CGFloat = KeyPressPreviewView.bottomRadius, lokey: Bool = false) {
+            bottomRadius: CGFloat = KeyPressPreviewView.bottomRadius, lokey: Bool = false,
+            pressStyle: KeyboardPressStyle = .native, animatePopIn: Bool = false) {
     let geometry = Self.geometry(key: key, in: bounds, wide: wide, lokey: lokey)
     let path = Self.path(for: geometry, bottomRadius: bottomRadius)
     CATransaction.begin()
@@ -916,6 +1633,23 @@ final class KeyPressPreviewView: UIView {
     label.textColor = text
     if label.text != title { label.text = title }
     label.frame = geometry.head.insetBy(dx: 4, dy: 2)
+
+    // 仅在表现层施加极短弹出微缩放，不修改模型层 `frame`/`transform`。
+    if animatePopIn, !UIAccessibility.isReduceMotionEnabled, pressStyle != .crisp {
+      let pop = CAKeyframeAnimation(keyPath: "transform.scale")
+      if pressStyle == .jelly {
+        pop.values = [0.92, 1.035, 1.0]
+        pop.keyTimes = [0.0, 0.55, 1.0]
+        pop.duration = 0.07
+      } else {
+        pop.values = [0.95, 1.0]
+        pop.keyTimes = [0.0, 1.0]
+        pop.duration = 0.045
+      }
+      pop.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      pop.isRemovedOnCompletion = true
+      label.layer.add(pop, forKey: "msime.previewPop")
+    }
   }
 
   /// 绘制由「放大气泡 + 平滑颈部曲线 + 底座按键」构成的一体化轮廓。
@@ -1132,7 +1866,7 @@ final class KeyActionCalloutView: UIStackView {
   }
 }
 
-/// 所有键盘按钮共用的按下缩放：每次按下一段线性动画，开启「减弱动态效果」或不在屏幕上时跳过。
+/// 所有键盘按钮共用的按下形变：支持等比缩放、分轴果冻形变、位移微推与空格 3D 倾角，开启「减弱动态效果」或不在屏幕上时自动跳过。
 enum KeyPressMotion {
   /// 设计稿里按键按下的动画时长为 .06s，工具栏的 `transform` 为 .1s。
   static func duration(for feedback: KeyboardKeyButton.PressFeedback) -> TimeInterval {
@@ -1140,41 +1874,109 @@ enum KeyPressMotion {
     return KeyboardKeyButton.pressDuration
   }
 
-  /// 在 `duration` 内把 `view` 缩放到 `scale`（1 为复原）。开启「减弱动态效果」或视图不在窗口中时，直接回到 identity，不留动画。
+  /// 在 `duration` 内把 `view` 等比缩放到 `scale`（1 为复原）。开启「减弱动态效果」或视图不在窗口中时，直接回到 identity，不留动画。
   static func animate(_ view: UIView, scale: CGFloat, duration: TimeInterval) {
+    let target = scale == 1 ? CGAffineTransform.identity : CGAffineTransform(scaleX: scale, y: scale)
+    animate(view, transform: target, duration: duration, damping: 0.86, velocity: 0.4)
+  }
+
+  /// 在 `duration` 内把 `view` 过渡到目标 2D 变换（支持分轴缩放、下沉与邻键微推），复原与弹性回位使用指定弹簧阻尼曲线。
+  static func animate(
+    _ view: UIView,
+    transform target: CGAffineTransform,
+    duration: TimeInterval,
+    damping: CGFloat,
+    velocity: CGFloat
+  ) {
     guard !UIAccessibility.isReduceMotionEnabled, view.window != nil else {
       view.layer.removeAllAnimations()
+      view.layer.transform = CATransform3DIdentity
       view.transform = .identity
       return
     }
-    let target = scale == 1 ? CGAffineTransform.identity : CGAffineTransform(scaleX: scale, y: scale)
     if duration == 0 {
       view.layer.removeAnimation(forKey: "transform")
       UIView.performWithoutAnimation { view.transform = target }
       return
     }
     guard view.transform != target else { return }
-    if scale == 1 {
-      // 松手复原采用轻度阻尼弹簧曲线，贴合 Liquid Glass 按键与胶囊回弹质感；按下瞬间仍保持 duration == 0 零延迟。
+    if damping < 0.999 {
       UIView.animate(
         withDuration: max(duration, 0.14),
         delay: 0,
-        usingSpringWithDamping: 0.86,
-        initialSpringVelocity: 0.4,
+        usingSpringWithDamping: damping,
+        initialSpringVelocity: velocity,
         options: [.allowUserInteraction, .beginFromCurrentState]
       ) {
         view.transform = target
       }
     } else {
-      UIView.animate(withDuration: duration, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState, .curveLinear]) {
+      UIView.animate(
+        withDuration: duration,
+        delay: 0,
+        options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
+      ) {
         view.transform = target
       }
     }
+  }
+
+  /// 空格键偏心按压 3D 透视倾角及其回弹（独立操作 `layer.transform`，避免与 2D `view.transform` 冲突）。
+  static func animate3D(
+    _ view: UIView,
+    transform target: CATransform3D,
+    duration: TimeInterval,
+    damping: CGFloat,
+    velocity: CGFloat
+  ) {
+    guard !UIAccessibility.isReduceMotionEnabled, view.window != nil else {
+      view.layer.removeAllAnimations()
+      view.layer.transform = CATransform3DIdentity
+      view.transform = .identity
+      return
+    }
+    if duration == 0 {
+      view.layer.removeAnimation(forKey: "transform")
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      view.layer.transform = target
+      CATransaction.commit()
+      return
+    }
+    let fromTransform = view.layer.presentation()?.transform ?? view.layer.transform
+    let anim: CABasicAnimation
+    if damping < 0.999 {
+      let spring = CASpringAnimation(keyPath: "transform")
+      let mass: CGFloat = 1.0
+      let response = max(0.10, duration * 0.55)
+      let stiffness = pow((2 * .pi) / response, 2)
+      spring.mass = mass
+      spring.stiffness = stiffness
+      spring.damping = 2 * damping * sqrt(stiffness * mass)
+      spring.initialVelocity = velocity
+      spring.duration = max(duration, spring.settlingDuration)
+      anim = spring
+    } else {
+      let basic = CABasicAnimation(keyPath: "transform")
+      basic.duration = duration
+      basic.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      anim = basic
+    }
+    anim.fromValue = NSValue(caTransform3D: fromTransform)
+    anim.toValue = NSValue(caTransform3D: target)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    view.layer.transform = target
+    CATransaction.commit()
+    view.layer.add(anim, forKey: "transform")
   }
 }
 
 /// Candidate chips highlight immediately, but a drag still belongs to the strip.
 final class CandidateScrollView: UIScrollView {
+  /// 每次布局结束后通知外部同步独立选中框几何（如屏幕旋转、候选栏高度缩放等场景）。
+  var onLayoutSubviews: (() -> Void)?
+
   override init(frame: CGRect) {
     super.init(frame: frame)
     delaysContentTouches = false
@@ -1189,6 +1991,11 @@ final class CandidateScrollView: UIScrollView {
     disableEdgeEffects()
     layer.cornerRadius = 8
     layer.cornerCurve = .continuous
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    onLayoutSubviews?()
   }
 
   override func touchesShouldCancel(in view: UIView) -> Bool {

@@ -9,18 +9,23 @@ final class InputLanguageTests: XCTestCase {
     XCTAssertEqual(InputLanguage.of(.fourteenKey), .quanpin)
   }
 
-  /// 每个触屏方案恰好属于一门语言：`InputLanguage.of` 的兜底不能替一个漏掉的方案找到行。
-  func testEverySchemeBelongsToExactlyOneLanguage() {
-    for scheme in ChineseInputScheme.allCases {
+  /// 每个启用的触屏方案恰好属于一门语言，且 iOS 端不提供任何双拼方案。
+  func testEveryOfferedSchemeBelongsToExactlyOneLanguage() {
+    for scheme in ChineseInputScheme.allCases where scheme.isOfferedByEdition {
       let owners = InputLanguage.allCases.filter { $0.schemes.contains(scheme) }
       XCTAssertEqual(owners.count, 1, "\(scheme) belongs to \(owners)")
     }
+    let shuangpinSchemes: [ChineseInputScheme] = [.shuangpin, .ziranma, .microsoft, .shoudao, .nineKeyShuangpin, .cantoneseShuangpin]
+    for scheme in shuangpinSchemes {
+      XCTAssertFalse(scheme.isOfferedByEdition, "\(scheme) 不应在 iOS 端提供")
+      XCTAssertTrue(InputLanguage.allCases.allSatisfy { !$0.schemes.contains(scheme) }, "\(scheme) 不应出现在 InputLanguage 中")
+    }
   }
 
-  /// 键盘在全拼 18 键时，全拼一行代表的就是 18 键，面板里打勾的是它，而不是第一个启用的 26 键。行上的「默认」和移除全拼由 `OnboardingUITests.testQuanpinRowOffersEighteenKeyAndRemovesIt` 在设置界面上核对。
+  /// 键盘在全拼 18 键时，全拼一行代表的就是 18 键，面板里打勾的是它，而不是第一个启用的 26 键。
   func testTheQuanpinRowRepresentsTheEighteenKeys() {
     XCTAssertEqual(ChineseInputScheme.represented(among: InputLanguage.quanpin.schemes,
-                                                  enabled: [.quanpin, .eighteenKey, .shuangpin], current: .eighteenKey),
+                                                  enabled: [.quanpin, .eighteenKey, .wubi], current: .eighteenKey),
                    .eighteenKey)
   }
 }

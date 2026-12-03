@@ -2,18 +2,18 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// Lokey 0.9.5 键帽配色、按压反馈与气泡样式常量（对应 `LokeyKeyboard.appex` `0x1001b9700` / `0x1001baf88` / `0x1001c3738`）。
+/// Lokey 0.9.5 键帽配色、按压反馈与气泡样式常量（对应 `LokeyKeyboard.appex` `0x1001b9700` / `0x1001baf88` / `0x1001c3738`），并同步对齐 iOS 27.1 Liquid Glass 官方透底参数。
 ///
-/// 浅色下字母键与功能键常态统一为纯白 `#FFFFFF`（按下 `#DADDE4`）；
-/// 深色下常态统一为 `white 15.5%` 半透明玻璃叠层（按下 `white 28%`）；
+/// 浅色下字母键与功能键常态统一为 `75%` 透明纯白（对齐 `UIKBColorWhite_Alpha75` 与实测透底，按下 `#DADDE4`）；
+/// 深色下常态统一为 `white 16%` 半透明玻璃叠层（对齐 `ColorAdaptiveDark` 三底色实测拟合，按下 `white 28%`）；
 /// 键帽全程扁平无阴影（`shadowOpacity = 0`）、无描边、按下不缩放键帽。
 enum LokeyVisualStyle {
-  /// 浅色常态键帽底色（字母键、功能键、默认换行统一纯白 `#FFFFFF`）。
-  static let lightKeyFill = UIColor.white
+  /// 浅色常态键帽底色（字母键、功能键、默认换行统一 75% 透明纯白，透出 Liquid Glass 底板）。
+  static let lightKeyFill = UIColor(white: 1.0, alpha: 0.75)
   /// 浅色按下态底色（`rgb(0.855, 0.868, 0.896)` = `#DADDE4`）。
   static let lightPressedFill = UIColor(red: 0.855, green: 0.868, blue: 0.896, alpha: 1.0)
-  /// 深色常态键帽底色（15.5% 纯白半透明叠层，透出 iOS 26/27 Liquid Glass 底板）。
-  static let darkKeyFill = UIColor(white: 1.0, alpha: 0.155)
+  /// 深色常态键帽底色（16% 纯白半透明叠层，透出 iOS 26/27 Liquid Glass 底板）。
+  static let darkKeyFill = UIColor(white: 1.0, alpha: 0.16)
   /// 深色按下态底色（28% 纯白提亮）。
   static let darkPressedFill = UIColor(white: 1.0, alpha: 0.28)
 
@@ -272,13 +272,15 @@ enum LokeyLayoutMetrics {
   /// iOS 26/27 宿主通过 `safeAreaInsets.top` 明确上报顶部留白时的最大扣减上限（pt），对应 `0x1001b8a74` 的 `17.0`。
   static let maxHostTopPadding: CGFloat = 17.0
   /// iOS 26/27 Liquid Glass 竖屏键盘扩展在 `safeAreaInsets.top == 0` 时的默认补扣量（pt）：
-  /// 真机实测 Spotlight 等新拉起场景下玻璃顶边与 `UIInputViewController.view` 顶边完全重合（0pt），
-  /// 强行预扣 `17pt` 会把顶栏压死到玻璃圆角边；对齐 Lokey 0.9.5 正式版（`0x10019f9f0`），默认返回 `0`。
-  static let defaultLiquidGlassHostTopPadding: CGFloat = 0.0
+  /// 宿主液态玻璃顶壳已在键盘上方自带圆角留白，但多数宿主上报 `safeAreaInsets.top == 0`；
+  /// 适度补扣 `6pt`（26 键顶栏 44→38pt、9 键 42→36pt 并去掉 2pt 顶内边距），既显著压薄顶部视觉死区，又在 Spotlight 等 0pt 宿主里保持安全圆角呼吸感。
+  static let defaultLiquidGlassHostTopPadding: CGFloat = 6.0
   /// 扣减宿主顶部留白后顶栏保底高度（pt），对应 `0x1001b8a98` 的 `31.0`。
   static let minimumTopBarFloor: CGFloat = 31.0
-  /// 顶栏图标垂直微调偏移（pt）：默认 `0` 保持垂直居中，避免贴近液态玻璃顶沿圆角。
-  static let compactTopBarOpticalOffset: CGFloat = 0.0
+  /// 常驻拼音行（默认 28 pt）在 17 pt 系统带下允许进一步分摊扣减的保底高度（pt），吸收候选栏触底后的余量。
+  static let minimumTopPinyinRowFloor: CGFloat = 21.0
+  /// 紧凑顶栏下工具栏图标与单行候选文字的轻度上移光学偏移（pt）：完整点击热区仍从 `y = 0` 撑满顶栏，视觉重心上提以消解液态玻璃顶沿显得过空的问题。
+  static let compactTopBarOpticalOffset: CGFloat = -2.0
   /// 第三排 `⇧`/`⌫` 与 `#+=`/`⌫` 的单键宽比例系数（`0x100205b78`）。
   static let sideKeyWidthRatio: CGFloat = 1.348
   /// 第三排侧键最小宽度（pt）。
@@ -296,8 +298,9 @@ enum LokeyLayoutMetrics {
 
   /// 计算当前宿主在键盘扩展顶部注入的系统留白（pt）：
   /// - 横屏与 iPad 不扣减；
-  /// - 仅在测试注入或宿主通过 `safeAreaInsets.top` 明确上报时夹紧采信；
-  /// - `safeAreaInsets.top == 0` 时按 `defaultLiquidGlassHostTopPadding`（`0`）处理，避免在无系统顶距的宿主里把顶栏压死。
+  /// - 测试注入值优先按 `[0, 17]` 夹紧；
+  /// - iOS 26/27 Liquid Glass 键盘扩展中取 `max(defaultLiquidGlassHostTopPadding, safeAreaTop)`，确保 `safeAreaInsets.top == 0` 时同样压薄顶栏并消除顶部死区；
+  /// - 非扩展宿主（如单元测试或主 App 预览）仅在 `safeAreaInsets.top > 0.5` 时按实测值扣减。
   static func resolvedHostTopPadding(
     safeAreaTop: CGFloat,
     isPhonePortrait: Bool,
@@ -307,58 +310,110 @@ enum LokeyLayoutMetrics {
   ) -> CGFloat {
     guard isPhonePortrait else { return 0 }
     if let overrideForTesting { return clampedHostTopPadding(overrideForTesting) }
-    if safeAreaTop > 0.5 { return clampedHostTopPadding(safeAreaTop) }
-    guard isLiquidGlassKeyboard, isKeyboardExtensionProcess else { return 0 }
-    return defaultLiquidGlassHostTopPadding
+    let clamped = safeAreaTop > 0.5 ? clampedHostTopPadding(safeAreaTop) : 0
+    guard isLiquidGlassKeyboard, isKeyboardExtensionProcess else { return clamped }
+    return max(defaultLiquidGlassHostTopPadding, clamped)
+  }
+
+  /// 计算常驻拼音行需要分摊扣减的高度（pt）：
+  /// 当候选栏触及 `minimumTopBarFloor`（31 pt）仍不足以消化 `hostTopPadding - savedTopInset` 时，
+  /// 由常驻拼音行继续吸收余量（保底 `minimumTopPinyinRowFloor`），确保 0 pt 与 17 pt 系统带下屏幕总高恒定。
+  static func topPinyinRowReduction(
+    hostTopPadding: CGFloat,
+    nominalBaseTopBar: CGFloat,
+    savedTopInset: CGFloat,
+    topPinyinRowHeight: CGFloat
+  ) -> CGFloat {
+    guard topPinyinRowHeight > 0 else { return 0 }
+    let pad = clampedHostTopPadding(hostTopPadding)
+    guard pad > 0 else { return 0 }
+    let candidateCut = max(0, nominalBaseTopBar - max(minimumTopBarFloor, nominalBaseTopBar - pad))
+    let uncompensated = max(0, pad - max(0, savedTopInset) - candidateCut)
+    let minFloor = min(topPinyinRowHeight, minimumTopPinyinRowFloor)
+    return min(uncompensated, max(0, topPinyinRowHeight - minFloor))
   }
 
   /// 对通用竖屏键盘（9 键、14/18 键、标准 26 键、手写）按宿主顶部留白压缩单行顶栏高度，保底 `31pt`，
-  /// 同时完整保留释义行/独立读音行/放大缩放带来的额外高度，且不把用户主动调小的候选栏撑高。
+  /// 同时完整保留释义行/独立读音行/放大缩放带来的额外高度，且不把用户主动调小的候选栏撑高；
+  /// 若存在常驻拼音行，在候选行触底后继续由拼音行吸收剩余扣减量。
   static func compactGeneralTopRowHeight(
     baseTopRow: CGFloat,
     standardTopRow: CGFloat,
-    hostTopPadding: CGFloat
+    hostTopPadding: CGFloat,
+    savedTopInset: CGFloat = 0,
+    topPinyinRowHeight: CGFloat = 0
   ) -> CGFloat {
     guard baseTopRow > 0 else { return 0 }
     let pad = clampedHostTopPadding(hostTopPadding)
     guard pad > 0 else { return baseTopRow }
     let extra = max(0, baseTopRow - standardTopRow)
     let nominal = max(minimumTopBarFloor, standardTopRow - pad)
-    return min(baseTopRow, nominal + extra)
+    let pinyinCut = topPinyinRowReduction(
+      hostTopPadding: pad,
+      nominalBaseTopBar: standardTopRow,
+      savedTopInset: savedTopInset,
+      topPinyinRowHeight: topPinyinRowHeight
+    )
+    return max(0, min(baseTopRow, nominal + extra) - pinyinCut)
   }
 
   /// 计算当前设备与 `hostTopPadding` 下 Lokey 风格的顶栏高度：
-  /// 在保留 iBoard 动态顶栏（释义行/缩放）增量的前提下，对普通单行顶栏按 `hostTopPadding` 同步扣减并保底 `31pt`。
+  /// 在保留 iBoard 动态顶栏（释义行/缩放）增量的前提下，对普通单行顶栏按 `hostTopPadding` 同步扣减并保底 `31pt`，
+  /// 若存在常驻拼音行则继续吸收剩余顶部带扣减量。
   static func effectiveTopRowHeight(
     baseTopRow: CGFloat,
     standardTopRow: CGFloat,
     metrics: LokeyGridMetrics,
-    hostTopPadding: CGFloat
+    hostTopPadding: CGFloat,
+    topPinyinRowHeight: CGFloat = 0
   ) -> CGFloat {
     guard baseTopRow > 0 else { return 0 }
     let extra = max(0, baseTopRow - standardTopRow)
     let pad = metrics.profile == .landscape ? 0 : clampedHostTopPadding(hostTopPadding)
     let nominal = max(minimumTopBarFloor, metrics.baseTopBarHeight - pad)
-    return nominal + extra
+    let pinyinCut = pad > 0
+      ? topPinyinRowReduction(
+          hostTopPadding: pad,
+          nominalBaseTopBar: metrics.baseTopBarHeight,
+          savedTopInset: 0,
+          topPinyinRowHeight: topPinyinRowHeight
+        )
+      : 0
+    return max(0, nominal + extra - pinyinCut)
   }
 
-  /// 计算 Lokey 26 键键盘总高度：4 排时按顶栏实际缩减量（不超出 `baseTopBarHeight - minimumTopBarFloor`，避免压扁 4 排键帽）扣减，
-  /// 开启顶部第 5 排数字行或释义行增高时按增量叠加。
+  /// 计算 Lokey 26 键键盘总高度：4 排时按顶栏实际缩减量（含常驻拼音行分摊扣减，避免压扁 4 排键帽）扣减，
+  /// 开启顶部第 5 排数字行或释义行增高时按增量叠加；若实际行距（`rowSpacing`）与分档默认 `verticalGap` 不同，
+  /// 按 `(rows - 1)` 道排距差值同步调整总高，避免用户调小行距时省出的空间倒灌撑大键帽。
   static func keyboardHeight(
     topRow: CGFloat,
     standardTopRow: CGFloat,
     rows: Int,
     metrics: LokeyGridMetrics,
-    hostTopPadding: CGFloat
+    hostTopPadding: CGFloat,
+    rowSpacing: CGFloat? = nil,
+    topPinyinRowHeight: CGFloat = 0
   ) -> CGFloat {
+    let resolvedRows = max(rows, 1)
+    let effectiveRowSpacing = rowSpacing ?? metrics.verticalGap
     let extraTop = topRow > 0 ? max(0, topRow - standardTopRow) : -(metrics.baseTopBarHeight + metrics.topGap)
     let pad = metrics.profile == .landscape ? 0 : clampedHostTopPadding(hostTopPadding)
-    let effectiveTopReduction = topRow > 0
+    let candidateCut = topRow > 0
       ? max(0, metrics.baseTopBarHeight - max(minimumTopBarFloor, metrics.baseTopBarHeight - pad))
       : 0
-    let extraRows = max(0, rows - 4)
+    let pinyinCut = (topRow > 0 && pad > 0)
+      ? topPinyinRowReduction(
+          hostTopPadding: pad,
+          nominalBaseTopBar: metrics.baseTopBarHeight,
+          savedTopInset: 0,
+          topPinyinRowHeight: topPinyinRowHeight
+        )
+      : 0
+    let effectiveTopReduction = candidateCut + pinyinCut
+    let extraRows = max(0, resolvedRows - 4)
     let extraRowsHeight = CGFloat(extraRows) * (metrics.keyHeight + metrics.verticalGap)
-    return max(120, metrics.baseTotalHeight - effectiveTopReduction + extraTop + extraRowsHeight)
+    let rowSpacingDelta = CGFloat(max(resolvedRows - 1, 0)) * (effectiveRowSpacing - metrics.verticalGap)
+    return max(120, metrics.baseTotalHeight - effectiveTopReduction + extraTop + extraRowsHeight + rowSpacingDelta)
   }
 
   /// 第一排（10 键）单颗字母宽与节距，保底 18pt。

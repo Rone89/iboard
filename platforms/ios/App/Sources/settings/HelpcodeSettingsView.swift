@@ -19,7 +19,7 @@ struct HelpcodeSettingsView: View {
   // 导入和删除在主线程之外改共享文档，要用到这两份方案和 `merge`，所以它们不归主线程。
   nonisolated static let shuangpin = Scheme(key: "shuangpin_helpcode", label: "双拼", defaultSchema: "lantian", defaultShown: true)
   nonisolated static let quanpin = Scheme(key: "quanpin_helpcode", label: "全拼", defaultSchema: "ziranma", defaultShown: false)
-  static let schemes = [shuangpin, quanpin]
+  static let schemes = [quanpin]
 
   /// 引擎自带的辅助码表，形式为 (schema id, title)。「输入」页的「辅助码方案」一行列出的是同一批。
   static let schemas: [(String, String)] = [
@@ -31,8 +31,6 @@ struct HelpcodeSettingsView: View {
   @State private var schema: [String: String] = [:]
   @State private var shown: [String: Bool] = [:]
   @State private var strict: [String: Bool] = [:]
-  /// 双拼辅助码对象里的 `modes`，缺这一段时为空：各行缺字段时按 `Mode.fallback` 读。
-  @State private var storedModes: [String: Any] = [:]
   /// 每份方案选中的已导入码表，没选时为空字符串。
   @State private var selectedPack: [String: String] = [:]
   /// 已导入的码表；读不出来时为空，方案列表照样列出内置方案。
@@ -40,8 +38,8 @@ struct HelpcodeSettingsView: View {
   @State private var saveFailed = false
   /// 文件选择器是否打开。只当选择器的开关用，发起导入的方案另存在 `importScheme`。
   @State private var importing = false
-  /// 正在为哪一份方案选文件：导入成功后选中到这一份。不能和选择器的开关合成一个状态：系统在调用完成回调之前先把开关置为 false，开关的 setter 若顺手清空方案，回调里就读不到是哪一组发起的导入，双拼的导入会落到全拼上。
-  @State private var importScheme = Self.shuangpin
+  /// 正在为哪一份方案选文件：导入成功后选中到这一份。
+  @State private var importScheme = Self.quanpin
   @State private var busy = false
   @State private var notice: String?
   @State private var pending: Task<Void, Never>?
@@ -50,7 +48,7 @@ struct HelpcodeSettingsView: View {
   var body: some View {
     Form {
       Section {
-        Text("全拼或双拼组字时，先点 Shift 再输入的字母作为辅助码交给输入引擎，用于缩小候选。五笔、九宫格、日语、韩语、粤拼、注音、越南语、藏文、笔画和快捷模式不使用辅助码。")
+        Text("全拼组字时，先点 Shift 再输入的字母作为辅助码交给输入引擎，用于缩小候选。五笔、九宫格、日语、韩语、粤拼、注音、越南语、藏文、笔画和快捷模式不使用辅助码。")
           .font(.footnote).foregroundStyle(.secondary)
         Text("也可以导入自己的码表：一个 UTF-8 的 .txt，不超过 1 MiB，每行「字=码」，码是 1 到 2 个小写字母，同一个字只能出现一次。码表有问题时整张拒绝，提示里写明文件名、原因和行号。")
           .font(.footnote).foregroundStyle(.secondary)
@@ -80,13 +78,6 @@ struct HelpcodeSettingsView: View {
           helpcodeToggle(title: "\(scheme.label)一码严格筛选", info: Self.strictFilterInfo,
                          enabled: on, isOn: stored(scheme.key, "strict_filter", $strict, false),
                          identifier: "\(scheme.key).strictFilter")
-          if scheme.key == Self.shuangpin.key {
-            ForEach(Self.modes, id: \.field) { mode in
-              helpcodeToggle(title: mode.title, info: mode.info,
-                             enabled: Self.modeEnabled(mode, helpcodeOn: on, stored: storedModes),
-                             isOn: modeBinding(mode), identifier: "\(scheme.key).modes.\(mode.field)")
-            }
-          }
         } header: {
           Text(scheme.label)
         } footer: {
@@ -145,16 +136,6 @@ struct HelpcodeSettingsView: View {
       .opacity(0.5)
       .accessibilityElement(children: .contain)
     }
-  }
-
-  /// 双拼触发方式的一行。互斥（句中间接开着时同一枚触发键归句中、句中间接与逐音节直接不同时开）由 client-core 在写入端归一，所以保存后总是读回，显示归一后的值。
-  private func modeBinding(_ mode: Mode) -> Binding<Bool> {
-    Binding(get: { Self.modeValue(mode, stored: storedModes) }, set: { value in
-      saveFailed = !MetasequoiaInputSessionBridge.updateSharedPreferences {
-        Self.mergeMode(mode.field, value, document: &$0)
-      }
-      reload()
-    })
   }
 
   /// 方案列表的选择：选了包时是 `pack:<id>`，否则是内置方案。写法见 `HelpcodeChoicePolicy.choose`；写不进去时读回实际值。
@@ -283,9 +264,9 @@ struct HelpcodeSettingsView: View {
     }
   }
 
-  /// 触摸方案使用的辅助码对象：双拼 profile 用 `shuangpin_helpcode`，其余都用 `quanpin_helpcode`，与 Android 一致。
+  /// 触摸方案使用的辅助码对象：iOS 端只使用全拼辅助码 `quanpin_helpcode`。
   static func family(of inputScheme: ChineseInputScheme) -> Scheme {
-    inputScheme.shuangpinProfile != nil ? shuangpin : quanpin
+    quanpin
   }
 
   /// 辅助码对象指定的码表；文档里没有时取该系列的默认码表。
@@ -312,7 +293,6 @@ struct HelpcodeSettingsView: View {
       strict[scheme.key] = stored["strict_filter"] as? Bool ?? false
       selectedPack[scheme.key] = HelpcodeChoicePolicy.selectedPack(of: scheme, in: preferences)
     }
-    storedModes = (preferences[Self.shuangpin.key] as? [String: Any])?["modes"] as? [String: Any] ?? [:]
     let id = ViewRequestTask.claim(request: $request, pending: $pending)
     pending = Task<Void, Never> { @MainActor in
       defer { ViewRequestTask.clear(request: $request, pending: $pending, id: id) }

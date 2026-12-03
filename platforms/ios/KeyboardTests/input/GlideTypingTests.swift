@@ -137,6 +137,57 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertFalse(GlideTyping.startsGlide(downKey: g, down: fastDown, current: fastTarget, frames: frames, startedInGap: true, velocity: 480))
   }
 
+  func testSmoothDecayStartThresholdCurveDecaysMonotonicallyWithoutChangingDiscreteDefault() {
+    let frames = Self.frames
+    let g = GlideTyping.letters.firstIndex(of: "g")!
+    let h = GlideTyping.letters.firstIndex(of: "h")!
+
+    // 默认 `.discrete` 策略保持既有阶跃语义与 0 最小按住时长。
+    let discreteNormal = GlideTyping.startThresholdSpec(isNineKey: false, curve: .discrete, rapidTyping: false)
+    let discreteRapid = GlideTyping.startThresholdSpec(isNineKey: false, curve: .discrete, rapidTyping: true)
+    XCTAssertEqual(discreteNormal.distanceRatio, GlideTyping.twentySixKeyStartThreshold, accuracy: 0.0001)
+    XCTAssertEqual(discreteRapid.distanceRatio, GlideTyping.twentySixKeyRapidTypingThreshold, accuracy: 0.0001)
+    XCTAssertEqual(discreteNormal.minimumElapsed, 0)
+    XCTAssertEqual(discreteRapid.minimumElapsed, 0)
+
+    // `.smoothDecay` 在 350ms 窗口内单调平滑衰减，两端精准贴合连打峰值与常态阈值（26 键与九键一致）。
+    for isNineKey in [false, true] {
+      let samples: [TimeInterval] = [0.0, 0.08, 0.175, 0.26, 0.35, 0.50]
+      let specs = samples.map {
+        GlideTyping.startThresholdSpec(isNineKey: isNineKey, curve: .smoothDecay, timeSinceLastTap: $0)
+      }
+      let peak = isNineKey ? GlideTyping.nineKeyRapidTypingThreshold : GlideTyping.twentySixKeyRapidTypingThreshold
+      let base = isNineKey ? GlideTyping.horizontalThreshold : GlideTyping.twentySixKeyStartThreshold
+      XCTAssertEqual(specs[0].distanceRatio, peak, accuracy: 0.0001)
+      XCTAssertEqual(specs[4].distanceRatio, base, accuracy: 0.0001)
+      XCTAssertEqual(specs[5].distanceRatio, base, accuracy: 0.0001)
+      XCTAssertGreaterThan(specs[0].minimumElapsed, 0.02)
+      XCTAssertEqual(specs[4].minimumElapsed, 0, accuracy: 0.0001)
+      for pair in zip(specs, specs.dropFirst()) {
+        XCTAssertGreaterThanOrEqual(pair.0.distanceRatio, pair.1.distanceRatio)
+        XCTAssertGreaterThanOrEqual(pair.0.minimumElapsed, pair.1.minimumElapsed)
+      }
+    }
+
+    // 紧接点按（20ms 后）短距跨键：`.smoothDecay` 在 10ms 按住时长内拦截误触；持续到 25ms 且位移足够后放行；
+    // 蓄意整键快滑（g 中心 → h 中心 = 36pt >= 1.15 * 30pt）即使 10ms 也直接豁免防抖窗立即起滑。
+    let downRight = CGPoint(x: frames[g].maxX - 3, y: frames[g].midY)
+    let midTarget = CGPoint(x: downRight.x + 29, y: frames[h].midY) // 0.967 倍键宽，超过连打距离但小于 1.15 豁免距
+    XCTAssertTrue(frames[h].contains(midTarget))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: downRight, current: midTarget, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.010, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: downRight, current: midTarget, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.025, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: Self.center("g"), current: Self.center("h"), frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.010, thresholdCurve: .smoothDecay
+    ))
+  }
+
   func testKeyIndexSkipsHiddenKeysAndGaps() {
     var frames = Self.frames
     XCTAssertEqual(GlideTyping.keyIndex(at: Self.center("q"), in: frames), GlideTyping.letters.firstIndex(of: "q"))
@@ -183,12 +234,34 @@ final class GlideTypingTests: XCTestCase {
       samples: samples,
       bilingual: true,
       readings: ["nihao", "BAD!", "", "ni"],
-      preview: true
+      readingScores: [-1.25, -2.0, -3.0, -4.5],
+      preview: true,
+      englishOnly: true,
+      semicolon: CGRect(x: 342, y: 48, width: 30, height: 40),
+      landscape: true
     ))
     let json = try decode(data)
     XCTAssertEqual(json["bilingual"] as? Bool, true)
     XCTAssertEqual(json["preview"] as? Bool, true)
+    XCTAssertEqual(json["english_only"] as? Bool, true)
+    XCTAssertEqual(json["landscape"] as? Bool, true)
+    XCTAssertEqual(json["semicolon"] as? [Double], [357.0, 68.0])
     XCTAssertEqual(json["readings"] as? [String], ["nihao", "ni"])
+    let scores = try XCTUnwrap(json["reading_scores"] as? [Double])
+    XCTAssertEqual(scores.count, 2)
+    XCTAssertEqual(scores[0], -1.25, accuracy: 0.001)
+    XCTAssertEqual(scores[1], -4.5, accuracy: 0.001)
+  }
+
+  func testStartsGlideRecognizesMicrosoftSemicolonFinalKey() {
+    let frames = Self.frames
+    let lIndex = GlideTyping.letters.firstIndex(of: "l")!
+    let lFrame = frames[lIndex]
+    let semiFrame = CGRect(x: lFrame.maxX + 6, y: lFrame.minY, width: lFrame.width, height: lFrame.height)
+    let down = CGPoint(x: lFrame.midX, y: lFrame.midY)
+    let toSemi = CGPoint(x: semiFrame.midX, y: semiFrame.midY)
+    XCTAssertFalse(GlideTyping.startsGlide(downKey: lIndex, down: down, current: toSemi, frames: frames))
+    XCTAssertTrue(GlideTyping.startsGlide(downKey: lIndex, down: down, current: toSemi, frames: frames, semicolon: semiFrame))
   }
 
   // MARK: - 请求
@@ -309,6 +382,58 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertEqual(shape?.opacity ?? -1, 1, accuracy: 0.001, "新的一笔恢复不透明度")
   }
 
+  func testTrailViewAppliesAdaptiveColorClampsPredictionAndCapsLowPowerFadeRate() throws {
+    let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+    let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+
+    var lightWhite: CGFloat = 0, lightAlpha: CGFloat = 0
+    KeyboardTheme.system.glideTrailColor.resolvedColor(with: lightTraits)
+      .getWhite(&lightWhite, alpha: &lightAlpha)
+    XCTAssertEqual(lightWhite, 0.68, accuracy: 0.01)
+    XCTAssertEqual(lightAlpha, 0.32, accuracy: 0.01)
+
+    var darkWhite: CGFloat = 0, darkAlpha: CGFloat = 0
+    KeyboardTheme.system.glideTrailColor.resolvedColor(with: darkTraits)
+      .getWhite(&darkWhite, alpha: &darkAlpha)
+    XCTAssertEqual(darkWhite, 0.74, accuracy: 0.01)
+    XCTAssertEqual(darkAlpha, 0.42, accuracy: 0.01)
+
+    let alwaysDarkTheme = KeyboardTheme(id: "night", palette: nil, appearance: nil, design: nil)
+    var nightWhite: CGFloat = 0, nightAlpha: CGFloat = 0
+    alwaysDarkTheme.glideTrailColor.resolvedColor(with: lightTraits)
+      .getWhite(&nightWhite, alpha: &nightAlpha)
+    XCTAssertEqual(nightWhite, 0.74, accuracy: 0.01, "固定深色皮肤在浅色系统外观下仍使用深色轨迹色")
+    XCTAssertEqual(nightAlpha, 0.42, accuracy: 0.01)
+
+    let trail = GlideTrailView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+    trail.overrideUserInterfaceStyle = .light
+    let shape = try XCTUnwrap(trail.layer.sublayers?.first as? CAShapeLayer)
+    let samples = [
+      GlideTyping.Sample(x: 20, y: 80, milliseconds: 0),
+      GlideTyping.Sample(x: 60, y: 80, milliseconds: 16),
+      GlideTyping.Sample(x: 100, y: 80, milliseconds: 32)
+    ]
+    // 预测点故意大幅过冲到 x=180（+80pt），应被裁剪到 100 + maxPredictedLead（118pt）。
+    trail.draw(samples, predicted: [CGPoint(x: 180, y: 80)], color: KeyboardTheme.system.glideTrailColor)
+    XCTAssertEqual(trail.geometry.points.last?.x ?? 0, 100 + SwipeTrailGeometry.maxPredictedLead, accuracy: 0.5)
+    let fillColor = try XCTUnwrap(shape.fillColor.map(UIColor.init(cgColor:)))
+    var appliedWhite: CGFloat = 0, appliedAlpha: CGFloat = 0
+    fillColor.getWhite(&appliedWhite, alpha: &appliedAlpha)
+    XCTAssertEqual(appliedWhite, 0.68, accuracy: 0.01)
+    XCTAssertEqual(appliedAlpha, 0.32, accuracy: 0.01)
+
+    trail.fadeOut(lowPowerMode: true)
+    let lowPowerGroup = try XCTUnwrap(shape.animation(forKey: "fade") as? CAAnimationGroup)
+    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.minimum, 15)
+    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.maximum, 30)
+    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.preferred, 30)
+
+    trail.draw(samples, color: KeyboardTheme.system.glideTrailColor)
+    trail.fadeOut(lowPowerMode: false)
+    let normalGroup = try XCTUnwrap(shape.animation(forKey: "fade") as? CAAnimationGroup)
+    XCTAssertEqual(normalGroup.preferredFrameRateRange, .default)
+  }
+
   // MARK: - 会话
 
   func testTheSessionTypesAQuanpinGlideAndRefusesOtherSchemes() throws {
@@ -372,21 +497,80 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertFalse(try gesture(keyboard(.quanpin, glide: false)).isArmed(), "默认关")
     XCTAssertTrue(try gesture(keyboard(.nineKey, glide: true)).isArmed(), "拼音九键开滑行后同样武装")
     XCTAssertFalse(try gesture(keyboard(.nineKey, glide: false)).isArmed())
-    XCTAssertFalse(try gesture(keyboard(.shuangpin, glide: true)).isArmed())
+    XCTAssertTrue(try gesture(keyboard(.shuangpin, glide: true)).isArmed(), "26 键双拼开滑行后武装")
+    XCTAssertFalse(try gesture(keyboard(.shuangpin, glide: false)).isArmed())
+    XCTAssertTrue(try gesture(keyboard(.microsoft, glide: true)).isArmed(), "微软双拼（含 `;`）开滑行后武装")
     XCTAssertFalse(try gesture(keyboard(.korean, glide: true)).isArmed(), "韩文键帽")
+    XCTAssertFalse(try gesture(keyboard(.wubi, glide: true)).isArmed(), "五笔不武装")
 
     // 切到 123 符号层后不滑行。
     let symbols = keyboard(.quanpin, glide: true)
     try XCTUnwrap(nodes(symbols.view).first { $0.accessibilityIdentifier == "layoutToggleButton" } as? UIButton)
       .sendActions(for: .primaryActionTriggered)
     XCTAssertFalse(try gesture(symbols).isArmed())
-    // 英文模式不滑行；切回中文又能滑行（同时把「沿用上次」可能记下的模式放回中文）。
+    // 纯英文 26 键模式开滑行后同样武装，关滑行时不武装；切回中文照常武装。
     let english = keyboard(.quanpin, glide: true)
     let language = try XCTUnwrap(nodes(english.view).first { $0.accessibilityIdentifier == "bottomLanguageKey" } as? UIButton)
     language.sendActions(for: .primaryActionTriggered)
-    XCTAssertFalse(try gesture(english).isArmed())
+    XCTAssertTrue(try gesture(english).isArmed(), "纯英文 26 键模式应武装滑行")
     language.sendActions(for: .primaryActionTriggered)
     XCTAssertTrue(try gesture(english).isArmed())
+
+    let englishOff = keyboard(.quanpin, glide: false)
+    try XCTUnwrap(nodes(englishOff.view).first { $0.accessibilityIdentifier == "bottomLanguageKey" } as? UIButton)
+      .sendActions(for: .primaryActionTriggered)
+    XCTAssertFalse(try gesture(englishOff).isArmed())
+  }
+
+  func testShuangpinAndPureEnglishGlideTypeThroughTheKeyboard() throws {
+    let document = Document()
+    let selector = #selector(getter: UIInputViewController.textDocumentProxy)
+    let inherited = try XCTUnwrap(class_getInstanceMethod(UIInputViewController.self, selector))
+    let original = method_getImplementation(inherited)
+    let block: @convention(block) (AnyObject) -> AnyObject = { _ in document }
+    let replacement = imp_implementationWithBlock(block)
+    if !class_addMethod(KeyboardViewController.self, selector, replacement, method_getTypeEncoding(inherited)) {
+      method_setImplementation(try XCTUnwrap(class_getInstanceMethod(KeyboardViewController.self, selector)), replacement)
+    }
+    defer {
+      if let own = class_getInstanceMethod(KeyboardViewController.self, selector) { method_setImplementation(own, original) }
+      imp_removeBlock(replacement)
+    }
+    let previous = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = previous }
+
+    // 1. 小鹤双拼 26 键滑行 `nihc` → 组出双拼并出现「你好」。
+    let spController = keyboard(.shuangpin, glide: true)
+    let spGlide = try gesture(spController)
+    let spFrames = spGlide.keyFrames()
+    XCTAssertTrue(spGlide.isArmed())
+    spGlide.onEnded(Self.stroke("nihc", in: spFrames), spFrames)
+    let spPreedit = try XCTUnwrap(nodes(spController.view).first { $0.accessibilityIdentifier == "preeditButton" } as? UIButton)
+    XCTAssertFalse((spPreedit.accessibilityValue ?? "").isEmpty, "双拼滑行应形成组字")
+    spController.viewDidDisappear(false)
+    document.editor.unmarkText()
+    document.editor.text = ""
+    document.inserted = []
+
+    // 2. 纯英文 26 键模式连续滑行 `hello`、`world`：自动补词间空格，且立即轻点退格一次撤回刚滑出的整词。
+    let enController = keyboard(.quanpin, glide: true)
+    defer { enController.viewDidDisappear(false) }
+    let langButton = try XCTUnwrap(nodes(enController.view).first { $0.accessibilityIdentifier == "bottomLanguageKey" } as? UIButton)
+    langButton.sendActions(for: .primaryActionTriggered)
+    let enGlide = try gesture(enController)
+    let enFrames = enGlide.keyFrames()
+    XCTAssertTrue(enGlide.isArmed())
+    enGlide.onEnded(Self.stroke("hello", in: enFrames), enFrames)
+    XCTAssertEqual(document.editor.text?.lowercased(), "hello")
+    enGlide.onEnded(Self.stroke("world", in: enFrames), enFrames)
+    XCTAssertEqual(document.editor.text?.lowercased(), "hello world")
+    let backspace = try XCTUnwrap(nodes(enController.view).first { $0.accessibilityLabel == "删除" } as? UIButton)
+    backspace.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.editor.text?.lowercased(), "hello", "英文滑后立即退格应一次撤掉整词与自动前置空格")
+
+    // 3. 验证 Rust `msime_client_glide_calibration_offsets` C ABI 在 iOS 桥接层可安全读写。
+    let freshOffsets = enController.currentGlideCalibrationOffsets(landscape: true)
+    XCTAssertNil(freshOffsets, "未累积横屏滑行校准样本时应返回 nil")
   }
 
   func testTheKeyboardMapsItsLetterKeysAndTypesTheStrokeOnLift() throws {

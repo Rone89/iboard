@@ -198,13 +198,26 @@ struct CustomSkinEditorView: View {
         Toggle("按键振动", isOn: $hapticsEnabled.markingSettingsChange()).accessibilityIdentifier("skinEditorHaptics")
         Picker("振动强度", selection: $hapticStrength.markingSettingsChange()) {
           ForEach(KeyboardHapticStrength.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
-        }.disabled(!hapticsEnabled)
+        }
+        .disabled(!hapticsEnabled)
+        .onChange(of: hapticStrength) { _, raw in
+          let preset = KeyboardHapticStrength(rawValue: raw) ?? .medium
+          KeyboardFeedbackPreference.defaults.set(false, forKey: KeyboardFeedbackPreference.customHapticsKey)
+          KeyboardFeedbackPreference.defaults.set(preset.canonicalFeel.intensity, forKey: KeyboardFeedbackPreference.customIntensityKey)
+          KeyboardFeedbackPreference.defaults.set(preset.canonicalFeel.sharpness, forKey: KeyboardFeedbackPreference.customSharpnessKey)
+          KeyboardFeedbackPreference.defaults.set(preset.defaultDualPulse, forKey: KeyboardFeedbackPreference.dualPulseKey)
+        }
         Button("试一下振动") {
           if hapticsEnabled {
-            let strength = KeyboardHapticStrength(rawValue: hapticStrength) ?? .medium
-            let generator = UIImpactFeedbackGenerator(style: strength.style)
+            let profile = KeyboardFeedbackPreference.hapticProfile
+            let generator = UIImpactFeedbackGenerator(style: profile.fallbackImpactStyle)
             feedback = generator
-            generator.prepare(); strength.impact(generator)
+            generator.prepare()
+            if let intensity = profile.fallbackImpactIntensity {
+              generator.impactOccurred(intensity: intensity)
+            } else {
+              generator.impactOccurred()
+            }
           }
         }.disabled(!hapticsEnabled)
       }

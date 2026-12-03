@@ -106,31 +106,24 @@ struct PluginDetailView: View {
     }
   }
 
-  /// 按键音效包：选用即使用，包已选中但按键音关着时按钮仍可点，点了会把按键音打开。旋律包 iOS 不播。
+  /// 按键音效包（含分键音与旋律包）：选用即使用，包已选中但按键音关着时按钮仍可点，点了会把按键音打开。
   @ViewBuilder private func soundActions(_ pack: PluginPackage) -> some View {
     Section {
-      if pack.isMelody {
-        Text("这台设备不播放按键旋律。").font(.footnote).foregroundStyle(.secondary)
-      } else {
-        let selected = library.preferences.keySoundPack == pack.id
-        let playing = library.soundEnabled
-        Button(selected ? (playing ? "使用中" : "打开按键音") : "设为当前音效包") {
-          saveFailed = !library.chooseKeySound(pack)
-        }
-        .disabled(selected && playing)
-        .accessibilityIdentifier("pluginChooseKeySound")
+      let selected = library.preferences.keySoundPack == pack.id
+      let playing = library.soundEnabled
+      Button(selected ? (playing ? "使用中" : "打开按键音") : "设为当前音效包") {
+        saveFailed = !library.chooseKeySound(pack)
       }
+      .disabled(selected && playing)
+      .accessibilityIdentifier("pluginChooseKeySound")
     } header: {
-      DesignSectionHeader(title: "使用", info: pack.isMelody ? nil
-        : "按键音由iBoard自己播放，需要「允许完全访问」；开关和其他音效在「键盘 → 按键反馈」里。")
+      DesignSectionHeader(title: "使用", info: "按键音由iBoard自己播放，需要「允许完全访问」；开关、调音和其他音效在「键盘 → 按键反馈」里。")
     } footer: {
       // 保存失败和「按键音现在没有打开」是状态，留在原处。
-      if !pack.isMelody {
-        if saveFailed {
-          Text(SettingsSaveFailure.message)
-        } else if !library.soundEnabled {
-          Text("按键音现在没有打开。设为当前音效包会同时打开按键音。")
-        }
+      if saveFailed {
+        Text(SettingsSaveFailure.message)
+      } else if !library.soundEnabled {
+        Text("按键音现在没有打开。设为当前音效包会同时打开按键音。")
       }
     }
     .designRow()
@@ -185,10 +178,6 @@ struct PluginDetailView: View {
         SettingsOptionLabel(title: "用于全拼", info: "替换全拼的辅助码方案；关闭后回到原来的方案。")
       }
       .accessibilityIdentifier("pluginHelpcodeQuanpin")
-      Toggle(isOn: helpcodeBinding(pack, quanpin: false)) {
-        SettingsOptionLabel(title: "用于双拼", info: "替换双拼的辅助码方案；关闭后回到原来的方案。")
-      }
-      .accessibilityIdentifier("pluginHelpcodeShuangpin")
       NavigationLink("前往辅助码设置") { HelpcodeSettingsView() }
     } header: {
       DesignSectionHeader(subject: "使用", info: "辅助码的开关和显示方式在「输入 → 辅助码」里。") { Text("使用") }

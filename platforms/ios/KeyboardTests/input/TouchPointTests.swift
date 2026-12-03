@@ -389,7 +389,7 @@ final class TouchPointTests: XCTestCase {
       InputSchemePreference.scheme = previous
     }
     KeyboardLayoutPreference.tabletSplit = true
-    InputSchemePreference.scheme = .shuangpin
+    InputSchemePreference.scheme = .quanpin
     let controller = KeyboardViewController()
     controller.traitOverrides.userInterfaceIdiom = .pad
     controller.traitOverrides.horizontalSizeClass = .regular
@@ -704,7 +704,7 @@ final class TouchPointTests: XCTestCase {
     report("key-geometry-measure-and-encode", layout)
   }
 
-  /// 坐了首选的双拼纠错（View 的 `confident_correction`）在候选条上：字和纠错前的拼写用首选的字色（`candidateAccent`），读屏标签以「，已纠正」结尾；没坐首选的纠错照旧画次要色。下一次回应没有这个标记时，复用的词块放回原样。
+  /// 坐了首选的全拼触点纠错（View 的 `confident_correction`）在候选条上：字和纠错前的拼写用首选的字色（`candidateAccent`），读屏标签以「，已纠正」结尾；没坐首选的纠错照旧画次要色。下一次回应没有这个标记时，复用的词块放回原样。
   func testTheStripMarksAConfidentCorrection() throws {
     let previous = InputSchemePreference.scheme
     let follows = CandidatePalette.defaults.object(forKey: CandidatePalette.followsDesktopKey)
@@ -714,7 +714,7 @@ final class TouchPointTests: XCTestCase {
     }
     CandidatePalette.defaults.set(false, forKey: CandidatePalette.followsDesktopKey)
     setCandidateGloss(false)
-    let controller = keyboard(.shuangpin)
+    let controller = keyboard(.quanpin)
     defer { controller.viewDidDisappear(false) }
     let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: state) }
@@ -746,7 +746,7 @@ final class TouchPointTests: XCTestCase {
     controller.render(try bridge.snapshot(from: try InputBridgeResponseTests.viewFixture(confident: nil)))
     controller.view.layoutIfNeeded()
     XCTAssertEqual(try chip(1).accessibilityLabel, "候选词 1：我们今天去公园，还需输入 womfjbtnqugsyr")
-    XCTAssertEqual(try chip(1).configuration?.baseForegroundColor, skin.candidateAccent, "键盘自己的配色里首选本来就是首选的字色")
+    XCTAssertEqual(try chip(1).configuration?.baseForegroundColor, skin.keyForeground, "取消纠错标记后，默认圆角底色下的首词恢复常规候选字色")
     XCTAssertEqual(try hintColor(chip(1), "womfjbtnqugsyr"), skin.secondary, "默认文档的纠错首选不画强调色注释")
   }
 
@@ -772,7 +772,7 @@ final class TouchPointTests: XCTestCase {
     let plainCaption = palette.selectedTranslation ?? palette.secondary
     XCTAssertNotEqual(markedCaption, plainCaption, "夹具要让标记改变注释颜色")
 
-    InputSchemePreference.scheme = .shuangpin
+    InputSchemePreference.scheme = .quanpin
     let controller = KeyboardViewController()
     controller.overrideUserInterfaceStyle = .light
     controller.loadViewIfNeeded()
@@ -807,6 +807,39 @@ final class TouchPointTests: XCTestCase {
     XCTAssertEqual(try chip(1).accessibilityLabel, "候选词 1：我们今天去公园，还需输入 womfjbtnqugsyr")
     XCTAssertEqual(try chip(1).configuration?.baseForegroundColor, selectedText)
     XCTAssertEqual(try hintColor(chip(1), "womfjbtnqugsyr"), plainCaption, "没有标记时注释回到调色板原来的颜色")
+  }
+
+  /// 全拼 26 键双头触点纠错网络端到端验证：
+  /// 1. 键心明确按出 `nigaoma`（全按在各键正中）时，门控抑制纠错噪声，不把「你好吗」提到首位也不标 `confident_correction`；
+  /// 2. 在 `g` 靠右边缘（偏向 `h`）按出 `nigaoma` 时，排序头与触发门控头将高置信触点纠错「你好吗」提至首位并标记 `confident_correction = true`。
+  func testQuanpinDualHeadTouchCorrectionPromotesEdgeTypoAndSuppressesCenteredTap() throws {
+    func runQuanpin(_ letters: String, touches: [Int: CGPoint]) throws -> MetasequoiaInputSnapshot {
+      let state = FileManager.default.temporaryDirectory
+        .appendingPathComponent("msime-quanpin-gate-\(UUID().uuidString)", isDirectory: true)
+      addTeardownBlock { try? FileManager.default.removeItem(at: state) }
+      let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+      XCTAssertFalse(bridge.initializationFailed, bridge.cancel().diagnosticText ?? "运行时初始化失败")
+      let request = try XCTUnwrap(TouchPointPolicy.request(id: 1, layout: .init(letters: Self.frames, semicolon: nil)))
+      XCTAssertTrue(bridge.setKeyGeometry(request, id: 1))
+      var last = MetasequoiaInputSnapshot()
+      for (index, letter) in letters.enumerated() {
+        let point = touches[index] ?? CGPoint(x: Self.frame(letter).midX, y: Self.frame(letter).midY)
+        last = bridge.handleTouchCharacter(String(letter), geometryID: 1, x: Float(point.x), y: Float(point.y))
+        XCTAssertTrue(last.isHandled, String(describing: last.diagnosticText))
+      }
+      return last
+    }
+
+    // 1. 键心点击 `nigaoma`：不误触提首位。
+    let centered = try runQuanpin("nigaoma", touches: [:])
+    XCTAssertNotEqual(centered.candidates.first, "你好吗", "键心点击时不应误将「你好吗」提至首位: \(centered.candidates.prefix(5))")
+    XCTAssertTrue(centered.candidateConfidentCorrections.allSatisfy { !$0 }, "键心点击不应产生 confident_correction")
+
+    // 2. `g` 偏向 `h`（偏移 0.45 键宽，贴近 `g`/`h` 边界）：双头门控应将「你好吗」提至首位并标 `confident_correction`。
+    let leaned = try runQuanpin("nigaoma", touches: [2: Self.point(on: "g", toward: "h", fraction: 0.45)])
+    XCTAssertEqual(leaned.candidates.first, "你好吗", "边缘偏向 h 时应将「你好吗」提至首位: \(leaned.candidates.prefix(5))")
+    XCTAssertEqual(leaned.candidateConfidentCorrections.first, true, "提至首位的全拼触点纠错应带 confident_correction")
+    XCTAssertTrue(leaned.candidateConfidentCorrections.dropFirst().allSatisfy { !$0 }, "仅第 0 位允许带 confident_correction")
   }
 
   private func report(_ label: String, _ samples: [Double]) {

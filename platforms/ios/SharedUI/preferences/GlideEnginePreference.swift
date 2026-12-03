@@ -31,11 +31,9 @@ enum GlideEngineChoice: String, CaseIterable {
     return Self.hasDictionaries(Bundle.main)
   }
 
-  /// 词典三件套是匹配集，三个文件齐才算可用；缺任何一个都按不可用。
+  /// 仅需预编译滑行 trie（`glide.wmdict`）；汉字转换与重排由水杉引擎承担，不再要求 `pinyin.wmcd` / `ngrams.wmcn`。
   private static func hasDictionaries(_ bundle: Bundle) -> Bool {
-    bundle.url(forResource: "pinyin", withExtension: "wmcd", subdirectory: "glide-engine") != nil
-      && bundle.url(forResource: "ngrams", withExtension: "wmcn", subdirectory: "glide-engine") != nil
-      && bundle.url(forResource: "glide", withExtension: "wmdict", subdirectory: "glide-engine") != nil
+    bundle.url(forResource: "glide", withExtension: "wmdict", subdirectory: "glide-engine") != nil
   }
 }
 
@@ -46,5 +44,21 @@ enum GlideEnginePreference {
   static var choice: GlideEngineChoice {
     get { defaults.string(forKey: key).flatMap(GlideEngineChoice.init(rawValue:)) ?? .msime }
     set { defaults.set(newValue.rawValue, forKey: key) }
+  }
+
+  /// 判断当前输入状态是否应使用/预热 GlideBeam：
+  /// GlideBeam 仅面向中文 26 键全拼（排除九键、14/18 键网格、双拼、本地模式与纯英文），避免无关模式误触发预热。
+  static func shouldUseGlideBeam(
+    choice: GlideEngineChoice = Self.choice,
+    isChineseMode: Bool,
+    inputScheme: ChineseInputScheme,
+    usesLetterGrid: Bool,
+    isInLocalMode: Bool
+  ) -> Bool {
+    choice == .glidebeam
+      && isChineseMode
+      && inputScheme == .quanpin
+      && !usesLetterGrid
+      && !isInLocalMode
   }
 }

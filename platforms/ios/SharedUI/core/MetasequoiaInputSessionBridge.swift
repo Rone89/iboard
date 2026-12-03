@@ -23,6 +23,8 @@ private func msimeClientTouchCharacterRaw(
 ) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_glide")
 private func msimeClientGlideRaw(_ session: UInt64, _ request: UnsafePointer<MSIMEByte>?, _ length: UInt) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("msime_client_glide_calibration_offsets")
+private func msimeClientGlideCalibrationOffsetsRaw(_ session: UInt64, _ landscape: Bool, _ outXY52: UnsafeMutablePointer<Float>?) -> Bool
 @_silgen_name("msime_client_punctuation")
 private func msimeClientPunctuationRaw(_ session: UInt64, _ value: MSIMEByte) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_punctuation_with_context")
@@ -191,6 +193,8 @@ final class MSIMEInputThread: @unchecked Sendable {
     }
     thread.name = "app.msime.ios.input"
     thread.qualityOfService = .userInteractive
+    // iOS 次线程默认栈仅 512 KB，引擎创建与多音节整句/滑行解码栈帧峰值可能逼近该上限；按 2 MB 虚拟栈预留（按页惰性提交，不占物理内存）。
+    thread.stackSize = 2 * 1024 * 1024
     thread.start()
   }
 
@@ -558,7 +562,16 @@ private enum InputBridgeFailure: LocalizedError {
 /// Swift keyboard host for the shared Rust/C ABI. The extension owns one session
 /// and never keeps Engine pointers or input text outside the returned snapshot.
 final class MetasequoiaInputSessionBridge: @unchecked Sendable {
+  /// 单键归一化滑行偏移（键宽/键高单位，与 Rust `GlideKeyCalibrator` 一致）。
+  struct GlideCalibrationOffset: Equatable, Sendable {
+    let dx: Float
+    let dy: Float
+  }
+
   private var handle: UInt64 = 0
+  private var glideCalibrationHandle: UInt64 = 0
+  private var glideCalibrationCache: [Bool: [GlideCalibrationOffset]] = [:]
+  private var glideCalibrationInitialized: Set<Bool> = []
   /// 追踪后台输入线程上正在进行的会话恢复，保证主线程挂起/销毁与抢跑按键之间严格串行、无锁泄漏。
   private final class AsyncResumeState: @unchecked Sendable {
     private let lock = NSLock()
@@ -651,6 +664,34 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   }
   private let pendingCharactersLock = NSLock()
   private var pendingCharacters: [PendingCharacter] = []
+  /// 滑行只读实时预览的原子代次：每次新预览、取消预览或抬手提交入队时递增，
+  /// `MSIMEInputThread` 执行 `msimeClientGlideRaw` 前核对代次，过期预览直接 O(1) 跳过，避免队头阻塞抬手提交。
+  private let glidePreviewTokenLock = NSLock()
+  private var glidePreviewToken: UInt64 = 0
+  private(set) var skippedStaleGlidePreviewCount = 0
+
+  /// 递增预览代次并使队列中所有尚未执行的只读滑行预览失效，让位于抬手提交或新轨迹。
+  @discardableResult
+  func cancelPendingGlidePreviews() -> UInt64 {
+    glidePreviewTokenLock.lock()
+    glidePreviewToken &+= 1
+    let token = glidePreviewToken
+    glidePreviewTokenLock.unlock()
+    return token
+  }
+
+  private func isGlidePreviewTokenCurrent(_ token: UInt64) -> Bool {
+    glidePreviewTokenLock.lock()
+    let current = (glidePreviewToken == token)
+    glidePreviewTokenLock.unlock()
+    return current
+  }
+
+  private func recordSkippedStaleGlidePreview() {
+    glidePreviewTokenLock.lock()
+    skippedStaleGlidePreviewCount += 1
+    glidePreviewTokenLock.unlock()
+  }
 
   var hasPendingCharacters: Bool {
     pendingCharactersLock.lock()
@@ -1385,7 +1426,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   }
 
   /// 在独立输入线程上查询滑行实时预览：
-  /// - 请求携带 `"preview":true` 时走引擎只读预览路径，完全不触碰当前组字状态，可在连续滑行期间安全调用；
+  /// - 请求携带 `"preview":true` 时走引擎只读预览路径，完全不触碰当前组字状态，且受原子预览代次保护（新预览或抬手提交到来时，队列中尚未执行的旧预览在调用 C ABI 前 O(1) 跳过）；
+  /// - 携带 `"english_only":true` 且无 `"preview":true` 的请求属于英文抬手提交，不参与只读预览淘汰；
   /// - 兼容旧版不带 `preview` 标记的请求，仍执行试解码并立刻取消不留残态。
   @MainActor
   func previewGlideAsync(
@@ -1398,9 +1440,21 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       completion(nil)
       return
     }
-    let isReadOnlyPreview = request.range(of: Data("\"preview\":true".utf8)) != nil
+    let isLivePreview = request.range(of: Data("\"preview\":true".utf8)) != nil
+    let isReadOnlyPreview = isLivePreview
+      || request.range(of: Data("\"english_only\":true".utf8)) != nil
+    let previewToken: UInt64? = isLivePreview ? cancelPendingGlidePreviews() : nil
     let sessionHandle = handle
-    MSIMEInputThread.shared.async {
+    MSIMEInputThread.shared.async { [weak self] in
+      if let previewToken, let self, !self.isGlidePreviewTokenCurrent(previewToken) {
+        self.recordSkippedStaleGlidePreview()
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            completion(nil)
+          }
+        }
+        return
+      }
       var preview: GlideLivePreview?
       let rawResponse: UnsafeMutablePointer<CChar>? = request.withUnsafeBytes { bytes in
         msimeClientGlideRaw(sessionHandle, bytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(request.count))
@@ -1416,6 +1470,15 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       }
       if !isReadOnlyPreview, let cancelResponse = msimeClientCommandRaw(sessionHandle, 3) {
         msimeClientStringFree(cancelResponse)
+      }
+      if let previewToken, let self, !self.isGlidePreviewTokenCurrent(previewToken) {
+        self.recordSkippedStaleGlidePreview()
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            completion(nil)
+          }
+        }
+        return
       }
       let delivered = preview
       DispatchQueue.main.async {
@@ -1485,18 +1548,99 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     }
   }
 
-  /// 滑行输入：抬手时把一笔滑行的请求（`GlideTyping.request`）交给 Engine，回应与 `handleCharacter` 的一样。方案不是全拼、处于本地模式或这一笔解不出音节时 Engine 不处理（`isHandled` 为 false），宿主丢掉这一笔。
+  /// 只读纯英文 26 键滑行同步解码（供关闭异步输入时的抬手直出与单测使用，绝不改动中文会话组字状态）。
+  func englishGlide(_ request: Data, maxCandidates: Int = 9) -> GlideLivePreview? {
+    guard handle != 0, !request.isEmpty, request.count <= 65_536 else { return nil }
+    flushPendingCharacters()
+    let rawResponse: UnsafeMutablePointer<CChar>? = request.withUnsafeBytes { bytes in
+      msimeClientGlide(handle, bytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(request.count))
+    }
+    guard let value = try? Self.decode(rawResponse) as? [String: Any],
+          let snapshot = try? Self.snapshot(value),
+          snapshot.isHandled else {
+      return nil
+    }
+    let word = snapshot.preedit
+    let candidates = Array(snapshot.candidates.prefix(maxCandidates))
+    guard !word.isEmpty || !candidates.isEmpty else { return nil }
+    return GlideLivePreview(reading: word, candidates: candidates)
+  }
+
+  /// 滑行输入：抬手时把一笔滑行的请求（`GlideTyping.request`）交给 Engine，回应与 `handleCharacter` 的一样。方案不支持、处于本地模式或这一笔解不出音节时 Engine 不处理（`isHandled` 为 false），宿主丢掉这一笔。
   func glide(_ request: Data) -> MetasequoiaInputSnapshot {
+    cancelPendingGlidePreviews()
     guard !request.isEmpty, request.count <= 65_536 else { return diagnostic("滑行输入无效") }
     return request.withUnsafeBytes { bytes in
       dispatch { msimeClientGlide(handle, bytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(request.count)) }
     }
   }
 
+  /// 同步读取 Rust `GlideKeyCalibrator` 在指定姿态（竖屏/横屏）下已学到的 26 键归一化偏移（`a..z`），供外部滑行引擎与测试直接消费。
+  func glideCalibrationOffsets(landscape: Bool) -> [GlideCalibrationOffset]? {
+    guard handle != 0 else { return nil }
+    let sessionHandle = handle
+    let result: [GlideCalibrationOffset]? = MSIMEInputThread.shared.sync {
+      var raw = [Float](repeating: 0, count: 52)
+      let ok = raw.withUnsafeMutableBufferPointer { buf in
+        msimeClientGlideCalibrationOffsetsRaw(sessionHandle, landscape, buf.baseAddress)
+      }
+      guard ok else { return nil }
+      return (0..<26).map { idx in
+        GlideCalibrationOffset(dx: raw[idx * 2], dy: raw[idx * 2 + 1])
+      }
+    }
+    return result
+  }
+
+  /// 主线程零阻塞读取已缓存的 Rust 滑行校准偏移；首次访问该姿态或会话重建时自动触发一次后台异步加载。
+  @MainActor
+  func cachedGlideCalibrationOffsets(landscape: Bool) -> [GlideCalibrationOffset]? {
+    precondition(Thread.isMainThread)
+    if glideCalibrationHandle != handle {
+      glideCalibrationHandle = handle
+      glideCalibrationCache.removeAll()
+      glideCalibrationInitialized.removeAll()
+    }
+    if !glideCalibrationInitialized.contains(landscape), handle != 0 {
+      glideCalibrationInitialized.insert(landscape)
+      refreshGlideCalibrationOffsetsAsync(landscape: landscape)
+    }
+    return glideCalibrationCache[landscape]
+  }
+
+  /// 在独立输入线程异步刷新指定姿态的 26 键滑行校准偏移缓存（确认上屏中文词后调用，零阻塞主线程）。
+  @MainActor
+  func refreshGlideCalibrationOffsetsAsync(landscape: Bool) {
+    precondition(Thread.isMainThread)
+    guard handle != 0 else { return }
+    let sessionHandle = handle
+    MSIMEInputThread.shared.async { [weak self] in
+      var raw = [Float](repeating: 0, count: 52)
+      let ok = raw.withUnsafeMutableBufferPointer { buf in
+        msimeClientGlideCalibrationOffsetsRaw(sessionHandle, landscape, buf.baseAddress)
+      }
+      let offsets: [GlideCalibrationOffset]? = ok
+        ? (0..<26).map { idx in GlideCalibrationOffset(dx: raw[idx * 2], dy: raw[idx * 2 + 1]) }
+        : nil
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          guard let self, self.handle == sessionHandle else { return }
+          if let offsets {
+            self.glideCalibrationCache[landscape] = offsets
+          } else {
+            self.glideCalibrationCache.removeValue(forKey: landscape)
+          }
+        }
+      }
+    }
+  }
+
   /// 异步提交滑行请求到 `MSIMEInputThread` 并挂入 `pendingCharacters` 串行队列，不阻塞主线程 UI 渲染，且与后续空格/退格/选词严格保序。
+  /// 入队前立即作废队列中所有待执行的旧只读预览，保证抬手提交优先执行。
   @discardableResult
   func enqueueGlide(_ request: Data, completion: @escaping (MetasequoiaInputSnapshot) -> Void) -> Bool {
     precondition(Thread.isMainThread)
+    cancelPendingGlidePreviews()
     let resumeEpoch = asyncResume.activeEpoch
     guard (handle != 0 || resumeEpoch != nil), !request.isEmpty, request.count <= 65_536 else { return false }
     let pending = PendingCharacter(completion)

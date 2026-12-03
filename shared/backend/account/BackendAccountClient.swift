@@ -41,11 +41,17 @@ enum MSIMEAppEdition {
   }
 
   static func appGroupIdentifier(in info: [String: Any]) -> String {
+    if let override = info["MSIMEAppGroupOverride"] as? String, !override.isEmpty {
+      return override
+    }
     let edition = identifier(in: info)
     return edition == fullIdentifier ? fullAppGroupIdentifier : "\(fullAppGroupIdentifier).\(edition)"
   }
 
   static func urlScheme(in info: [String: Any]) -> String {
+    if let override = info["MSIMEURLSchemeOverride"] as? String, !override.isEmpty {
+      return override
+    }
     let edition = identifier(in: info)
     return edition == fullIdentifier ? fullURLScheme : "\(fullURLScheme)-\(edition)"
   }

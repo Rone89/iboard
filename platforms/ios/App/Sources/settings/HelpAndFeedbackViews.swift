@@ -33,7 +33,7 @@ struct HelpView: View {
       .designRow()
       Section("打字") {
         HelpItem(term: "选择候选词", detail: "点候选栏里的词上屏。候选多于一行时，点右端的箭头展开整页。")
-        HelpItem(term: "换一种输入方案", detail: "全拼、双拼、五笔等在“键盘设置 → 输入设置”里切换。")
+        HelpItem(term: "换一种输入方案", detail: "全拼、五笔等在“键盘设置 → 输入设置”里切换。")
         HelpItem(term: "换皮肤与布局", detail: "“键盘设置”里可以改皮肤、键位布局和按键间距。")
       }
       .designRow()

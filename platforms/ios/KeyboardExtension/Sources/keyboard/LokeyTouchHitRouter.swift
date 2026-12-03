@@ -144,11 +144,12 @@ enum LokeyTopRowPassThroughPolicy {
     }
 
     // 落在顶栏内部但未点中任何交互按钮：
-    // 若在候选滚动条内部，仅底沿 seam 区域（默认 10pt）透传，保留上方滑动候选词的手势；
+    // 若在候选滚动条内部，仅底沿 seam 区域（默认 10pt，紧凑顶栏下按不超过顶栏高度 28% 收敛）透传，保留上方约七成以上滑动/点选候选词区域；
     // 若未命中滚动条（工具栏空白处/候选栏右侧空白区），在 44pt 范围内直接透传给 Q–P。
     if !topBarFrame.isEmpty && topBarFrame.contains(point) {
       if hitScrollableCandidateStrip {
-        guard point.y >= topBarFrame.maxY - candidateBarBottomSeamHeight else { return nil }
+        let bottomSeam = min(candidateBarBottomSeamHeight, topBarFrame.height * 0.28)
+        guard point.y >= topBarFrame.maxY - bottomSeam else { return nil }
       }
       return LokeyEdgeRemapPolicy.nearestHorizontally(x: point.x, in: topRowFrames)
     }

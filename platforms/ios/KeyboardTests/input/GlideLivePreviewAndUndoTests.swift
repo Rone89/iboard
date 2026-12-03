@@ -53,6 +53,119 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
       sampleCount: 8, pathLength: 60, deltaFromLast: 4, now: 1.16, lastDecodeTime: 1.0, inFlight: false))
   }
 
+  func testLivePreviewPolicyAdaptsIntervalForNineKeyAndBusyDecodes() {
+    // 26 键常态 55ms，忙时（>= 35ms）温和退让到 85ms。
+    XCTAssertEqual(
+      GlideLivePreviewPolicy.effectiveMinimumInterval(isNineKey: false, lastDecodeDuration: 0.010),
+      0.055, accuracy: 0.0001)
+    XCTAssertEqual(
+      GlideLivePreviewPolicy.effectiveMinimumInterval(isNineKey: false, lastDecodeDuration: 0.040),
+      0.085, accuracy: 0.0001)
+    // 九键在 MSGL v3 提速后常态 55ms，忙时（>= 25ms）温和退让到 85ms。
+    XCTAssertEqual(
+      GlideLivePreviewPolicy.effectiveMinimumInterval(isNineKey: true, lastDecodeDuration: 0.010),
+      0.055, accuracy: 0.0001)
+    XCTAssertEqual(
+      GlideLivePreviewPolicy.effectiveMinimumInterval(isNineKey: true, lastDecodeDuration: 0.030),
+      0.085, accuracy: 0.0001)
+  }
+
+  func testNineKeyGlideUndoRecordHandlesCrossStrokeBacktracking() {
+    // 1) 常规续滑追加：正常记录追加位数。
+    let normal = NineKeyGlideUndoRecord.make(digitsBefore: "96", editingTextAfter: "96'94264")
+    XCTAssertEqual(normal?.expectedEditingText, "96'94264")
+    XCTAssertEqual(normal?.addedDigits, 6)
+    XCTAssertEqual(normal?.hadPrefix, true)
+
+    // 2) 多笔词网格跨笔回溯改写前序数字（`24` -> `244`）：不再因不满足 `hasPrefix` 而丢失退格记录。
+    let backtracked = NineKeyGlideUndoRecord.make(
+      digitsBefore: "96'94264'24",
+      editingTextAfter: "96'94264'244'226634"
+    )
+    XCTAssertEqual(backtracked?.expectedEditingText, "96'94264'244'226634")
+    XCTAssertEqual(backtracked?.addedDigits, 6)
+    XCTAssertEqual(backtracked?.hadPrefix, true)
+
+    // 3) 两笔跨笔合为单个无分隔整词（`按 26` + `莓` -> `草莓 226634`）：保留完整整词长度供一键撤回。
+    let merged = NineKeyGlideUndoRecord.make(digitsBefore: "26", editingTextAfter: "226634")
+    XCTAssertEqual(merged?.expectedEditingText, "226634")
+    XCTAssertEqual(merged?.addedDigits, 6)
+    XCTAssertEqual(merged?.hadPrefix, true)
+  }
+
+  func testLivePreviewCoalescerKeepsLatestTrajectoryAndDropsStaleGeneration() {
+    let frames = Self.syntheticFrames
+    let firstStroke = Self.stroke("ni", in: frames)
+    let midStroke = Self.stroke("nih", in: frames)
+    let latestStroke = Self.stroke("nihao", in: frames)
+
+    var coalescer = GlideLivePreviewCoalescer()
+    coalescer.reset()
+    let gen = coalescer.generation
+
+    // 首帧立刻发射。
+    XCTAssertTrue(coalescer.submitOrCoalesce(samples: firstStroke, frames: frames, pathLength: nil, now: 1.000))
+    XCTAssertTrue(coalescer.inFlight)
+
+    // 在途期间连到两帧，均被合并且只保留最新一帧 `latestStroke`。
+    XCTAssertFalse(coalescer.submitOrCoalesce(samples: midStroke, frames: frames, pathLength: nil, now: 1.020))
+    XCTAssertFalse(coalescer.submitOrCoalesce(samples: latestStroke, frames: frames, pathLength: nil, now: 1.045))
+    XCTAssertEqual(coalescer.pending?.samples.count, latestStroke.count)
+
+    // 完成本轮（耗时 40ms），应取出 `latestStroke` 并记录 `lastDecodeDuration`。
+    let trailing = coalescer.finishInFlight(generation: gen, now: 1.040)
+    XCTAssertFalse(coalescer.inFlight)
+    XCTAssertEqual(trailing?.samples.count, latestStroke.count)
+    XCTAssertEqual(coalescer.lastDecodeDuration, 0.040, accuracy: 0.0001)
+
+    // 抬手或新手势调用 `reset()` 后，旧代次回调必须返回 nil 且不改状态。
+    XCTAssertTrue(coalescer.submitOrCoalesce(samples: latestStroke, frames: frames, pathLength: nil, now: 1.130))
+    let genBeforeLiftoff = coalescer.generation
+    coalescer.reset()
+    XCTAssertNotEqual(coalescer.generation, genBeforeLiftoff)
+    XCTAssertFalse(coalescer.inFlight)
+    XCTAssertNil(coalescer.pending)
+    XCTAssertNil(coalescer.finishInFlight(generation: genBeforeLiftoff, now: 1.160))
+  }
+
+  func testBridgeCancelsQueuedStalePreviewsBeforeLiftoffCommit() throws {
+    let state = FileManager.default.temporaryDirectory
+      .appendingPathComponent("msime-glide-preview-cancel-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    _ = bridge.switch(toShuangpin: false)
+    let frames = Self.syntheticFrames
+    let previewSamples1 = Self.stroke("ni", in: frames)
+    let previewSamples2 = Self.stroke("nih", in: frames)
+    let commitSamples = Self.stroke("nihao", in: frames)
+    let req1 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: previewSamples1, bilingual: false, preview: true))
+    let req2 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: previewSamples2, bilingual: false, preview: true))
+    let commitReq = try XCTUnwrap(GlideTyping.request(frames: frames, samples: commitSamples, bilingual: false, preview: false))
+
+    let skippedBefore = bridge.skippedStaleGlidePreviewCount
+    var preview1Delivered: MetasequoiaGlidePreview?
+    var preview2Delivered: MetasequoiaGlidePreview?
+    let commitDone = expectation(description: "liftoff glide commit finishes")
+    var committedSnapshot: MetasequoiaInputSnapshot?
+
+    // 连续排入两条只读预览后立刻抬手提交：旧预览应被队前作废并 O(1) 跳过，抬手提交正常落地。
+    bridge.previewGlideAsync(req1) { preview1Delivered = $0 }
+    bridge.previewGlideAsync(req2) { preview2Delivered = $0 }
+    let accepted = bridge.enqueueGlide(commitReq) { snapshot in
+      committedSnapshot = snapshot
+      commitDone.fulfill()
+    }
+    XCTAssertTrue(accepted)
+    wait(for: [commitDone], timeout: 5)
+
+    XCTAssertTrue(committedSnapshot?.isHandled ?? false)
+    XCTAssertEqual(committedSnapshot?.editingText, "nihao")
+    XCTAssertGreaterThanOrEqual(bridge.skippedStaleGlidePreviewCount - skippedBefore, 1,
+                                "被新预览或抬手取代的排队旧预览应在调用 C ABI 前被跳过")
+    XCTAssertNil(preview1Delivered, "被取代的首条旧预览不得向主线程交付过期候选")
+    XCTAssertNil(preview2Delivered, "被抬手取代的旧预览不得覆盖抬手提交结果")
+  }
+
   func testKeyPathPreviewDeduplicatesVisitedLetters() {
     let frames = Self.syntheticFrames
     let samples = Self.stroke("nihao", in: frames)
@@ -409,22 +522,126 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
       return samples
     }
 
+    func visibleCandidateTitles() -> [String] {
+      descendants(controller.view)
+        .compactMap { view -> (Int, String)? in
+          guard let button = view as? UIButton, !button.isHidden,
+                let id = button.accessibilityIdentifier, id.hasPrefix("candidate-"),
+                let index = Int(id.dropFirst("candidate-".count)),
+                let title = button.configuration?.title, !title.isEmpty else { return nil }
+          return (index, title)
+        }
+        .sorted { $0.0 < $1.0 }
+        .map(\.1)
+    }
+
     // 1. 空态单笔九键滑行后轻点一次 ⌫：整笔清空，不误删已有正文。
     glide.onEnded(try nineKeyStroke([6, 4, 2, 6]), frames)
-    XCTAssertFalse(document.markedText.isEmpty, "单笔九键滑行应产生组字")
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(visibleCandidateTitles().isEmpty, "单笔九键滑行应产生候选组字")
     delete.sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.markedText, "", "单笔九键滑行后轻点一次退格应一键清空整笔")
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleCandidateTitles(), [], "单笔九键滑行后轻点一次退格应一键清空整笔")
     XCTAssertEqual(document.text, "前缀", "撤销滑行组字不得误删已有正文")
 
-    // 2. 连滑两笔（先滑 9→6，再滑 6→3→6）后轻点一次 ⌫：仅退掉最新一笔并自动清理末尾分词符 `'`，完整保留第一笔。
+    // 2. 三笔连滑（先滑 9→6「我」，再滑 6→3→6「我们」，再续滑 2→4）后连续轻点 ⌫：
+    // 每次仅原子弹出最新一笔并刷新退格记录，完整还原上一笔候选，第三次清空组字且不误删正文。
     glide.onEnded(try nineKeyStroke([9, 6]), frames)
-    let afterFirstStroke = document.markedText
+    controller.view.layoutIfNeeded()
+    let afterFirstStroke = visibleCandidateTitles()
     XCTAssertFalse(afterFirstStroke.isEmpty)
     glide.onEnded(try nineKeyStroke([6, 3, 6]), frames)
-    XCTAssertGreaterThan(document.markedText.count, afterFirstStroke.count)
+    controller.view.layoutIfNeeded()
+    let afterSecondStroke = visibleCandidateTitles()
+    XCTAssertEqual(afterSecondStroke.first, "我们", "两笔连滑 9→6 + 6→3→6 首选应合为「我们」")
+    glide.onEnded(try nineKeyStroke([2, 4]), frames)
+    controller.view.layoutIfNeeded()
+    let afterThirdStroke = visibleCandidateTitles()
+    XCTAssertNotEqual(afterThirdStroke.first, afterSecondStroke.first)
     delete.sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.markedText, afterFirstStroke, "连滑后轻点一次退格应仅撤回最新一笔并完整保留上一笔")
-    XCTAssertFalse(document.markedText.hasSuffix("'"), "撤回连滑笔后不能残留末尾分词符")
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleCandidateTitles(), afterSecondStroke, "三笔连滑后轻点一次退格应原子退回前两笔状态")
+    delete.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(
+      Array(visibleCandidateTitles().prefix(5)),
+      Array(afterFirstStroke.prefix(5)),
+      "继续轻点一次退格应刷新记录并原子退回第一笔状态"
+    )
+    delete.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleCandidateTitles(), [], "第三次轻点退格应彻底清空第一笔组字")
+    XCTAssertEqual(document.text, "前缀", "连续逐笔撤回不得误删输入框已有正文")
+  }
+
+  /// 通过真实 iOS 原生桥接验证 `MSGL` v3 九键滑行上下文消歧、跨笔合词与单次 `segmentBackspace()` 原子按笔撤销。
+  func testBridgeNineKeyMultiStrokeSegmentBackspaceAndContextDisambiguation() throws {
+    let state = FileManager.default.temporaryDirectory
+      .appendingPathComponent("msime-ios-ninekey-glide-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    _ = bridge.switchToNineKey()
+
+    var digitRects: [Int: CGRect] = [:]
+    for digit in 2...9 {
+      let row = (digit - 1) / 3
+      let col = (digit - 1) % 3
+      digitRects[digit] = CGRect(x: CGFloat(col) * 86 + 100, y: CGFloat(row) * 56 + 10, width: 80, height: 49)
+    }
+    let frames = GlideTyping.nineKeyFrames(from: digitRects)
+    func stroke(_ digits: [Int]) throws -> [GlideTyping.Sample] {
+      let centers = try digits.map { d -> CGPoint in
+        let r = try XCTUnwrap(digitRects[d])
+        return CGPoint(x: r.midX, y: r.midY)
+      }
+      var samples: [GlideTyping.Sample] = []
+      for (from, to) in zip(centers, centers.dropFirst()) {
+        for step in 0..<8 {
+          let t = CGFloat(step) / 8.0
+          samples.append(.init(
+            x: from.x + (to.x - from.x) * t,
+            y: from.y + (to.y - from.y) * t,
+            milliseconds: Double(samples.count) * 10
+          ))
+        }
+      }
+      if let last = centers.last {
+        samples.append(.init(x: last.x, y: last.y, milliseconds: Double(samples.count) * 10))
+      }
+      return samples
+    }
+
+    // 1. 同路径高歧义对语境消歧：`"把你的收货"` + `3→4→9→4` -> `"地址"`；`"身体不舒服去"` + `9→4→9→8→2→6` -> `"医院"`。
+    bridge.setSurroundingContext("把你的收货")
+    let reqAddr = try XCTUnwrap(GlideTyping.request(frames: frames, samples: try stroke([3, 4, 9, 4])))
+    let snapAddr = bridge.glide(reqAddr)
+    XCTAssertTrue(snapAddr.isHandled)
+    XCTAssertEqual(snapAddr.candidates.first, "地址", "九键滑行在「把你的收货」上文下应首选「地址」而非「第一」")
+    _ = bridge.cancel()
+
+    bridge.setSurroundingContext("身体不舒服去")
+    let reqHosp = try XCTUnwrap(GlideTyping.request(frames: frames, samples: try stroke([9, 4, 9, 8, 2, 6])))
+    let snapHosp = bridge.glide(reqHosp)
+    XCTAssertTrue(snapHosp.isHandled)
+    XCTAssertEqual(snapHosp.candidates.first, "医院", "九键滑行在「身体不舒服去」上文下应首选「医院」而非「资源」")
+    _ = bridge.cancel()
+
+    // 2. 两笔连滑跨笔合词（`2→6` + `6→3→4` -> `草莓`，即使发生前序数字回溯）：单次 `segmentBackspace()` 原子弹出第二笔并恢复第一笔。
+    bridge.setSurroundingContext("")
+    let req1 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: try stroke([2, 6])))
+    let snap1 = bridge.glide(req1)
+    XCTAssertTrue(snap1.isHandled)
+    let firstEditing = snap1.editingText
+    XCTAssertFalse(firstEditing.isEmpty)
+
+    let req2 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: try stroke([6, 3, 4])))
+    let snap2 = bridge.glide(req2)
+    XCTAssertTrue(snap2.isHandled)
+    XCTAssertTrue(snap2.candidates.prefix(3).contains("草莓"), "两笔连滑 2→6 + 6→3→4 应跨笔合出「草莓」，实际：\(snap2.candidates.prefix(5))")
+
+    let popped = bridge.segmentBackspace()
+    XCTAssertTrue(popped.isHandled, "segmentBackspace 应命中九键原子按笔退格")
+    XCTAssertEqual(popped.editingText, firstEditing, "单次 segmentBackspace 应无损还原第一笔数字串")
   }
 
   // MARK: - 合成键盘与夹具

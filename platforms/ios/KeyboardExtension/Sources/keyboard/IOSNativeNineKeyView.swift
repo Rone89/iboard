@@ -76,6 +76,9 @@ final class IOSNativeNineKeyView: UIView {
     var onKaomojiOrClear: () -> Void
     var onReturn: () -> Void
     var onOpenSpellingPanel: () -> Void
+    var onNumericDigitTap: (_ digit: Int) -> Void
+    var onNumericPunctuationTap: () -> Void
+    var onMoreSymbols: () -> Void
   }
 
   /// 供 `KeyboardViewController.returnKeys` 统一同步动态标题与强调色。
@@ -84,8 +87,12 @@ final class IOSNativeNineKeyView: UIView {
   let spaceButton: UIButton
   /// 供 `KeyboardViewController` 在需要地球键的设备上显示/隐藏。
   let globeButton: UIButton
+  /// 数字模式底行中间的 `0` 键。
+  let zeroButton: UIButton
   /// 供长按与上滑逻辑访问 1–9 九格按键。
   private(set) var digitButtons: [Int: UIButton] = [:]
+  /// 当前是否处于九键数字模式（5×4 布局不变，键面切换为数字键盘）。
+  private(set) var isNumericMode = false
 
   private let outerStack = UIStackView()
   private let leftContainer = UIView()
@@ -94,6 +101,7 @@ final class IOSNativeNineKeyView: UIView {
   private let rightStack = UIStackView()
   private var centerRows: [UIStackView] = []
   private var centerWidthConstraint: NSLayoutConstraint?
+  private var zeroWidthConstraint: NSLayoutConstraint?
 
   private let numbersButton: UIButton
   private let symbolsButton: UIButton
@@ -104,14 +112,26 @@ final class IOSNativeNineKeyView: UIView {
   private let kaomojiOrClearButton: UIButton
   private var allNativeKeys: [UIButton] = []
 
+  private let onDigitTap: (Int) -> Void
+  private let onPunctuationOrSeparatorTap: () -> Void
+  private let onKaomojiOrClear: () -> Void
   private let onOpenSpellingPanel: () -> Void
+  private let onNumericDigitTap: (Int) -> Void
+  private let onNumericPunctuationTap: () -> Void
+  private let onMoreSymbols: () -> Void
   private var isComposing = false
   private var currentSpellings: [String] = []
   private var currentColSpacing: CGFloat = 6
   private var currentRowSpacing: CGFloat = 7
 
   init(callbacks: Callbacks) {
+    self.onDigitTap = callbacks.onDigitTap
+    self.onPunctuationOrSeparatorTap = callbacks.onPunctuationOrSeparatorTap
+    self.onKaomojiOrClear = callbacks.onKaomojiOrClear
     self.onOpenSpellingPanel = callbacks.onOpenSpellingPanel
+    self.onNumericDigitTap = callbacks.onNumericDigitTap
+    self.onNumericPunctuationTap = callbacks.onNumericPunctuationTap
+    self.onMoreSymbols = callbacks.onMoreSymbols
 
     let makeNativeKey: (String, String, @escaping () -> Void) -> UIButton = { title, label, action in
       let button = callbacks.makeKey(title, label, action)
@@ -132,12 +152,34 @@ final class IOSNativeNineKeyView: UIView {
     abcButton = makeNativeKey("ABC", "切换中英文", callbacks.onToggleLanguage)
     abcButton.accessibilityIdentifier = "iosNativeNineKeyABC"
 
-    key1Button = makeNativeKey(",。?!", "常用标点", callbacks.onPunctuationOrSeparatorTap)
+    weak var weakSelf: IOSNativeNineKeyView?
+    key1Button = makeNativeKey(",。?!", "常用标点") {
+      guard let self = weakSelf else { return }
+      if self.isNumericMode {
+        self.onNumericDigitTap(1)
+      } else {
+        self.onPunctuationOrSeparatorTap()
+      }
+    }
     key1Button.tag = 1
     key1Button.accessibilityIdentifier = "iosNativeNineKey1"
 
-    spellingToggleButton = makeNativeKey("选拼音", "选择拼音", {})
+    spellingToggleButton = makeNativeKey("选拼音", "选择拼音") {
+      guard let self = weakSelf else { return }
+      if self.isNumericMode {
+        self.onNumericPunctuationTap()
+      } else {
+        self.onOpenSpellingPanel()
+      }
+    }
     spellingToggleButton.accessibilityIdentifier = "iosNativeNineKeySpelling"
+
+    zeroButton = makeNativeKey("0", "0") {
+      weakSelf?.onNumericDigitTap(0)
+    }
+    zeroButton.tag = 0
+    zeroButton.accessibilityIdentifier = "iosNativeNineKey0"
+    zeroButton.isHidden = true
 
     spaceButton = callbacks.makeSpaceKey()
     spaceButton.configuration?.title = "空格"
@@ -155,7 +197,14 @@ final class IOSNativeNineKeyView: UIView {
     deleteButton.accessibilityIdentifier = "iosNativeNineKeyDelete"
     (deleteButton as? KeyboardKeyButton)?.isFunctionKey = false
 
-    kaomojiOrClearButton = makeNativeKey("", "颜文字与表情", callbacks.onKaomojiOrClear)
+    kaomojiOrClearButton = makeNativeKey("", "颜文字与表情") {
+      guard let self = weakSelf else { return }
+      if self.isNumericMode {
+        self.onMoreSymbols()
+      } else {
+        self.onKaomojiOrClear()
+      }
+    }
     kaomojiOrClearButton.configuration?.title = nil
     kaomojiOrClearButton.configuration?.image = Self.kaomojiIcon
     kaomojiOrClearButton.accessibilityIdentifier = "iosNativeNineKeyMiddle"
@@ -165,11 +214,8 @@ final class IOSNativeNineKeyView: UIView {
     (returnButton as? KeyboardKeyButton)?.pressSoundClass = .enter
 
     super.init(frame: .zero)
+    weakSelf = self
     accessibilityIdentifier = "iosNativeNineKeyView"
-
-    spellingToggleButton.addAction(UIAction { [weak self] _ in
-      self?.onOpenSpellingPanel()
-    }, for: .primaryActionTriggered)
 
     setupLayout(callbacks: callbacks)
     applyTypography()
@@ -217,7 +263,7 @@ final class IOSNativeNineKeyView: UIView {
 
     var allKeys: [UIButton] = [
       numbersButton, symbolsButton, abcButton,
-      key1Button, spellingToggleButton, globeButton, spaceButton,
+      key1Button, spellingToggleButton, zeroButton, globeButton, spaceButton,
       deleteButton, kaomojiOrClearButton, returnButton,
     ]
 
@@ -233,8 +279,13 @@ final class IOSNativeNineKeyView: UIView {
           continue
         }
         let letters = Self.lettersByDigit[digit] ?? ""
-        let button = callbacks.makeKey(letters, "\(digit) \(letters)") {
-          callbacks.onDigitTap(digit)
+        let button = callbacks.makeKey(letters, "\(digit) \(letters)") { [weak self] in
+          guard let self else { return }
+          if self.isNumericMode {
+            self.onNumericDigitTap(digit)
+          } else {
+            self.onDigitTap(digit)
+          }
         }
         button.tag = digit
         button.configuration?.contentInsets = .zero
@@ -256,6 +307,7 @@ final class IOSNativeNineKeyView: UIView {
     bottomMiddleRow.axis = .horizontal
     bottomMiddleRow.spacing = currentColSpacing
     bottomMiddleRow.addArrangedSubview(spellingToggleButton)
+    bottomMiddleRow.addArrangedSubview(zeroButton)
     bottomMiddleRow.addArrangedSubview(globeButton)
     bottomMiddleRow.addArrangedSubview(spaceButton)
     centerRows.append(bottomMiddleRow)
@@ -277,7 +329,12 @@ final class IOSNativeNineKeyView: UIView {
       equalTo: leftContainer.widthAnchor, multiplier: 3, constant: currentColSpacing * 2)
     centerWidthConstraint = centerWidth
 
-    // 选拼音与第 1 格完全等宽（1/5 整宽）；空格占剩余 2 列宽度；有地球键时地球键取 0.65 列宽。
+    // 选拼音/.,: 与第 1 格完全等宽（1/5 整宽）；数字模式下 0 同样取 1 列宽，空格占剩余 1 列宽度；有地球键时地球键取 0.65 列宽。
+    let zeroWidth = zeroButton.widthAnchor.constraint(equalTo: key1Button.widthAnchor)
+    zeroWidth.priority = .init(999)
+    zeroWidth.isActive = isNumericMode
+    zeroWidthConstraint = zeroWidth
+
     let globeWidth = globeButton.widthAnchor.constraint(equalTo: key1Button.widthAnchor, multiplier: 0.65)
     globeWidth.priority = .init(999)
 
@@ -300,6 +357,9 @@ final class IOSNativeNineKeyView: UIView {
   static let wxyzKern: CGFloat = 1.5
   static let chineseLabelKern: CGFloat = 2.0
   static let spaceLabelKern: CGFloat = 2.2
+  static let numericDigitFontSize: CGFloat = 22
+  static let numericPunctuationFontSize: CGFloat = 17.5
+  static let numericPunctuationKern: CGFloat = 1.8
   /// 1 键 `,。?!` 逐字符字距：补偿全角 `。` 自带的约 10.7 pt 右侧空隙，使四枚标点视觉间隔齐平（约 3.8 / 3.8 / 4.3 pt）。
   static let punctuationPerCharKerns: [CGFloat] = [1.1, -6.9, 2.3, 0.0]
 
@@ -348,34 +408,88 @@ final class IOSNativeNineKeyView: UIView {
     let asciiFont = keyFont(size: 15.5)
     let chineseFont = keyFont(size: 16)
 
-    for digit in 2...9 {
-      guard let button = digitButtons[digit], let letters = Self.lettersByDigit[digit] else { continue }
-      let kern: CGFloat
-      switch digit {
-      case 7: kern = Self.pqrsKern
-      case 9: kern = Self.wxyzKern
-      default: kern = Self.threeLetterKern
+    if isNumericMode {
+      let digitFont = keyFont(size: Self.numericDigitFontSize)
+      let punctuationFont = keyFont(size: Self.numericPunctuationFontSize)
+
+      key1Button.configuration?.titleTextAttributesTransformer = nil
+      key1Button.configuration?.attributedTitle = Self.attributedTitle("1", font: digitFont)
+      key1Button.accessibilityLabel = "1"
+
+      for digit in 2...9 {
+        guard let button = digitButtons[digit] else { continue }
+        button.configuration?.titleTextAttributesTransformer = nil
+        button.configuration?.attributedTitle = Self.attributedTitle("\(digit)", font: digitFont)
+        button.accessibilityLabel = "\(digit)"
       }
-      button.configuration?.titleTextAttributesTransformer = nil
-      button.configuration?.attributedTitle = Self.attributedTitle(letters, font: asciiFont, kern: kern)
-    }
 
-    for (button, title) in [(numbersButton, "123"), (symbolsButton, "#@¥"), (abcButton, "ABC")] {
-      button.configuration?.titleTextAttributesTransformer = nil
-      button.configuration?.attributedTitle = Self.attributedTitle(title, font: asciiFont)
-    }
-    key1Button.configuration?.titleTextAttributesTransformer = nil
-    applyKey1Title(composing: isComposing)
+      zeroButton.configuration?.titleTextAttributesTransformer = nil
+      zeroButton.configuration?.attributedTitle = Self.attributedTitle("0", font: digitFont)
+      zeroButton.accessibilityLabel = "0"
 
-    spellingToggleButton.configuration?.titleTextAttributesTransformer = nil
-    spellingToggleButton.configuration?.attributedTitle = Self.attributedTitle("选拼音", font: chineseFont, kern: Self.chineseLabelKern)
+      numbersButton.configuration?.titleTextAttributesTransformer = nil
+      numbersButton.configuration?.attributedTitle = Self.attributedTitle("拼音", font: chineseFont, kern: Self.chineseLabelKern)
+      numbersButton.accessibilityLabel = "切换到拼音键盘"
 
-    spaceButton.configuration?.titleTextAttributesTransformer = nil
-    spaceButton.configuration?.attributedTitle = Self.attributedTitle("空格", font: chineseFont, kern: Self.spaceLabelKern)
+      for (button, title) in [(symbolsButton, "#@¥"), (abcButton, "ABC")] {
+        button.configuration?.titleTextAttributesTransformer = nil
+        button.configuration?.attributedTitle = Self.attributedTitle(title, font: asciiFont)
+      }
 
-    kaomojiOrClearButton.configuration?.titleTextAttributesTransformer = nil
-    if isComposing {
-      kaomojiOrClearButton.configuration?.attributedTitle = Self.attributedTitle("重输", font: chineseFont, kern: Self.chineseLabelKern)
+      spellingToggleButton.configuration?.titleTextAttributesTransformer = nil
+      spellingToggleButton.configuration?.attributedTitle = Self.attributedTitle(".,:", font: punctuationFont, kern: Self.numericPunctuationKern)
+      spellingToggleButton.accessibilityLabel = "常用数字标点"
+
+      spaceButton.configuration?.titleTextAttributesTransformer = nil
+      spaceButton.configuration?.attributedTitle = Self.attributedTitle("空格", font: chineseFont, kern: Self.spaceLabelKern)
+
+      kaomojiOrClearButton.configuration?.titleTextAttributesTransformer = nil
+      kaomojiOrClearButton.configuration?.image = nil
+      kaomojiOrClearButton.configuration?.attributedTitle = Self.attributedTitle("更多", font: chineseFont, kern: Self.chineseLabelKern)
+      kaomojiOrClearButton.accessibilityLabel = "更多符号"
+    } else {
+      for digit in 2...9 {
+        guard let button = digitButtons[digit], let letters = Self.lettersByDigit[digit] else { continue }
+        let kern: CGFloat
+        switch digit {
+        case 7: kern = Self.pqrsKern
+        case 9: kern = Self.wxyzKern
+        default: kern = Self.threeLetterKern
+        }
+        button.configuration?.titleTextAttributesTransformer = nil
+        button.configuration?.attributedTitle = Self.attributedTitle(letters, font: asciiFont, kern: kern)
+        button.accessibilityLabel = "\(digit) \(letters)"
+      }
+
+      numbersButton.configuration?.titleTextAttributesTransformer = nil
+      numbersButton.configuration?.attributedTitle = Self.attributedTitle("123", font: asciiFont)
+      numbersButton.accessibilityLabel = "切换到数字键盘"
+
+      for (button, title) in [(symbolsButton, "#@¥"), (abcButton, "ABC")] {
+        button.configuration?.titleTextAttributesTransformer = nil
+        button.configuration?.attributedTitle = Self.attributedTitle(title, font: asciiFont)
+      }
+      key1Button.configuration?.titleTextAttributesTransformer = nil
+      applyKey1Title(composing: isComposing)
+
+      spellingToggleButton.configuration?.titleTextAttributesTransformer = nil
+      spellingToggleButton.configuration?.attributedTitle = Self.attributedTitle("选拼音", font: chineseFont, kern: Self.chineseLabelKern)
+      spellingToggleButton.accessibilityLabel = "选择拼音"
+
+      spaceButton.configuration?.titleTextAttributesTransformer = nil
+      spaceButton.configuration?.attributedTitle = Self.attributedTitle("空格", font: chineseFont, kern: Self.spaceLabelKern)
+
+      kaomojiOrClearButton.configuration?.titleTextAttributesTransformer = nil
+      if isComposing {
+        kaomojiOrClearButton.configuration?.image = nil
+        kaomojiOrClearButton.configuration?.attributedTitle = Self.attributedTitle("重输", font: chineseFont, kern: Self.chineseLabelKern)
+        kaomojiOrClearButton.accessibilityLabel = "清空重新输入"
+      } else {
+        kaomojiOrClearButton.configuration?.attributedTitle = nil
+        kaomojiOrClearButton.configuration?.title = nil
+        kaomojiOrClearButton.configuration?.image = Self.kaomojiIcon
+        kaomojiOrClearButton.accessibilityLabel = "颜文字与表情"
+      }
     }
 
     // 回车键标题由外部 `updateReturnKey()` 按输入框类型动态刷新，通过 UIKit 作用域的 `out.uiKit.kern` 保持字体与字距。
@@ -404,10 +518,26 @@ final class IOSNativeNineKeyView: UIView {
     if globeButton.isHidden == shown { globeButton.isHidden = !shown }
   }
 
+  /// 切换九键拼音模式与九键数字模式（保持 5×4 布局不变，仅切换按键符号、0 键显隐与无障碍提示）。
+  func setNumericMode(_ numeric: Bool) {
+    guard isNumericMode != numeric else { return }
+    isNumericMode = numeric
+    zeroButton.isHidden = !numeric
+    zeroWidthConstraint?.isActive = numeric
+    key1Button.accessibilityHint = numeric ? nil : "长按输入 1"
+    for digit in 2...9 {
+      guard let button = digitButtons[digit] else { continue }
+      let letters = Self.lettersByDigit[digit] ?? ""
+      button.accessibilityHint = numeric ? nil : "长按输入 \(digit) 或 \(letters)"
+    }
+    applyTypography()
+  }
+
   /// 随输入组字状态与九键拼音选项更新键面（空态 / 组字中）。
   func updateState(composing: Bool, spellings: [String]) {
     isComposing = composing
     currentSpellings = spellings
+    guard !isNumericMode else { return }
 
     let key1Title = composing ? "分词" : ",。?!"
     if key1Button.configuration?.title != key1Title {
@@ -436,18 +566,21 @@ final class IOSNativeNineKeyView: UIView {
 
   /// 应用皮肤与实测原生视觉：10 pt 连续圆角、全键统一键底色（回车色由外层 `styleReturnKey` 统一接管）。
   func applyTheme(_ skin: KeyboardTheme) {
-    applyTypography()
-    let radius = skin.design == nil ? Self.nativeCornerRadius : skin.cornerRadius
-    for button in allNativeKeys {
-      button.layer.cornerCurve = .continuous
-      guard var config = button.configuration else { continue }
-      config.cornerStyle = .fixed
-      config.background.cornerRadius = radius
-      if button !== returnButton {
-        config.background.backgroundColor = skin.keyBackground
-        config.baseForegroundColor = skin.keyForeground
+    UIView.performWithoutAnimation {
+      applyTypography()
+      let radius = skin.design == nil ? Self.nativeCornerRadius : skin.cornerRadius
+      for button in allNativeKeys {
+        button.layer.cornerCurve = .continuous
+        guard var config = button.configuration else { continue }
+        config.cornerStyle = .fixed
+        config.background.cornerRadius = radius
+        if button !== returnButton {
+          config.background.backgroundColor = skin.keyBackground
+          config.baseForegroundColor = skin.keyForeground
+        }
+        button.configuration = config
       }
-      button.configuration = config
+      layoutIfNeeded()
     }
   }
 }

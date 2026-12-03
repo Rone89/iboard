@@ -1,6 +1,7 @@
 import Foundation
-import SherpaOnnxC
 import UIKit
+#if canImport(SherpaOnnxC)
+import SherpaOnnxC
 
 /// On-device recognition with sherpa-onnx, the Swift twin of `shared/voice/LocalAsr.cpp`: the same manifest, recognizer settings, hotword filtering and transcript rules, so a model reads the same audio the same way on the phone and the desktops. Only the app links the runtime; the keyboard extension's memory limit cannot hold a model.
 enum LocalSpeechRecognizer {
@@ -444,3 +445,41 @@ private final class CStrings {
 
   deinit { pointers.forEach { free($0) } }
 }
+#else
+/// 当前构建未内嵌 `SherpaOnnxC` 语音运行时，本地语音识别调用返回不可用错误，避免引入 25 MB 动态库依赖。
+enum LocalSpeechRecognizer {
+  static let sampleRate: Int32 = 16_000
+
+  struct UnavailableError: LocalizedError {
+    var errorDescription: String? { "当前版本未启用本地语音识别运行库。" }
+  }
+
+  static func transcribe(pcm: AsyncStream<Data>, modelDirectory: URL, language: String,
+                         hotwords: [LocalSpeechHotword], vadThreshold: Float = VoicePauseSettings.defaultVADThreshold,
+                         partial: @escaping (String) -> Void,
+                         speech: ((Bool) -> Void)? = nil) async throws -> String {
+    throw UnavailableError()
+  }
+
+  static func floats(pcm16 data: Data) -> [Float] {
+    let count = data.count / MemoryLayout<Int16>.size
+    var samples = [Float](repeating: 0, count: count)
+    data.withUnsafeBytes { raw in
+      for index in 0..<count {
+        let value = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
+        samples[index] = Float(value) / 32_768
+      }
+    }
+    return samples
+  }
+}
+
+final class LocalSpeechEngine: @unchecked Sendable {
+  static let shared = LocalSpeechEngine()
+  var keepsModelInBackground = false
+
+  private init() {}
+
+  func release() {}
+}
+#endif

@@ -217,4 +217,234 @@ final class KeyPressFeedbackTests: XCTestCase {
     store.setEntriesForTests([])
     XCTAssertEqual(store.matches(forInput: "omw"), [])
   }
+
+  /// 极快轻点最小点亮保底（`minimumPressFlashDuration`）：短于 55ms 的抬手会补足剩余视觉时长，
+  /// 超过 55ms 立即复原；离开窗口或重按会立刻取消挂起的复原任务。
+  func testMinimumPressFlashDelayComputesRemainingHoldAndHandlesQuickTapCleanly() {
+    XCTAssertEqual(
+      KeyboardKeyButton.remainingPressFlashDelay(pressBeganAt: 10.000, now: 10.020),
+      KeyboardKeyButton.minimumPressFlashDuration - 0.020,
+      accuracy: 0.0001
+    )
+    XCTAssertEqual(
+      KeyboardKeyButton.remainingPressFlashDelay(pressBeganAt: 10.000, now: 10.080),
+      0,
+      accuracy: 0.0001
+    )
+    XCTAssertEqual(KeyboardKeyButton.remainingPressFlashDelay(pressBeganAt: 0, now: 10.0), 0)
+    XCTAssertEqual(KeyboardKeyButton.remainingPressFlashDelay(pressBeganAt: 10.0, now: .nan), 0)
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
+    let key = KeyboardKeyButton(configuration: .filled())
+    key.frame = CGRect(x: 10, y: 10, width: 40, height: 44)
+    window.addSubview(key)
+    key.isHighlighted = true
+    key.isHighlighted = false
+    XCTAssertFalse(key.isHighlighted)
+    key.removeFromSuperview()
+    XCTAssertEqual(key.transform, .identity)
+  }
+
+  /// 宽键物理像素内缩、果冻体积守恒限幅、玻璃微光零缩放与极速无形变规格校验。
+  func testPressTransformSpecsCoverAllFourStylesAndKeyRoles() {
+    let letterSize = CGSize(width: 34, height: 44)
+    let spaceSize = CGSize(width: 180, height: 44)
+
+    // 原生利落：空格横向缩放远克制于字母键，且支持偏心倾角死区与左右方向。
+    let nativeLetter = KeyboardPressTransformSpec.resolve(style: .native, keySize: letterSize, role: .standard)
+    let nativeSpaceCenter = KeyboardPressTransformSpec.resolve(style: .native, keySize: spaceSize, role: .space, normalizedTouchX: 0.1)
+    let nativeSpaceRight = KeyboardPressTransformSpec.resolve(style: .native, keySize: spaceSize, role: .space, normalizedTouchX: 0.9)
+    let nativeSpaceLeft = KeyboardPressTransformSpec.resolve(style: .native, keySize: spaceSize, role: .space, normalizedTouchX: -0.9)
+    let nativeBackspace = KeyboardPressTransformSpec.resolve(style: .native, keySize: CGSize(width: 48, height: 44), role: .backspace)
+    let nativeRaised = KeyboardPressTransformSpec.resolve(style: .native, keySize: letterSize, role: .standard, isRaisedMaterial: true)
+
+    XCTAssertGreaterThan(nativeSpaceCenter.scaleX, nativeLetter.scaleX + 0.025, "空格横向缩放应按物理内缩显著收敛")
+    XCTAssertGreaterThan(nativeSpaceCenter.scaleX, 0.985)
+    XCTAssertEqual(nativeSpaceCenter.tiltYRadians, 0, accuracy: 0.0001, "空格中心死区内不应产生偏心倾角")
+    XCTAssertGreaterThan(nativeSpaceRight.tiltYRadians, 0.03)
+    XCTAssertLessThan(nativeSpaceLeft.tiltYRadians, -0.03)
+    XCTAssertLessThan(nativeBackspace.translateX, -1.0, "退格键应带向左微后坐力位移")
+    XCTAssertGreaterThan(nativeRaised.translateY, nativeLetter.translateY, "立体凸起键帽下沉位移应略大于平面键帽")
+
+    // 果冻弹润：普通键横胀纵压，空格自动收敛外扩幅度防碰撞邻键。
+    let jellyLetter = KeyboardPressTransformSpec.resolve(style: .jelly, keySize: letterSize, role: .standard)
+    let jellySpace = KeyboardPressTransformSpec.resolve(style: .jelly, keySize: spaceSize, role: .space)
+    XCTAssertGreaterThan(jellyLetter.scaleX, 1.025)
+    XCTAssertLessThan(jellyLetter.scaleY, 0.91)
+    XCTAssertLessThan(jellyLetter.releaseDamping, 0.75)
+    XCTAssertGreaterThan(jellySpace.scaleX, 1.0)
+    XCTAssertLessThan(jellySpace.scaleX, 1.02, "宽键果冻横向扩张必须收敛以防撞击邻键")
+
+    // 玻璃微光：键帽不缩小，依靠径向内高光与细边提亮反馈。
+    let glassLetter = KeyboardPressTransformSpec.resolve(style: .glassGlow, keySize: letterSize, role: .standard)
+    XCTAssertEqual(glassLetter.scaleX, 1.0, accuracy: 0.0001)
+    XCTAssertEqual(glassLetter.scaleY, 1.0, accuracy: 0.0001)
+    XCTAssertGreaterThan(glassLetter.glowOpacity, 0.3)
+    XCTAssertGreaterThan(glassLetter.rimOpacity, 0.3)
+
+    // 极速无形变：零缩放、零位移、零倾角、零阴影收紧与零邻键微推。
+    let crispSpace = KeyboardPressTransformSpec.resolve(style: .crisp, keySize: spaceSize, role: .space, normalizedTouchX: 1.0)
+    let crispBackspace = KeyboardPressTransformSpec.resolve(style: .crisp, keySize: letterSize, role: .backspace)
+    XCTAssertEqual(crispSpace.scaleX, 1.0)
+    XCTAssertEqual(crispSpace.scaleY, 1.0)
+    XCTAssertEqual(crispSpace.translateY, 0)
+    XCTAssertEqual(crispSpace.tiltYRadians, 0)
+    XCTAssertEqual(crispSpace.shadowCollapseFactor, 0)
+    XCTAssertEqual(crispBackspace.translateX, 0)
+    XCTAssertEqual(KeyboardPressTransformSpec.neighborNudgeOffset(style: .crisp, distance: 1, direction: 1), 0)
+  }
+
+  /// 阴影按压收紧与复原、空格 3D 偏心倾角及光标轨道板锁定态端到端校验。
+  func testShadowCollapseSpaceLeanAndCursorTrackpadState() {
+    let defaults = KeyboardFeedbackPreference.defaults
+    let previousStyle = defaults.object(forKey: KeyboardFeedbackPreference.pressStyleKey)
+    defer {
+      if let previousStyle { defaults.set(previousStyle, forKey: KeyboardFeedbackPreference.pressStyleKey) }
+      else { defaults.removeObject(forKey: KeyboardFeedbackPreference.pressStyleKey) }
+    }
+    defaults.set(KeyboardPressStyle.native.rawValue, forKey: KeyboardFeedbackPreference.pressStyleKey)
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+    let space = KeyboardKeyButton(configuration: .filled())
+    space.frame = CGRect(x: 80, y: 120, width: 180, height: 44)
+    space.pressSoundClass = .space
+    space.animatesPressFeedback = false
+    space.setRestingShadow(color: UIColor.black.cgColor, opacity: 1, radius: 3, offset: CGSize(width: 0, height: 2))
+    window.addSubview(space)
+
+    // 偏心右按触发 3D 透视倾角与阴影收紧。
+    space.pressNormalizedTouchX = 0.85
+    space.isHighlighted = true
+    XCTAssertLessThan(space.layer.shadowOffset.height, 1.0, "按下时底部投影偏移应明显收紧")
+    XCTAssertLessThan(space.layer.shadowRadius, 2.5, "按下时投影模糊半径应收紧")
+    if !UIAccessibility.isReduceMotionEnabled {
+      XCTAssertNotEqual(space.layer.transform.m34, 0, "空格偏心按压应施加 3D 透视倾角")
+    }
+
+    // 松手立即复原投影与变换。
+    space.isHighlighted = false
+    XCTAssertEqual(space.layer.shadowOffset.height, 2.0, accuracy: 0.01)
+    XCTAssertEqual(space.layer.shadowRadius, 3.0, accuracy: 0.01)
+    XCTAssertEqual(space.transform, .identity)
+
+    // 空格进入轨道板拖拽态时应用锁定微缩与阴影收紧，退出后复原。
+    space.isCursorTrackpadActive = true
+    XCTAssertLessThan(space.layer.shadowOffset.height, 1.0)
+    if !UIAccessibility.isReduceMotionEnabled {
+      XCTAssertLessThan(space.transform.d, 0.97)
+    }
+    space.isCursorTrackpadActive = false
+    XCTAssertEqual(space.layer.shadowOffset.height, 2.0, accuracy: 0.01)
+    XCTAssertEqual(space.transform, .identity)
+    space.removeFromSuperview()
+  }
+
+  /// 邻键微推开关：开启后按下字母键只推开同行紧邻 1–2 个键并在松手复原；切到「极速无形变」后自动停用。
+  func testNeighborKeyNudgePushesAdjacentKeysAndRecoversOnRelease() {
+    let defaults = KeyboardFeedbackPreference.defaults
+    let previousStyle = defaults.object(forKey: KeyboardFeedbackPreference.pressStyleKey)
+    let previousNudge = defaults.object(forKey: KeyboardFeedbackPreference.neighborNudgeKey)
+    defer {
+      if let previousStyle { defaults.set(previousStyle, forKey: KeyboardFeedbackPreference.pressStyleKey) }
+      else { defaults.removeObject(forKey: KeyboardFeedbackPreference.pressStyleKey) }
+      if let previousNudge { defaults.set(previousNudge, forKey: KeyboardFeedbackPreference.neighborNudgeKey) }
+      else { defaults.removeObject(forKey: KeyboardFeedbackPreference.neighborNudgeKey) }
+    }
+    defaults.set(KeyboardPressStyle.native.rawValue, forKey: KeyboardFeedbackPreference.pressStyleKey)
+    defaults.set(true, forKey: KeyboardFeedbackPreference.neighborNudgeKey)
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 100))
+    let row = UIStackView(frame: CGRect(x: 0, y: 20, width: 220, height: 44))
+    row.axis = .horizontal
+    row.distribution = .fillEqually
+    row.spacing = 6
+    let keys = ["Q", "W", "E", "R"].map { title -> KeyboardKeyButton in
+      var config = UIButton.Configuration.filled()
+      config.title = title
+      let btn = KeyboardKeyButton(configuration: config)
+      btn.animatesPressFeedback = false
+      return btn
+    }
+    keys.forEach { row.addArrangedSubview($0) }
+    window.addSubview(row)
+    row.layoutIfNeeded()
+
+    keys[1].isHighlighted = true
+    if !UIAccessibility.isReduceMotionEnabled {
+      XCTAssertLessThan(keys[0].activeNeighborNudgeOffsetX, -1.0, "左紧邻应向左微推")
+      XCTAssertGreaterThan(keys[2].activeNeighborNudgeOffsetX, 1.0, "右紧邻应向右微推")
+      XCTAssertGreaterThan(keys[3].activeNeighborNudgeOffsetX, 0.2, "右次邻应有更轻的同向微推")
+      XCTAssertLessThan(keys[3].activeNeighborNudgeOffsetX, keys[2].activeNeighborNudgeOffsetX)
+    }
+    keys[1].isHighlighted = false
+    for key in keys {
+      XCTAssertEqual(key.activeNeighborNudgeOffsetX, 0, accuracy: 0.001)
+    }
+
+    // 极速无形变模式下即使开关打开也不应触发邻键微推。
+    defaults.set(KeyboardPressStyle.crisp.rawValue, forKey: KeyboardFeedbackPreference.pressStyleKey)
+    keys[1].isHighlighted = true
+    XCTAssertEqual(keys[0].activeNeighborNudgeOffsetX, 0, accuracy: 0.001)
+    XCTAssertEqual(keys[2].activeNeighborNudgeOffsetX, 0, accuracy: 0.001)
+    keys[1].isHighlighted = false
+    row.removeFromSuperview()
+  }
+
+  /// 预览弹泡与 55ms 最小点亮时长同步，且快打切到下一个键时立即回收旧弹泡，不重叠残留。
+  func testPressPreviewSynchronizesMinimumHoldAndDismissesOnNextKeyPress() throws {
+    guard UIDevice.current.userInterfaceIdiom == .phone else {
+      throw XCTSkip("按键放大预览仅在 iPhone 上启用")
+    }
+    let defaults = KeyboardFeedbackPreference.defaults
+    let previousPreview = defaults.object(forKey: KeyboardFeedbackPreference.keyPreviewKey)
+    defer {
+      if let previousPreview { defaults.set(previousPreview, forKey: KeyboardFeedbackPreference.keyPreviewKey) }
+      else { defaults.removeObject(forKey: KeyboardFeedbackPreference.keyPreviewKey) }
+      KeyboardKeyButton.clearCachesForMemoryPressure()
+    }
+    defaults.set(true, forKey: KeyboardFeedbackPreference.keyPreviewKey)
+    KeyboardKeyButton.clearCachesForMemoryPressure()
+
+    let controller = KeyboardViewController()
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 300))
+    window.rootViewController = controller
+    window.isHidden = false
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+
+    func makePreviewKey(_ title: String, x: CGFloat) -> KeyboardKeyButton {
+      var config = UIButton.Configuration.plain()
+      config.title = title
+      let key = KeyboardKeyButton(configuration: config)
+      key.frame = CGRect(x: x, y: 120, width: 36, height: 44)
+      key.showsPressPreview = true
+      key.forcesMinimumPreviewHoldForTesting = true
+      controller.view.addSubview(key)
+      return key
+    }
+    func previews() -> [KeyPressPreviewView] {
+      nodes(controller.view).compactMap { $0 as? KeyPressPreviewView }
+    }
+
+    let keyA = makePreviewKey("a", x: 30)
+    let keyS = makePreviewKey("s", x: 76)
+
+    // 极快轻点松手：弹泡在 55ms 保底窗口内保持可见，不会一帧闪没。
+    keyA.isHighlighted = true
+    XCTAssertEqual(previews().map(\.text), ["a"])
+    keyA.isHighlighted = false
+    XCTAssertEqual(previews().map(\.text), ["a"], "真实极快轻点松手后弹泡应随 55ms 保底短暂驻留")
+
+    // 紧接着按下下一个键：旧弹泡立即回收复用，不出现双气泡重叠。
+    keyS.isHighlighted = true
+    XCTAssertEqual(previews().map(\.text), ["s"], "按下新键时应立即替换前一键驻留中的弹泡")
+
+    keyS.forcesMinimumPreviewHoldForTesting = false
+    keyS.isHighlighted = false
+    XCTAssertTrue(previews().isEmpty)
+    keyA.removeFromSuperview()
+    keyS.removeFromSuperview()
+  }
 }

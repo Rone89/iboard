@@ -51,6 +51,53 @@ final class BackspaceSwipeDeleteTests: XCTestCase {
     XCTAssertNil(session.finish(allowsUndoRecord: false))
   }
 
+  func testSwipeDeleteProgressiveGranularityAndRightPullBrake() {
+    // 整句与整行粒度切分。
+    XCTAssertEqual(
+      BackspaceSwipeDeletePolicy.chunkToDelete(beforeCursor: "第一句。第二句在这里", granularity: .sentence),
+      "第二句在这里"
+    )
+    XCTAssertEqual(
+      BackspaceSwipeDeletePolicy.chunkToDelete(beforeCursor: "第一句。第二句！", granularity: .sentence),
+      "第二句！"
+    )
+    XCTAssertEqual(
+      BackspaceSwipeDeletePolicy.chunkToDelete(beforeCursor: "line one\nline two three", granularity: .line),
+      "line two three"
+    )
+    XCTAssertEqual(
+      BackspaceSwipeDeletePolicy.chunkToDelete(beforeCursor: "line one\n", granularity: .line),
+      "\n"
+    )
+
+    // 随左滑距离递增依次由 .word → .sentence → .line 升级。
+    var session = BackspaceSwipeDeleteSession()
+    session.begin(at: 0, document: UUID())
+    XCTAssertEqual(session.advanceBlocks(to: -30), [.word])
+    XCTAssertEqual(session.advanceBlocks(to: -60), [.word])
+    XCTAssertEqual(session.advanceBlocks(to: -92), [.word])
+    // 锚点跨过 90pt（84 + 28 = 112）进入整句区：下一个步进 34pt（146pt）应为 .sentence。
+    XCTAssertEqual(session.advanceBlocks(to: -115), [.word])
+    XCTAssertEqual(session.advanceBlocks(to: -150), [.sentence])
+    // 锚点现为 146 < 160，再跨 34pt 到 180 进入整行区；再跨 42pt 到 222 触发 .line。
+    XCTAssertEqual(session.advanceBlocks(to: -185), [.sentence])
+    XCTAssertEqual(session.advanceBlocks(to: -230), [.line])
+
+    // 右拉刹车：往右回拉超过 6pt 立即刹车停止删除并重置锚点，轻微晃动不会再次误删。
+    var brakeSession = BackspaceSwipeDeleteSession()
+    brakeSession.begin(at: 0, document: UUID())
+    XCTAssertEqual(brakeSession.advanceBlocks(to: -30), [.word])
+    XCTAssertEqual(brakeSession.advanceBlocks(to: -60), [.word])
+    XCTAssertFalse(brakeSession.didBrakeByRightPull)
+    XCTAssertEqual(brakeSession.advanceBlocks(to: -46), [])
+    XCTAssertTrue(brakeSession.didBrakeByRightPull, "向右回拉超过 6pt 应立即刹车")
+    // 回拉到 -46 后再轻微左移回 -60（仅 14pt < 28pt）不应误触发下一次删除。
+    XCTAssertEqual(brakeSession.advanceBlocks(to: -60), [])
+    // 明确继续向左跨越完整 28pt（-46 - 28 = -74）后恢复删除。
+    XCTAssertEqual(brakeSession.advanceBlocks(to: -76), [.word])
+    XCTAssertFalse(brakeSession.didBrakeByRightPull)
+  }
+
   func testCoreHapticsCursorTickSwipeDeleteAndUndoProfiles() {
     XCTAssertTrue(KeyboardHapticsEngine.pulses(for: .system, event: .cursorTick).isEmpty)
     XCTAssertTrue(KeyboardHapticsEngine.pulses(for: .system, event: .swipeDelete).isEmpty)

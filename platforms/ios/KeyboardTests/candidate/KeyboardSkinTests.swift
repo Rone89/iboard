@@ -94,12 +94,15 @@ final class KeyboardSkinTests: XCTestCase {
     if #available(iOS 26.0, *) {
       XCTAssertEqual(hex(skin.keyBackground, light), 0xFDFEFF)
       XCTAssertEqual(hex(skin.functionKeyBackground, light), 0xFDFEFF)
+      XCTAssertEqual(skin.keyBackground.resolvedColor(with: light).cgColor.alpha, 0.75, accuracy: 0.005)
+      XCTAssertEqual(skin.functionKeyBackground.resolvedColor(with: light).cgColor.alpha, 0.75, accuracy: 0.005)
       XCTAssertEqual(hex(skin.keyBackground, dark), 0xFFFFFF)
-      XCTAssertEqual(skin.keyBackground.resolvedColor(with: dark).cgColor.alpha, 0.17, accuracy: 0.005)
-      XCTAssertEqual(skin.functionKeyBackground.resolvedColor(with: dark).cgColor.alpha, 0.17, accuracy: 0.005)
-      XCTAssertEqual(hex(skin.opaqueKeyBackground, dark), 0x434344)
+      XCTAssertEqual(skin.keyBackground.resolvedColor(with: dark).cgColor.alpha, 0.16, accuracy: 0.005)
+      XCTAssertEqual(skin.functionKeyBackground.resolvedColor(with: dark).cgColor.alpha, 0.16, accuracy: 0.005)
+      XCTAssertEqual(hex(skin.opaqueKeyBackground, dark), 0x404042)
       XCTAssertEqual(hex(skin.calloutBackground, dark), 0x6B6B6B)
       XCTAssertEqual(hex(skin.calloutBackground, light), 0xFDFEFF)
+      XCTAssertEqual(skin.calloutBackground.resolvedColor(with: light).cgColor.alpha, 1.0, accuracy: 0.005)
       XCTAssertEqual(hex(skin.background, light), 0xE1E4E8)
       XCTAssertEqual(hex(skin.background, dark), 0x1C1C1E)
       XCTAssertFalse(skin.hasShadow)
@@ -853,11 +856,15 @@ final class KeyboardSkinTests: XCTestCase {
     XCTAssertEqual(try fill(), skin.actionBackground.resolvedColor(with: light))
     XCTAssertEqual(try button("returnKey").configuration?.baseForegroundColor?.resolvedColor(with: light),
       skin.actionForeground.resolvedColor(with: light))
-    // 首个候选是选中的那个：首选字色（`candidateAccent`）放在键色的底片上；其余候选直接落在键盘上。
+    // 首个候选是选中的那个：默认「圆角底色（按键颜色）」下首词使用常规字色，叠在独立选中框（键色底片）上；其余候选直接落在键盘上。
     let first = try button("candidate-1")
-    XCTAssertEqual(first.configuration?.baseForegroundColor?.resolvedColor(with: light), skin.candidateAccent.resolvedColor(with: light))
-    XCTAssertEqual(first.configuration?.background.backgroundColor?.resolvedColor(with: light),
+    let selectionPill = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidateSelectionPill" })
+    XCTAssertEqual(first.configuration?.baseForegroundColor?.resolvedColor(with: light), skin.keyForeground.resolvedColor(with: light))
+    XCTAssertFalse(selectionPill.isHidden)
+    XCTAssertEqual(selectionPill.backgroundColor?.resolvedColor(with: light),
       skin.keyBackground.resolvedColor(with: light))
+    XCTAssertEqual(selectionPill.layer.borderWidth, 0)
+    XCTAssertEqual(first.configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0)
     XCTAssertEqual(first.configuration?.background.strokeWidth, 0)
     XCTAssertEqual(try button("candidate-2").configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0)
     XCTAssertEqual(first.layer.shadowOpacity, 0)

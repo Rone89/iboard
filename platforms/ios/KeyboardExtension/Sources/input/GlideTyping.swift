@@ -96,6 +96,85 @@ enum GlideTyping {
   static let twentySixKeyGapPadding: CGFloat = 4
   /// 26 键连续点按节律保护窗口（秒）。
   static let rapidTypingWindow: TimeInterval = 0.24
+  /// 平滑衰减起滑曲线（`.smoothDecay`）的点按后保护窗口（秒）：350ms 内从连打峰值余弦回落至常态阈值。
+  static let smoothDecayWindow: TimeInterval = 0.35
+  /// 平滑衰减曲线在紧接点按时刻（`t = 0`）的最小按住防抖时长（秒），随衰减因子回落至 0。
+  static let smoothDecayPeakMinElapsed: TimeInterval = 0.022
+
+  /// 点按后的起滑阈值曲线策略（供 A/B 对比；出厂默认保持 `.discrete`，不静默改变既有手感）。
+  enum StartThresholdCurve: String, Equatable, CaseIterable {
+    /// 现行默认策略：240ms 连打窗口内阶跃切换至连打起滑距离。
+    case discrete
+    /// Gboard 风格平滑衰减策略：点按后 350ms 内按余弦曲线连续降低起滑距离与最小按住时长，消除窗口边界跳变。
+    case smoothDecay
+  }
+
+  /// 单次触摸移动时评估出的起滑阈值规格（纯值类型，便于单测和 A/B 对比）。
+  struct StartThresholdSpec: Equatable {
+    let distanceRatio: CGFloat
+    let minimumElapsed: TimeInterval
+    let fastDeliberateSwipe: Bool
+  }
+
+  /// 按所选曲线计算本次触摸的起滑距离比例、最小按住时长及是否允许快滑直出。
+  static func startThresholdSpec(
+    isNineKey: Bool,
+    curve: StartThresholdCurve = .discrete,
+    rapidTyping: Bool = false,
+    timeSinceLastTap: TimeInterval? = nil,
+    startedInGap: Bool = false,
+    allowsVerticalGlide: Bool = true,
+    velocity: CGFloat = 0
+  ) -> StartThresholdSpec {
+    let normalRatio = isNineKey ? horizontalThreshold : twentySixKeyStartThreshold
+    let rapidRatio = isNineKey ? nineKeyRapidTypingThreshold : twentySixKeyRapidTypingThreshold
+    let gapRatio = isNineKey ? nineKeyGapStartThreshold : twentySixKeyGapStartThreshold
+    let fastRatio = isNineKey ? nineKeyFastStartThreshold : twentySixKeyFastStartThreshold
+    let fastVelocity = isNineKey ? nineKeyFastVelocity : twentySixKeyFastVelocity
+    let hasFastVelocity = allowsVerticalGlide && velocity.isFinite && velocity >= fastVelocity
+
+    switch curve {
+    case .discrete:
+      let fastSwipe = !rapidTyping && !startedInGap && hasFastVelocity
+      let ratio: CGFloat
+      if rapidTyping {
+        ratio = rapidRatio
+      } else if startedInGap {
+        ratio = gapRatio
+      } else if fastSwipe {
+        ratio = fastRatio
+      } else {
+        ratio = normalRatio
+      }
+      return StartThresholdSpec(distanceRatio: ratio, minimumElapsed: 0, fastDeliberateSwipe: fastSwipe)
+
+    case .smoothDecay:
+      let decay: Double
+      if let elapsed = timeSinceLastTap, elapsed.isFinite, elapsed >= 0 {
+        let progress = min(max(elapsed / smoothDecayWindow, 0), 1)
+        decay = 0.5 * (1 + cos(.pi * progress))
+      } else {
+        decay = rapidTyping ? 1 : 0
+      }
+      let decayedRatio = normalRatio + (rapidRatio - normalRatio) * CGFloat(decay)
+      let fastSwipe = !startedInGap && decay < 0.25 && hasFastVelocity
+      let ratio: CGFloat
+      if startedInGap {
+        ratio = max(gapRatio, decayedRatio)
+      } else if fastSwipe {
+        // `decay` 落在 `[0, 0.25)` 时从快滑阈值平滑过渡到常态阈值，避免快滑门槛突跳。
+        let fastBlend = CGFloat(decay / 0.25)
+        ratio = fastRatio + (decayedRatio - fastRatio) * fastBlend
+      } else {
+        ratio = decayedRatio
+      }
+      return StartThresholdSpec(
+        distanceRatio: ratio,
+        minimumElapsed: smoothDecayPeakMinElapsed * decay,
+        fastDeliberateSwipe: fastSwipe
+      )
+    }
+  }
 
   /// `point` 落在哪个字母键的布局矩形里；落在键距里或键区外时为 nil。空矩形（隐藏的键）不参与。
   static func keyIndex(at point: CGPoint, in frames: [CGRect]) -> Int? {
@@ -200,56 +279,61 @@ enum GlideTyping {
                           allowsVerticalGlide: Bool = true,
                           rapidTyping: Bool = false,
                           startedInGap: Bool = false,
-                          velocity: CGFloat = 0) -> Bool {
-    guard frames.indices.contains(downKey), !frames[downKey].isEmpty,
-          let key = keyIndex(at: current, in: frames), key != downKey else { return false }
+                          velocity: CGFloat = 0,
+                          semicolon: CGRect? = nil,
+                          timeSinceLastTap: TimeInterval? = nil,
+                          elapsedSinceDown: TimeInterval? = nil,
+                          thresholdCurve: StartThresholdCurve = .discrete) -> Bool {
+    guard frames.indices.contains(downKey), !frames[downKey].isEmpty else { return false }
+    let targetRect: CGRect
+    if let key = keyIndex(at: current, in: frames), key != downKey {
+      targetRect = frames[key]
+    } else if let semi = semicolon, !semi.isEmpty, semi.contains(current) {
+      // 微软双拼第 27 键 `;`（`ing` 韵母）允许作为滑行经过或收尾目标键（如 `l→;` 打 `ling`）。
+      targetRect = semi
+    } else {
+      return false
+    }
     let dx = abs(current.x - down.x)
     let dy = abs(current.y - down.y)
     let rect = frames[downKey]
-    let targetRect = frames[key]
     let distance = hypot(dx, dy)
-    if isNineKeyFrames(frames) {
+    let nineKey = isNineKeyFrames(frames)
+    let spec = startThresholdSpec(
+      isNineKey: nineKey,
+      curve: thresholdCurve,
+      rapidTyping: rapidTyping,
+      timeSinceLastTap: timeSinceLastTap,
+      startedInGap: startedInGap,
+      allowsVerticalGlide: allowsVerticalGlide,
+      velocity: velocity
+    )
+    if nineKey {
       let minSide = min(rect.width, rect.height)
-      let fastDeliberateSwipe = !rapidTyping && !startedInGap && allowsVerticalGlide
-        && velocity.isFinite && velocity >= nineKeyFastVelocity
-      let thresholdRatio: CGFloat
-      if rapidTyping {
-        thresholdRatio = nineKeyRapidTypingThreshold
-      } else if startedInGap {
-        thresholdRatio = nineKeyGapStartThreshold
-      } else if fastDeliberateSwipe {
-        thresholdRatio = nineKeyFastStartThreshold
-      } else {
-        thresholdRatio = horizontalThreshold
+      if spec.minimumElapsed > 0, let elapsedSinceDown, elapsedSinceDown < spec.minimumElapsed,
+         distance < minSide * 0.85 {
+        return false
       }
-      let insetRatioX: CGFloat = fastDeliberateSwipe ? 0.05 : 0.08
-      let insetRatioY: CGFloat = fastDeliberateSwipe ? 0.06 : 0.10
+      let insetRatioX: CGFloat = spec.fastDeliberateSwipe ? 0.05 : 0.08
+      let insetRatioY: CGFloat = spec.fastDeliberateSwipe ? 0.06 : 0.10
       let coreInsetX = min(targetRect.width * insetRatioX, 5)
       let coreInsetY = min(targetRect.height * insetRatioY, 5)
       let enteredTargetCore = distance >= minSide * 0.85
         || targetRect.insetBy(dx: coreInsetX, dy: coreInsetY).contains(current)
       guard enteredTargetCore else { return false }
       if allowsVerticalGlide {
-        return distance >= minSide * thresholdRatio
+        return distance >= minSide * spec.distanceRatio
       }
-      return dx >= rect.width * thresholdRatio || dy >= rect.height * 1.45
+      return dx >= rect.width * spec.distanceRatio || dy >= rect.height * 1.45
     }
-    let fastDeliberateSwipe = !rapidTyping && !startedInGap && allowsVerticalGlide
-      && velocity.isFinite && velocity >= twentySixKeyFastVelocity
-    let thresholdRatio: CGFloat
-    if rapidTyping {
-      thresholdRatio = twentySixKeyRapidTypingThreshold
-    } else if startedInGap {
-      thresholdRatio = twentySixKeyGapStartThreshold
-    } else if fastDeliberateSwipe {
-      thresholdRatio = twentySixKeyFastStartThreshold
-    } else {
-      thresholdRatio = twentySixKeyStartThreshold
+    if spec.minimumElapsed > 0, let elapsedSinceDown, elapsedSinceDown < spec.minimumElapsed,
+       distance < rect.width * 1.15 {
+      return false
     }
-    let minDistance = rect.width * thresholdRatio
+    let minDistance = rect.width * spec.distanceRatio
     // 短距跨入邻键时，慢速滚滑要求进入目标键内部（16% 内缩）过滤贴边蹭键；主动快滑放宽至 8% 内缩保证出轨跟手。
-    let insetRatioX: CGFloat = fastDeliberateSwipe ? 0.08 : 0.16
-    let insetRatioY: CGFloat = fastDeliberateSwipe ? 0.08 : 0.14
+    let insetRatioX: CGFloat = spec.fastDeliberateSwipe ? 0.08 : 0.16
+    let insetRatioY: CGFloat = spec.fastDeliberateSwipe ? 0.08 : 0.14
     let coreInsetX = min(targetRect.width * insetRatioX, 6)
     let coreInsetY = min(targetRect.height * insetRatioY, 6)
     let enteredTargetCore = distance >= rect.width * 1.05
@@ -300,8 +384,19 @@ enum GlideTyping {
     samples.append(sample)
   }
 
-  /// `msime_client_glide` 的请求 JSON：`keys` 是 a..z 各键的中心，`key_width`/`key_height` 是一个字母键的大小（取二十六个键里最小的宽和高），`points` 是至多 `pointLimit` 个 `[x, y, ms]`；可选附带 `readings`（外部滑行引擎预解出的纯小写拼音候选列表）。坐标保留一位小数、时间取整毫秒，请求因此远小于 `requestByteLimit`。键不全、采样不足两个或有非有限值时为 nil。
-  static func request(frames: [CGRect], samples: [Sample], bilingual: Bool = false, readings: [String] = [], preview: Bool = false) -> Data? {
+  /// `msime_client_glide` 的请求 JSON：`keys` 是 a..z 各键的中心，`key_width`/`key_height` 是一个字母键的大小（取二十六个键里最小的宽和高），`points` 是至多 `pointLimit` 个 `[x, y, ms]`；
+  /// 可选附带 `readings` / `reading_scores`（外部滑行引擎预解出的纯小写拼音候选与真实分数）、`preview`（只读实时预览快速档）、`english_only`（纯英文独立滑行）、`semicolon`（微软双拼第 27 键 `;` 中心）及 `landscape`（横竖屏姿态分桶校准）。
+  static func request(
+    frames: [CGRect],
+    samples: [Sample],
+    bilingual: Bool = false,
+    readings: [String] = [],
+    readingScores: [Double] = [],
+    preview: Bool = false,
+    englishOnly: Bool = false,
+    semicolon: CGRect? = nil,
+    landscape: Bool = false
+  ) -> Data? {
     guard frames.count == letters.count, samples.count >= 2,
           frames.allSatisfy({ !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite }),
           samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.milliseconds.isFinite }),
@@ -318,12 +413,35 @@ enum GlideTyping {
     if preview {
       payload += ",\"preview\":true"
     }
-    let validReadings = Array(readings.filter {
-      !$0.isEmpty && $0.count <= 30 && $0.utf8.allSatisfy { (97...122).contains($0) }
-    }.prefix(16))
+    if englishOnly {
+      payload += ",\"english_only\":true"
+    }
+    if let semicolon, !semicolon.isEmpty, semicolon.midX.isFinite, semicolon.midY.isFinite {
+      payload += ",\"semicolon\":[\(number(semicolon.midX)),\(number(semicolon.midY))]"
+    }
+    if landscape {
+      payload += ",\"landscape\":true"
+    }
+    let hasAlignedScores = !readingScores.isEmpty && readingScores.count == readings.count
+    var validReadings: [String] = []
+    var validScores: [Double] = []
+    for (index, reading) in readings.enumerated() {
+      guard !reading.isEmpty && reading.count <= 30 && reading.utf8.allSatisfy({ (97...122).contains($0) }) else {
+        continue
+      }
+      validReadings.append(reading)
+      if hasAlignedScores {
+        validScores.append(readingScores[index])
+      }
+      if validReadings.count >= 16 { break }
+    }
     if !validReadings.isEmpty {
       let encoded = validReadings.map { "\"\($0)\"" }.joined(separator: ",")
       payload += ",\"readings\":[\(encoded)]"
+      if hasAlignedScores && validScores.count == validReadings.count && validScores.allSatisfy(\.isFinite) {
+        let encodedScores = validScores.map { String(format: "%.4f", $0) }.joined(separator: ",")
+        payload += ",\"reading_scores\":[\(encodedScores)]"
+      }
     }
     payload += "}"
     let data = Data(payload.utf8)

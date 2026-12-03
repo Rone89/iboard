@@ -35,6 +35,28 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   static let cellSpacing: CGFloat = 6
   static let cellHeight: CGFloat = 44
   static let gridPadding: CGFloat = 2
+  /// 与 Y 键盘 `KeyboardRootView.showExpanded` / `hideExpanded` 对齐的面板开合动画参数。
+  static let transitionSpringDuration: TimeInterval = 0.36
+  static let transitionSpringDamping: CGFloat = 0.9
+  static let transitionSpringVelocity: CGFloat = 0
+  static let reduceMotionFadeDuration: TimeInterval = 0.16
+  static let hiddenTranslationY: CGFloat = 12
+  static let hiddenScale: CGFloat = 0.985
+  static let coveredKeyRowsScale: CGFloat = 0.97
+
+  static func hiddenPanelTransform(reduceMotion: Bool) -> CGAffineTransform {
+    guard !reduceMotion else { return .identity }
+    return CGAffineTransform(translationX: 0, y: hiddenTranslationY)
+      .scaledBy(x: hiddenScale, y: hiddenScale)
+  }
+
+  static func coveredKeyRowsTransform(progress: CGFloat, reduceMotion: Bool) -> CGAffineTransform {
+    let clamped = min(1, max(0, progress))
+    guard !reduceMotion, clamped > 0 else { return .identity }
+    let scale = 1 - (1 - coveredKeyRowsScale) * clamped
+    return CGAffineTransform(scaleX: scale, y: scale)
+  }
+
   /// 带注释的候选至少占的列数。
   private static let annotatedSpan = 2
   private static let cellInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
@@ -64,12 +86,16 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   private var laidOutWidth: CGFloat = 0
   private var pendingScrollOffset: CGPoint?
   private var headerGap: NSLayoutConstraint?
-  private let scrollEdgeMask = VerticalScrollEdgeMask()
   private var sideColumns: [UIView] = []
   private weak var leadingColumn: UIView?
   private var scrollLeadingWithColumn: NSLayoutConstraint?
   private var scrollLeadingEdge: NSLayoutConstraint?
-  private var savedClipsToBoundsBeforeTransition: Bool?
+
+  private var resolvedBackgroundColor: UIColor {
+    if canvas?.panelLoaded == true { return .clear }
+    if let palette, !palette.usesKeyboardStyle { return palette.surface }
+    return showsHeader && sideColumns.isEmpty ? skin.opaqueKeyBackground.withAlphaComponent(0.98) : .clear
+  }
 
   /// 宽 `width` 的网格有几列：CSS auto-fill 的列数，即按 64pt 列宽、6pt 间隔能放下几列，至少一列。
   static func columns(width: CGFloat) -> Int {
@@ -124,12 +150,17 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     self.canvas = canvas
     minimumContentHeight = Self.cellHeight
     accessibilityIdentifier = "candidatePanel"
-    // 在按键区里透出键盘自己的背景，与它所替代的按键下方一样。
-    backgroundColor = canvas?.panelLoaded == true ? .clear : palette?.surface
-      ?? (showsHeader && columns == nil ? skin.opaqueKeyBackground.withAlphaComponent(0.98) : .clear)
+    isOpaque = false
+    if let columns {
+      sideColumns = [columns.leading, columns.trailing]
+      leadingColumn = columns.leading
+    }
+    // 对齐 Y 键盘 `CandidateGridView`：常规键盘风格下纯透明透出底层键盘背景，仅桌面非键盘调色板或带独立标题栏时铺底色。
+    backgroundColor = resolvedBackgroundColor
 
     scrollView.translatesAutoresizingMaskIntoConstraints = false
     scrollView.alwaysBounceVertical = false
+    scrollView.isOpaque = false
     scrollView.backgroundColor = .clear
     scrollView.dataSource = self
     scrollView.delegate = self
@@ -138,8 +169,6 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     scrollView.contentInsetAdjustmentBehavior = .never
     addSubview(scrollView)
     if let columns {
-      sideColumns = [columns.leading, columns.trailing]
-      leadingColumn = columns.leading
       // 两栏各占面板宽度的 15%，贴着按键区的左右边；面板底色透明，留给后面的键盘皮肤，被盖住的按键由键盘控制器藏起来（`installPanel`）。
       for column in [columns.leading, columns.trailing] {
         column.translatesAutoresizingMaskIntoConstraints = false
@@ -246,7 +275,7 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     self.palette = palette
     self.canvas = canvas
     headerGap?.constant = canvas?.lineGap ?? 4
-    backgroundColor = canvas?.panelLoaded == true ? .clear : palette?.surface ?? (showsHeader ? skin.keyBackground : .clear)
+    backgroundColor = resolvedBackgroundColor
     rebuildChips()
     setNeedsLayout()
   }
@@ -299,44 +328,32 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     setNeedsLayout()
   }
 
-  func prepareExpandTransition() {
-    if savedClipsToBoundsBeforeTransition == nil {
-      savedClipsToBoundsBeforeTransition = clipsToBounds
-    }
-    // 展开动画从候选条正下方滑出时裁剪超出的顶部偏移，避免短暂挡住候选条文字。
-    clipsToBounds = true
+  func prepareExpandTransition(reduceMotion: Bool = UIAccessibility.isReduceMotionEnabled) {
     alpha = 0
-    let shift = CGAffineTransform(translationX: 0, y: -18)
-    scrollView.transform = shift
-    for column in sideColumns { column.transform = shift }
+    transform = Self.hiddenPanelTransform(reduceMotion: reduceMotion)
   }
 
-  /// 交互式下拉过程按 `0...1` 进度直接驱动纯 GPU 位移与透明度（不使用离屏 `layer.mask`，避免 120Hz 下嵌套遮罩掉帧）。
-  func applyInteractiveExpandProgress(_ progress: CGFloat) {
+  /// 交互式下拉过程按 `0...1` 进度同步整体面板透明度与上浮缩放（对齐 Y 键盘 `y: +12 -> 0, scale: 0.985 -> 1`）。
+  func applyInteractiveExpandProgress(_ progress: CGFloat, reduceMotion: Bool = UIAccessibility.isReduceMotionEnabled) {
     let clamped = min(1, max(0, progress))
-    if savedClipsToBoundsBeforeTransition == nil {
-      savedClipsToBoundsBeforeTransition = clipsToBounds
+    alpha = clamped
+    if reduceMotion {
+      transform = .identity
+    } else if clamped >= 1 {
+      transform = .identity
+    } else {
+      let y = Self.hiddenTranslationY * (1 - clamped)
+      let scale = Self.hiddenScale + (1 - Self.hiddenScale) * clamped
+      transform = CGAffineTransform(translationX: 0, y: y).scaledBy(x: scale, y: scale)
     }
-    clipsToBounds = true
-    alpha = min(1, clamped * 1.15)
-    let revealOffset = max(24, min(bounds.height * 0.28, 64))
-    let shift = CGAffineTransform(translationX: 0, y: -revealOffset * (1 - clamped))
-    scrollView.transform = shift
-    for column in sideColumns { column.transform = shift }
   }
 
   func commitExpandTransition() {
     alpha = 1
-    scrollView.transform = .identity
-    for column in sideColumns { column.transform = .identity }
+    transform = .identity
   }
 
-  func finishExpandTransition() {
-    if let savedClipsToBoundsBeforeTransition {
-      clipsToBounds = savedClipsToBoundsBeforeTransition
-      self.savedClipsToBoundsBeforeTransition = nil
-    }
-  }
+  func finishExpandTransition() {}
 
   // 布局只保存几何；UICollectionView 负责可见按钮、滚动、菜单和无障碍的生命周期。
   override func layoutSubviews() {
@@ -347,12 +364,9 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
       layoutGrid(width: available)
     }
     scrollView.layoutIfNeeded()
-    scrollEdgeMask.update(for: scrollView, contentHeight: gridLayout.collectionViewContentSize.height)
   }
 
-  func scrollViewDidScroll(_ scrollView: UIScrollView) {
-    scrollEdgeMask.update(for: scrollView, contentHeight: gridLayout.collectionViewContentSize.height)
-  }
+  func scrollViewDidScroll(_ scrollView: UIScrollView) {}
 
   private func rebuildChips() {
     pendingScrollOffset = scrollView.contentOffset
@@ -374,8 +388,10 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
 
   private func layoutGrid(width: CGFloat) {
     let padding = Self.gridPadding
-    let regularFont = CandidateFontPreference.font(.body, scale: candidateScale, families: candidateFamilies)
-    let selectedFont = Self.semibold(regularFont)
+    let regularFont = KeyboardViewController.candidateChipFont(
+      scale: candidateScale, families: candidateFamilies, weight: .regular)
+    let selectedFont = KeyboardViewController.candidateChipFont(
+      scale: candidateScale, families: candidateFamilies, weight: .semibold)
     let spacing = palette?.layout?.itemGap?.dip(fontSize: regularFont.pointSize) ?? Self.cellSpacing
     let content = max(0, width - padding * 2)
     let columns = Self.columns(width: content)
@@ -442,7 +458,6 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
                      max(0, gridLayout.collectionViewContentSize.height - scrollView.bounds.height))
     pendingScrollOffset = nil
     scrollView.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
-    scrollEdgeMask.update(for: scrollView, contentHeight: gridLayout.collectionViewContentSize.height)
   }
 
   private func cellWidth(span: Int, columnWidth: CGFloat) -> CGFloat {
@@ -472,8 +487,10 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineBreakMode = .byTruncatingTail
     paragraph.alignment = .center
-    var font = CandidateFontPreference.font(.body, scale: candidateScale, families: candidateFamilies)
-    if selected { font = Self.semibold(font) }
+    let font = KeyboardViewController.candidateChipFont(
+      scale: candidateScale,
+      families: candidateFamilies,
+      weight: selected ? .semibold : .regular)
     var title = AttributedString(text, attributes: AttributeContainer([.font: font, .paragraphStyle: paragraph]))
     title += KeyboardViewController.markerRun(marks, color: secondary, scale: candidateScale)
     let glossLines = annotation.text.isEmpty
@@ -488,12 +505,14 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     }
     var configuration = UIButton.Configuration.plain()
     configuration.attributedTitle = title
+    let nativeStyle = palette?.usesKeyboardStyle ?? true
+    let customSelectionTint = nativeStyle ? CandidateSelectionPreference.current.resolvedCustomColor : nil
+    let selectedAccent = (selected ? customSelectionTint : nil) ?? palette?.accent ?? skin.accent
     configuration.baseForegroundColor = selected || marks.contains(where: \.pinned) || confidentCorrection
-      ? (selected ? palette?.selectedText : nil) ?? palette?.accent ?? skin.accent : palette?.text ?? skin.keyForeground
+      ? (selected ? palette?.selectedText : nil) ?? selectedAccent : palette?.text ?? skin.keyForeground
     let aiPlaceholder = aiPlaceholders.contains(index)
     if aiPlaceholder { configuration.baseForegroundColor = secondary }
     configuration.contentInsets = palette?.layout?.chipInsets(fontSize: font.pointSize, fallback: Self.cellInsets) ?? Self.cellInsets
-    let nativeStyle = palette?.usesKeyboardStyle ?? true
     // 候选面板候选词去掉底部容器（无底色、无边框、无按键阴影），常规键盘风格仅以字重与强调色区分首选；
     // 桌面候选调色板（如深色选中底配浅色选中字）保留选中项底色以维持可读对比度。
     let fill: UIColor = (!nativeStyle && selected) ? (palette?.selected ?? .clear) : .clear
@@ -564,13 +583,6 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   @objc private func holdCandidate(_ hold: UILongPressGestureRecognizer) {
     guard hold.state == .began, let chip = hold.view as? CandidateGridButton else { return }
     onLongPress(chip.candidateIndex)
-  }
-
-  private static func semibold(_ font: UIFont) -> UIFont {
-    let descriptor = font.fontDescriptor.addingAttributes([
-      .traits: [UIFontDescriptor.TraitKey.weight: UIFont.Weight.semibold.rawValue],
-    ])
-    return UIFont(descriptor: descriptor, size: font.pointSize)
   }
 }
 

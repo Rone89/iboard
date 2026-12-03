@@ -19,6 +19,17 @@ enum KeyboardLayoutPreference {
   static let swipeSymbolsKey = "keyboard.gesture.swipeSymbols"
   static let swipeSymbolsDirectionKey = "keyboard.gesture.swipeSymbolsDirection"
   static let letterCornerHintsKey = "keyboard.gesture.letterCornerHints"
+  static let touchTargetToleranceKey = "keyboard.touch.targetTolerance"
+  static let adaptiveTouchOffsetKey = "keyboard.touch.adaptiveOffset"
+  static let spaceCursorSensitivityKey = "keyboard.gesture.spaceCursorSensitivity"
+  static let boardSwipeDismissKey = "keyboard.gesture.boardSwipeDismiss"
+  /// 新增本机触控增强项的偏好键列表，供「重置所有设置」一并清理。
+  static let touchEnhancementLocalKeys = [
+    touchTargetToleranceKey,
+    adaptiveTouchOffsetKey,
+    spaceCursorSensitivityKey,
+    boardSwipeDismissKey,
+  ]
   enum SwipeDirection: String { case up, down }
   static let quickPunctuationSymbolsKey = "keyboard.quickPunctuationSymbols"
   static var defaultQuickPunctuationSymbols: [String] { normalizeQuickPunctuationSymbols([]) }
@@ -125,6 +136,19 @@ enum KeyboardLayoutPreference {
     return true
   }
 
+  /// 仅将键盘高度、按键间距与行间距恢复默认（不改动快捷符号、隐藏中/英键与分离式键盘开关）。
+  @discardableResult
+  static func resetSpacingAndHeight(stateRoot: URL? = nil) -> Bool {
+    let written = MetasequoiaInputSessionBridge.updateSharedPreferences(stateRoot: stateRoot) { preferences in
+      for key in ["touch_key_spacing_tenths", "touch_row_spacing_tenths", "touch_keyboard_height_adjustment"] {
+        preferences.removeValue(forKey: key)
+      }
+    }
+    guard written else { return false }
+    resetToDefaults()
+    return true
+  }
+
   /// `resetToDefaults`, for the shared document as well.
   @discardableResult
   static func resetGeometry(stateRoot: URL? = nil) -> Bool {
@@ -192,6 +216,27 @@ enum KeyboardLayoutPreference {
   static var swipeSymbolsDirection: SwipeDirection {
     get { SwipeDirection(rawValue: defaults.string(forKey: swipeSymbolsDirectionKey) ?? "") ?? .up }
     set { defaults.set(newValue.rawValue, forKey: swipeSymbolsDirectionKey) }
+  }
+  /// 「触控命中容差」（精准 / 标准 / 宽容），参考 Y 键盘 `TouchSize`；默认标准，只存本机 App Group。
+  static var touchTargetTolerance: TouchTargetTolerance {
+    get { TouchTargetTolerance(rawValue: defaults.string(forKey: touchTargetToleranceKey) ?? "") ?? .standard }
+    set { defaults.set(newValue.rawValue, forKey: touchTargetToleranceKey) }
+  }
+  /// 「自适应触点偏移学习」：在本地仅统计脱敏的按键相对落点均值（±18% 夹紧，密码框自动停用），默认开。
+  static var adaptiveTouchOffset: Bool {
+    get { defaults.object(forKey: adaptiveTouchOffsetKey) as? Bool ?? true }
+    set { defaults.set(newValue, forKey: adaptiveTouchOffsetKey) }
+  }
+  /// 「光标滑动灵敏度」倍率（`0.6x–1.8x`，默认 `1.0x`，对应 `12pt/字` 步距）。
+  static let spaceCursorSensitivityRange: ClosedRange<Double> = 0.6...1.8
+  static var spaceCursorSensitivity: Double {
+    get { spacing(key: spaceCursorSensitivityKey, fallback: 1.0, range: spaceCursorSensitivityRange) }
+    set { defaults.set(SharedNumber.clamped(newValue, to: spaceCursorSensitivityRange), forKey: spaceCursorSensitivityKey) }
+  }
+  /// 「下滑收起键盘」：无组字时在键盘区快速向下轻扫即可收起键盘，默认开。
+  static var boardSwipeDismiss: Bool {
+    get { defaults.object(forKey: boardSwipeDismissKey) as? Bool ?? true }
+    set { defaults.set(newValue, forKey: boardSwipeDismissKey) }
   }
   /// App Group 仅缓存共享文档的快捷符号，默认值和校验由 Rust 提供。
   static var quickPunctuationSymbols: [String] {
@@ -472,5 +517,224 @@ struct KeyboardGeometry: Equatable {
     let edgeWidth = max(0, min(rawEdgeWidth, slot - keySpacing))
     let edgeGap = max(keySpacing, slot - edgeWidth)
     return (edgeWidth, edgeGap)
+  }
+}
+
+/// 键盘命中区容差档位（参考 Y 键盘 `TouchSize`）：
+/// 仅调整键缝吸附与外周边缘触控容差，不改变可视按键尺寸；标准档与既有行为逐像素一致。
+enum TouchTargetTolerance: String, CaseIterable, Hashable {
+  case precise
+  case standard
+  case tolerant
+
+  var title: String {
+    switch self {
+    case .precise: "精准"
+    case .standard: "标准"
+    case .tolerant: "宽容"
+    }
+  }
+
+  var subtitle: String {
+    switch self {
+    case .precise: "收紧键缝与边缘吸附，适合习惯精准点按的用户"
+    case .standard: "平衡键帽边界与键缝防漏点（默认）"
+    case .tolerant: "放宽键缝与外周容错，适合单手或大拇指快速盲打"
+    }
+  }
+
+  /// 对键缝吸附半径 `reach` 的缩放系数。
+  var reachScale: CGFloat {
+    switch self {
+    case .precise: 0.78
+    case .standard: 1.0
+    case .tolerant: 1.28
+    }
+  }
+
+  /// 外周安全边距扩展下限（pt）。
+  var outerEdgePadding: CGFloat {
+    switch self {
+    case .precise: 8
+    case .standard: 12
+    case .tolerant: 16
+    }
+  }
+}
+
+/// 个人触点偏移在线学习器（参考 Y 键盘 `TouchTrainer`）：
+/// - 区分竖屏（`portrait`）与横屏（`landscape`）两套独立统计桶；
+/// - 仅在本地保存脱敏的每键相对中心均值 `(count, dx, dy)`（限定 26 个字母 + `;`），绝不记录明文文本、词汇或输入顺序；
+/// - 单次异常大偏离（`> 0.65` 倍键宽/高）直接忽略，均值通过 EMA（`alpha = 0.08`）平滑演化并硬夹紧在 `±18%` 内；
+/// - 单键累计满 `5` 次才逐步启用、满 `15` 次达满权重，防止偶发误触拉偏命中区。
+final class TouchOffsetTrainer {
+  struct Entry: Codable, Equatable {
+    var count: Int
+    var dx: Double
+    var dy: Double
+  }
+
+  struct Snapshot: Codable, Equatable {
+    var portrait: [String: Entry] = [:]
+    var landscape: [String: Entry] = [:]
+
+    var totalSampleCount: Int {
+      portrait.values.reduce(0) { $0 + $1.count } + landscape.values.reduce(0) { $0 + $1.count }
+    }
+  }
+
+  static let defaultStorageKey = "keyboard.touch.offsetProfileV1"
+  static let emaAlpha: Double = 0.08
+  static let maxAcceptedDeviation: Double = 0.65
+  static let maxClampedOffset: Double = 0.18
+  static let minimumSamplesToActivate: Int = 5
+  static let fullConfidenceSamples: Int = 15
+  static let persistEveryUpdates: Int = 12
+
+  private static let allowedKeys: Set<String> = Set("abcdefghijklmnopqrstuvwxyz;".map(String.init))
+
+  static let shared = TouchOffsetTrainer()
+
+  private let lock = NSLock()
+  private let defaults: UserDefaults
+  private let storageKey: String
+  private var snapshot: Snapshot
+  private var pendingUpdates = 0
+
+  init(defaults: UserDefaults = KeyboardLayoutPreference.defaults, storageKey: String = defaultStorageKey) {
+    self.defaults = defaults
+    self.storageKey = storageKey
+    self.snapshot = Self.load(from: defaults, key: storageKey)
+  }
+
+  var totalSampleCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return snapshot.totalSampleCount
+  }
+
+  /// 记录一次已确认按键的真实落点偏差（按键宽/高归一化）；异常值或非法键名直接忽略。
+  func record(key: String, touchPoint: CGPoint, keyFrame: CGRect, landscape: Bool) {
+    let normalizedKey = key.lowercased()
+    guard Self.allowedKeys.contains(normalizedKey),
+          keyFrame.width > 1, keyFrame.height > 1,
+          touchPoint.x.isFinite, touchPoint.y.isFinite,
+          keyFrame.midX.isFinite, keyFrame.midY.isFinite else { return }
+
+    let rawDX = Double((touchPoint.x - keyFrame.midX) / keyFrame.width)
+    let rawDY = Double((touchPoint.y - keyFrame.midY) / keyFrame.height)
+    guard abs(rawDX) <= Self.maxAcceptedDeviation, abs(rawDY) <= Self.maxAcceptedDeviation else { return }
+
+    lock.lock()
+    var bucket = landscape ? snapshot.landscape : snapshot.portrait
+    if var existing = bucket[normalizedKey] {
+      let nextCount = min(existing.count + 1, 100_000)
+      let alpha = existing.count < Self.fullConfidenceSamples
+        ? max(Self.emaAlpha, 1.0 / Double(nextCount))
+        : Self.emaAlpha
+      existing.dx = Self.clampOffset(existing.dx * (1 - alpha) + rawDX * alpha)
+      existing.dy = Self.clampOffset(existing.dy * (1 - alpha) + rawDY * alpha)
+      existing.count = nextCount
+      bucket[normalizedKey] = existing
+    } else {
+      bucket[normalizedKey] = Entry(
+        count: 1,
+        dx: Self.clampOffset(rawDX),
+        dy: Self.clampOffset(rawDY)
+      )
+    }
+    if landscape {
+      snapshot.landscape = bucket
+    } else {
+      snapshot.portrait = bucket
+    }
+    pendingUpdates += 1
+    let shouldPersist = pendingUpdates >= Self.persistEveryUpdates
+    let dataToSave = shouldPersist ? encodeLocked() : nil
+    if shouldPersist { pendingUpdates = 0 }
+    lock.unlock()
+
+    if let dataToSave {
+      defaults.set(dataToSave, forKey: storageKey)
+    }
+  }
+
+  /// 返回该键在当前方向下的虚拟中心偏移（pt）；样本不足 `minimumSamplesToActivate` 时返回 `.zero`。
+  func offset(forKey key: String, keyFrame: CGRect, landscape: Bool) -> CGVector {
+    let normalizedKey = key.lowercased()
+    guard Self.allowedKeys.contains(normalizedKey),
+          keyFrame.width > 1, keyFrame.height > 1 else { return .zero }
+    lock.lock()
+    let entry = (landscape ? snapshot.landscape : snapshot.portrait)[normalizedKey]
+    lock.unlock()
+    guard let entry else { return .zero }
+    let weight = Self.confidenceWeight(forCount: entry.count)
+    guard weight > 0 else { return .zero }
+    return CGVector(
+      dx: CGFloat(entry.dx * weight) * keyFrame.width,
+      dy: CGFloat(entry.dy * weight) * keyFrame.height
+    )
+  }
+
+  /// 将用户的系统性落点偏心从原始触点中扣除，使送入引擎空间纠错模型的落点重新以键心为中性基准。
+  func compensatedTouchPoint(_ point: CGPoint, forKey key: String, keyFrame: CGRect, landscape: Bool) -> CGPoint {
+    let bias = offset(forKey: key, keyFrame: keyFrame, landscape: landscape)
+    guard bias != .zero else { return point }
+    return CGPoint(x: point.x - bias.dx, y: point.y - bias.dy)
+  }
+
+  /// 立即把内存中的增量统计写回 App Group 存储（键盘收起或内存告警时调用）。
+  func flush() {
+    lock.lock()
+    guard pendingUpdates > 0 else {
+      lock.unlock()
+      return
+    }
+    pendingUpdates = 0
+    let data = encodeLocked()
+    lock.unlock()
+    if let data {
+      defaults.set(data, forKey: storageKey)
+    }
+  }
+
+  /// 清空全部学习记录（设置页重置与「重置所有设置」调用）。
+  func reset() {
+    lock.lock()
+    snapshot = Snapshot()
+    pendingUpdates = 0
+    lock.unlock()
+    defaults.removeObject(forKey: storageKey)
+  }
+
+  /// 从持久层重新加载（例如设置 App 清空后键盘下次出现时同步）。
+  func reload() {
+    let loaded = Self.load(from: defaults, key: storageKey)
+    lock.lock()
+    snapshot = loaded
+    pendingUpdates = 0
+    lock.unlock()
+  }
+
+  static func confidenceWeight(forCount count: Int) -> Double {
+    guard count >= minimumSamplesToActivate else { return 0 }
+    let span = Double(max(1, fullConfidenceSamples - (minimumSamplesToActivate - 1)))
+    return min(1.0, Double(count - (minimumSamplesToActivate - 1)) / span)
+  }
+
+  private static func clampOffset(_ value: Double) -> Double {
+    min(maxClampedOffset, max(-maxClampedOffset, value))
+  }
+
+  private func encodeLocked() -> Data? {
+    try? JSONEncoder().encode(snapshot)
+  }
+
+  private static func load(from defaults: UserDefaults, key: String) -> Snapshot {
+    guard let data = defaults.data(forKey: key),
+          let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) else {
+      return Snapshot()
+    }
+    return decoded
   }
 }

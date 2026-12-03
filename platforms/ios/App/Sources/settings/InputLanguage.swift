@@ -2,7 +2,7 @@ import Foundation
 
 /// 「输入」页「语言与方案」卡片中的一行，以及它能选择的触屏方案。它对应 Android 的 `TypingPage.Language`：英文没有自己的触屏方案（中/英键始终都在），所以这里不把它当作一种语言。
 enum InputLanguage: String, CaseIterable, Identifiable {
-  case quanpin, shuangpin, wubi, zhuyin, stroke, handwriting
+  case quanpin, wubi, zhuyin, stroke, handwriting
   case cantonese, japanese, korean, vietnamese, tibetan
 
   var id: String { rawValue }
@@ -13,7 +13,6 @@ enum InputLanguage: String, CaseIterable, Identifiable {
   var name: String {
     switch self {
     case .quanpin: "全拼"
-    case .shuangpin: "双拼"
     case .wubi: "五笔"
     case .zhuyin: "注音"
     case .stroke: "笔画"
@@ -30,7 +29,6 @@ enum InputLanguage: String, CaseIterable, Identifiable {
   var tile: String {
     switch self {
     case .quanpin: "拼"
-    case .shuangpin: "双"
     case .wubi: "五"
     case .zhuyin: "注"
     case .stroke: "笔"
@@ -43,16 +41,15 @@ enum InputLanguage: String, CaseIterable, Identifiable {
     }
   }
 
-  /// 这门语言的触屏方案，顺序与 Android `TypingPage.Language` 相同；每个触屏方案恰好属于一门语言，漏掉的方案在「输入」页上没有一行能显示、选择或移除它。
+  /// 这门语言的触屏方案；每个启用的触屏方案恰好属于一门语言（iOS 端不提供双拼）。
   var schemes: [ChineseInputScheme] {
     switch self {
     case .quanpin: [.quanpin, .fourteenKey, .eighteenKey, .nineKey]
-    case .shuangpin: [.shuangpin, .ziranma, .microsoft, .shoudao, .nineKeyShuangpin]
     case .wubi: [.wubi]
     case .zhuyin: [.zhuyin]
     case .stroke: [.stroke]
     case .handwriting: [.handwriting]
-    case .cantonese: [.cantonese, .cantoneseShuangpin]
+    case .cantonese: [.cantonese]
     case .japanese: [.japanese, .japaneseNineKey]
     case .korean: [.korean]
     case .vietnamese: [.vietnamese]
@@ -64,7 +61,8 @@ enum InputLanguage: String, CaseIterable, Identifiable {
   var isRemovable: Bool { true }
 
   static func of(_ scheme: ChineseInputScheme) -> InputLanguage {
-    allCases.first { $0.schemes.contains(scheme) } ?? .quanpin
+    if scheme == .cantoneseShuangpin { return .cantonese }
+    return allCases.first { $0.schemes.contains(scheme) } ?? .quanpin
   }
 
   /// 设置合并随包词库与 App Group 已发布的资源包，下载后无需重启主应用。
@@ -79,7 +77,7 @@ enum InputLanguage: String, CaseIterable, Identifiable {
         installed.formUnion(InputSchemePreference.installedLanguageSchemes(in: directory) ?? [])
       }
     if (try? IOSResourcePacks.list())?.contains(where: { $0.id == "language-dictionaries" && $0.installed }) == true {
-      installed.formUnion([.cantonese, .cantoneseShuangpin, .zhuyin, .stroke])
+      installed.formUnion([.cantonese, .zhuyin, .stroke])
     }
     return installed
   }

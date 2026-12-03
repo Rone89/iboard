@@ -313,13 +313,12 @@ struct WelcomeFlowView: View {
   private static let schemeChoices: [(scheme: ChineseInputScheme, title: String, detail: String)] = [
     (.quanpin, "全拼 26 键", "最常用，完整拼音"),
     (.nineKey, "全拼 9 键", "单手更顺手"),
-    (.shuangpin, "双拼", "每字两键 · 默认小鹤"),
     (.wubi, "五笔", "形码 · 默认 86 版"),
   ].filter { $0.scheme.isOfferedByEdition }
 
-  /// full 的说法不变；其他版本只说本版本提供的入口。
+  /// full 展示全拼、9 键和五笔；其他版本只说本版本提供的入口。
   private static var schemeStepBody: String {
-    if MSIMEAppEdition.isFull { return "全拼、9 键、双拼和五笔用的是同一套引擎，词库和自造词通用。" }
+    if MSIMEAppEdition.isFull { return "全拼、9 键和五笔用的是同一套引擎，词库和自造词通用。" }
     if schemeChoices.count > 1 {
       return schemeChoices.map(\.title).joined(separator: "、") + "用的是同一套引擎，词库和自造词通用。"
     }

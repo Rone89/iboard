@@ -2,7 +2,7 @@ import AudioToolbox
 import SwiftUI
 import UIKit
 
-/// 键盘页，对应 Android 的 `KeyboardOptionsPage`：带高度拖柄的实时预览，然后是布局（中文键盘 26 / 18 / 14 / 9 键、双拼和五笔的字母键布局、双拼键位提示、高度和间距）、按键反馈、手势、iPad 选项、恢复默认和更多（候选栏、键盘工具栏、AI 润色与回复）。
+/// 键盘页，对应 Android 的 `KeyboardOptionsPage`：带高度拖柄的实时预览，然后是布局（中文键盘 26 / 18 / 14 / 9 键、五笔字母键布局、高度和间距）、按键反馈、手势、iPad 选项、恢复默认和更多（候选栏、键盘工具栏、AI 润色与回复）。
 ///
 /// 按键反馈里的「音效」选按键音包：列表是 `msime_client_plugins` 的 `catalog` 里的按键音包（`KeySoundPackPolicy.packs`），选中时写共享偏好 `plugins.key_sound.pack` 并试听这个包的普通键声音。按键音关着时这一行置灰。
 ///
@@ -13,7 +13,6 @@ struct KeyboardLayoutSettingsView: View {
   @State private var height = KeyboardLayoutPreference.heightAdjustment
   @State private var skin = KeyboardTheme.current
   @State private var scheme = InputSchemePreference.scheme
-  @State private var shuangpinLayout = TouchShuangpinLayoutPreference.layout
   @State private var wubiLayout = TouchWubiLayoutPreference.layout
   @State private var hideLanguageKey = KeyboardLayoutPreference.hideLanguageKey
   @State private var tabletFullKeys = KeyboardLayoutPreference.tabletFullKeys
@@ -34,9 +33,13 @@ struct KeyboardLayoutSettingsView: View {
   /// 「九键滑动输入数字」，共享偏好 `touch_nine_key_swipe_digits`。
   @State private var nineKeySwipeDigits = NineKeySwipeDigits.mirrored
   @State private var spaceVoice = KeyboardLayoutPreference.spaceVoice
+  @State private var touchTargetTolerance = KeyboardLayoutPreference.touchTargetTolerance
+  @State private var adaptiveTouchOffset = KeyboardLayoutPreference.adaptiveTouchOffset
+  @State private var touchOffsetSamples = TouchOffsetTrainer.shared.totalSampleCount
+  @State private var spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
+  @State private var boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
   @State private var quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
   @State private var tabOpensCandidates = true
-  @State private var shuangpinKeyHints = KeyboardLayoutPreference.shuangpinKeyHints
   /// 「按键布局」里的顶部数字行决定手机键盘有几排，高度百分比按它算（`heightPercent`）。
   @State private var keyLayoutStyle = TouchKeyLayoutStyle.mirrored
   @State private var dragBase: (height: Double, keySpacing: Double, rowSpacing: Double)?
@@ -44,13 +47,37 @@ struct KeyboardLayoutSettingsView: View {
   @State private var saveFailed = false
   @AppStorage(KeyboardFeedbackPreference.soundKey, store: KeyboardFeedbackPreference.defaults)
   private var soundEnabled = true
+  @AppStorage(KeyboardFeedbackPreference.soundVolumePercentKey, store: KeyboardFeedbackPreference.defaults)
+  private var soundVolumePercent = KeyboardSoundTuning.defaultVolumePercent
+  @AppStorage(KeyboardFeedbackPreference.soundPitchKey, store: KeyboardFeedbackPreference.defaults)
+  private var soundPitchSemitones = KeyboardSoundTuning.defaultPitchSemitones
+  @AppStorage(KeyboardFeedbackPreference.soundPitchSpreadKey, store: KeyboardFeedbackPreference.defaults)
+  private var soundPitchSpreadSemitones = KeyboardSoundTuning.defaultPitchSpreadSemitones
   @AppStorage(KeyboardFeedbackPreference.hapticsKey, store: KeyboardFeedbackPreference.defaults)
   private var hapticsEnabled = false
   @AppStorage(KeyboardFeedbackPreference.strengthKey, store: KeyboardFeedbackPreference.defaults)
   private var hapticStrength = KeyboardHapticStrength.medium.rawValue
+  @AppStorage(KeyboardFeedbackPreference.customHapticsKey, store: KeyboardFeedbackPreference.defaults)
+  private var customHapticsEnabled = false
+  @AppStorage(KeyboardFeedbackPreference.customIntensityKey, store: KeyboardFeedbackPreference.defaults)
+  private var customHapticIntensity = KeyboardHapticProfile.defaultCustomIntensity
+  @AppStorage(KeyboardFeedbackPreference.customSharpnessKey, store: KeyboardFeedbackPreference.defaults)
+  private var customHapticSharpness = KeyboardHapticProfile.defaultCustomSharpness
+  @AppStorage(KeyboardFeedbackPreference.richHapticsKey, store: KeyboardFeedbackPreference.defaults)
+  private var richHapticsEnabled = true
+  @AppStorage(KeyboardFeedbackPreference.dualPulseKey, store: KeyboardFeedbackPreference.defaults)
+  private var hapticDualPulseEnabled = false
   @AppStorage(KeyboardFeedbackPreference.keyPreviewKey, store: KeyboardFeedbackPreference.defaults)
   private var keyPreviewEnabled = true
+  @AppStorage(KeyboardFeedbackPreference.pressStyleKey, store: KeyboardFeedbackPreference.defaults)
+  private var pressStyleRaw = KeyboardPressStyle.native.rawValue
+  @AppStorage(KeyboardFeedbackPreference.neighborNudgeKey, store: KeyboardFeedbackPreference.defaults)
+  private var neighborNudgeEnabled = false
   @State private var previewFeedback: UIImpactFeedbackGenerator?
+  @State private var previewHapticsEngine = KeyboardHapticsEngine()
+  @State private var previewSoundPlayer = KeyboardSoundPlayer(respectHostRecordingSession: true, idlePauseInterval: 3.0)
+  @State private var lastSoundPreviewTime: TimeInterval = 0
+  @State private var previewKeyClassCursor = 0
   /// 选中的按键音包，取自共享文档。
   @State private var keySoundPack = KeySoundPackPolicy.defaultPack
   /// 本机能播的按键音包；目录还没读出来时为 nil。
@@ -70,6 +97,7 @@ struct KeyboardLayoutSettingsView: View {
           layoutGroup
           quickSymbolsGroup
           feedbackGroup
+          touchPrecisionGroup
           gestureGroup
           if UIDevice.current.userInterfaceIdiom == .pad { tabletGroup }
           resetGroup
@@ -85,6 +113,14 @@ struct KeyboardLayoutSettingsView: View {
     .navigationTitle("键盘").navigationBarTitleDisplayMode(.inline)
     // 这一页停在后台时，用户可能在键盘里改了高度或间距；回到前台重新读一遍文档，页面上才不会留着旧值。
     .reloadOnAppearAndActive(readPreferences)
+    .onAppear {
+      if hapticsEnabled { previewHapticsEngine.warmUp(profile: currentHapticProfile) }
+      if soundEnabled { previewSoundPlayer.want(keySoundPack) }
+    }
+    .onDisappear {
+      previewHapticsEngine.stop()
+      previewSoundPlayer.release()
+    }
     // 目录要读每个包的清单，放到主线程之外；页面消失时任务随之取消。
     .task { keySoundPacks = await Task.detached(priority: .userInitiated) { Self.installedKeySoundPacks() }.value }
   }
@@ -93,7 +129,7 @@ struct KeyboardLayoutSettingsView: View {
 
   private var nineKey: Bool { scheme.isMandarinNineKey }
   private var letterGrid: LetterKeyGrid? {
-    LetterKeyGrid.of(scheme, shuangpinLayout: shuangpinLayout, wubiLayout: wubiLayout)
+    LetterKeyGrid.of(scheme, shuangpinLayout: .twentySixKey, wubiLayout: wubiLayout)
   }
   /// 键盘上有没有 iPad 的数字行：九键、14 键和 18 键都不画它。
   private var drawsNumberRow: Bool { !nineKey && letterGrid == nil }
@@ -104,7 +140,7 @@ struct KeyboardLayoutSettingsView: View {
   }
   /// 预览画的键面：用户当前的中文键盘属于哪一类（`KeyboardPreviewFace`），九键一族连同笔画都画九宫格外框，与键盘和 Android、鸿蒙的「键盘」页一致。
   private var previewFace: KeyboardPreviewFace {
-    KeyboardPreviewFace(scheme, shuangpinLayout: shuangpinLayout, wubiLayout: wubiLayout)
+    KeyboardPreviewFace(scheme, shuangpinLayout: .twentySixKey, wubiLayout: wubiLayout)
   }
   /// 预览按的「按键布局」：当前方案读样式时（`KeyboardPreviewFace.styled`）用用户在这一类里选的样式，笔画因此和拼音九键一样画九键样式（含右侧大回车）；日文罗马字、韩文等不读这几项样式的方案画标准底行，「符」与「123」互换照旧，与键盘一致；顶部数字行只在键盘上真会画时画（`drawsPhoneNumberRow`）。
   private var previewKeyLayout: TouchKeyLayoutStyle {
@@ -203,18 +239,6 @@ struct KeyboardLayoutSettingsView: View {
   private var layoutGroup: some View {
     DesignGroup(title: "布局", footer: saveFailed ? SettingsSaveFailure.message : nil) {
       chineseKeyboardRow
-      if scheme.shuangpinProfile != nil {
-        DesignDivider()
-        DesignSelectRow(
-          title: "双拼键盘",
-          info: "当前双拼方案使用的字母键布局",
-          options: TouchShuangpinLayoutPreference.Layout.allCases.map {
-            DesignOption(title: $0.title, value: $0, identifier: "shuangpinKeyboard\($0.rawValue)")
-          },
-          selection: Binding(get: { shuangpinLayout }, set: { _ in }),
-          sheetTitle: "双拼键盘", identifier: "shuangpinKeyboardPicker",
-          onSelect: selectShuangpinLayout)
-      }
       if scheme == .wubi {
         DesignDivider()
         DesignSelectRow(
@@ -237,14 +261,6 @@ struct KeyboardLayoutSettingsView: View {
         .accessibilityIdentifier("keyLayoutSettingsLink")
       }
       DesignDivider()
-      // 只有双拼方案和粤语双拼的 26 键画键位提示；本版本两者都没有时不列这一行。
-      if ChineseInputScheme.shuangpin.isOfferedByEdition || ChineseInputScheme.cantoneseShuangpin.isOfferedByEdition {
-        DesignToggleRow(
-          title: "双拼键位提示", info: "双拼方案和粤语双拼的 26 键键盘在字母键底部显示这个键代表的声母和韵母；关闭后键面只留字母",
-          isOn: Binding(get: { shuangpinKeyHints }, set: { saveShuangpinKeyHints($0) }))
-        .accessibilityIdentifier("appShuangpinKeyHintsToggle")
-        DesignDivider()
-      }
       DesignToggleRow(title: "隐藏中/英键", info: "加宽底行空格键；中英文仍可在工具栏的输入方式中切换",
                       isOn: Binding(get: { hideLanguageKey }, set: { enabled in
                         hideLanguageKey = enabled
@@ -267,6 +283,17 @@ struct KeyboardLayoutSettingsView: View {
       sliderRow("按键间距", value: $keySpacing, range: 3...6, identifier: "appKeySpacingSlider", field: .keySpacing)
       DesignDivider()
       sliderRow("行间距", value: $rowSpacing, range: 4...10, identifier: "appRowSpacingSlider", field: .rowSpacing)
+      DesignDivider()
+      DesignInlineButtonRow(
+        title: "高度与间距",
+        subtitle: isDefaultSpacingAndHeight ? "当前已为默认" : nil,
+        buttonTitle: "恢复默认",
+        doneTitle: "已恢复",
+        identifier: "appResetSpacingAndHeightButton",
+        action: resetSpacingAndHeight
+      )
+      .disabled(isDefaultSpacingAndHeight)
+      .opacity(isDefaultSpacingAndHeight ? 0.45 : 1)
     }
   }
 
@@ -284,8 +311,7 @@ struct KeyboardLayoutSettingsView: View {
       HStack(spacing: 12) {
         VStack(alignment: .leading, spacing: 2) {
           Text("中文键盘").font(.system(size: 17)).foregroundStyle(.primary)
-          Text(scheme.shuangpinProfile != nil ? "下方可选择双拼的 26 键、14 键或 18 键布局"
-            : scheme == .wubi ? "下方可选择五笔的 26 键或 14 键布局"
+          Text(scheme == .wubi ? "下方可选择五笔的 26 键或 14 键布局"
             : Self.layoutChoices(scheme) == nil ? "当前方案只有一种键盘，在「输入」里换方案" : "本版本只有一种键盘")
             .designSubtext()
             .fixedSize(horizontal: false, vertical: true)
@@ -306,20 +332,85 @@ struct KeyboardLayoutSettingsView: View {
     return KeyboardFeedbackPreference.hapticsAvailable ? sound + "振动效果取决于设备与系统支持。" : sound
   }
 
+  private var currentPressStyle: KeyboardPressStyle {
+    KeyboardPressStyle(rawValue: pressStyleRaw) ?? .native
+  }
+
   private var feedbackGroup: some View {
     DesignGroup(title: "按键反馈", info: feedbackInfo,
                 footer: keySoundSaveFailed ? SettingsSaveFailure.message : nil) {
       DesignToggleRow(title: "按键音", isOn: $soundEnabled.markingSettingsChange())
         .accessibilityIdentifier("keyboardSoundToggle")
+        .onChange(of: soundEnabled) { _, enabled in
+          if enabled {
+            previewSoundPlayer.want(keySoundPack) {
+              previewSound(keyClass: .standard, throttle: false)
+            }
+          } else {
+            previewSoundPlayer.release()
+          }
+        }
       DesignDivider()
       DesignSelectRow(
         title: "音效",
         options: keySoundPackOptions,
         selection: Binding(get: { keySoundPack }, set: { _ in }),
-        sheetTitle: "按键音效", sheetMessage: "选中后试听一下", identifier: "keyboardSoundPackPicker",
+        sheetTitle: "按键音效", sheetMessage: "支持分键音与旋律包，选中后即刻试听", identifier: "keyboardSoundPackPicker",
         onSelect: selectKeySoundPack)
       .disabled(!soundEnabled)
       .opacity(soundEnabled ? 1 : 0.45)
+      if soundEnabled {
+        DesignDivider()
+        DesignSliderRow(
+          title: "按键音量",
+          info: "0%–200%；超过 100% 时启用软件增益放大（最高 +6dB），让柔和或机械轴音色在嘈杂环境下也清晰可闻。",
+          value: soundVolumeSlider,
+          range: Double(KeyboardSoundTuning.minVolumePercent)...Double(KeyboardSoundTuning.maxVolumePercent),
+          step: 5,
+          identifier: "keyboardSoundVolumeSlider"
+        ) { "\(Int($0.rounded()))%" }
+        DesignDivider()
+        DesignSliderRow(
+          title: "按键音调",
+          info: "以半音为单位整体升高或降低音调（-12 到 +12 半音）；对旋律包会自动整首移调。",
+          value: soundPitchSlider,
+          range: KeyboardSoundTuning.minPitchSemitones...KeyboardSoundTuning.maxPitchSemitones,
+          step: 1,
+          identifier: "keyboardSoundPitchSlider"
+        ) { value in
+          let rounded = Int(value.rounded())
+          return rounded > 0 ? "+\(rounded)" : "\(rounded)"
+        }
+        DesignDivider()
+        DesignSliderRow(
+          title: "音高随机变化",
+          info: currentSoundPackIsMelody
+            ? "当前为旋律包：演奏时保持原调准确，不叠加随机偏音。"
+            : "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
+          value: soundPitchSpreadSlider,
+          range: 0...100,
+          step: 5,
+          identifier: "keyboardSoundPitchSpreadSlider"
+        ) { "\(Int($0.rounded()))%" }
+        .disabled(currentSoundPackIsMelody)
+        .opacity(currentSoundPackIsMelody ? 0.45 : 1)
+        DesignDivider()
+        DesignInlineButtonRow(
+          title: currentSoundPackIsMelody ? "试弹旋律" : "音效预览",
+          buttonTitle: currentSoundPackIsMelody ? "弹下一个音" : "试听按键音",
+          identifier: "previewKeyboardSound",
+          action: { previewNextSoundSample() }
+        )
+        if !isDefaultSoundTuning {
+          DesignDivider()
+          DesignInlineButtonRow(
+            title: "音效调音",
+            buttonTitle: "恢复默认调音",
+            identifier: "resetKeyboardSoundTuning",
+            action: resetSoundTuning
+          )
+        }
+      }
       if UIDevice.current.userInterfaceIdiom == .phone {
         DesignDivider()
         DesignToggleRow(
@@ -328,21 +419,114 @@ struct KeyboardLayoutSettingsView: View {
           isOn: $keyPreviewEnabled.markingSettingsChange())
         .accessibilityIdentifier("keyboardKeyPreviewToggle")
       }
+      DesignDivider()
+      DesignSelectRow(
+        title: "按键动效",
+        options: KeyboardPressStyle.allCases.map { DesignOption(title: $0.title, value: $0.rawValue) },
+        selection: $pressStyleRaw.markingSettingsChange(),
+        sheetTitle: "按键动效",
+        sheetMessage: "控制按下键帽时的形变、光影与回弹质感，可在下方试按区即刻体验",
+        identifier: "keyboardPressStylePicker"
+      )
+      DesignDivider()
+      DesignToggleRow(
+        title: "邻键微推",
+        info: currentPressStyle.supportsNeighborNudge
+          ? "按下键帽时左右紧邻按键轻微外推再弹簧回位，模拟实体键帽联动。"
+          : "「极速无形变」模式下自动关闭邻键微推。",
+        isOn: $neighborNudgeEnabled.markingSettingsChange()
+      )
+      .disabled(!currentPressStyle.supportsNeighborNudge)
+      .opacity(currentPressStyle.supportsNeighborNudge ? 1 : 0.45)
+      .accessibilityIdentifier("keyboardNeighborNudgeToggle")
+      DesignDivider()
+      KeyboardPressMotionPreviewStrip(
+        style: currentPressStyle,
+        neighborNudgeEnabled: neighborNudgeEnabled && currentPressStyle.supportsNeighborNudge,
+        accentColor: MetasequoiaTheme.accent,
+        onPressRole: { role in
+          if soundEnabled { previewSound(keyClass: role, throttle: false) }
+          if hapticsEnabled && KeyboardFeedbackPreference.hapticsAvailable {
+            previewHaptics(event: .key(role), isPreview: true)
+          }
+        }
+      )
       if KeyboardFeedbackPreference.hapticsAvailable {
         DesignDivider()
         DesignToggleRow(title: "按键振动", isOn: $hapticsEnabled.markingSettingsChange())
           .accessibilityIdentifier("keyboardHapticsToggle")
-          .onChange(of: hapticsEnabled) { _, enabled in if enabled { previewHaptics() } }
+          .onChange(of: hapticsEnabled) { _, enabled in
+            if enabled {
+              previewHapticsEngine.warmUp(profile: currentHapticProfile)
+              previewHaptics()
+            } else {
+              previewHapticsEngine.stop()
+            }
+          }
         if hapticsEnabled {
           DesignDivider()
           DesignSelectRow(
             title: "振动强度",
             options: KeyboardHapticStrength.allCases.map { DesignOption(title: $0.title, value: $0.rawValue) },
             selection: $hapticStrength.markingSettingsChange(), sheetTitle: "振动强度", identifier: "keyboardHapticStrengthPicker",
-            onSelect: { _ in previewHaptics() })
+            onSelect: { raw in
+              let preset = KeyboardHapticStrength(rawValue: raw) ?? .medium
+              applyHapticPreset(preset)
+            })
+          DesignDivider()
+          KeyboardHapticPadView(
+            profile: currentHapticProfile,
+            accentColor: MetasequoiaTheme.accent,
+            onDragFeel: { intensity, sharpness in
+              updateCustomHapticFeel(intensity: intensity, sharpness: sharpness, commit: false)
+            },
+            onCommitFeel: { intensity, sharpness in
+              updateCustomHapticFeel(intensity: intensity, sharpness: sharpness, commit: true)
+            },
+            onPreviewRole: { event in
+              previewHaptics(event: event, isPreview: true)
+            },
+            onResetToPreset: {
+              let preset = KeyboardHapticStrength(rawValue: hapticStrength) ?? .medium
+              applyHapticPreset(preset)
+            }
+          )
+          if currentHapticProfile.usesCoreHaptics {
+            DesignDivider()
+            DesignToggleRow(
+              title: "分键层次",
+              info: "开启后空格与回车更沉稳、退格更利落、光标移动带细腻棘轮感；关闭后所有按键手感一致。",
+              isOn: $richHapticsEnabled.markingSettingsChange()
+            )
+            .accessibilityIdentifier("keyboardRichHapticsToggle")
+            .onChange(of: richHapticsEnabled) { _, _ in
+              previewHaptics(event: .key(.space), isPreview: true)
+            }
+            DesignDivider()
+            DesignToggleRow(
+              title: "段落双脉冲",
+              info: "在普通字母键按下后追加一记 12ms 触底回弹脉冲，模拟机械键盘段落轴手感。",
+              isOn: Binding(
+                get: { currentHapticProfile.effectiveDualPulse },
+                set: { enabled in
+                  if !customHapticsEnabled {
+                    let preset = KeyboardHapticStrength(rawValue: hapticStrength) ?? .medium
+                    let feel = preset.canonicalFeel
+                    customHapticIntensity = feel.intensity
+                    customHapticSharpness = feel.sharpness
+                    customHapticsEnabled = true
+                  }
+                  hapticDualPulseEnabled = enabled
+                  CloudSyncState.shared.markDirty(.settings)
+                  previewHaptics(event: .key(.standard), isPreview: true)
+                }
+              )
+            )
+            .accessibilityIdentifier("keyboardDualPulseToggle")
+          }
           DesignDivider()
           DesignInlineButtonRow(title: "振动预览", buttonTitle: "试一下振动", identifier: "previewKeyboardHaptics",
-                                action: previewHaptics)
+                                action: { previewHaptics(event: .key(.standard), isPreview: true) })
         }
       }
     }
@@ -371,7 +555,7 @@ struct KeyboardLayoutSettingsView: View {
   }
 
   private var gestureGroup: some View {
-    DesignGroup(title: "手势", info: "滑行输入只在全拼 26 键的字母键盘上生效，轻点照常输入单个字母。",
+    DesignGroup(title: "手势", info: "滑行输入支持 26 键全拼、双拼、英文及九键拼音键盘，轻点照常输入单个字符。",
                 footer: saveFailed ? SettingsSaveFailure.message : nil) {
       DesignToggleRow(title: "滑动输入符号", info: "沿设定方向滑动输入角标符号，默认上滑；长按字母键始终可以输入",
                       isOn: Binding(get: { swipeSymbols }, set: { enabled in
@@ -465,6 +649,73 @@ struct KeyboardLayoutSettingsView: View {
                         KeyboardLayoutPreference.spaceVoice = enabled
                       }))
       .accessibilityIdentifier("appSpaceVoiceSwitch")
+      DesignDivider()
+      InlineSliderRow(
+        title: "光标滑动灵敏度",
+        value: $spaceCursorSensitivity,
+        range: KeyboardLayoutPreference.spaceCursorSensitivityRange,
+        identifier: "appSpaceCursorSensitivitySlider",
+        format: { String(format: "%.1fx", $0) }
+      ) {
+        let rounded = (spaceCursorSensitivity * 10).rounded() / 10
+        spaceCursorSensitivity = rounded
+        KeyboardLayoutPreference.spaceCursorSensitivity = rounded
+      }
+      DesignDivider()
+      DesignToggleRow(title: "下滑收起键盘",
+                      info: "无组字时快速向下轻扫键盘区收起键盘；已开启下滑角标或滑行输入时自动避让字母键",
+                      isOn: Binding(get: { boardSwipeDismiss }, set: { enabled in
+                        boardSwipeDismiss = enabled
+                        KeyboardLayoutPreference.boardSwipeDismiss = enabled
+                      }))
+      .accessibilityIdentifier("appBoardSwipeDismissSwitch")
+    }
+  }
+
+  private var touchPrecisionGroup: some View {
+    DesignGroup(title: "触控与精度") {
+      DesignSelectRow(
+        title: "按键命中容差",
+        info: touchTargetTolerance.subtitle,
+        options: TouchTargetTolerance.allCases.map {
+          DesignOption(title: $0.title, value: $0, identifier: "touchTargetTolerance.\($0.rawValue)")
+        },
+        selection: Binding(get: { touchTargetTolerance }, set: { next in
+          touchTargetTolerance = next
+          KeyboardLayoutPreference.touchTargetTolerance = next
+        }),
+        sheetTitle: "按键命中容差",
+        identifier: "appTouchTargetTolerancePicker"
+      )
+      DesignDivider()
+      DesignToggleRow(
+        title: "自适应触点学习",
+        info: touchOffsetSamples > 0
+          ? "已学习 \(touchOffsetSamples) 次按键落点；仅本地保存脱敏偏移均值（±18% 上限），密码框自动停用"
+          : "按竖屏/横屏分别学习每键落点习惯并微调键缝判定，仅本地保存脱敏均值，密码框自动停用",
+        isOn: Binding(get: { adaptiveTouchOffset }, set: { enabled in
+          adaptiveTouchOffset = enabled
+          KeyboardLayoutPreference.adaptiveTouchOffset = enabled
+        })
+      )
+      .accessibilityIdentifier("appAdaptiveTouchOffsetSwitch")
+      if touchOffsetSamples > 0 {
+        DesignDivider()
+        Button {
+          TouchOffsetTrainer.shared.reset()
+          touchOffsetSamples = 0
+        } label: {
+          Text("重置触点学习数据")
+            .font(.system(size: 16))
+            .foregroundStyle(MetasequoiaTheme.danger)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFillButtonStyle())
+        .accessibilityIdentifier("appResetTouchOffsetButton")
+      }
     }
   }
 
@@ -591,16 +842,6 @@ struct KeyboardLayoutSettingsView: View {
     readPreferences()
   }
 
-  private func selectShuangpinLayout(_ next: TouchShuangpinLayoutPreference.Layout) {
-    guard next != shuangpinLayout else { return }
-    saveFailed = !TouchShuangpinLayoutPreference.save(next)
-    if saveFailed {
-      shuangpinLayout = TouchShuangpinLayoutPreference.layout(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
-    } else {
-      shuangpinLayout = next
-    }
-  }
-
   private func selectWubiLayout(_ next: TouchWubiLayoutPreference.Layout) {
     guard next != wubiLayout else { return }
     saveFailed = !TouchWubiLayoutPreference.save(next)
@@ -611,34 +852,200 @@ struct KeyboardLayoutSettingsView: View {
     }
   }
 
-  private func previewHaptics() {
+  private var currentHapticProfile: KeyboardHapticProfile {
+    KeyboardHapticProfile(
+      strength: KeyboardHapticStrength(rawValue: hapticStrength) ?? .medium,
+      customEnabled: customHapticsEnabled,
+      customIntensity: customHapticIntensity,
+      customSharpness: customHapticSharpness,
+      richHaptics: richHapticsEnabled,
+      dualPulse: hapticDualPulseEnabled
+    )
+  }
+
+  private func applyHapticPreset(_ preset: KeyboardHapticStrength) {
+    customHapticsEnabled = false
+    let feel = preset.canonicalFeel
+    customHapticIntensity = feel.intensity
+    customHapticSharpness = feel.sharpness
+    hapticDualPulseEnabled = preset.defaultDualPulse
+    let profile = KeyboardHapticProfile.preset(preset, richHaptics: richHapticsEnabled)
+    if profile.usesCoreHaptics {
+      previewHapticsEngine.warmUp(profile: profile)
+    }
+    previewHaptics(profile: profile, event: .key(.standard), isPreview: true)
+  }
+
+  private func updateCustomHapticFeel(intensity: Double, sharpness: Double, commit: Bool) {
+    if KeyboardHapticStrength(rawValue: hapticStrength) == .system {
+      hapticStrength = KeyboardHapticStrength.medium.rawValue
+      hapticDualPulseEnabled = false
+    }
+    customHapticsEnabled = true
+    customHapticIntensity = intensity
+    customHapticSharpness = sharpness
+    if commit {
+      CloudSyncState.shared.markDirty(.settings)
+    }
+  }
+
+  private func previewHaptics(
+    profile: KeyboardHapticProfile? = nil,
+    event: KeyboardHapticsEngine.EventKind = .key(.standard),
+    isPreview: Bool = true
+  ) {
     guard hapticsEnabled else { return }
-    let strength = KeyboardHapticStrength(rawValue: hapticStrength) ?? .medium
-    let generator = UIImpactFeedbackGenerator(style: strength.style)
+    let active = profile ?? currentHapticProfile
+    if previewHapticsEngine.play(profile: active, event: event, isPreview: isPreview) {
+      return
+    }
+    let generator = UIImpactFeedbackGenerator(style: active.fallbackImpactStyle)
     previewFeedback = generator
-    strength.impact(generator)
+    if let intensity = active.fallbackImpactIntensity {
+      generator.impactOccurred(intensity: intensity)
+    } else {
+      generator.impactOccurred()
+    }
     generator.prepare()
+  }
+
+  private var currentSoundTuning: KeyboardSoundTuning {
+    KeyboardSoundTuning(
+      volumePercent: soundVolumePercent,
+      pitchSemitones: soundPitchSemitones,
+      pitchSpreadSemitones: soundPitchSpreadSemitones
+    )
+  }
+
+  private var currentSoundPackIsMelody: Bool {
+    if let loaded = previewSoundPlayer.loaded, loaded.pack == keySoundPack {
+      return loaded.isMelody
+    }
+    return keySoundPacks?.first(where: { $0.id == keySoundPack })?.isMelody ?? false
+  }
+
+  private var isDefaultSoundTuning: Bool {
+    currentSoundTuning == .default
+  }
+
+  private var soundVolumeSlider: Binding<Double> {
+    Binding(
+      get: { Double(soundVolumePercent) },
+      set: { next in
+        let rounded = Int((next / 5.0).rounded()) * 5
+        let clamped = Swift.min(KeyboardSoundTuning.maxVolumePercent, Swift.max(KeyboardSoundTuning.minVolumePercent, rounded))
+        guard clamped != soundVolumePercent else { return }
+        soundVolumePercent = clamped
+        previewSound(keyClass: .standard, throttle: true)
+      }
+    )
+  }
+
+  private var soundPitchSlider: Binding<Double> {
+    Binding(
+      get: { soundPitchSemitones },
+      set: { next in
+        let rounded = next.rounded()
+        let clamped = Swift.min(KeyboardSoundTuning.maxPitchSemitones, Swift.max(KeyboardSoundTuning.minPitchSemitones, rounded))
+        guard clamped != soundPitchSemitones else { return }
+        soundPitchSemitones = clamped
+        previewSound(keyClass: .standard, throttle: true)
+      }
+    )
+  }
+
+  private var soundPitchSpreadSlider: Binding<Double> {
+    Binding(
+      get: {
+        let ratio = soundPitchSpreadSemitones / KeyboardSoundTuning.maxPitchSpreadSemitones
+        return ((ratio * 100.0) / 5.0).rounded() * 5.0
+      },
+      set: { percent in
+        let snappedPercent = Swift.min(100.0, Swift.max(0.0, (percent / 5.0).rounded() * 5.0))
+        let nextSpread = (snappedPercent / 100.0) * KeyboardSoundTuning.maxPitchSpreadSemitones
+        guard abs(nextSpread - soundPitchSpreadSemitones) > 0.001 else { return }
+        soundPitchSpreadSemitones = nextSpread
+        previewSound(keyClass: .standard, throttle: true)
+      }
+    )
   }
 
   private var keySoundPackOptions: [DesignOption<String>] {
     guard let keySoundPacks else { return [] }
-    return KeySoundPackPolicy.options(keySoundPacks, selected: keySoundPack).map {
-      DesignOption(title: $0.name, value: $0.id, identifier: "keyboardSoundPack.\($0.id)")
+    return KeySoundPackPolicy.options(keySoundPacks, selected: keySoundPack).map { pack in
+      let title = pack.isMelody && !pack.missing ? "\(pack.name)（旋律）" : pack.name
+      return DesignOption(title: title, value: pack.id, identifier: "keyboardSoundPack.\(pack.id)")
     }
   }
 
-  /// 写进共享文档的 `plugins.key_sound.pack`，键盘下次出现时换上；写不进去时这一行回到已存的选择。选中的（包括再点一次当前的）都试听一下。
+  /// 写进共享文档的 `plugins.key_sound.pack`，键盘下次出现时换上；写不进去时这一行回到已存的选择。选中的（包括再点一次当前的）都用当前调音实时试听一下。
   private func selectKeySoundPack(_ id: String) {
     let saved = MetasequoiaInputSessionBridge.updateSharedPreferences { KeySoundPackPolicy.choose(id, document: &$0) }
     keySoundSaveFailed = !saved
     keySoundPack = saved ? id : KeySoundPackPolicy.selectedPack(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
-    if saved { KeySoundPackPreview.play(id) }
+    guard saved else { return }
+    previewKeyClassCursor = 0
+    previewSoundPlayer.want(id) {
+      previewSoundPlayer.resetMelodyCursor()
+      previewSound(keyClass: .standard, throttle: false)
+    }
+  }
+
+  private func previewNextSoundSample() {
+    let keyClass: KeySoundClass
+    if currentSoundPackIsMelody {
+      keyClass = .standard
+    } else {
+      let order: [KeySoundClass] = [.standard, .space, .enter, .backspace]
+      keyClass = order[previewKeyClassCursor % order.count]
+      previewKeyClassCursor &+= 1
+    }
+    previewSound(keyClass: keyClass, throttle: false)
+  }
+
+  private func resetSoundTuning() {
+    soundVolumePercent = KeyboardSoundTuning.defaultVolumePercent
+    soundPitchSemitones = KeyboardSoundTuning.defaultPitchSemitones
+    soundPitchSpreadSemitones = KeyboardSoundTuning.defaultPitchSpreadSemitones
+    previewSound(keyClass: .standard, throttle: false)
+  }
+
+  private func previewSound(keyClass: KeySoundClass, throttle: Bool) {
+    guard soundEnabled else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    if throttle && now - lastSoundPreviewTime < 0.11 {
+      return
+    }
+    lastSoundPreviewTime = now
+    let tuning = currentSoundTuning
+    if previewSoundPlayer.loaded?.pack == keySoundPack {
+      if !previewSoundPlayer.play(keyClass: keyClass, secure: false, tuning: tuning) {
+        KeySoundPackPreview.play(keySoundPack)
+      }
+    } else {
+      previewSoundPlayer.want(keySoundPack) {
+        if !previewSoundPlayer.play(keyClass: keyClass, secure: false, tuning: tuning) {
+          KeySoundPackPreview.play(keySoundPack)
+        }
+      }
+    }
   }
 
   /// 本机的按键音包：随包内置的和装在共享状态目录里的。读每个包的清单，在主线程之外调用。
   nonisolated static func installedKeySoundPacks() -> [KeySoundPackPolicy.Pack] {
     guard case .success(let value) = MetasequoiaInputSessionBridge.plugins(["operation": "catalog"]) else { return [] }
     return KeySoundPackPolicy.packs(inCatalog: value)
+  }
+
+  private var isDefaultSpacingAndHeight: Bool {
+    abs(height) < 0.05
+      && abs(keySpacing - 6.0) < 0.05
+      && abs(rowSpacing - KeyboardLayoutPreference.defaultRowSpacing) < 0.05
+  }
+
+  private func resetSpacingAndHeight() {
+    saveFailed = !KeyboardLayoutPreference.resetSpacingAndHeight()
+    readPreferences()
   }
 
   /// The drags and sliders only move the preview while they run; the settled value is saved here, into the shared document the keyboard reloads. A save the document refuses puts the page back to what is stored.
@@ -652,13 +1059,6 @@ struct KeyboardLayoutSettingsView: View {
     }
     saveFailed = !saved
     if saveFailed { readPreferences() }
-  }
-
-  private func saveShuangpinKeyHints(_ enabled: Bool) {
-    saveFailed = !KeyboardLayoutPreference.saveShuangpinKeyHints(enabled)
-    shuangpinKeyHints = saveFailed
-      ? KeyboardLayoutPreference.sharedShuangpinKeyHints(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
-      : enabled
   }
 
   /// 「九键滑动输入数字」只在本版本提供拼音九键（触屏方案 `nine_key`）时列出。
@@ -701,7 +1101,6 @@ struct KeyboardLayoutSettingsView: View {
     let preferences = MetasequoiaInputSessionBridge.loadSharedPreferences()
     // 文档里的选择（取不到时退回 App Group 镜像）就是键盘下次打开时用的方案。
     scheme = InputSchemePreference.current(in: preferences).scheme
-    shuangpinLayout = TouchShuangpinLayoutPreference.layout(in: preferences)
     wubiLayout = TouchWubiLayoutPreference.layout(in: preferences)
     backspaceBySyllable = TouchBackspaceSyllablePreference.isEnabled(in: preferences)
     backspaceBySyllableGlideOnly = TouchBackspaceSyllablePreference.glideOnly
@@ -720,8 +1119,15 @@ struct KeyboardLayoutSettingsView: View {
     swipeSymbolsDirection = KeyboardLayoutPreference.swipeSymbolsDirection
     letterCornerHints = KeyboardLayoutPreference.letterCornerHints
     spaceVoice = KeyboardLayoutPreference.spaceVoice
+    touchTargetTolerance = KeyboardLayoutPreference.touchTargetTolerance
+    adaptiveTouchOffset = KeyboardLayoutPreference.adaptiveTouchOffset
+    TouchOffsetTrainer.shared.reload()
+    touchOffsetSamples = TouchOffsetTrainer.shared.totalSampleCount
+    spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
+    boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
     keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
+    if soundEnabled { previewSoundPlayer.want(keySoundPack) }
     // The document is what the keyboard will use, including a value synced from another device that no keyboard has mirrored into the App Group yet.
     guard let preferences else { return }
     tabOpensCandidates = KeyboardLayoutPreference.tabShowsMoreCandidates(preferences)
@@ -732,8 +1138,6 @@ struct KeyboardLayoutSettingsView: View {
     keySpacing = KeyboardLayoutPreference.keySpacing
     rowSpacing = KeyboardLayoutPreference.rowSpacing
     height = KeyboardLayoutPreference.heightAdjustment
-    shuangpinKeyHints = KeyboardLayoutPreference.sharedShuangpinKeyHints(in: preferences)
-    KeyboardLayoutPreference.shuangpinKeyHints = shuangpinKeyHints
     NineKeySwipeDigits.mirror(preferences)
     nineKeySwipeDigits = NineKeySwipeDigits(in: preferences)
     TouchKeyLayoutStyle.mirror(preferences)
@@ -795,5 +1199,184 @@ private enum KeySoundPackPreview {
       guard AudioServicesCreateSystemSoundID(samples.standard as CFURL, &sound) == kAudioServicesNoError else { return }
       AudioServicesPlaySystemSoundWithCompletion(sound) { AudioServicesDisposeSystemSoundID(sound) }
     }
+  }
+}
+
+/// 按键动效交互试按条：直接复用 `KeyboardPressTransformSpec` 与邻键位移算法，点击字母、空格左右侧或退格即可直观感受不同风格。
+private struct KeyboardPressMotionPreviewStrip: View {
+  private struct DemoKey: Identifiable {
+    let id: Int
+    let title: String
+    let role: KeySoundClass
+    let weight: CGFloat
+    let isSymbol: Bool
+  }
+
+  private static let keys: [DemoKey] = [
+    DemoKey(id: 0, title: "Q", role: .standard, weight: 1.0, isSymbol: false),
+    DemoKey(id: 1, title: "W", role: .standard, weight: 1.0, isSymbol: false),
+    DemoKey(id: 2, title: "E", role: .standard, weight: 1.0, isSymbol: false),
+    DemoKey(id: 3, title: "空格", role: .space, weight: 2.5, isSymbol: false),
+    DemoKey(id: 4, title: "delete.left", role: .backspace, weight: 1.25, isSymbol: true),
+  ]
+
+  let style: KeyboardPressStyle
+  let neighborNudgeEnabled: Bool
+  let accentColor: Color
+  let onPressRole: (KeySoundClass) -> Void
+
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var pressedIndex: Int?
+  @State private var pressedTouchX: CGFloat = 0
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 6) {
+        Text("试按预览")
+          .font(.system(size: 13, weight: .medium))
+          .foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        Text(style.title)
+          .font(.system(size: 12, weight: .medium))
+          .foregroundStyle(accentColor)
+      }
+      GeometryReader { proxy in
+        let spacing: CGFloat = 6
+        let totalWeight = Self.keys.reduce(CGFloat(0)) { $0 + $1.weight }
+        let usableWidth = max(120, proxy.size.width - spacing * CGFloat(Self.keys.count - 1))
+        let unitWidth = usableWidth / totalWeight
+        let keyHeight: CGFloat = 42
+        HStack(spacing: spacing) {
+          ForEach(Self.keys) { item in
+            let width = unitWidth * item.weight
+            demoKeyView(item, size: CGSize(width: width, height: keyHeight))
+          }
+        }
+      }
+      .frame(height: 44)
+      Text(style.summary + "；点按空格左右两侧可体验偏心下压倾角。")
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(.vertical, 12)
+    .padding(.horizontal, 20)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("keyboardPressMotionPreviewStrip")
+  }
+
+  @ViewBuilder
+  private func demoKeyView(_ item: DemoKey, size: CGSize) -> some View {
+    let isPressed = pressedIndex == item.id
+    let spec = KeyboardPressTransformSpec.resolve(
+      style: style,
+      keySize: size,
+      role: item.role,
+      normalizedTouchX: isPressed ? pressedTouchX : 0
+    )
+    let nudgeX: CGFloat = {
+      guard !reduceMotion, neighborNudgeEnabled, let active = pressedIndex, active != item.id else { return 0 }
+      let distance = abs(item.id - active)
+      guard distance <= 2 else { return 0 }
+      return KeyboardPressTransformSpec.neighborNudgeOffset(
+        style: style,
+        distance: distance,
+        direction: item.id < active ? -1 : 1
+      )
+    }()
+
+    let scaleX: CGFloat = (!reduceMotion && isPressed) ? spec.scaleX : 1
+    let scaleY: CGFloat = (!reduceMotion && isPressed) ? spec.scaleY : 1
+    let offsetX: CGFloat = reduceMotion ? 0 : (isPressed ? spec.translateX : nudgeX)
+    let offsetY: CGFloat = (!reduceMotion && isPressed) ? spec.translateY : 0
+    let tiltY: CGFloat = (!reduceMotion && isPressed) ? spec.tiltYRadians : 0
+    let shadeAlpha: CGFloat = isPressed ? spec.shadeOpacity : 0
+    let glowAlpha: CGFloat = isPressed ? spec.glowOpacity : 0
+    let rimAlpha: CGFloat = isPressed ? spec.rimOpacity : 0
+    let shadowCollapse: CGFloat = isPressed ? spec.shadowCollapseFactor : 0
+    let baseFill: Color = colorScheme == .dark
+      ? Color(white: item.role == .backspace ? 0.24 : 0.30)
+      : (item.role == .backspace ? Color(white: 0.86) : Color.white)
+    let shadeColor: Color = colorScheme == .dark ? .white : .black
+    let rimColor: Color = colorScheme == .dark ? .white.opacity(0.65) : accentColor.opacity(0.45)
+
+    let releaseAnim: Animation? = reduceMotion
+      ? nil
+      : (spec.releaseDamping < 0.999
+        ? .spring(response: max(0.16, spec.releaseDuration), dampingFraction: spec.releaseDamping)
+        : .easeOut(duration: max(0.06, spec.releaseDuration)))
+
+    ZStack {
+      RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        .fill(baseFill)
+        .shadow(
+          color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.22),
+          radius: 1.8 * (1 - 0.45 * shadowCollapse),
+          x: 0,
+          y: 1.5 * (1 - 0.70 * shadowCollapse)
+        )
+      if glowAlpha > 0.001 {
+        let spotX = min(0.82, max(0.18, 0.5 + (isPressed ? pressedTouchX : 0) * 0.24))
+        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+          .fill(
+            RadialGradient(
+              colors: [
+                Color.white.opacity(colorScheme == .dark ? 0.55 : 0.90),
+                accentColor.opacity(0.22),
+                Color.clear,
+              ],
+              center: UnitPoint(x: spotX, y: 0.36),
+              startRadius: 2,
+              endRadius: max(size.width, size.height) * 0.75
+            )
+          )
+          .opacity(glowAlpha)
+      }
+      RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        .fill(shadeColor.opacity(shadeAlpha))
+      if rimAlpha > 0.001 {
+        RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+          .stroke(rimColor, lineWidth: 0.85)
+          .opacity(rimAlpha)
+      }
+      if item.isSymbol {
+        Image(systemName: item.title)
+          .font(.system(size: 16, weight: .regular))
+          .foregroundStyle(.primary)
+      } else {
+        Text(item.title)
+          .font(.system(size: item.role == .space ? 13 : 17, weight: .regular))
+          .foregroundStyle(item.role == .space ? .secondary : .primary)
+      }
+    }
+    .frame(width: size.width, height: size.height)
+    .scaleEffect(x: scaleX, y: scaleY)
+    .offset(x: offsetX, y: offsetY)
+    .rotation3DEffect(.radians(tiltY), axis: (x: 0, y: 1, z: 0), perspective: 0.45)
+    .animation(isPressed ? nil : releaseAnim, value: isPressed)
+    .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.78), value: nudgeX)
+    .contentShape(Rectangle())
+    .gesture(
+      DragGesture(minimumDistance: 0)
+        .onChanged { value in
+          let normalized = size.width > 1 ? min(1, max(-1, (value.location.x / size.width) * 2 - 1)) : 0
+          if pressedIndex != item.id {
+            pressedTouchX = normalized
+            pressedIndex = item.id
+            onPressRole(item.role)
+          } else if item.role == .space {
+            pressedTouchX = normalized
+          }
+        }
+        .onEnded { _ in
+          if pressedIndex == item.id {
+            pressedIndex = nil
+            pressedTouchX = 0
+          }
+        }
+    )
+    .accessibilityLabel("试按 \(item.isSymbol ? "删除" : item.title)")
+    .accessibilityAddTraits(.isButton)
   }
 }

@@ -7,4 +7,41 @@ import UIKit
 /// 扩展里的 `UIInputView` 不画任何东西：键盘底板（iOS 26 起是 Liquid Glass）由系统在扩展窗口外面画。iOS 18.4 和 27.0 的模拟器里，原生皮肤下两种根视图的键盘截图除了光标和状态栏时钟逐像素相同，键盘高度也相同。
 final class KeyboardInputView: UIView, UIInputViewAudioFeedback {
   var enableInputClicksWhenVisible: Bool { KeyboardFeedbackPreference.soundEnabled }
+
+  /// 当前键盘视图期望上报给 UIKit / ViewService 的目标高度（pt）；`<= 0` 时退回系统默认测量。
+  var targetKeyboardHeight: CGFloat = 0 {
+    didSet {
+      guard targetKeyboardHeight > 0, abs(oldValue - targetKeyboardHeight) > 0.01 else { return }
+      invalidateIntrinsicContentSize()
+    }
+  }
+
+  override var intrinsicContentSize: CGSize {
+    guard targetKeyboardHeight > 0 else { return super.intrinsicContentSize }
+    return CGSize(width: UIView.noIntrinsicMetric, height: targetKeyboardHeight)
+  }
+
+  override func systemLayoutSizeFitting(_ targetSize: CGSize) -> CGSize {
+    var fitted = super.systemLayoutSizeFitting(targetSize)
+    if targetKeyboardHeight > 0 {
+      fitted.height = targetKeyboardHeight
+    }
+    return fitted
+  }
+
+  override func systemLayoutSizeFitting(
+    _ targetSize: CGSize,
+    withHorizontalFittingPriority horizontalFittingPriority: UILayoutPriority,
+    verticalFittingPriority: UILayoutPriority
+  ) -> CGSize {
+    var fitted = super.systemLayoutSizeFitting(
+      targetSize,
+      withHorizontalFittingPriority: horizontalFittingPriority,
+      verticalFittingPriority: verticalFittingPriority
+    )
+    if targetKeyboardHeight > 0 {
+      fitted.height = targetKeyboardHeight
+    }
+    return fitted
+  }
 }

@@ -157,6 +157,20 @@ final class CandidateFontSizeTests: XCTestCase {
   }
 
   func testTheExpandedPanelDrawsCandidatesAtTheChosenSize() throws {
+    let defaultPanel = KeyboardCandidatePanelView(
+      candidates: ["水杉", "你好"], preedit: "shuishan", candidateScale: 1, preeditScale: 1,
+      display: { $0 }, onSelect: { _ in }, onClose: {})
+    defaultPanel.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
+    defaultPanel.layoutIfNeeded()
+    let defaultChip = try XCTUnwrap(find("panelCandidate-1", in: defaultPanel) as? UIButton)
+    let defaultTitle = try XCTUnwrap(defaultChip.configuration?.attributedTitle)
+    let defaultFont = try XCTUnwrap(NSAttributedString(defaultTitle).attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+    XCTAssertEqual(
+      defaultFont.pointSize,
+      KeyboardViewController.candidateChipFont(scale: 1, families: [], weight: .semibold).pointSize,
+      accuracy: 0.01,
+      "候选面板默认字号必须与候选栏 18pt 完全一致")
+
     let panel = KeyboardCandidatePanelView(
       candidates: ["水杉"], preedit: "shuishan", candidateScale: 24.0 / 18.0, preeditScale: 1,
       display: { $0 }, onSelect: { _ in }, onClose: {})

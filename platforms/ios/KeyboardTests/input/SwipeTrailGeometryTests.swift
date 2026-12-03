@@ -195,4 +195,40 @@ final class SwipeTrailGeometryTests: XCTestCase {
     XCTAssertGreaterThan(retractedBox.minX, fullBox.minX + 50, "收束路径的尾端应显著向笔尖（右侧 x=110）聚拢")
     XCTAssertLessThan(retractedBox.height, fullBox.height, "收束路径的带宽应同步收细")
   }
+
+  func testClampedPredictedPointsCapsLeadDistance() {
+    let real = [CGPoint(x: 0, y: 0), CGPoint(x: 20, y: 0), CGPoint(x: 40, y: 0)]
+    // 第一预测点前伸 10pt，第二预测点再前伸 20pt（总计 30pt > 18pt）：保留第一点并将第二点截断到总超前 18pt。
+    let clamped = SwipeTrailGeometry.clampedPredictedPoints(
+      [CGPoint(x: 50, y: 0), CGPoint(x: 70, y: 0)],
+      after: real
+    )
+    XCTAssertEqual(clamped.count, 2)
+    assertPoint(clamped[0], CGPoint(x: 50, y: 0))
+    assertPoint(clamped[1], CGPoint(x: 58, y: 0))
+  }
+
+  func testClampedPredictedPointsDropsStationaryAndSharpTurnOvershoot() {
+    // 1. 末端几乎停驻（< 0.5pt）：不输出预测外推，避免急刹回弹。
+    let stalled = [CGPoint(x: 0, y: 0), CGPoint(x: 40, y: 0), CGPoint(x: 40.2, y: 0)]
+    XCTAssertTrue(
+      SwipeTrailGeometry.clampedPredictedPoints([CGPoint(x: 52, y: 0)], after: stalled).isEmpty,
+      "手指急刹停驻时不应外推预测点"
+    )
+
+    // 2. 刚完成 90° 下折，但系统仍沿旧方向向右预测：方向余弦不达标，应丢弃过冲点。
+    let cornerTurn = [CGPoint(x: 0, y: 0), CGPoint(x: 40, y: 0), CGPoint(x: 40, y: 5)]
+    XCTAssertTrue(
+      SwipeTrailGeometry.clampedPredictedPoints([CGPoint(x: 55, y: 5)], after: cornerTurn).isEmpty,
+      "拐弯后沿旧惯性方向偏移的预测点应被过滤"
+    )
+
+    // 3. 沿新向下方向预测时放行并按上限裁剪；非有限坐标安全跳过。
+    let downward = SwipeTrailGeometry.clampedPredictedPoints(
+      [CGPoint(x: CGFloat.nan, y: 10), CGPoint(x: 40, y: 35)],
+      after: cornerTurn
+    )
+    XCTAssertEqual(downward.count, 1)
+    assertPoint(downward[0], CGPoint(x: 40, y: 23))
+  }
 }

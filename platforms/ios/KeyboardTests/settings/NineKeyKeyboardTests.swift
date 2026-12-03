@@ -4524,11 +4524,15 @@ final class NineKeyKeyboardTests: XCTestCase {
     controller.view.layoutIfNeeded()
     let first = try XCTUnwrap(try button("candidate-1", in: controller) as? KeyboardKeyButton)
     let second = try XCTUnwrap(try button("candidate-2", in: controller) as? KeyboardKeyButton)
+    let selectionPill = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidateSelectionPill" })
     XCTAssertEqual(first.pressFeedback, .opacity(0.6))
     XCTAssertEqual(first.configuration?.contentInsets.leading, 11)
     XCTAssertEqual(first.configuration?.background.cornerRadius, 9)
+    XCTAssertFalse(selectionPill.isHidden, "the leading chip selection pill is visible")
+    XCTAssertEqual(selectionPill.layer.cornerRadius, 9)
     if CandidatePalette.active(in: MetasequoiaInputSessionBridge.loadSharedPreferences(), systemDark: false) == nil {
-      XCTAssertGreaterThan(first.configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0, "the leading chip is filled")
+      XCTAssertGreaterThan(selectionPill.backgroundColor?.cgColor.alpha ?? 0, 0, "the leading chip selection pill is filled")
+      XCTAssertEqual(first.configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0, "the leading chip text button stays clear above the pill")
       XCTAssertEqual(second.configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0, "the others sit on the keyboard")
     }
     XCTAssertGreaterThanOrEqual(first.bounds.width, KeyboardViewController.candidateChipMinimumSize.width - 0.5)

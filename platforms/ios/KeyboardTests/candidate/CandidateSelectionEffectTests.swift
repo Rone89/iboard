@@ -1,0 +1,549 @@
+import UIKit
+import XCTest
+
+@MainActor
+final class CandidateSelectionEffectTests: XCTestCase {
+  private var previousConfig: CandidateSelectionConfiguration = .default
+  private var previousTransitionStyle: CandidateTransitionStyle = CandidateTransitionPreference.defaultStyle
+  private var previousScheme: ChineseInputScheme = .quanpin
+  private var previousFollowsDesktop: Any?
+
+  override func setUp() {
+    super.setUp()
+    previousConfig = CandidateSelectionPreference.current
+    previousTransitionStyle = CandidateTransitionPreference.style
+    previousScheme = InputSchemePreference.scheme
+    previousFollowsDesktop = CandidatePalette.defaults.object(forKey: CandidatePalette.followsDesktopKey)
+    CandidateSelectionPreference.reset()
+    CandidatePalette.defaults.set(false, forKey: CandidatePalette.followsDesktopKey)
+  }
+
+  override func tearDown() {
+    CandidateSelectionPreference.current = previousConfig
+    CandidateTransitionPreference.style = previousTransitionStyle
+    InputSchemePreference.scheme = previousScheme
+    CandidatePalette.defaults.set(previousFollowsDesktop, forKey: CandidatePalette.followsDesktopKey)
+    super.tearDown()
+  }
+
+  // MARK: - 偏好存取、夹紧与重置
+
+  func testPreferenceRoundTripsClampsAndResets() throws {
+    let suiteName = "CandidateSelectionEffectTests.\(UUID().uuidString)"
+    let store = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { store.removePersistentDomain(forName: suiteName) }
+
+    // 1. 缺省键返回默认配置（保持 iBoard 当前默认圆角底色·按键颜色）。
+    let emptyLoaded = CandidateSelectionPreference.load(from: store)
+    XCTAssertEqual(emptyLoaded, .default)
+    XCTAssertEqual(emptyLoaded.style, .capsule)
+    XCTAssertEqual(emptyLoaded.markerWidth, .cell)
+    XCTAssertEqual(emptyLoaded.capsuleColorMode, .key)
+    XCTAssertNil(emptyLoaded.colorHex)
+    XCTAssertNil(emptyLoaded.cornerRadius)
+    XCTAssertEqual(emptyLoaded.horizontalInset, 8.0, accuracy: 0.001)
+    XCTAssertEqual(emptyLoaded.verticalInset, 4.0, accuracy: 0.001)
+    XCTAssertNil(emptyLoaded.markerHeight)
+    XCTAssertEqual(emptyLoaded.lineWidth, 1.5, accuracy: 0.001)
+    XCTAssertEqual(emptyLoaded.underlineLength, 1.0, accuracy: 0.001)
+
+    // 2. 合法配置完整存取。
+    let custom = CandidateSelectionConfiguration(
+      style: .underline,
+      markerWidth: .text,
+      colorHex: "#FF5500",
+      capsuleColorMode: .tint,
+      cornerRadius: 16.5,
+      horizontalInset: 12.0,
+      verticalInset: 6.5,
+      markerHeight: 32.0,
+      lineWidth: 2.5,
+      underlineLength: 0.65
+    )
+    CandidateSelectionPreference.save(custom, to: store)
+    XCTAssertEqual(CandidateSelectionPreference.load(from: store), custom)
+
+    // 3. 越界与非法写入值应自动夹紧或回落。
+    store.set("invalid_style", forKey: CandidateSelectionPreference.styleKey)
+    store.set("invalid_width", forKey: CandidateSelectionPreference.markerWidthKey)
+    store.set("not-a-color", forKey: CandidateSelectionPreference.colorHexKey)
+    store.set("invalid_mode", forKey: CandidateSelectionPreference.capsuleColorModeKey)
+    store.set(99.0, forKey: CandidateSelectionPreference.cornerRadiusKey)
+    store.set(-5.0, forKey: CandidateSelectionPreference.horizontalInsetKey)
+    store.set(42.0, forKey: CandidateSelectionPreference.verticalInsetKey)
+    store.set(5.0, forKey: CandidateSelectionPreference.markerHeightKey)
+    store.set(15.0, forKey: CandidateSelectionPreference.lineWidthKey)
+    store.set(0.05, forKey: CandidateSelectionPreference.underlineLengthKey)
+
+    let clamped = CandidateSelectionPreference.load(from: store)
+    XCTAssertEqual(clamped.style, .capsule)
+    XCTAssertEqual(clamped.markerWidth, .cell)
+    XCTAssertNil(clamped.colorHex)
+    XCTAssertEqual(clamped.capsuleColorMode, .key)
+    XCTAssertEqual(clamped.cornerRadius ?? -1, 40.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.horizontalInset, 0.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.verticalInset, 20.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.markerHeight ?? -1, 20.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.lineWidth, 8.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.underlineLength, 0.2, accuracy: 0.001)
+
+    // 4. 重置清理全部本机键。
+    CandidateSelectionPreference.reset(in: store)
+    for key in CandidateSelectionPreference.allLocalKeys {
+      XCTAssertNil(store.object(forKey: key), "重置后键 \(key) 应被移除")
+    }
+    XCTAssertEqual(CandidateSelectionPreference.load(from: store), .default)
+  }
+
+  // MARK: - 几何计算对齐 Y 键盘公式
+
+  func testGeometryAlignsWithYKeyboardAcrossAllFourStyles() throws {
+    let cell = CGRect(x: 10, y: 0, width: 80, height: 44)
+
+    // 1. 「文字颜色」无底层标识图形。
+    var textConfig = CandidateSelectionConfiguration.default
+    textConfig.style = .text
+    XCTAssertNil(textConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+
+    // 2. 「圆角底色」跟随候选框：左右各内缩 2pt（x=12, w=76），默认高度 = barHeight - 7 = 37，boxH = 37 - 2*4 = 29，居中 y = (44 - 29)/2 = 7.5。
+    let defaultCapsule = try XCTUnwrap(
+      CandidateSelectionConfiguration.default.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44)
+    )
+    XCTAssertEqual(defaultCapsule.minX, 12, accuracy: 0.01)
+    XCTAssertEqual(defaultCapsule.width, 76, accuracy: 0.01)
+    XCTAssertEqual(defaultCapsule.height, 29, accuracy: 0.01)
+    XCTAssertEqual(defaultCapsule.minY, 7.5, accuracy: 0.01)
+
+    // 2b. 紧凑顶栏（38pt 实机高度 + 6pt 宿主留白 = 44pt 基准栏高）：盒高仍保持 29pt 不被二次压扁，按 -2pt 光学偏移居中。
+    let compactCell = CGRect(x: 0, y: 0, width: 40, height: 38)
+    let compactCapsule = try XCTUnwrap(
+      CandidateSelectionConfiguration.default.markerFrame(
+        cellFrame: compactCell,
+        textWidth: 18,
+        barHeight: 44,
+        opticalOffset: LokeyLayoutMetrics.compactTopBarOpticalOffset
+      )
+    )
+    XCTAssertEqual(compactCapsule.width, 36, accuracy: 0.01, "单字候选左右各内缩 2pt，贴近 Y 键盘约 35×29pt 比例")
+    XCTAssertEqual(compactCapsule.height, 29, accuracy: 0.01, "紧凑顶栏内应保持 29pt 饱满键帽高度")
+    XCTAssertEqual(compactCapsule.midY, compactCell.midY + LokeyLayoutMetrics.compactTopBarOpticalOffset, accuracy: 0.01)
+
+    // 3. 「圆角底色」跟随文字长度：w = min(textWidth + 2*hInset, cell.width) = min(36 + 16, 80) = 52，居中 x = 50 - 26 = 24。
+    var textWidthCapsule = CandidateSelectionConfiguration.default
+    textWidthCapsule.markerWidth = .text
+    textWidthCapsule.horizontalInset = 8
+    textWidthCapsule.cornerRadius = 40
+    let textRect = try XCTUnwrap(textWidthCapsule.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(textRect.width, 52, accuracy: 0.01)
+    XCTAssertEqual(textRect.midX, cell.midX, accuracy: 0.01)
+    XCTAssertEqual(textWidthCapsule.resolvedCornerRadius(for: textRect.size, skinDefault: 8), 14.5, accuracy: 0.01, "大圆角应自动夹紧为高度一半形成全胶囊")
+
+    // 4. 「下划线」：长度 50%，粗细 2pt，跟随文字长度（baseW = 52 -> barW = 26），y = (44 + 37) / 2 - 2 = 38.5。
+    var underlineConfig = CandidateSelectionConfiguration.default
+    underlineConfig.style = .underline
+    underlineConfig.markerWidth = .text
+    underlineConfig.horizontalInset = 8
+    underlineConfig.lineWidth = 2.0
+    underlineConfig.underlineLength = 0.5
+    let underlineRect = try XCTUnwrap(underlineConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(underlineRect.width, 26, accuracy: 0.01)
+    XCTAssertEqual(underlineRect.height, 2.0, accuracy: 0.01)
+    XCTAssertEqual(underlineRect.midX, cell.midX, accuracy: 0.01)
+    XCTAssertEqual(underlineRect.minY, 38.5, accuracy: 0.01)
+    XCTAssertEqual(underlineConfig.resolvedCornerRadius(for: underlineRect.size, skinDefault: 8), 1.0, accuracy: 0.01)
+
+    // 5. 「下划线」极窄文字时宽不小于粗细。
+    var tinyUnderline = underlineConfig
+    tinyUnderline.horizontalInset = 0
+    tinyUnderline.lineWidth = 6.0
+    tinyUnderline.underlineLength = 0.2
+    let tinyRect = try XCTUnwrap(tinyUnderline.markerFrame(cellFrame: cell, textWidth: 8, barHeight: 44))
+    XCTAssertEqual(tinyRect.width, 6.0, accuracy: 0.01)
+    XCTAssertEqual(tinyRect.height, 6.0, accuracy: 0.01)
+
+    // 6. 「描边」自定义高度与上下内距。
+    var outlineConfig = CandidateSelectionConfiguration.default
+    outlineConfig.style = .outline
+    outlineConfig.markerHeight = 40
+    outlineConfig.verticalInset = 2
+    outlineConfig.lineWidth = 2.5
+    let outlineRect = try XCTUnwrap(outlineConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(outlineRect.height, 36.0, accuracy: 0.01)
+    XCTAssertEqual(outlineRect.minY, 4.0, accuracy: 0.01)
+  }
+
+  // MARK: - 键盘主控端到端渲染与动画兼容
+
+  func testKeyboardViewControllerRendersAllSelectionStylesAndAnimatesThinUnderline() throws {
+    enableAllInputSchemes()
+    InputSchemePreference.scheme = .quanpin
+    CandidateTransitionPreference.style = .rise
+
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    let skin = KeyboardTheme.current
+    let customHex = "#E65100"
+    let customColor = try XCTUnwrap(ThemeColor.parse(customHex))
+
+    func typeLetter(_ letter: String) throws {
+      let key = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 \(letter)" } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+    }
+
+    func firstChip() throws -> UIButton {
+      try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden } as? UIButton)
+    }
+
+    func secondChip() throws -> UIButton {
+      try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidate-2" && !$0.isHidden } as? UIButton)
+    }
+
+    func selectionPill() throws -> UIView {
+      try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidateSelectionPill" })
+    }
+
+    // 0. 默认「圆角底色 · 按键颜色」模式：29pt 饱满高度、8pt 圆角、无描边，深色玻璃为 28% 亮白磨砂、浅色为纯白键帽。
+    CandidateSelectionPreference.reset()
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    try typeLetter("N")
+
+    let defaultPill = try selectionPill()
+    XCTAssertFalse(defaultPill.isHidden)
+    XCTAssertEqual(defaultPill.frame.height, 29.0, accuracy: 0.5, "默认首位候选标识应保持 29pt 饱满键帽高度")
+    XCTAssertEqual(defaultPill.layer.cornerRadius, 8.0, accuracy: 0.1, "默认首位候选标识圆角应对齐 Y 键盘 8pt")
+    XCTAssertEqual(defaultPill.layer.borderWidth, 0, accuracy: 0.01, "默认首位候选标识不画细描边")
+    let darkFill = CandidateSelectionRenderer.capsuleKeyBackground(for: .system)
+      .resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))
+    var dr: CGFloat = 0, dg: CGFloat = 0, db: CGFloat = 0, da: CGFloat = 0
+    darkFill.getRed(&dr, green: &dg, blue: &db, alpha: &da)
+    XCTAssertEqual(da, 0.28, accuracy: 0.01, "深色液态玻璃下默认键帽标识应采用 28% 亮白磨砂以保证清晰对比度")
+    let lightFill = CandidateSelectionRenderer.capsuleKeyBackground(for: .system)
+      .resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
+    var lr: CGFloat = 0, lg: CGFloat = 0, lb: CGFloat = 0, la: CGFloat = 0
+    lightFill.getRed(&lr, green: &lg, blue: &lb, alpha: &la)
+    XCTAssertEqual(lr, 1.0, accuracy: 0.01)
+    XCTAssertEqual(la, 1.0, accuracy: 0.01)
+    controller.viewWillDisappear(false)
+
+    // 1. 「文字颜色」模式：隐藏底层标识视图，仅首词文字使用标识颜色，次词保持常规字色。
+    var config = CandidateSelectionConfiguration.default
+    config.style = .text
+    config.colorHex = customHex
+    CandidateSelectionPreference.current = config
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    try typeLetter("N")
+
+    let textFirst = try firstChip()
+    let textSecond = try secondChip()
+    let pillInText = try selectionPill()
+    XCTAssertTrue(pillInText.isHidden, "文字颜色模式下不得显示底层标识视图")
+    XCTAssertEqual(textFirst.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   customColor.resolvedColor(with: controller.traitCollection))
+    XCTAssertEqual(textSecond.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   skin.keyForeground.resolvedColor(with: controller.traitCollection))
+
+    // 2. 「下划线」模式（1.0pt 细线 + 60% 长度 + 跟随文字长度）：底层显示 1pt 圆头细条，首词恢复常规字色，换词触发退场替身。
+    controller.viewWillDisappear(false)
+    config.style = .underline
+    config.markerWidth = .text
+    config.horizontalInset = 6
+    config.lineWidth = 1.0
+    config.underlineLength = 0.6
+    CandidateSelectionPreference.current = config
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    try typeLetter("N")
+
+    let underlineFirst = try firstChip()
+    let pillInUnderline = try selectionPill()
+    XCTAssertFalse(pillInUnderline.isHidden)
+    XCTAssertEqual(pillInUnderline.frame.height, 1.0, accuracy: 0.05)
+    XCTAssertEqual(pillInUnderline.layer.cornerRadius, 0.5, accuracy: 0.05)
+    XCTAssertEqual(pillInUnderline.backgroundColor?.resolvedColor(with: controller.traitCollection),
+                   customColor.resolvedColor(with: controller.traitCollection))
+    XCTAssertEqual(underlineFirst.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   skin.keyForeground.resolvedColor(with: controller.traitCollection),
+                   "下划线模式下首词文字应使用常规候选字色")
+    // 继续输入字母改变首词，验证 1pt 细下划线也能正常挂载切换动画。
+    try typeLetter("I")
+    XCTAssertNotNil(
+      pillInUnderline.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey),
+      "1pt 细下划线在候选词切换时应正常播放过渡动画"
+    )
+
+    // 3. 「圆角底色 · 标识颜色」模式 + 40pt 大圆角：22% 透明填充，无描边，圆角自动夹紧为高度一半。
+    controller.viewWillDisappear(false)
+    config.style = .capsule
+    config.capsuleColorMode = .tint
+    config.markerWidth = .cell
+    config.cornerRadius = 40
+    CandidateSelectionPreference.current = config
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    try typeLetter("N")
+
+    let tintCapsuleFirst = try firstChip()
+    let pillInTintCapsule = try selectionPill()
+    XCTAssertFalse(pillInTintCapsule.isHidden)
+    XCTAssertEqual(pillInTintCapsule.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertEqual(pillInTintCapsule.backgroundColor?.resolvedColor(with: controller.traitCollection),
+                   customColor.withAlphaComponent(0.22).resolvedColor(with: controller.traitCollection))
+    XCTAssertEqual(pillInTintCapsule.layer.cornerRadius, pillInTintCapsule.bounds.height * 0.5, accuracy: 0.1)
+    XCTAssertEqual(tintCapsuleFirst.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   skin.keyForeground.resolvedColor(with: controller.traitCollection))
+
+    // 4. 「描边」模式：透明底 + 指定描边宽与颜色，首词使用常规字色。
+    controller.viewWillDisappear(false)
+    config.style = .outline
+    config.cornerRadius = 10
+    config.lineWidth = 2.0
+    CandidateSelectionPreference.current = config
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    try typeLetter("N")
+
+    let outlineFirst = try firstChip()
+    let pillInOutline = try selectionPill()
+    XCTAssertFalse(pillInOutline.isHidden)
+    XCTAssertEqual(pillInOutline.backgroundColor?.cgColor.alpha ?? 0, 0, accuracy: 0.01)
+    XCTAssertEqual(pillInOutline.layer.borderWidth, 2.0, accuracy: 0.01)
+    XCTAssertEqual(pillInOutline.layer.borderColor, customColor.resolvedColor(with: controller.traitCollection).cgColor)
+    XCTAssertEqual(outlineFirst.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   skin.keyForeground.resolvedColor(with: controller.traitCollection))
+
+    // 5. 展开候选面板（`selectedIndex == 0` 时，例如九键面板或独立网格）同步应用自定义标识颜色到首词。
+    let panel = KeyboardCandidatePanelView(
+      candidates: ["你好", "世界"],
+      preedit: "nihao",
+      selectedIndex: 0,
+      showsHeader: false,
+      palette: nil,
+      display: { $0 },
+      onSelect: { _ in },
+      onClose: {}
+    )
+    panel.frame = CGRect(x: 0, y: 0, width: 390, height: 220)
+    panel.layoutIfNeeded()
+    let panelFirst = try XCTUnwrap(descendants(panel).first { $0.accessibilityIdentifier == "panelCandidate-1" } as? UIButton)
+    XCTAssertEqual(panelFirst.configuration?.baseForegroundColor?.resolvedColor(with: controller.traitCollection),
+                   customColor.resolvedColor(with: controller.traitCollection))
+
+    controller.viewWillDisappear(false)
+  }
+
+  /// 验证三项回归目标：
+  /// 1) 26 键（Lokey）与 iOS 原生九键在 440pt 宽、6pt 宿主顶距下的默认常态裸高均为 289pt；
+  /// 2) 26 键与 iOS 原生九键输入未确认拼音时不写入宿主输入框（`inlineMarkedText == ""`），改为在候选词上方 28pt 拼音行展示并在上屏后折叠归零；
+  /// 3) 九键与 26 键的候选选中胶囊高度（约 29pt）与圆角（9pt）完全一致。
+  func testNineKeyAndTwentySixKeyUnifySelectionPillHeightDefaultBareHeightAndTopPinyinBar() throws {
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.twentySixKeyDocumentKey]
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+      }
+    }
+
+    enableAllInputSchemes()
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = TouchTwentySixKeyStyle.lokey.rawValue
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: .lokey, nineKey: .iosNative)
+
+    // 1. 26 键（全拼）：常态与组字高度恒定 290.5pt（含 28pt 常驻拼音行）、键帽保持原始 45pt
+    InputSchemePreference.scheme = .quanpin
+    let qController = KeyboardViewController()
+    qController.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    qController.loadViewIfNeeded()
+    let qIdleHeight = try XCTUnwrap(qController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    XCTAssertEqual(qIdleHeight, 290.5, accuracy: 0.5, "26 键常态裸高（含 28pt 常驻拼音行）应为 290.5pt")
+    qController.view.frame = CGRect(x: 0, y: 0, width: 440, height: qIdleHeight)
+    qController.viewWillAppear(false)
+    qController.view.layoutIfNeeded()
+
+    let qKeyN = try XCTUnwrap(descendants(qController.view).first {
+      $0.accessibilityLabel == "字母 N"
+    } as? UIButton)
+    XCTAssertEqual(qKeyN.bounds.height, 45.0, accuracy: 0.5, "26 键键帽应保持原始 45pt")
+    qKeyN.sendActions(for: .primaryActionTriggered)
+    qController.view.layoutIfNeeded()
+    let qComposingHeight = try XCTUnwrap(qController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    XCTAssertEqual(qComposingHeight, qIdleHeight, accuracy: 0.5, "26 键输入拼音后总高应保持不变")
+
+    XCTAssertEqual(qController.inlineMarkedText, "", "26 键未确认拼音不应写入宿主输入框")
+    let qTopBar = try XCTUnwrap(descendants(qController.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
+    })
+    XCTAssertFalse(qTopBar.isHidden, "26 键输入拼音时应在候选上方展示拼音行")
+    XCTAssertEqual(qTopBar.bounds.height, 28.0, accuracy: 0.5)
+    let qPreviewLabel = try XCTUnwrap(descendants(qTopBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
+    } as? UILabel)
+    XCTAssertEqual(qPreviewLabel.text, "n")
+    let qPill = try XCTUnwrap(descendants(qController.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
+    })
+    XCTAssertEqual(qPill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
+
+    // 点选首个候选后，顶部拼音行内容隐藏但占位保持 28pt，高度不跳动
+    let qFirstCandidate = try XCTUnwrap(descendants(qController.view).first {
+      $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden
+    } as? UIButton)
+    qFirstCandidate.sendActions(for: .primaryActionTriggered)
+    qController.view.layoutIfNeeded()
+    XCTAssertTrue(qTopBar.isHidden)
+    XCTAssertEqual(qTopBar.bounds.height, 28.0, accuracy: 0.5)
+    qController.viewDidDisappear(false)
+
+    // 2. iOS 原生九键：常态与组字高度恒定 289pt（含 28pt 常驻拼音行）、键帽保持原始 49pt
+    _ = InputSchemePreference.update { selection in
+      selection.enabled = ChineseInputScheme.allCases
+      selection.scheme = .nineKey
+    }
+    InputSchemePreference.scheme = .nineKey
+    let nController = KeyboardViewController()
+    nController.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    nController.loadViewIfNeeded()
+    let nIdleHeight = try XCTUnwrap(nController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    XCTAssertEqual(nIdleHeight, 289.0, accuracy: 0.5, "iOS 原生九键常态裸高（含 28pt 常驻拼音行）应为 289pt")
+    nController.view.frame = CGRect(x: 0, y: 0, width: 440, height: nIdleHeight)
+    nController.viewWillAppear(false)
+    nController.view.layoutIfNeeded()
+
+    let nKey6 = try XCTUnwrap(descendants(nController.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKey6"
+    } as? UIButton)
+    XCTAssertEqual(nKey6.bounds.height, 49.0, accuracy: 0.5, "iOS 原生九键键帽应保持原始 49pt")
+    nKey6.sendActions(for: .primaryActionTriggered)
+    nController.view.layoutIfNeeded()
+    let nComposingHeight = try XCTUnwrap(nController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    XCTAssertEqual(nComposingHeight, nIdleHeight, accuracy: 0.5, "iOS 原生九键输入拼音后总高应保持不变")
+
+    XCTAssertEqual(nController.inlineMarkedText, "", "九键未确认拼音不应写入宿主输入框")
+    let nTopBar = try XCTUnwrap(descendants(nController.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
+    })
+    XCTAssertFalse(nTopBar.isHidden)
+    let nPrefixLabel = try XCTUnwrap(descendants(nTopBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
+    } as? UILabel)
+    XCTAssertFalse((nPrefixLabel.text ?? "").isEmpty, "九键顶部拼音行左侧应展示未确认拼音前缀")
+    let nPill = try XCTUnwrap(descendants(nController.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
+    })
+    XCTAssertEqual(nPill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
+    XCTAssertEqual(nPill.frame.height, qPill.frame.height, accuracy: 0.5, "九键与 26 键候选选中胶囊高度必须完全一致")
+    nController.viewDidDisappear(false)
+  }
+
+  /// 验证展开与收起 26 键候选面板时：
+  /// 1) 顶部拼音行保持 `28pt`、候选胶囊高度与纵坐标保持不变，不会拉伸或跳回候选行；
+  /// 2) 候选面板常规键盘风格下保持纯透明透底且不加滚动边缘渐隐遮罩；
+  /// 3) 面板与被遮盖键区的过渡变换/弹簧参数与 Y 键盘完全一致。
+  func testOpeningCandidatePanelPreservesSelectionPillTopPinyinRowAndMatchesYKeyboardTransition() throws {
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.twentySixKeyDocumentKey]
+      }
+    }
+
+    enableAllInputSchemes()
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = TouchTwentySixKeyStyle.lokey.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: .lokey, nineKey: .iosNative)
+
+    let controller = KeyboardViewController()
+    controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    controller.loadViewIfNeeded()
+    let height = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: height)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    let keyH = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityLabel == "字母 H"
+    } as? UIButton)
+    keyH.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    let topSpellingBar = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
+    })
+    let pillBefore = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
+    })
+    let pillFrameBefore = pillBefore.convert(pillBefore.bounds, to: controller.view)
+    let topSpellingHeightBefore = topSpellingBar.bounds.height
+    XCTAssertFalse(topSpellingBar.isHidden)
+    XCTAssertEqual(topSpellingHeightBefore, 28.0, accuracy: 0.5)
+
+    let expandButton = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "expandCandidates"
+    } as? UIButton)
+    expandButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    let panel = try XCTUnwrap(descendants(controller.view).first {
+      $0 is KeyboardCandidatePanelView
+    } as? KeyboardCandidatePanelView)
+    XCTAssertFalse(topSpellingBar.isHidden, "26 键展开候选面板后顶部拼音行应继续保留")
+    XCTAssertEqual(topSpellingBar.bounds.height, topSpellingHeightBefore, accuracy: 0.5)
+
+    let pillDuring = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
+    })
+    let pillFrameDuring = pillDuring.convert(pillDuring.bounds, to: controller.view)
+    XCTAssertEqual(pillFrameDuring.height, pillFrameBefore.height, accuracy: 0.5, "展开候选面板时选中胶囊高度不能被拉高")
+    XCTAssertEqual(pillFrameDuring.minY, pillFrameBefore.minY, accuracy: 0.5, "展开候选面板时选中胶囊纵向位置不能跳动")
+
+    XCTAssertFalse(panel.isOpaque)
+    XCTAssertEqual(panel.backgroundColor?.cgColor.alpha ?? 0, 0, accuracy: 0.001, "常规键盘风格下候选面板底色应纯透明")
+    let collection = try XCTUnwrap(descendants(panel).compactMap { $0 as? UICollectionView }.first)
+    XCTAssertNil(collection.layer.mask, "对齐 Y 键盘：候选网格不应叠加滚动边缘渐隐遮罩")
+
+    panel.prepareExpandTransition(reduceMotion: false)
+    XCTAssertEqual(panel.alpha, 0, accuracy: 0.001)
+    let expectedPanelTransform = CGAffineTransform(translationX: 0, y: 12).scaledBy(x: 0.985, y: 0.985)
+    XCTAssertEqual(panel.transform.a, expectedPanelTransform.a, accuracy: 0.0001)
+    XCTAssertEqual(panel.transform.d, expectedPanelTransform.d, accuracy: 0.0001)
+    XCTAssertEqual(panel.transform.ty, expectedPanelTransform.ty, accuracy: 0.0001)
+    panel.commitExpandTransition()
+    XCTAssertEqual(panel.alpha, 1, accuracy: 0.001)
+    XCTAssertEqual(panel.transform, .identity)
+
+    let keyRowsHiddenTransform = KeyboardCandidatePanelView.coveredKeyRowsTransform(progress: 1, reduceMotion: false)
+    XCTAssertEqual(keyRowsHiddenTransform.a, 0.97, accuracy: 0.0001)
+    XCTAssertEqual(keyRowsHiddenTransform.d, 0.97, accuracy: 0.0001)
+    XCTAssertEqual(keyRowsHiddenTransform.ty, 0, accuracy: 0.0001)
+    XCTAssertEqual(KeyboardCandidatePanelView.transitionSpringDuration, 0.36, accuracy: 0.001)
+    XCTAssertEqual(KeyboardCandidatePanelView.transitionSpringDamping, 0.9, accuracy: 0.001)
+    XCTAssertEqual(KeyboardCandidatePanelView.reduceMotionFadeDuration, 0.16, accuracy: 0.001)
+
+    expandButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertNil(descendants(controller.view).first { $0 is KeyboardCandidatePanelView })
+    let pillAfter = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
+    })
+    let pillFrameAfter = pillAfter.convert(pillAfter.bounds, to: controller.view)
+    XCTAssertEqual(pillFrameAfter.height, pillFrameBefore.height, accuracy: 0.5)
+    XCTAssertEqual(pillFrameAfter.minY, pillFrameBefore.minY, accuracy: 0.5)
+
+    controller.viewDidDisappear(false)
+  }
+
+  private func descendants(_ view: UIView) -> [UIView] {
+    [view] + view.subviews.flatMap { descendants($0) }
+  }
+}

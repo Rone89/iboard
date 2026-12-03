@@ -109,7 +109,11 @@ final class CompositionCaretTests: XCTestCase {
         for letter in "NIHAO" { try key(letter, in: controller).sendActions(for: .primaryActionTriggered) }
       } else {
         for digit in "64426" {
-          try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "nineKey\(digit)" } as? UIButton)
+          let button = descendants(controller.view).first {
+            ($0.accessibilityIdentifier == "nineKey\(digit)" || $0.accessibilityIdentifier == "iosNativeNineKey\(digit)")
+              && !$0.isHidden
+          } as? UIButton
+          try XCTUnwrap(button, "missing nine-key button for digit \(digit)")
             .sendActions(for: .primaryActionTriggered)
         }
       }

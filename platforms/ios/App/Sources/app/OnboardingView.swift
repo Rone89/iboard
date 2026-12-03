@@ -83,16 +83,6 @@ struct InputSettingsView: View {
       VStack(spacing: 28) {
         DesignGroup(title: "语言与方案", footer: footer(.languages)) {
           languageCard
-          if ChineseInputScheme.nineKeyShuangpin.isOfferedByEdition {
-            DesignDivider(leading: 16)
-            NavigationLink(destination: NineKeyShuangpinSettingsView()) {
-              HStack {
-                Text("九键双拼方案与自定义")
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-              }.padding(16)
-            }.accessibilityIdentifier("nineKeyShuangpinSettingsLink")
-          }
         }
         chineseGroup
         helpcodeGroup
@@ -241,10 +231,6 @@ struct InputSettingsView: View {
   /// 方案在所属语言面板里的名字，面板标题已经是语言名。
   private func optionTitle(_ scheme: ChineseInputScheme) -> String {
     switch scheme {
-    case .shuangpin: "小鹤"
-    case .ziranma: "自然码"
-    case .microsoft: "微软"
-    case .shoudao: "首道"
     case .zhuyin: "注音"
     case .cantonese: "粤拼"
     case .japanese: "26 键"

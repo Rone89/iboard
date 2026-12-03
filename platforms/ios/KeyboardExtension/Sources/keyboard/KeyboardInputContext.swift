@@ -17,6 +17,14 @@ struct KeyboardInputContext {
     }
   }
 
+  /// 是否属于只收数字的输入框：切入这类新焦点时应像系统键盘和 Android 一样默认弹出数字键盘。
+  static func prefersNumericPad(_ type: UIKeyboardType) -> Bool {
+    switch type {
+    case .numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad: return true
+    default: return false
+    }
+  }
+
   mutating func languageOverride(for type: UIKeyboardType, document: UUID, isChinese: Bool,
                                  temporaryEnglish: Bool = false) -> Bool? {
     guard documentIdentifier != document || keyboardType != type else { return nil }

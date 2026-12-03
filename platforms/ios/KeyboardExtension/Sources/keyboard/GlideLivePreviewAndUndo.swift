@@ -8,8 +8,14 @@ typealias MetasequoiaGlidePreview = MetasequoiaInputSessionBridge.GlideLivePrevi
 ///
 /// 保持纯值函数与零 UIKit 状态，便于单测直接覆盖所有边界。
 enum GlideLivePreviewPolicy {
-  /// 两次实时预览解码之间的最小时间间隔（秒），兼顾跟手性与 120Hz 轨迹渲染流畅度。
+  /// 两次实时预览解码之间的默认最小时间间隔（秒），面向 26 键兼顾跟手性与 120Hz 轨迹渲染流畅度。
   static let minimumInterval: TimeInterval = 0.055
+  /// 九键常态最小预览合并间隔（秒）：`MSGL` v3 九键索引与束去重已将单笔预览 p50/p95 压至 ~4/8ms，与 26 键同档按 55ms 刷新。
+  static let nineKeyMinimumInterval: TimeInterval = 0.055
+  /// 解码忙时（上一轮预览耗时达到 `busyDecodeThreshold`）退让到的合并间隔（秒），防止低端机或长词轨迹挤占抬手提交。
+  static let busyMinimumInterval: TimeInterval = 0.085
+  /// 触发忙时延后合并的上一轮预览解码耗时门槛（秒）。
+  static let busyDecodeThreshold: TimeInterval = 0.025
   /// 手指停留在尾键略作停顿时的刷新间隔（秒），即使位移不大也能补出最终词预览。
   static let dwellRefreshInterval: TimeInterval = 0.14
   /// 开始实时预览前的最少采样点数。
@@ -20,6 +26,20 @@ enum GlideLivePreviewPolicy {
   static let minimumDeltaDistance: CGFloat = 10
   /// 实时预览栏最多展示的候选词个数。
   static let maxVisibleCandidates = 4
+
+  /// 按当前布局与上一轮预览实际耗时返回生效的最小合并间隔（秒）：
+  /// - 九键常态 55ms，忙时（`>= 25ms`）温和退让至 85ms；
+  /// - 26 键常态 55ms，忙时（`>= 35ms`）温和退让至 85ms，避免低端设备或长词轨迹预览挤占抬手提交。
+  static func effectiveMinimumInterval(
+    isNineKey: Bool,
+    lastDecodeDuration: TimeInterval
+  ) -> TimeInterval {
+    let duration = lastDecodeDuration.isFinite ? max(0, lastDecodeDuration) : 0
+    if isNineKey {
+      return duration >= busyDecodeThreshold ? busyMinimumInterval : nineKeyMinimumInterval
+    }
+    return duration >= 0.035 ? busyMinimumInterval : minimumInterval
+  }
 
   /// 计算轨迹总弧长（pt）。
   static func pathLength(of samples: [GlideTyping.Sample]) -> CGFloat {
@@ -43,7 +63,8 @@ enum GlideLivePreviewPolicy {
     deltaFromLast: CGFloat,
     now: TimeInterval,
     lastDecodeTime: TimeInterval,
-    inFlight: Bool
+    inFlight: Bool,
+    minimumInterval: TimeInterval = Self.minimumInterval
   ) -> Bool {
     guard !inFlight else { return false }
     guard sampleCount >= minimumSamples, pathLength >= minimumPathLength else { return false }
@@ -79,6 +100,90 @@ enum GlideLivePreviewPolicy {
       }
     }
     return String(tokens)
+  }
+}
+
+/// 滑行实时预览的尾随最新轨迹合并器（纯值类型，零 UIKit 依赖）：
+/// - 当一轮异步预览正在后台解码时，新到达的 `onMoved` 轨迹只覆写 `pending`（永远只保留最新一帧，不积压队列）；
+/// - 记录上一轮预览实际耗时，驱动九键（80ms / 忙时 100ms）与 26 键（55ms / 忙时 80ms）自适应合并间隔；
+/// - 手势结束或取消时调用 `reset()` 立即清空待发轨迹并递增代次，确保过期预览绝不覆盖抬手提交。
+struct GlideLivePreviewCoalescer {
+  struct PendingStroke {
+    let samples: [GlideTyping.Sample]
+    let frames: [CGRect]
+    let pathLength: CGFloat?
+  }
+
+  private(set) var generation: UInt64 = 0
+  private(set) var inFlight = false
+  private(set) var lastDecodeStartTime: TimeInterval = -.infinity
+  private(set) var lastDecodeDuration: TimeInterval = 0
+  private(set) var lastDecodedPoint: CGPoint?
+  private(set) var pending: PendingStroke?
+
+  /// 新手势开始或旧手势结束/取消时重置在途态、递增代次并丢弃所有未发轨迹。
+  mutating func reset() {
+    generation &+= 1
+    inFlight = false
+    lastDecodeStartTime = -.infinity
+    lastDecodeDuration = 0
+    lastDecodedPoint = nil
+    pending = nil
+  }
+
+  /// 收到新一帧移动轨迹时判断是否立即发出一轮预览：
+  /// - 若当前已有在途请求，仅覆写 `pending` 保留最新轨迹并返回 `false`；
+  /// - 否则按当前布局与上次耗时决定生效间隔（55ms / 80ms / 100ms），达标即标记在途并返回 `true`。
+  mutating func submitOrCoalesce(
+    samples: [GlideTyping.Sample],
+    frames: [CGRect],
+    pathLength: CGFloat?,
+    now: TimeInterval
+  ) -> Bool {
+    guard let last = samples.last else { return false }
+    if inFlight {
+      pending = PendingStroke(samples: samples, frames: frames, pathLength: pathLength)
+      return false
+    }
+    let lastPoint = CGPoint(x: last.x, y: last.y)
+    let deltaFromLast: CGFloat = lastDecodedPoint.map {
+      hypot(lastPoint.x - $0.x, lastPoint.y - $0.y)
+    } ?? .greatestFiniteMagnitude
+    let length = pathLength ?? GlideLivePreviewPolicy.pathLength(of: samples)
+    let isNineKey = GlideTyping.isNineKeyFrames(frames)
+    let interval = GlideLivePreviewPolicy.effectiveMinimumInterval(
+      isNineKey: isNineKey,
+      lastDecodeDuration: lastDecodeDuration
+    )
+    guard GlideLivePreviewPolicy.shouldDecode(
+      sampleCount: samples.count,
+      pathLength: length,
+      deltaFromLast: deltaFromLast,
+      now: now,
+      lastDecodeTime: lastDecodeStartTime,
+      inFlight: false,
+      minimumInterval: interval
+    ) else {
+      return false
+    }
+    inFlight = true
+    lastDecodeStartTime = now
+    lastDecodedPoint = lastPoint
+    pending = nil
+    return true
+  }
+
+  /// 一轮异步预览返回后记录耗时并释放 `inFlight`；若期间有更新轨迹到达且仍属当前代次，取出最新一帧供调用方补刷。
+  /// 若已跨代次（手势已抬手或开启新手势），返回 `nil` 且绝不触碰当前状态。
+  mutating func finishInFlight(generation: UInt64, now: TimeInterval) -> PendingStroke? {
+    guard self.generation == generation else { return nil }
+    if lastDecodeStartTime.isFinite {
+      lastDecodeDuration = max(0, now - lastDecodeStartTime)
+    }
+    inFlight = false
+    let next = pending
+    pending = nil
+    return next
   }
 }
 
@@ -138,6 +243,38 @@ struct GlideUndoTracker: Equatable {
   mutating func clearAll() {
     hasActiveGlideComposition = false
     lastCommittedGlide = nil
+  }
+}
+
+/// 九键滑行整笔退格状态记录（支持多笔词网格跨笔回溯改写前序数字后的连续逐笔一键撤销）：
+/// - 记录滑行落地时的 `expectedEditingText` 与兜底删除位数；
+/// - 单按 ⌫ 时优先经引擎 `segmentBackspace()` 原子弹出最后一笔、写入避重并保留前序笔段，
+///   连续再按 ⌫ 可逐笔回退整串连滑组字。
+struct NineKeyGlideUndoRecord: Equatable {
+  let expectedEditingText: String
+  let addedDigits: Int
+  let hadPrefix: Bool
+
+  /// 从滑行落地后的最新 `editingText` 构造退格记录：
+  /// 即使多笔词网格回溯改写了 `digitsBefore`（如 `按 26 + 莓 -> 草莓 226634` 或 `我想比 -> 我想吃草莓`），
+  /// 依然产出有效退格记录，不再因 `hasPrefix(digitsBefore)` 失败而退化为删单个数字。
+  static func make(digitsBefore: String, editingTextAfter: String) -> NineKeyGlideUndoRecord? {
+    guard !editingTextAfter.isEmpty else { return nil }
+    let added: Int
+    if digitsBefore.isEmpty {
+      added = editingTextAfter.count
+    } else if editingTextAfter.hasPrefix(digitsBefore + "'") {
+      added = editingTextAfter.count - digitsBefore.count
+    } else if let sep = editingTextAfter.lastIndex(of: "'") {
+      added = editingTextAfter.distance(from: editingTextAfter.index(after: sep), to: editingTextAfter.endIndex)
+    } else {
+      added = editingTextAfter.count
+    }
+    return NineKeyGlideUndoRecord(
+      expectedEditingText: editingTextAfter,
+      addedDigits: max(added, 1),
+      hadPrefix: !digitsBefore.isEmpty
+    )
   }
 }
 

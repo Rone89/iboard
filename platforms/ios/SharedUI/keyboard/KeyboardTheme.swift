@@ -163,7 +163,7 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 按键弹出气泡的填充底色：原生皮肤在深色下使用 KeyboardKit `11.2.4` 标准不透明深灰 `#6B6B6B`（浅色沿用亮白），保证气泡与半透明键帽明显区分；其余主题沿用 `opaqueKeyBackground`。
+  /// 按键弹出气泡的填充底色：原生皮肤在深色下使用 KeyboardKit `11.2.4` 标准不透明深灰 `#6B6B6B`，浅色保持不透明 `#FDFEFF`，确保气泡清晰浮于半透明键帽之上；其余主题沿用 `opaqueKeyBackground`。
   var calloutBackground: UIColor {
     let opaque = opaqueKeyBackground
     guard isNative else { return opaque }
@@ -172,7 +172,7 @@ struct KeyboardTheme: Equatable {
       if Self.isDark(traits, appearance) {
         return UIColor(red: 107 / 255.0, green: 107 / 255.0, blue: 107 / 255.0, alpha: 1)
       }
-      return opaque.resolvedColor(with: traits)
+      return UIColor(red: 0xFD / 255.0, green: 0xFE / 255.0, blue: 1.0, alpha: 1)
     }
   }
 
@@ -187,8 +187,8 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// `nativeBackgroundFill` 的透明度。系统按什么判定「这里有扩展的内容」没有定论：#7682 的真机观察更像是按带内容的图层边界（整格图像透明的边缘也能点），而不是按像素透明度；1% 是在两种判定下都保险的取值，按像素判定时 8 位合成后约 2.55/255，量化后仍不为 0。真机验收之前不要往下调。
-  static let nativeBackgroundFillAlpha: CGFloat = 0.01
+  /// `nativeBackgroundFill` 的透明度。系统按什么判定「这里有扩展的内容」没有定论：#7682 的真机观察更像是按带内容的图层边界（整格图像透明的边缘也能点），而不是按像素透明度；同时 UIKit 对 `alpha <= 0.01` 的视图会跳过命中测试。取 `0.012` 严格高于 `0.01` 命中阈值（8 位合成约 3.06/255），叠在系统 Liquid Glass 底板上人眼不可见且不丢顶边触摸。真机验收之前不要往下调。
+  static let nativeBackgroundFillAlpha: CGFloat = 0.012
 
   /// 把背景交给系统底板时，键盘根视图、底板和每一块要收触摸的透明界面（功能面板、分页网格、功能格子、候选栏、符号面板）各自铺的一层：键盘自己的底色，透明度只有 `nativeBackgroundFillAlpha`，叠在系统底板（iOS 26 起是 Liquid Glass）上看不出来。这是对 #10173 的推断性修复：键盘扩展的触摸先经系统跨进程命中，#7682 在真机上看到只挂 `CAShapeLayer` 的按钮收不到触摸、给按钮本身补上整格内容后才收得到，而当时它背后的根视图和底板都是不透明的，所以不能只在最底下铺一层，要让收触摸的视图自己带内容。原生皮肤下这些视图原本都是 `.clear`，从格子、格子之间、候选之间起手的点按和滑动就可能被丢掉。尚未在真机上验证。只在 `drawsNativeBackground` 时使用，其他皮肤本来就画不透明的背景。
   var nativeBackgroundFill: UIColor { background.withAlphaComponent(Self.nativeBackgroundFillAlpha) }
@@ -274,6 +274,14 @@ struct KeyboardTheme: Equatable {
   /// 分隔线、虚线辅助线、未激活的页码圆点和未选中的圆环（设计稿的 `kbHair`）：深色键盘上为白色 .14，浅色键盘上为黑色 .12。主题在深色模式下、固定深色外观下，或属于 `darkSurfaceIds` 时算深色；键盘设计在背景相对亮度低于 0.5 时算深色。
   var hairline: UIColor {
     let light = UIColor(white: 0, alpha: 0.12), dark = UIColor(white: 1, alpha: 0.14)
+    if let design { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
+    let alwaysDark = Self.darkSurfaceIds.contains(id), appearance = self.appearance
+    return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
+  }
+
+  /// 滑行输入轨迹的半透明浅灰填充：浅色模式压低不透明度（`white: 0.68, alpha: 0.32`）避免在纯白键帽上发灰发重、遮挡字符；深色模式、固定深色外观与深色皮肤采用更亮的半透银灰（`white: 0.74, alpha: 0.42`），兼顾轻盈透感与轨迹可读性。
+  var glideTrailColor: UIColor {
+    let light = UIColor(white: 0.68, alpha: 0.32), dark = UIColor(white: 0.74, alpha: 0.42)
     if let design { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
     let alwaysDark = Self.darkSurfaceIds.contains(id), appearance = self.appearance
     return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
