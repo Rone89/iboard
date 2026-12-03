@@ -19,11 +19,13 @@ use crate::ime::online_batch::{
 };
 use crate::lattice::decode::{
     decode_pinned, BeamPrefixCache, BeamResume, BigramMemo, PinnedSpan, SentenceNgramTables,
-    SENTENCE_PATHS,
+    PHRASE_LENGTH_BONUS, SENTENCE_PATHS,
 };
 use crate::lattice::merge::{
-    decode_lattice, decode_lattice_borrowed, merge_decoded, merge_decoded_borrowed,
-    whole_sentence_insert_position, DecodedSentences,
+    decode_lattice, decode_lattice_borrowed, decode_lattice_borrowed_with_typo_candidates,
+    decode_lattice_with_typo_candidates, merge_decoded, merge_decoded_borrowed,
+    merge_decoded_borrowed_with_typos, merge_decoded_with_typos, whole_sentence_insert_position,
+    DecodedSentences,
 };
 use crate::lattice::neural::{
     shared_sentence_model, NeuralReranker, CONTEXT_CHARACTERS, MAX_RERANK_PATHS,
@@ -62,9 +64,12 @@ use super::series::{
     LONGER_PHRASE_LIMIT, MAX_SYLLABLES_FOR_MULTIPLE_SEGMENTATIONS,
 };
 use crate::touch::{KeyGeometry, KeyTouch, TouchTuning};
+use super::correction_gate::{
+    CorrectionCandidateFeatures, CorrectionDecision, CorrectionNet,
+};
 use super::typo_edges::{
     collect_priced_quanpin_typo_edges, collect_typo_edges, priced_quanpin_variants,
-    touch_supports_correction,
+    typo_touch_evidence,
 };
 
 #[cfg(test)]
@@ -873,6 +878,90 @@ impl QuanpinDictionary {
                     }
                 }
                 (best_weight > 0.0).then_some((key, best_weight.min(i64::MAX as f64) as i64))
+            })
+            .collect()
+    }
+
+    /// 批量计算一批中文候选词在当前上文与个人模型下的对数语境加成（自然对数尺度，零 SQL 查询），
+    /// 供 26 键滑行跨拼音联合重排在不重复放大静态词频的前提下，把静态二元、`.gram` 搭配与个人语境精准落到具体词条上。
+    pub fn context_log_bonuses(&self, words: &[&str], extra_context: Option<&str>) -> Vec<f32> {
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let personal = self.personal.model();
+        let has_personal = !personal.is_empty();
+        let extra = extra_context.unwrap_or("").trim();
+        let has_context = !self.rescoring_context.is_empty() || !extra.is_empty();
+        if !has_personal && !has_context {
+            return vec![0.0; words.len()];
+        }
+        let mut combined_context = String::new();
+        if !self.rescoring_context.is_empty() {
+            combined_context.push_str(&self.rescoring_context);
+        }
+        if !extra.is_empty() {
+            combined_context.push_str(extra);
+        }
+        let chars: Vec<char> = combined_context.chars().collect();
+        let mut static_prefixes: Vec<String> = Vec::with_capacity(2);
+        for tail_len in [2usize, 1] {
+            if chars.len() >= tail_len {
+                static_prefixes.push(chars[chars.len() - tail_len..].iter().collect());
+            }
+        }
+        let context_window = if !has_personal || chars.is_empty() {
+            None
+        } else {
+            (1..=chars.len().min(3)).rev().find_map(|tail_len| {
+                let suffix: String = chars[chars.len() - tail_len..].iter().collect();
+                let ctx = personal.context(None, Some(&suffix));
+                (ctx.context_total > 0).then_some(ctx)
+            })
+        };
+        let gram_db = self
+            .collocation_db
+            .as_deref()
+            .filter(|_| {
+                !combined_context.is_empty() && self.sentence_association.collocation_weight > 0.0
+            });
+        let gram_config = crate::lattice::octagram::GramConfig::default();
+
+        words
+            .iter()
+            .map(|&word| {
+                let mut log_bonus = 0.0f64;
+                if !static_prefixes.is_empty() {
+                    let mut best_pmi = 0.0f32;
+                    for prefix in &static_prefixes {
+                        let pmi = self.sentence_tables.bigram_score(prefix, word);
+                        if pmi > best_pmi {
+                            best_pmi = pmi;
+                        }
+                    }
+                    if best_pmi > 0.0 {
+                        log_bonus += (f64::from(best_pmi) * 0.45).min(1.6);
+                    }
+                }
+                if let Some(gram) = gram_db {
+                    let gram_score = gram.query(&combined_context, word, false, &gram_config);
+                    let gram_gain = (gram_score - gram_config.non_collocation_penalty).max(0.0);
+                    if gram_gain > 0.0 {
+                        log_bonus += (gram_gain * 0.35).min(2.0);
+                    }
+                }
+                if has_personal {
+                    let count = personal.word_count(word);
+                    if count > 0 {
+                        log_bonus += (1.0 + f64::from(count).ln_1p() * 0.75).min(4.0).ln();
+                    }
+                    if let Some(ctx) = context_window.as_ref() {
+                        let prob = personal.probability(ctx, word);
+                        if prob > 0.0 {
+                            log_bonus += (1.0 + prob * 6.0).min(3.0).ln();
+                        }
+                    }
+                }
+                log_bonus as f32
             })
             .collect()
     }
@@ -1704,20 +1793,42 @@ impl QuanpinDictionary {
                 decode_key.push_str(signature);
             }
         }
+        /// 触点模式下从词网格提取的纠错整句候选上限，供双头网络排序与计算冠亚军分差。
+        const TOUCH_TYPO_CANDIDATE_POOL: usize = 6;
+        let allow_nonleading_typo = touched.is_some();
+        let max_typo_candidates = if touched.is_some() {
+            TOUCH_TYPO_CANDIDATE_POOL
+        } else {
+            1
+        };
+
         let cached = self
             .sentence_decode_cache
             .get_ref(&decode_key)
             .filter(|cached| cached.personal_version == personal_version);
-        let typo = if let Some(cached) = cached {
-            merge_decoded_borrowed(
-                result,
-                segments,
-                typed,
-                &options,
-                &mut self.rerankers,
-                &self.rescoring_context,
-                &cached.decoded,
-            )
+        let (literal_best, typo_candidates) = if let Some(cached) = cached {
+            if touched.is_some() {
+                merge_decoded_borrowed_with_typos(
+                    result,
+                    segments,
+                    typed,
+                    &options,
+                    &mut self.rerankers,
+                    &self.rescoring_context,
+                    &cached.decoded,
+                )
+            } else {
+                let single = merge_decoded_borrowed(
+                    result,
+                    segments,
+                    typed,
+                    &options,
+                    &mut self.rerankers,
+                    &self.rescoring_context,
+                    &cached.decoded,
+                );
+                (None, single.into_iter().collect())
+            }
         } else {
             let span_count = lattice_span_count(segments.len(), options.max_phrase_syllables);
             let decoded = if span_count <= LATTICE_SPAN_CACHE_CAPACITY {
@@ -1738,13 +1849,25 @@ impl QuanpinDictionary {
                     cache: &mut self.beam_prefixes,
                     personal_version,
                 };
-                decode_lattice_borrowed(
-                    segments,
-                    &mut lookup,
-                    &options,
-                    typo_source,
-                    Some(&mut resume),
-                )
+                if touched.is_some() {
+                    decode_lattice_borrowed_with_typo_candidates(
+                        segments,
+                        &mut lookup,
+                        &options,
+                        typo_source,
+                        allow_nonleading_typo,
+                        max_typo_candidates,
+                        Some(&mut resume),
+                    )
+                } else {
+                    decode_lattice_borrowed(
+                        segments,
+                        &mut lookup,
+                        &options,
+                        typo_source,
+                        Some(&mut resume),
+                    )
+                }
             } else {
                 let lattice_spans = &mut self.lattice_span_cache;
                 let mut lookup = |span: &[String]| {
@@ -1755,13 +1878,25 @@ impl QuanpinDictionary {
                     cache: &mut self.beam_prefixes,
                     personal_version,
                 };
-                decode_lattice(
-                    segments,
-                    &mut lookup,
-                    &options,
-                    typo_source,
-                    Some(&mut resume),
-                )
+                if touched.is_some() {
+                    decode_lattice_with_typo_candidates(
+                        segments,
+                        &mut lookup,
+                        &options,
+                        typo_source,
+                        allow_nonleading_typo,
+                        max_typo_candidates,
+                        Some(&mut resume),
+                    )
+                } else {
+                    decode_lattice(
+                        segments,
+                        &mut lookup,
+                        &options,
+                        typo_source,
+                        Some(&mut resume),
+                    )
+                }
             };
             if let Some(decoded) = &decoded {
                 self.sentence_decode_cache.insert(
@@ -1772,8 +1907,8 @@ impl QuanpinDictionary {
                     },
                 );
             }
-            decoded.and_then(|decoded| {
-                merge_decoded(
+            match decoded {
+                Some(decoded) if touched.is_some() => merge_decoded_with_typos(
                     result,
                     segments,
                     typed,
@@ -1781,52 +1916,165 @@ impl QuanpinDictionary {
                     &mut self.rerankers,
                     &self.rescoring_context,
                     decoded,
-                )
-            })
+                ),
+                Some(decoded) => {
+                    let single = merge_decoded(
+                        result,
+                        segments,
+                        typed,
+                        &options,
+                        &mut self.rerankers,
+                        &self.rescoring_context,
+                        decoded,
+                    );
+                    (None, single.into_iter().collect())
+                }
+                None => (None, Vec::new()),
+            }
         };
 
-        // A sentence that reads one or more syllables as a typo of another. It leads only when it beats the literal sentence by the lead margin per typo; otherwise it follows the whole-sentence rows, so a correction is offered without displacing what was typed.
-        let Some(typo) = typo else {
+        if typo_candidates.is_empty() {
+            return;
+        }
+
+        // 无触点路径（桌面端与黄金基线）保持既有规则不变：只按 `typo_lead_margin` 决定是否领先整句块。
+        let Some((touches, geometry)) = touched else {
+            let typo = typo_candidates.into_iter().next().unwrap();
+            if result.iter().any(|item| item.word == typo.sentence) {
+                return;
+            }
+            let mut at = whole_sentence_insert_position(result, segments);
+            if !typo.leads(options.typo_lead_margin) {
+                while at < result.len() && result[at].sentence_association {
+                    at += 1;
+                }
+            }
+            let mut sentence = WordItem::new(
+                typed,
+                typo.sentence,
+                (typo.score * 1000.0) as i64,
+                CandidateSource::Generated,
+                typo.key,
+            );
+            sentence.sentence_association = true;
+            sentence.sentence_words = typo.words;
+            sentence.corrected_from = fold_reading(raw).into();
+            result.insert(at, sentence);
             return;
         };
-        if result.iter().any(|item| item.word == typo.sentence) {
+
+        // 触点模式：提取字面与多条纠错候选的联合特征，经全拼双头纠错网络（Ranker + Trigger）择优并门控。
+        let variants = priced_variants.get_or_insert_with(|| {
+            priced_quanpin_variants(
+                segments,
+                touches,
+                geometry,
+                &touch_tuning,
+                profile,
+                types,
+            )
+        });
+        let literal_key = segments.join("'");
+        let literal_exact_ln = result
+            .iter()
+            .filter(|row| {
+                row.source.is_dictionary()
+                    && row.canonical_pinyin == literal_key
+                    && row.corrected_from.is_empty()
+            })
+            .map(|row| (row.weight.max(1) as f64).ln())
+            .reduce(f64::max);
+        let has_literal_exact_phrase = literal_exact_ln.is_some();
+
+        let (literal_single_chars, literal_word_count, literal_avg_ln) =
+            if let Some(exact_ln) = literal_exact_ln {
+                (0usize, 1usize, exact_ln)
+            } else if let Some(ref literal) = literal_best {
+                let single_chars = literal
+                    .words
+                    .iter()
+                    .filter(|w| w.chars().count() == 1)
+                    .count();
+                let words = literal.words.len().max(1);
+                let phrase_bonus =
+                    PHRASE_LENGTH_BONUS * (segments.len().saturating_sub(words) as f64);
+                let avg_ln = ((literal.log_prob - phrase_bonus) / words as f64).max(0.0);
+                (single_chars, words, avg_ln)
+            } else {
+                (segments.len(), segments.len(), 7.0)
+            };
+
+        let mut eligible = Vec::with_capacity(typo_candidates.len());
+        let mut features = Vec::with_capacity(typo_candidates.len());
+        for typo in typo_candidates {
+            if result.iter().any(|item| item.word == typo.sentence) {
+                continue;
+            }
+            if typo.score < typo.literal_score - touch_tuning.show_margin {
+                continue;
+            }
+            let (touch_supported, worst_penalty, accepted_sum) = typo_touch_evidence(
+                variants,
+                &touch_tuning,
+                segments,
+                typo.key.as_str(),
+                Some(profile),
+            );
+            let cand_words = typo.words.len().max(1);
+            let cand_phrase_bonus =
+                PHRASE_LENGTH_BONUS * (segments.len().saturating_sub(cand_words) as f64);
+            let cand_avg_ln = ((typo.score - cand_phrase_bonus) / cand_words as f64).max(0.0);
+            let feature = CorrectionCandidateFeatures::from_raw(
+                typo.score,
+                typo.literal_score,
+                typo.edges,
+                segments.len(),
+                has_literal_exact_phrase,
+                literal_single_chars,
+                literal_word_count,
+                cand_words,
+                true,
+                touch_supported,
+                worst_penalty,
+                accepted_sum,
+                literal_avg_ln,
+                cand_avg_ln,
+                false,
+            );
+            eligible.push((typo, touch_supported));
+            features.push(feature);
+        }
+
+        let Some(eval) = CorrectionNet::default_quanpin().evaluate(&features) else {
+            return;
+        };
+        if eval.decision == CorrectionDecision::Suppress {
             return;
         }
-        let mut at = whole_sentence_insert_position(result, segments);
-        if !typo.leads(options.typo_lead_margin) {
-            while at < result.len() && result[at].sentence_association {
-                at += 1;
+        let (winner, touch_supported) = eligible.swap_remove(eval.winner_index);
+        let promote = eval.decision == CorrectionDecision::PromoteToFirst;
+        let at = if promote {
+            0
+        } else {
+            let mut pos = whole_sentence_insert_position(result, segments);
+            if !winner.leads(options.typo_lead_margin) {
+                while pos < result.len() && result[pos].sentence_association {
+                    pos += 1;
+                }
             }
-        }
-        let touch_supported = touched.is_some_and(|(touches, geometry)| {
-            let variants = priced_variants.get_or_insert_with(|| {
-                priced_quanpin_variants(
-                    segments,
-                    touches,
-                    geometry,
-                    &touch_tuning,
-                    profile,
-                    types,
-                )
-            });
-            typo.score >= typo.literal_score - touch_tuning.show_margin
-                && touch_supports_correction(
-                    variants,
-                    &touch_tuning,
-                    segments,
-                    typo.key.as_str(),
-                )
-        });
+            pos
+        };
         let mut sentence = WordItem::new(
             typed,
-            typo.sentence,
-            (typo.score * 1000.0) as i64,
+            winner.sentence,
+            (winner.score * 1000.0) as i64,
             CandidateSource::Generated,
-            typo.key,
+            winner.key,
         );
         sentence.sentence_association = true;
-        sentence.touch_supported = touch_supported;
-        sentence.sentence_words = typo.words;
+        sentence.touch_supported = touch_supported || promote;
+        sentence.confident_correction = promote;
+        sentence.sentence_words = winner.words;
         sentence.corrected_from = fold_reading(raw).into();
         result.insert(at, sentence);
     }

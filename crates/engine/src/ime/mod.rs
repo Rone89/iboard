@@ -751,6 +751,16 @@ impl ImeSession {
             .quanpin_best_weights_with_context(keys, extra_context)
     }
 
+    /// 批量计算全拼中文候选词在当前上文与个人模型下的对数语境加成（零 SQL 查询）。
+    pub fn quanpin_context_log_bonuses(
+        &self,
+        words: &[&str],
+        extra_context: Option<&str>,
+    ) -> Vec<f32> {
+        self.registry
+            .quanpin_context_log_bonuses(words, extra_context)
+    }
+
     /// 按起手字母借用全拼滑行高频词表缓存（供 26 键滑行词典直评通道使用）。
     pub fn with_quanpin_glide_lexicon(
         &self,
@@ -758,6 +768,31 @@ impl ImeSession {
         f: impl FnMut(&[crate::pinyin::glide::GlideLexiconEntry]),
     ) {
         self.registry.with_quanpin_glide_lexicon(initials, f);
+    }
+
+    /// 获取双拼滑行映射表（按需确保双拼引擎已初始化）。
+    pub fn shuangpin_glide_table(&mut self) -> Option<&crate::pinyin::glide::ShuangpinGlideTable> {
+        self.registry.shuangpin_glide_table()
+    }
+
+    /// 双拼词典里每个全拼规范键最好那一行的权重，并叠加当前未上屏组字前缀词参与二元语境重排。
+    pub fn shuangpin_best_weights_with_context(
+        &self,
+        keys: &[String],
+        extra_context: Option<&str>,
+    ) -> HashMap<String, i64> {
+        self.registry
+            .shuangpin_best_weights_with_context(keys, extra_context)
+    }
+
+    /// 按起手双拼首键借用双拼滑行高频词表缓存。
+    pub fn with_shuangpin_glide_lexicon(
+        &self,
+        shuangpin_starts: &[u8],
+        f: impl FnMut(&[crate::pinyin::glide::ShuangpinGlideLexiconEntry]),
+    ) {
+        self.registry
+            .with_shuangpin_glide_lexicon(shuangpin_starts, f);
     }
 
     /// Candidates for a raw prefix through a scratch scheme of the current type, leaving the live composition alone (caret-prefix decoding, overlays.md §7.6).
@@ -1007,6 +1042,10 @@ impl ImeSession {
 
     pub fn set_fuzzy_pinyin_options(&mut self, options: FuzzyPinyinOptions) {
         self.fuzzy = options;
+    }
+
+    pub fn fuzzy_pinyin_options(&self) -> FuzzyPinyinOptions {
+        self.fuzzy
     }
 
     pub fn set_sentence_alternatives(&mut self, enabled: bool) {

@@ -1,0 +1,380 @@
+//! 26 键滑行轨迹的局部曲率与连续速度特征：
+//! - 多尺度转角强度（`±2` / `±4` 弦窗）同时覆盖尖锐拐点与 15%–30% 圆角切弯，供 `Decoder` 在中段拐点放宽对齐尺度、保持起止点严格锚定；
+//! - 基于 `±2` 重采样点（约 1 键跨度）平滑相对速度区分「蓄意减速经过」（实录约 `0.37–0.55×` 中位速度、耗时 `>= 75ms`）与「高速路过」（`>= 1.50×` 中位速度），对无时间戳或匀速合成轨迹自动零影响。
+
+use super::{GlidePoint, Sample, CORNER_COS_THRESHOLD, ENDPOINT_EXEMPT_RADIUS, SKIPPED_DWELL_COST};
+
+/// 形状通道判定某候选词是否「覆盖」了轨迹停顿/减速锚点的最大键距（键宽单位）；小于相邻键中心距 `1.0`，避免邻键冒领。
+const PAUSE_ANCHOR_COVER_RADIUS_SQ: f32 = 0.75 * 0.75;
+/// 合并相近停顿/减速锚点的去重半径平方（键宽单位）。
+const PAUSE_ANCHOR_MERGE_RADIUS_SQ: f32 = 0.65 * 0.65;
+
+/// 轨迹中段经去重后的蓄意停顿/减速锚点，供形状通道与位置通道共享同一停顿约束，避免 `t.min(s)` 抹平跳过停顿的罚分。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PauseAnchor {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) penalty: f32,
+}
+
+/// 从重采样点收集去重后的中段停顿/减速锚点（无时间戳或匀速合成轨迹返回空列表，零开销）。
+pub(super) fn collect_pause_anchors(samples: &[Sample]) -> Vec<PauseAnchor> {
+    let mut anchors: Vec<PauseAnchor> = Vec::new();
+    for s in samples {
+        let penalty = if s.dwell {
+            SKIPPED_DWELL_COST
+        } else if s.slow_valley > 0.0 {
+            s.slow_valley * SKIPPED_SLOW_VALLEY_COST
+        } else {
+            0.0
+        };
+        if penalty <= 0.0 {
+            continue;
+        }
+        if let Some(existing) = anchors.iter_mut().find(|a| {
+            (a.x - s.x).powi(2) + (a.y - s.y).powi(2) <= PAUSE_ANCHOR_MERGE_RADIUS_SQ
+        }) {
+            if penalty > existing.penalty {
+                existing.x = s.x;
+                existing.y = s.y;
+                existing.penalty = penalty;
+            }
+        } else {
+            anchors.push(PauseAnchor {
+                x: s.x,
+                y: s.y,
+                penalty,
+            });
+        }
+    }
+    anchors
+}
+
+/// 计算候选词模板键位 `coords` 在形状通道中未覆盖轨迹停顿/减速锚点时的总附加罚分。
+#[inline]
+pub(super) fn uncovered_pause_penalty(anchors: &[PauseAnchor], coords: &[(f32, f32)]) -> f32 {
+    if anchors.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    for anchor in anchors {
+        let covered = coords.iter().any(|&(cx, cy)| {
+            (cx - anchor.x).powi(2) + (cy - anchor.y).powi(2) <= PAUSE_ANCHOR_COVER_RADIUS_SQ
+        });
+        if !covered {
+            total += anchor.penalty;
+        }
+    }
+    total
+}
+
+/// 中段拐点对齐尺度放宽系数：`turn == 0`（直线）倍率 1.0，`turn == 0.5`（90°）倍率 `1.38`，`turn == 1.0`（180° 折返）倍率 `1.75`。
+pub(super) const CORNER_ALIGN_RELAX: f32 = 0.75;
+/// 判定中段高速路过的相对速度门槛（相对整笔中位速度）。
+pub(super) const FAST_PASS_SPEED_RATIO: f32 = 1.50;
+/// 高速路过键位的对齐额外罚分系数（上界钳位到 `2.0 * FAST_PASS_ALIGN_PENALTY`）。
+pub(super) const FAST_PASS_ALIGN_PENALTY: f32 = 0.28;
+/// 跳过中段蓄意减速谷（局部速度极小值且跨 1 键耗时达到门槛）时的最大附加罚分。
+pub(super) const SKIPPED_SLOW_VALLEY_COST: f32 = 1.15;
+
+/// 宽弦（`±4` 步，约 1 键）圆角拐点检测的余弦阈值（约 72°），捕获被切角或圆弧化的真实拐点。
+const WIDE_CORNER_COS_THRESHOLD: f32 = 0.30;
+/// 减速谷判定的相对速度上限（实录人手蓄意经过共线目标键通常在 `0.37–0.55×` 中位速度）。
+const SLOW_VALLEY_SPEED_RATIO: f32 = 0.62;
+/// 减速谷对应 `±2` 重采样窗（约 1 键）的最短经过耗时（毫秒），过滤短促手抖。
+const SLOW_VALLEY_MIN_WINDOW_MS: f32 = 75.0;
+/// 启动速度特征所需的整笔最短时长（毫秒）。
+const SPEED_FEATURE_MIN_DURATION_MS: f32 = 100.0;
+
+/// 为等距重采样点填充多尺度局部转角强度 `turn`（`0..=1`）并标记尖角/圆角拐点峰值。
+pub(super) fn populate_turn_and_corners(samples: &mut [Sample]) {
+    let n = samples.len();
+    if n < 5 {
+        return;
+    }
+    let mut wide_sharpness = vec![0.0f32; n];
+    let mut sharp_peak = vec![0.0f32; n];
+    for i in 2..(n - 2) {
+        let mut max_turn = 0.0f32;
+        if let Some(cos2) = chord_cos(samples, i, 2, 0.30) {
+            max_turn = max_turn.max(((1.0 - cos2) * 0.5).clamp(0.0, 1.0));
+        }
+        if i >= 3 && i + 3 < n {
+            if let Some(cos3) = chord_cos(samples, i, 3, 0.45) {
+                max_turn = max_turn.max(((1.0 - cos3) * 0.5).clamp(0.0, 1.0));
+                if cos3 <= CORNER_COS_THRESHOLD {
+                    sharp_peak[i] = 1.0 - cos3;
+                }
+            }
+        }
+        if i >= 4 && i + 4 < n {
+            if let Some(cos4) = chord_cos(samples, i, 4, 0.55) {
+                let turn4 = ((1.0 - cos4) * 0.5).clamp(0.0, 1.0);
+                max_turn = max_turn.max(turn4);
+                if cos4 <= WIDE_CORNER_COS_THRESHOLD {
+                    wide_sharpness[i] = 1.0 - cos4;
+                }
+            }
+        }
+        samples[i].turn = max_turn;
+    }
+
+    // 保留原有 ±3 尖角 NMS 峰值。
+    for i in 3..n.saturating_sub(3) {
+        let score = sharp_peak[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(n - 1);
+        let is_peak = (lo..=hi)
+            .all(|j| j == i || sharp_peak[j] < score || (sharp_peak[j] == score && j > i));
+        if is_peak {
+            samples[i].corner = true;
+        }
+    }
+
+    // 补充 ±4 宽弦圆角峰值（仅当附近 ±3 内尚未被尖角标记时生效，避免同一拐点重复计费）。
+    for i in 4..n.saturating_sub(4) {
+        let score = wide_sharpness[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(4);
+        let hi = (i + 4).min(n - 1);
+        let is_peak = (lo..=hi).all(|j| {
+            j == i || wide_sharpness[j] < score || (wide_sharpness[j] == score && j > i)
+        });
+        if !is_peak {
+            continue;
+        }
+        let near_lo = i.saturating_sub(3);
+        let near_hi = (i + 3).min(n - 1);
+        if !(near_lo..=near_hi).any(|j| samples[j].corner) {
+            samples[i].corner = true;
+        }
+    }
+}
+
+/// 根据重采样点插值得到的时间戳计算平滑相对速度 `rel_speed` 与蓄意减速谷强度 `slow_valley`。
+/// 无时间戳、总时长不足或匀速合成轨迹会自动保持 `rel_speed = 1.0`、`slow_valley = 0.0`。
+pub(super) fn populate_speed_profile(
+    samples: &mut [Sample],
+    sample_times_ms: &[Option<f32>],
+    head: GlidePoint,
+    tail: GlidePoint,
+) {
+    let n = samples.len();
+    if n < 7 || sample_times_ms.len() != n {
+        return;
+    }
+    let (Some(t_start), Some(t_end)) = (sample_times_ms[0], sample_times_ms[n - 1]) else {
+        return;
+    };
+    if t_end - t_start < SPEED_FEATURE_MIN_DURATION_MS {
+        return;
+    }
+
+    // 预计算重采样弧长，确保速度计算与重采样步长无关。
+    let mut arc = vec![0.0f32; n];
+    for i in 1..n {
+        let dx = samples[i].x - samples[i - 1].x;
+        let dy = samples[i].y - samples[i - 1].y;
+        arc[i] = arc[i - 1] + (dx * dx + dy * dy).sqrt();
+    }
+
+    let mut local_speed = vec![0.0f32; n];
+    let mut window_dt = vec![0.0f32; n];
+    let mut valid_speeds = Vec::with_capacity(n);
+    for i in 2..(n - 2) {
+        let (Some(t0), Some(t1)) = (sample_times_ms[i - 2], sample_times_ms[i + 2]) else {
+            continue;
+        };
+        let dt = t1 - t0;
+        let ds = arc[i + 2] - arc[i - 2];
+        if dt > 1.0 && ds > 1e-4 {
+            let v = ds / dt;
+            local_speed[i] = v;
+            window_dt[i] = dt;
+            valid_speeds.push(v);
+        }
+    }
+    if valid_speeds.len() < 4 {
+        return;
+    }
+    valid_speeds.sort_by(f32::total_cmp);
+    let median = valid_speeds[valid_speeds.len() / 2];
+    if median <= 1e-6 {
+        return;
+    }
+
+    let exempt_sq = ENDPOINT_EXEMPT_RADIUS * ENDPOINT_EXEMPT_RADIUS;
+    let mut valley_raw = vec![0.0f32; n];
+    for i in 2..(n - 2) {
+        let v = local_speed[i];
+        if v <= 0.0 {
+            continue;
+        }
+        let d_head = (samples[i].x - head.x).powi(2) + (samples[i].y - head.y).powi(2);
+        let d_tail = (samples[i].x - tail.x).powi(2) + (samples[i].y - tail.y).powi(2);
+        if d_head <= exempt_sq || d_tail <= exempt_sq {
+            continue;
+        }
+        let ratio = (v / median).clamp(0.1, 4.0);
+        samples[i].rel_speed = ratio;
+        if ratio <= SLOW_VALLEY_SPEED_RATIO && window_dt[i] >= SLOW_VALLEY_MIN_WINDOW_MS {
+            // `ratio` 从 0.62 降到 0.35 线性映射到强度 `0.25..=1.0`。
+            let depth = ((SLOW_VALLEY_SPEED_RATIO - ratio) / (SLOW_VALLEY_SPEED_RATIO - 0.35))
+                .clamp(0.0, 1.0);
+            valley_raw[i] = 0.25 + 0.75 * depth;
+        }
+    }
+
+    // 对减速谷做 ±4 采样点（约 1 键宽）非极大值抑制，每个蓄意减速键至多触发一个锚点，防止连续多点重复累加罚分。
+    for i in 2..(n - 2) {
+        let score = valley_raw[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(4);
+        let hi = (i + 4).min(n - 1);
+        let is_peak = (lo..=hi)
+            .all(|j| j == i || valley_raw[j] < score || (valley_raw[j] == score && j > i));
+        if is_peak {
+            samples[i].slow_valley = score;
+        }
+    }
+}
+
+/// 计算单采样点的中段对齐代价（含拐点尺度放宽与高速路过附加罚分）。
+#[inline]
+pub(super) fn interior_align_cost(dist_sq: f32, align_scale: f32, sample: &Sample) -> f32 {
+    let corner_scale = 1.0 + CORNER_ALIGN_RELAX * sample.turn;
+    let mut cost = dist_sq / (align_scale * corner_scale);
+    if sample.rel_speed > FAST_PASS_SPEED_RATIO {
+        let excess = (sample.rel_speed - FAST_PASS_SPEED_RATIO).min(2.0);
+        cost += excess * FAST_PASS_ALIGN_PENALTY;
+    }
+    cost
+}
+
+fn chord_cos(samples: &[Sample], center: usize, span: usize, min_chord: f32) -> Option<f32> {
+    let (ax, ay) = (
+        samples[center].x - samples[center - span].x,
+        samples[center].y - samples[center - span].y,
+    );
+    let (bx, by) = (
+        samples[center + span].x - samples[center].x,
+        samples[center + span].y - samples[center].y,
+    );
+    let a_len = (ax * ax + ay * ay).sqrt();
+    let b_len = (bx * bx + by * by).sqrt();
+    if a_len < min_chord || b_len < min_chord {
+        return None;
+    }
+    Some(((ax * bx + ay * by) / (a_len * b_len)).clamp(-1.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(x: f32, y: f32) -> Sample {
+        Sample {
+            x,
+            y,
+            dwell: false,
+            slow: false,
+            corner: false,
+            turn: 0.0,
+            rel_speed: 1.0,
+            slow_valley: 0.0,
+        }
+    }
+
+    #[test]
+    fn turn_and_corners_detect_beveled_right_angle_and_keep_straight_zero() {
+        // 构造一条带圆角切弯的 115° 折返轨迹（水平右行后斜切圆角再向左下行），覆盖真实切弯几何
+        let pts = [
+            (0.0, 0.0),
+            (0.25, 0.0),
+            (0.50, 0.0),
+            (0.75, 0.0),
+            (1.00, 0.0),
+            (1.25, 0.0),
+            (1.40, 0.18),
+            (1.42, 0.42),
+            (1.30, 0.64),
+            (1.18, 0.86),
+            (1.06, 1.08),
+            (0.94, 1.30),
+            (0.82, 1.52),
+        ];
+        let mut samples: Vec<Sample> = pts.iter().map(|&(x, y)| sample(x, y)).collect();
+        populate_turn_and_corners(&mut samples);
+        assert!(samples[2].turn < 0.05, "直线段应几乎无转角");
+        let peak_turn = samples[5..=8]
+            .iter()
+            .map(|s| s.turn)
+            .fold(0.0f32, f32::max);
+        assert!(peak_turn > 0.45, "圆角切弯处应检出明显转角，实测 {peak_turn}");
+        assert!(samples.iter().any(|s| s.corner), "圆角切弯应至少触发一个拐点峰值");
+    }
+
+    #[test]
+    fn speed_profile_stays_neutral_on_constant_speed_and_flags_deliberate_slow_valley() {
+        // 匀速直线轨迹：rel_speed 保持 1.0 且不产生减速谷
+        let mut uniform: Vec<Sample> = (0..21).map(|i| sample(i as f32 * 0.25, 0.0)).collect();
+        let uniform_times: Vec<Option<f32>> = (0..21).map(|i| Some(i as f32 * 10.0)).collect();
+        populate_speed_profile(
+            &mut uniform,
+            &uniform_times,
+            GlidePoint { x: 0.0, y: 0.0, time_ms: Some(0) },
+            GlidePoint { x: 5.0, y: 0.0, time_ms: Some(200) },
+        );
+        assert!(uniform.iter().all(|s| s.slow_valley == 0.0));
+        assert!(uniform.iter().all(|s| (s.rel_speed - 1.0).abs() < 0.05));
+
+        // 中段减速谷（第 9..12 点明显放慢，单步 45ms；其余快滑每步 10ms）
+        let mut varied: Vec<Sample> = (0..21).map(|i| sample(i as f32 * 0.25, 0.0)).collect();
+        let mut t = 0.0f32;
+        let mut varied_times = Vec::with_capacity(21);
+        for i in 0..21 {
+            varied_times.push(Some(t));
+            t += if (8..=12).contains(&i) { 45.0 } else { 10.0 };
+        }
+        populate_speed_profile(
+            &mut varied,
+            &varied_times,
+            GlidePoint { x: 0.0, y: 0.0, time_ms: Some(0) },
+            GlidePoint { x: 5.0, y: 0.0, time_ms: Some(t as u32) },
+        );
+        let valleys: Vec<usize> = varied
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.slow_valley > 0.5).then_some(i))
+            .collect();
+        assert_eq!(valleys.len(), 1, "减速谷经 NMS 后应只保留单个锚点");
+        assert!((8..=12).contains(&valleys[0]));
+
+        // 对齐代价：拐点放宽，高速路过加罚
+        let straight = sample(0.0, 0.0);
+        let mut corner = sample(0.0, 0.0);
+        corner.turn = 0.8;
+        let mut fast = sample(0.0, 0.0);
+        fast.rel_speed = 2.5;
+        let base = interior_align_cost(0.25, 0.33, &straight);
+        assert!(interior_align_cost(0.25, 0.33, &corner) < base);
+        assert!(interior_align_cost(0.25, 0.33, &fast) > base);
+
+        // 停顿/减速锚点去重与形状通道未覆盖惩罚
+        let anchors = collect_pause_anchors(&varied);
+        assert_eq!(anchors.len(), 1);
+        let anchor = anchors[0];
+        assert_eq!(uncovered_pause_penalty(&anchors, &[(anchor.x, anchor.y)]), 0.0);
+        assert!(
+            uncovered_pause_penalty(&anchors, &[(0.0, 0.0), (5.0, 0.0)]) > 0.5,
+            "未覆盖减速锚点的候选词在形状通道也必须承担停顿惩罚"
+        );
+    }
+}

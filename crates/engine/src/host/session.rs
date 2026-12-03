@@ -69,6 +69,10 @@ pub struct EngineSnapshot {
     pub nine_key_spellings: Vec<String>,
     /// `SessionSnapshot::nine_key_reading`.
     pub nine_key_reading: String,
+    /// `SessionSnapshot::nine_key_candidate_readings`（随候选同步重排，用于更新 `nine_key_reading`）。
+    pub nine_key_candidate_readings: Vec<String>,
+    /// `SessionSnapshot::nine_key_candidate_spellings`（随候选同步重排，用于旋正 `nine_key_spellings`）。
+    pub nine_key_candidate_spellings: Vec<String>,
     /// `SessionSnapshot::nine_key_single_character`.
     pub nine_key_single_character: bool,
     /// `SessionSnapshot::nine_key_strokes`.
@@ -292,6 +296,8 @@ impl Session {
             key_grid: self.inner.key_grid(),
             nine_key_spellings: value.nine_key_spellings,
             nine_key_reading: value.nine_key_reading,
+            nine_key_candidate_readings: value.nine_key_candidate_readings,
+            nine_key_candidate_spellings: value.nine_key_candidate_spellings,
             nine_key_single_character: value.nine_key_single_character,
             nine_key_strokes: value.nine_key_strokes,
             grid_helpcode_available: value.grid_helpcode_available,
@@ -730,6 +736,39 @@ impl Session {
         Ok(self.inner.preview_glide(keyboard, points, readings))
     }
 
+    /// 带外部候选真实分数的只读实时滑行预览，见 [`crate::Session::preview_glide_with_scores`]。
+    pub fn preview_glide_with_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<Option<(String, Vec<String>)>> {
+        Ok(self
+            .inner
+            .preview_glide_with_scores(keyboard, points, readings, reading_scores))
+    }
+
+    /// 只读纯英文 26 键滑行解码，见 [`crate::Session::english_glide`]。
+    pub fn english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        preview: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        Ok(self.inner.english_glide(keyboard, points, preview))
+    }
+
+    /// 导出当前姿态（竖屏或横屏）26 键归一化滑行偏移，见 [`crate::Session::glide_calibration_offsets`]。
+    pub fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
+        self.inner.glide_calibration_offsets(landscape)
+    }
+
+    /// 按笔退格弹出末尾滑行段，见 [`crate::Session::pop_last_glide_stroke`]。
+    pub fn pop_last_glide_stroke(&mut self) -> Result<Option<EngineResult>> {
+        Ok(self.inner.pop_last_glide_stroke().map(result_for))
+    }
+
     /// 滑行的一笔，见 [`crate::Session::glide`]。
     pub fn glide(
         &mut self,
@@ -751,6 +790,22 @@ impl Session {
         ))
     }
 
+    /// 带外部读音假设与真实分数的滑行一笔，见 [`crate::Session::glide_with_readings_and_scores`]。
+    pub fn glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<EngineResult> {
+        Ok(result_for(self.inner.glide_with_readings_and_scores(
+            keyboard,
+            points,
+            readings,
+            reading_scores,
+        )))
+    }
+
     /// 可选的中英混合滑行；共享内核持有候选与选词状态。
     pub fn bilingual_glide(
         &mut self,
@@ -770,6 +825,24 @@ impl Session {
         Ok(result_for(
             self.inner
                 .bilingual_glide_with_readings(keyboard, points, readings),
+        ))
+    }
+
+    /// 带外部读音假设与真实分数的中英混合滑行。
+    pub fn bilingual_glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<EngineResult> {
+        Ok(result_for(
+            self.inner.bilingual_glide_with_readings_and_scores(
+                keyboard,
+                points,
+                readings,
+                reading_scores,
+            ),
         ))
     }
 

@@ -1575,6 +1575,90 @@ pub(super) fn decode_typo_on_graph_with_policy(
     edges: &[TypoEdge],
     allow_nonleading: bool,
 ) -> Option<TypoSentence> {
+    let paths = decode_typo_paths_on_graph(graph, options, edges, allow_nonleading)?;
+    let best = if allow_nonleading {
+        paths.into_iter().find(|path| path.typo_edges > 0)?
+    } else {
+        paths.into_iter().next()?
+    };
+    // 较窄的束可能漏掉字面最优路径，因此显式校验是否真正超过字面句。
+    if best.typo_edges == 0 || best.sentence == literal_best.sentence {
+        return None;
+    }
+    if !allow_nonleading && best.log_prob <= literal_best.log_prob {
+        return None;
+    }
+    Some(TypoSentence {
+        sentence: best.sentence,
+        key: best.key,
+        score: best.log_prob,
+        words: best.words,
+        edges: best.typo_edges,
+        literal_score: literal_best.log_prob,
+    })
+}
+
+/// 在同一词网格上叠加纠错边并提取至多 `max_candidates` 条互异的纠错整句，供全拼双头纠错网络联合排序与计算冠亚军分差。
+pub(super) fn decode_typo_candidates_on_graph_with_policy(
+    graph: &Graph,
+    options: &LatticeOptions<'_>,
+    literal_best: &SentencePath,
+    edges: &[TypoEdge],
+    allow_nonleading: bool,
+    max_candidates: usize,
+) -> Vec<TypoSentence> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    if max_candidates == 1 {
+        return decode_typo_on_graph_with_policy(
+            graph,
+            options,
+            literal_best,
+            edges,
+            allow_nonleading,
+        )
+        .into_iter()
+        .collect();
+    }
+    let Some(paths) = decode_typo_paths_on_graph(graph, options, edges, true) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(max_candidates);
+    for path in paths {
+        if path.typo_edges == 0 || path.sentence == literal_best.sentence {
+            continue;
+        }
+        if !allow_nonleading && path.log_prob <= literal_best.log_prob {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|existing: &TypoSentence| existing.sentence == path.sentence)
+        {
+            continue;
+        }
+        out.push(TypoSentence {
+            sentence: path.sentence,
+            key: path.key,
+            score: path.log_prob,
+            words: path.words,
+            edges: path.typo_edges,
+            literal_score: literal_best.log_prob,
+        });
+        if out.len() >= max_candidates {
+            break;
+        }
+    }
+    out
+}
+
+fn decode_typo_paths_on_graph(
+    graph: &Graph,
+    options: &LatticeOptions<'_>,
+    edges: &[TypoEdge],
+    wide_nbest: bool,
+) -> Option<Vec<SentencePath>> {
     let n = graph.len();
     let mut capacities = vec![0usize; n];
     // 纠错边是替用户换的词，含粗俗词的一律不用，盖住整段输入也不行：词库行的整段例外是因为整句就是用户打的这串读音对应的词，纠错边的词来自另一串读音（`lattice::offensive`）。
@@ -1609,34 +1693,14 @@ pub(super) fn decode_typo_on_graph_with_policy(
     }
     let typo_options = LatticeOptions {
         beam: options.typo_beam,
-        nbest: if allow_nonleading {
+        nbest: if wide_nbest {
             options.nbest.max(64)
         } else {
             options.nbest
         },
         ..options.clone()
     };
-    let paths = decode_graph(graph, &typo_options, Some(&extra));
-    let best = if allow_nonleading {
-        paths.into_iter().find(|path| path.typo_edges > 0)?
-    } else {
-        paths.into_iter().next()?
-    };
-    // The narrower beam can lose the literal best path, so beating it is checked rather than assumed.
-    if best.typo_edges == 0 || best.sentence == literal_best.sentence {
-        return None;
-    }
-    if !allow_nonleading && best.log_prob <= literal_best.log_prob {
-        return None;
-    }
-    Some(TypoSentence {
-        sentence: best.sentence,
-        key: best.key,
-        score: best.log_prob,
-        words: best.words,
-        edges: best.typo_edges,
-        literal_score: literal_best.log_prob,
-    })
+    Some(decode_graph(graph, &typo_options, Some(&extra)))
 }
 
 /// 整句改字里的一段：音节 `start..end` 转换成 `word`，`key` 是它的读音（音节以 `'` 连接）。改字只处理一个汉字对应一个音节的句子，所以 `word` 的字数等于 `end - start`。

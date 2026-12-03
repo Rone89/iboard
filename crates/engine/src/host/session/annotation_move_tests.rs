@@ -39,6 +39,8 @@ fn frozen_snapshot(session: &Session) -> Result<EngineSnapshot> {
         key_grid: session.inner.key_grid(),
         nine_key_spellings: value.nine_key_spellings,
         nine_key_reading: value.nine_key_reading,
+        nine_key_candidate_readings: value.nine_key_candidate_readings,
+        nine_key_candidate_spellings: value.nine_key_candidate_spellings,
         nine_key_single_character: value.nine_key_single_character,
         nine_key_strokes: value.nine_key_strokes,
         grid_helpcode_available: value.grid_helpcode_available,

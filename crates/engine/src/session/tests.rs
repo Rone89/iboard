@@ -13521,6 +13521,282 @@ fn external_glide_readings_insert_separator_merge_secondary_and_preserve_existin
 }
 
 #[test]
+fn external_reading_scores_preserve_real_gaps_for_tiebreaking_and_confidence() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_1_r VALUES('ri','r','日',9000),('rui','r','瑞',900000);",
+    );
+    let keyboard = crate::pinyin::glide::tests::keyboard();
+    let pts = crate::pinyin::glide::tests::stroke("rui", 0.0, &[]);
+
+    // 1. 外部真实分数极近（-2.00 vs -2.10）：词典高词频 `rui` 可打破平局胜出。
+    let mut session = fixture.session();
+    let res = session.glide_with_readings_and_scores(
+        &keyboard,
+        &pts,
+        &["ri".into(), "rui".into()],
+        &[-2.00, -2.10],
+    );
+    assert!(res.handled);
+    assert_eq!(words(&session).first().map(String::as_str), Some("瑞"));
+
+    // 2. 外部真实分数差距极大（-1.00 vs -10.50）：几何置信胜出方 `ri` 不被词频误反超。
+    let mut session = fixture.session();
+    let res = session.glide_with_readings_and_scores(
+        &keyboard,
+        &pts,
+        &["ri".into(), "rui".into()],
+        &[-1.00, -10.50],
+    );
+    assert!(res.handled);
+    assert_eq!(words(&session).first().map(String::as_str), Some("日"));
+}
+
+#[test]
+fn shuangpin_session_glide_composes_continuous_strokes_and_microsoft_semicolon() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_1_n VALUES('ni','n','你',9000);
+         CREATE TABLE tbl_1_h(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_1_h VALUES('hao','h','好',9000);
+         CREATE TABLE tbl_2_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',9500);
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_1_m VALUES('ming','m','明',9000);
+         CREATE TABLE tbl_1_t(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_1_t VALUES('tian','t','天',9000);
+         CREATE TABLE tbl_2_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);
+         INSERT INTO tbl_2_m VALUES('ming''tian','mt','明天',9600);",
+    );
+    let kb = crate::pinyin::glide::tests::keyboard();
+
+    // 1. 小鹤双拼单笔滑行 + 只读预览零副作用 + 连续滑行跨笔拼词。
+    let mut session = fixture.session_with(|options| {
+        options.scheme = SchemeType::Shuangpin;
+        options.shuangpin_profile = crate::types::ShuangpinProfileKind::Xiaohe;
+    });
+    let nihc = crate::pinyin::glide::tests::stroke("nihc", 0.0, &[]);
+    let preview = session
+        .preview_glide(&kb, &nihc, &[])
+        .expect("xiaohe preview");
+    assert!(
+        preview.1.iter().any(|w| w == "你好"),
+        "expected 你好 in xiaohe preview, got {preview:?}"
+    );
+    assert!(
+        session.snapshot().editing_text.is_empty(),
+        "preview must not mutate shuangpin session"
+    );
+    assert!(session.glide(&kb, &nihc).handled);
+    assert_eq!(words(&session).first().map(String::as_str), Some("你好"));
+    assert_eq!(
+        session.command(Command::CommitCandidate).commit.as_deref(),
+        Some("你好")
+    );
+
+    // 2. 微软双拼第 27 键 `;`（`m;tm` → 明天）。
+    let mut ms_kb = kb.clone();
+    let (lx, ly) = ms_kb.centers[usize::from(b'l' - b'a')];
+    let semi = (lx + ms_kb.key_width, ly);
+    ms_kb.semicolon = Some(semi);
+    let key_pt = |ch: u8| -> (f32, f32) {
+        if ch == b';' {
+            semi
+        } else {
+            ms_kb.centers[usize::from(ch - b'a')]
+        }
+    };
+    let mut ms_pts = Vec::new();
+    let mut t = 0u32;
+    for pair in b"m;tm".windows(2) {
+        let a = key_pt(pair[0]);
+        let b = key_pt(pair[1]);
+        for step in 0..=8 {
+            if !ms_pts.is_empty() && step == 0 {
+                continue;
+            }
+            let u = step as f32 / 8.0;
+            ms_pts.push(crate::pinyin::glide::GlidePoint {
+                x: a.0 + (b.0 - a.0) * u,
+                y: a.1 + (b.1 - a.1) * u,
+                time_ms: Some(t),
+            });
+            t += 10;
+        }
+    }
+    let mut ms_session = fixture.session_with(|options| {
+        options.scheme = SchemeType::Shuangpin;
+        options.shuangpin_profile = crate::types::ShuangpinProfileKind::Microsoft;
+    });
+    assert!(ms_session.glide(&ms_kb, &ms_pts).handled);
+    assert_eq!(words(&ms_session).first().map(String::as_str), Some("明天"));
+}
+
+#[test]
+fn standalone_english_glide_and_dedicated_english_session_glide() {
+    let fixture = Fixture::new(GLIDE_FIXTURE).with_english(
+        "INSERT INTO english_words VALUES('hello','hello',5000),('world','world',4500),('tomorrow','tomorrow',4000);",
+    );
+    let kb = crate::pinyin::glide::tests::keyboard();
+    let mut session = fixture.session();
+
+    // 中文组字活跃期间调用只读 `english_glide`，既能解出英文，又不污染中文组字。
+    type_text(&mut session, "ni");
+    let hello = crate::pinyin::glide::tests::stroke("hello", 0.0, &[]);
+    let (best, list) = session
+        .english_glide(&kb, &hello, false)
+        .expect("standalone english glide");
+    assert_eq!(best, "hello");
+    assert!(list.contains(&"hello".to_owned()));
+    assert_eq!(session.snapshot().editing_text, "ni");
+
+    // 专用英文模式下常规 `glide` 直接写入英文预编辑与候选。
+    session.set_dedicated_english(true);
+    let tomorrow = crate::pinyin::glide::tests::stroke("tomorrow", 0.05, &[]);
+    assert!(session.glide(&kb, &tomorrow).handled);
+    assert_eq!(session.snapshot().editing_text, "tomorrow");
+    assert_eq!(words(&session).first().map(String::as_str), Some("tomorrow"));
+}
+
+#[test]
+fn continuous_glide_lattice_backtracks_previous_stroke_and_calibrates_multi_stroke() {
+    // 构造 `zui` 略高于 `zi`（单笔先落 `zui`），但续滑 `ji` 时跨笔高频词 `zi'ji`（「自己」）远胜 `zui'ji`。
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_1_z VALUES('zui','z','最',900000),('zi','z','自',600000);\
+         CREATE TABLE tbl_1_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_1_j VALUES('ji','j','己',800000);\
+         CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_2_z VALUES('zi''ji','zj','自己',9000000);",
+    );
+    let kb = crate::pinyin::glide::tests::keyboard();
+    let mut session = fixture.session();
+
+    // 第 1 笔走 `z -> i` 共线带微弧：因 `zui` 单字权重更高，第 1 笔暂选 `zui` 且在网格里保留次选 `zi`。
+    let stroke1 = crate::pinyin::glide::tests::stroke("zui", 0.0, &[]);
+    assert!(session.glide(&kb, &stroke1).handled);
+    assert_eq!(session.snapshot().editing_text, "zui");
+
+    // 第 2 笔续滑 `ji`：跨笔网格联合评估 `(zui, ji)` 与 `(zi, ji)`，自动翻正第 1 笔为 `zi'ji` 并首选「自己」。
+    let stroke2 = crate::pinyin::glide::tests::stroke("ji", 0.0, &[]);
+    assert!(session.glide(&kb, &stroke2).handled);
+    assert_eq!(session.snapshot().editing_text, "zi'ji");
+    assert_eq!(words(&session).first().map(String::as_str), Some("自己"));
+
+    // 确认上屏「自己」后，两笔连续轨迹均应被拆分对齐并喂养校准器（观察计数 >= 2）。
+    let committed = session.select(0);
+    assert_eq!(committed.commit.as_deref(), Some("自己"));
+    assert!(
+        session.input.glide_calibrator.total_observations() >= 2,
+        "multi-stroke glide commit should observe both strokes, got {}",
+        session.input.glide_calibrator.total_observations()
+    );
+}
+
+#[test]
+fn canceled_glide_reading_is_penalized_on_immediate_reglide_and_cleared_on_commit() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_1_z VALUES('zui','z','最',900000),('zi','z','自',700000);",
+    );
+    let kb = crate::pinyin::glide::tests::keyboard();
+    let mut session = fixture.session();
+
+    let pts = crate::pinyin::glide::tests::stroke("zui", 0.0, &[]);
+    assert!(session.glide(&kb, &pts).handled);
+    assert_eq!(session.snapshot().editing_text, "zui");
+
+    // 取消该笔后立即重滑同一近共线轨迹：刚被拒绝的 `zui` 受罚，`zi` 翻盘升至首位。
+    assert!(session.command(Command::Cancel).handled);
+    assert!(session.glide(&kb, &pts).handled);
+    assert_eq!(session.snapshot().editing_text, "zi");
+
+    // 选词上屏后拒绝记忆清空，下次再滑恢复正常首选 `zui`。
+    assert_eq!(session.select(0).commit.as_deref(), Some("自"));
+    assert!(session.glide(&kb, &pts).handled);
+    assert_eq!(session.snapshot().editing_text, "zui");
+}
+
+#[test]
+fn session_resolves_sibling_glide_lexicon_bin_and_exports_calibration_offsets() {
+    // 构造与 iOS 随包布局同构的独立临时目录：`<bundle>/EngineResources` 与兄弟目录 `<bundle>/glide-lexicon/msime-glide.bin`。
+    let root = tempfile::tempdir().unwrap();
+    let resources = root.path().join("bundle/EngineResources");
+    let dictionaries = root.path().join("dictionaries");
+    let user_data = root.path().join("user");
+    let cache = root.path().join("cache");
+    let sibling_bin = root
+        .path()
+        .join("bundle")
+        .join(crate::assets::GLIDE_LEXICON_DIRECTORY)
+        .join(crate::assets::GLIDE_LEXICON);
+    for dir in [&resources, &dictionaries, &user_data, &cache] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let py_sql = "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_1_n VALUES('ni','n','你',900000);\
+         CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+         INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',5000000);";
+    let en_sql = "CREATE TABLE english_words(word TEXT,display TEXT,weight INTEGER);\
+         INSERT INTO english_words VALUES('the','the',1000000),('hello','hello',500000);";
+    for dir in [&resources, &dictionaries] {
+        Connection::open(dir.join(assets::MAIN_DICTIONARY))
+            .unwrap()
+            .execute_batch(py_sql)
+            .unwrap();
+        Connection::open(dir.join(assets::ENGLISH_DICTIONARY))
+            .unwrap()
+            .execute_batch(en_sql)
+            .unwrap();
+    }
+    crate::build_glide_lexicon_bin(
+        &resources.join(assets::MAIN_DICTIONARY),
+        Some(&resources.join(assets::ENGLISH_DICTIONARY)),
+        &sibling_bin,
+    )
+    .expect("build sibling bin");
+
+    let options = SessionOptions::new(RuntimePaths {
+        resources,
+        user_data,
+        cache,
+        dictionaries,
+    });
+    let mut session = Session::new(options).unwrap();
+    let kb = crate::pinyin::glide::tests::keyboard();
+    assert!(session.glide_calibration_offsets(false).is_none());
+
+    // 用带 +0.25 键宽系统右偏的轨迹连续滑出并确认 4 次「你好」，应同时触发兄弟目录 mmap 加载与偏移导出。
+    let shift_x = kb.key_width * 0.25;
+    let mut shifted_pts = crate::pinyin::glide::tests::stroke("nihao", 0.0, &[]);
+    for p in &mut shifted_pts {
+        p.x += shift_x;
+    }
+    for _ in 0..4 {
+        assert!(session.glide(&kb, &shifted_pts).handled);
+        let idx = index_of(&session, "你好");
+        assert_eq!(session.select(idx).commit.as_deref(), Some("你好"));
+    }
+    assert!(
+        session.input.glide_bin.as_ref().and_then(|b| b.as_ref()).is_some(),
+        "session should resolve sibling glide-lexicon/msime-glide.bin"
+    );
+    let portrait_offsets = session
+        .glide_calibration_offsets(false)
+        .expect("portrait calibration offsets should activate after 4 commits");
+    let idx_n = usize::from(b'n' - b'a');
+    assert!(
+        portrait_offsets[idx_n].0 > 0.05,
+        "expected positive x offset for 'n', got {:?}",
+        portrait_offsets[idx_n]
+    );
+    assert!(
+        session.glide_calibration_offsets(true).is_none(),
+        "landscape bucket should remain untouched"
+    );
+}
+
+#[test]
 fn a_glide_is_left_to_the_host_outside_quanpin_composition() {
     let fixture = Fixture::new(GLIDE_FIXTURE);
     let mut session = fixture.session();

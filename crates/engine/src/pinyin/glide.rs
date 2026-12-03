@@ -14,10 +14,22 @@ use std::sync::OnceLock;
 
 use super::syllables::{intact_pinyin_list, is_intact, MAX_SYLLABLE_LENGTH};
 
+mod binary;
 mod calibration;
+mod fuzzy;
+mod geometry;
 mod lexicon;
+mod nine_key_index;
+mod shuangpin;
+mod word_trie;
+pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::GlideKeyCalibrator;
+pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
 pub use lexicon::{GlideLexiconEntry, GlideMatcher};
+pub use shuangpin::{
+    rank_shuangpin_by_dictionary_with_prefix, ShuangpinGlideLexiconEntry, ShuangpinGlideMatcher,
+    ShuangpinGlideTable,
+};
 
 /// 一笔最多重采样成多少个点；更长的笔画改为更稀的采样。
 const MAX_SAMPLES: usize = 128;
@@ -76,10 +88,20 @@ const ENDPOINT_EXEMPT_RADIUS: f32 = 0.55;
 const NEAR_DISTANCE: f32 = 1.65;
 /// 起止采样点优先收紧的邻域半径（键为单位），无命中时自动回退到 [`NEAR_DISTANCE`]。
 const ENDPOINT_NEAR_DISTANCE: f32 = 1.25;
-/// 每个采样点保留的前缀数。
+/// 每个采样点保留的前缀数（正式精解 vs 拖动实时预览）。
 const TOKENS_PER_SAMPLE: usize = 12;
+const PREVIEW_TOKENS_PER_SAMPLE: usize = 6;
 /// 比同一采样点上最便宜的前缀贵出这么多的前缀会被丢掉。
 const BEAM: f32 = 12.0;
+const PREVIEW_BEAM: f32 = 9.0;
+
+/// 滑行解码算力档位：`Final` 用于抬手精解（满束宽 + 锐角/圆角双模板）；`Preview` 用于拖动中 55ms 节拍快速预览（对齐 Y 键盘 `hurriedBeam` 思路）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlideDecodeMode {
+    Final,
+    Preview,
+}
+
 /// 已有足够短词候选到达终点时，给更长多音节前缀保留的几何余量，防止 2–4 字母短词在词典重排前提前掐死 6–10 字母长词。
 const LONGER_WORD_MARGIN: f32 = 5.5;
 /// 考虑的最长字母串；拼出更长的笔画不解码。
@@ -103,6 +125,10 @@ pub struct GlideKeyboard {
     pub centers: [(f32, f32); 26],
     pub key_width: f32,
     pub key_height: f32,
+    /// 可选第 27 键（微软/自定义双拼的 `;` 韵母键中心），默认 `None`。
+    pub semicolon: Option<(f32, f32)>,
+    /// 是否横屏姿态（用于 `GlideKeyCalibrator` 横竖屏分桶学习），默认 `false`。
+    pub landscape: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,12 +139,18 @@ pub struct GlideHypothesis {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Sample {
-    x: f32,
-    y: f32,
-    dwell: bool,
-    slow: bool,
-    corner: bool,
+pub(super) struct Sample {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) dwell: bool,
+    pub(super) slow: bool,
+    pub(super) corner: bool,
+    /// 多尺度局部转角强度（`0.0` 直线，`0.5` 90° 拐弯，`1.0` 180° 折返）。
+    pub(super) turn: f32,
+    /// 相对整笔中位速度的平滑局部速度比（无时间戳或匀速轨迹恒为 `1.0`）。
+    pub(super) rel_speed: f32,
+    /// 中段蓄意减速谷的非极大值抑制峰值强度（`0.0..=1.0`）。
+    pub(super) slow_valley: f32,
 }
 
 impl GlideKeyboard {
@@ -132,10 +164,18 @@ impl GlideKeyboard {
                 .centers
                 .iter()
                 .all(|(x, y)| x.is_finite() && y.is_finite())
+            && self
+                .semicolon
+                .is_none_or(|(x, y)| x.is_finite() && y.is_finite())
     }
 
     pub(crate) fn normalized_centers(&self) -> [(f32, f32); 26] {
         self.centers
+            .map(|(x, y)| (x / self.key_width, y / self.key_height))
+    }
+
+    pub(crate) fn normalized_semicolon(&self) -> Option<(f32, f32)> {
+        self.semicolon
             .map(|(x, y)| (x / self.key_width, y / self.key_height))
     }
 }
@@ -368,41 +408,7 @@ fn slow_locations(points: &[GlidePoint]) -> Vec<(f32, f32)> {
     slows
 }
 
-/// 在等距重采样点上用 ±3 步（约 0.75 键宽）弦向量检测真实急转拐点，并做 ±3 邻域非极大值抑制，过滤手抖噪声。
-fn mark_corners(samples: &mut [Sample]) {
-    if samples.len() < 9 {
-        return;
-    }
-    let n = samples.len();
-    let mut sharpness = vec![0.0f32; n];
-    for i in 3..(n - 3) {
-        let (ax, ay) = (samples[i].x - samples[i - 3].x, samples[i].y - samples[i - 3].y);
-        let (bx, by) = (samples[i + 3].x - samples[i].x, samples[i + 3].y - samples[i].y);
-        let a_len = (ax * ax + ay * ay).sqrt();
-        let b_len = (bx * bx + by * by).sqrt();
-        if a_len < 0.45 || b_len < 0.45 {
-            continue;
-        }
-        let cos = ((ax * bx + ay * by) / (a_len * b_len)).clamp(-1.0, 1.0);
-        if cos <= CORNER_COS_THRESHOLD {
-            sharpness[i] = 1.0 - cos;
-        }
-    }
-    for i in 3..(n - 3) {
-        let score = sharpness[i];
-        if score <= 0.0 {
-            continue;
-        }
-        let lo = i.saturating_sub(3);
-        let hi = (i + 3).min(n - 1);
-        let is_peak = (lo..=hi).all(|j| j == i || sharpness[j] < score || (sharpness[j] == score && j > i));
-        if is_peak {
-            samples[i].corner = true;
-        }
-    }
-}
-
-/// 沿笔画等距的采样点，含两端，先折叠静止微抖再重采样，并按空间坐标投影中间键的停留、减速谷与拐点。
+/// 沿笔画等距的采样点，含两端，先折叠静止微抖再重采样，并按空间坐标投影中间键的停留、减速谷、曲率与速度特征。
 fn resample(points: &[GlidePoint]) -> Vec<Sample> {
     let raw = trim_liftoff_hook(points);
     let clean = collapse_stationary_jitter(raw);
@@ -416,6 +422,7 @@ fn resample(points: &[GlidePoint]) -> Vec<Sample> {
     let step = SAMPLE_STEP.max(length / (MAX_SAMPLES - 1) as f32);
     let count = ((length / step).ceil() as usize + 1).clamp(2, MAX_SAMPLES);
     let mut samples = Vec::with_capacity(count);
+    let mut sample_times_ms: Vec<Option<f32>> = Vec::with_capacity(count);
     let mut segment = 0;
     for index in 0..count {
         let target = length * index as f32 / (count - 1) as f32;
@@ -429,12 +436,20 @@ fn resample(points: &[GlidePoint]) -> Vec<Sample> {
         } else {
             0.0
         };
+        let interp_ms = match (a.time_ms, b.time_ms) {
+            (Some(ta), Some(tb)) => Some(ta as f32 + (tb as f32 - ta as f32) * t),
+            _ => None,
+        };
+        sample_times_ms.push(interp_ms);
         samples.push(Sample {
             x: a.x + (b.x - a.x) * t,
             y: a.y + (b.y - a.y) * t,
             dwell: false,
             slow: false,
             corner: false,
+            turn: 0.0,
+            rel_speed: 1.0,
+            slow_valley: 0.0,
         });
     }
     if length > 0.0 && count >= 5 {
@@ -464,7 +479,8 @@ fn resample(points: &[GlidePoint]) -> Vec<Sample> {
                 samples[index].slow = true;
             }
         }
-        mark_corners(&mut samples);
+        geometry::populate_turn_and_corners(&mut samples);
+        geometry::populate_speed_profile(&mut samples, &sample_times_ms, head, tail);
     }
     samples
 }
@@ -475,6 +491,8 @@ struct SyllableTrie {
     /// 每个字母的子节点；0 表示没有，因为根不会是谁的子节点。
     children: Vec<[u16; 26]>,
     intact: Vec<bool>,
+    /// 节点为完整音节时对应的 `INTACT_PINYIN` 索引（`0..421`），供 O(1) 查询 `421×421` 音节二元转移表；非完整音节为 `u16::MAX`。
+    syl_id: Vec<u16>,
     /// 节点为完整音节时的音节先验代价；非完整音节为 `f32::INFINITY`。
     intact_prior: Vec<f32>,
     /// 以该节点为前缀的所有完整音节中最小的先验代价（用于未完成音节的可容许下界）。
@@ -509,11 +527,12 @@ fn syllable_trie() -> &'static SyllableTrie {
         let mut trie = SyllableTrie {
             children: vec![[0; 26]],
             intact: vec![false],
+            syl_id: vec![u16::MAX],
             intact_prior: vec![f32::INFINITY],
             min_subtree_prior: vec![f32::INFINITY],
             masks: Vec::new(),
         };
-        for &syllable in intact_pinyin_list() {
+        for (idx, &syllable) in intact_pinyin_list().iter().enumerate() {
             if is_redundant_v_alias(syllable) {
                 continue;
             }
@@ -527,6 +546,7 @@ fn syllable_trie() -> &'static SyllableTrie {
                 if trie.children[node][slot] == 0 {
                     trie.children.push([0; 26]);
                     trie.intact.push(false);
+                    trie.syl_id.push(u16::MAX);
                     trie.intact_prior.push(f32::INFINITY);
                     trie.min_subtree_prior.push(f32::INFINITY);
                     trie.children[node][slot] =
@@ -536,6 +556,7 @@ fn syllable_trie() -> &'static SyllableTrie {
                 trie.min_subtree_prior[node] = trie.min_subtree_prior[node].min(prior);
             }
             trie.intact[node] = true;
+            trie.syl_id[node] = idx as u16;
             trie.intact_prior[node] = prior;
         }
         trie.min_subtree_prior[0] = SYLLABLE_PRIOR_BASE;
@@ -584,17 +605,21 @@ impl SyllableTrie {
         len
     }
 
-    /// 计算字母前缀在所有合法音节切分（可含末尾未完音节）下的最小先验代价，零堆分配。
-    fn segmentation_prior(&self, letters: &[u8]) -> f32 {
+    /// 计算字母前缀在所有合法音节切分（可含末尾未完音节）下的最小先验代价，零堆分配；
+    /// 传入离线 `msime-glide.bin` 时同步叠加 `421×421` 音节 Bigram 转移先验与 `MSGL` v2 全拼音节词前缀树 A* 下界减免，
+    /// 使束搜索在剪枝阶段优先保住真实高频多音节词与连词短语。
+    fn segmentation_prior(&self, letters: &[u8], bigram: Option<&GlideLexiconBin>) -> f32 {
         let len = letters.len();
         if len == 0 || len > MAX_GLIDE_LETTERS {
             return 0.0;
         }
-        let mut dp = [f32::INFINITY; MAX_GLIDE_LETTERS + 1];
-        dp[0] = 0.0;
+        // dp[pos] = (最小音节先验代价, 到达 pos 的末尾音节 ID, 上一边界位置)
+        let mut dp = [(f32::INFINITY, u16::MAX, 0u8); MAX_GLIDE_LETTERS + 1];
+        dp[0] = (0.0, u16::MAX, 0);
         let mut best_partial = f32::INFINITY;
+        let mut best_partial_start = 0usize;
         for start in 0..len {
-            let base = dp[start];
+            let (base, prev_syl, _) = dp[start];
             if !base.is_finite() {
                 continue;
             }
@@ -611,9 +636,18 @@ impl SyllableTrie {
                     if start > 0 && end - start == 1 {
                         step += SINGLE_VOWEL_TAIL_PENALTY;
                     }
+                    let next_syl = self.syl_id[node];
+                    if let Some(bg) = bigram {
+                        if prev_syl != u16::MAX && next_syl != u16::MAX {
+                            step += bg.syllable_bigram_penalty(
+                                usize::from(prev_syl),
+                                usize::from(next_syl),
+                            );
+                        }
+                    }
                     let next_cost = base + step;
-                    if next_cost < dp[end] {
-                        dp[end] = next_cost;
+                    if next_cost < dp[end].0 {
+                        dp[end] = (next_cost, next_syl, start as u8);
                     }
                 }
                 if end == len {
@@ -624,16 +658,40 @@ impl SyllableTrie {
                     let next_cost = base + partial;
                     if next_cost < best_partial {
                         best_partial = next_cost;
+                        best_partial_start = start;
                     }
                 }
             }
         }
-        let result = dp[len].min(best_partial);
-        if result.is_finite() {
-            result
-        } else {
-            0.0
+        let complete_wins = dp[len].0 <= best_partial;
+        let result = dp[len].0.min(best_partial);
+        if !result.is_finite() {
+            return 0.0;
         }
+        if let Some(bg) = bigram.filter(|b| b.has_word_trie()) {
+            let mut syl_rev = [0u16; 16];
+            let mut count = 0usize;
+            let mut cursor = if complete_wins {
+                len
+            } else {
+                best_partial_start
+            };
+            while cursor > 0 && count < syl_rev.len() {
+                let (_, syl_id, prev) = dp[cursor];
+                if syl_id == u16::MAX {
+                    break;
+                }
+                syl_rev[count] = syl_id;
+                count += 1;
+                cursor = usize::from(prev);
+            }
+            if count > 0 {
+                syl_rev[..count].reverse();
+                let astar_bonus = bg.word_trie_phrase_bonus(&syl_rev[..count], complete_wins);
+                return result - astar_bonus;
+            }
+        }
+        result
     }
 
     /// 完整串是否只能通过把单字母元音音节（`a`/`e`/`o`）粘在另一音节后面才能切分（如 `he'di'o`、`zhong'o`）。
@@ -786,11 +844,10 @@ impl Decoder {
                     .iter()
                     .enumerate()
                     .map(|(j, &d)| {
-                        let base = d / ALIGN_SCALE;
                         if j == 0 || j == last {
-                            base * ENDPOINT_ALIGN_WEIGHT
+                            (d / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT
                         } else {
-                            base
+                            geometry::interior_align_cost(d, ALIGN_SCALE, &samples[j])
                         }
                     })
                     .collect()
@@ -827,8 +884,10 @@ impl Decoder {
                             total += off / LINE_SCALE * weight;
                             if s.dwell {
                                 total += SKIPPED_DWELL_COST;
-                            } else if s.slow {
-                                total += SKIPPED_SLOW_COST;
+                            } else {
+                                let slow_pen = if s.slow { SKIPPED_SLOW_COST } else { 0.0 };
+                                let valley_pen = s.slow_valley * geometry::SKIPPED_SLOW_VALLEY_COST;
+                                total += slow_pen.max(valley_pen);
                             }
                             if s.corner && !s.dwell {
                                 total += SKIPPED_CORNER_COST;
@@ -849,6 +908,43 @@ impl Decoder {
     }
 
     fn run(&self, limit: usize) -> Vec<GlideHypothesis> {
+        self.run_with_mode(limit, GlideDecodeMode::Final, None)
+    }
+
+    fn run_with_mode(
+        &self,
+        limit: usize,
+        mode: GlideDecodeMode,
+        bigram: Option<&GlideLexiconBin>,
+    ) -> Vec<GlideHypothesis> {
+        // debug 构建未做优化时单步耗时约为 release 的 8–10 倍，放宽测试期墙钟阈值避免误截断；release 保持紧凑实时预算。
+        let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
+        let (hurry_ms, hard_ms) = match mode {
+            GlideDecodeMode::Final => (14 * debug_scale, 30 * debug_scale),
+            GlideDecodeMode::Preview => (7 * debug_scale, 16 * debug_scale),
+        };
+        self.run_with_mode_and_budget(
+            limit,
+            mode,
+            bigram,
+            std::time::Duration::from_millis(hurry_ms),
+            std::time::Duration::from_millis(hard_ms),
+        )
+    }
+
+    pub(super) fn run_with_mode_and_budget(
+        &self,
+        limit: usize,
+        mode: GlideDecodeMode,
+        bigram: Option<&GlideLexiconBin>,
+        hurry_budget: std::time::Duration,
+        hard_budget: std::time::Duration,
+    ) -> Vec<GlideHypothesis> {
+        let (mut beam, hurried_beam, mut tokens_per_sample, hurried_tokens) = match mode {
+            GlideDecodeMode::Final => (BEAM, 8.5f32, TOKENS_PER_SAMPLE, 6usize),
+            GlideDecodeMode::Preview => (PREVIEW_BEAM, 6.5f32, PREVIEW_TOKENS_PER_SAMPLE, 4usize),
+        };
+        let started = std::time::Instant::now();
         let trie = syllable_trie();
         let count = self.count;
         let last = count - 1;
@@ -873,7 +969,7 @@ impl Decoder {
             prefix.states = states;
             prefix.states_len = states_len as u8;
             prefix.costs.push((0, cost));
-            prefix.prior = trie.segmentation_prior(&[letter]);
+            prefix.prior = trie.segmentation_prior(&[letter], bigram);
             level.push(prefix);
         }
         let mut finals: Vec<GlideHypothesis> = Vec::new();
@@ -881,6 +977,18 @@ impl Decoder {
         let mut prune_scratch = PruneScratch::new(count);
         let mut recycled = Vec::new();
         for _ in 1..MAX_GLIDE_LETTERS {
+            // 硬时间预算守护：超时接近时自动切入紧缩束宽（`hurriedBeam`），超时且已有可行解时立刻收尾返回，保证抬手与拖动零卡顿。
+            let elapsed = started.elapsed();
+            if elapsed >= hard_budget && !finals.is_empty() {
+                break;
+            }
+            if elapsed >= hard_budget + std::time::Duration::from_millis(8) {
+                break;
+            }
+            if elapsed >= hurry_budget {
+                beam = hurried_beam;
+                tokens_per_sample = hurried_tokens;
+            }
             floors.fill(f32::INFINITY);
             let mut next = Vec::new();
             for prefix in &level {
@@ -926,7 +1034,7 @@ impl Decoder {
                     candidate.letters[..p_letters.len()].copy_from_slice(p_letters);
                     candidate.letters[p_letters.len()] = letter;
                     candidate.letters_len = next_len as u8;
-                    candidate.prior = trie.segmentation_prior(candidate.letters_slice());
+                    candidate.prior = trie.segmentation_prior(candidate.letters_slice(), bigram);
                     candidate.costs.clear();
                     // `best` 是所有对齐点 i < j 上 cost[i] - lines[i] 的最小值；i 与 j 之间的采样点再付 lines[j - 1] - lines[i]。
                     let mut best = f32::INFINITY;
@@ -953,7 +1061,7 @@ impl Decoder {
                             continue;
                         }
                         let ranked_cost = cost + candidate.prior;
-                        if ranked_cost <= floors[j] + BEAM {
+                        if ranked_cost <= floors[j] + beam {
                             floors[j] = floors[j].min(ranked_cost);
                             candidate.costs.push((j, cost));
                         }
@@ -968,7 +1076,13 @@ impl Decoder {
                 }
             }
             recycled.append(&mut level);
-            prune(&mut next, &mut prune_scratch, &mut recycled);
+            prune(
+                &mut next,
+                &mut prune_scratch,
+                &mut recycled,
+                tokens_per_sample,
+                beam,
+            );
             finals.extend(next.iter().filter_map(|prefix| {
                 let &(at, cost) = prefix.costs.last()?;
                 (at == last && prefix.states_slice().contains(&0)).then(|| {
@@ -1023,8 +1137,14 @@ impl Decoder {
     }
 }
 
-/// 在每个采样点上只保留 [`TOKENS_PER_SAMPLE`] 个综合几何与音节先验最便宜、且与最便宜者相差不超过 [`BEAM`] 的前缀；哪里都没保留的前缀丢掉。
-fn prune(prefixes: &mut Vec<Prefix>, scratch: &mut PruneScratch, recycled: &mut Vec<Prefix>) {
+/// 在每个采样点上只保留 `tokens_per_sample` 个综合几何与音节先验最便宜、且与最便宜者相差不超过 `beam` 的前缀；哪里都没保留的前缀丢掉。
+fn prune(
+    prefixes: &mut Vec<Prefix>,
+    scratch: &mut PruneScratch,
+    recycled: &mut Vec<Prefix>,
+    tokens_per_sample: usize,
+    beam: f32,
+) {
     for tokens in &mut scratch.at {
         tokens.clear();
     }
@@ -1040,16 +1160,16 @@ fn prune(prefixes: &mut Vec<Prefix>, scratch: &mut PruneScratch, recycled: &mut 
         keep.resize(prefix.costs.len(), false);
     }
     for tokens in &mut scratch.at {
-        if tokens.len() > TOKENS_PER_SAMPLE {
-            tokens.select_nth_unstable_by(TOKENS_PER_SAMPLE - 1, |a, b| a.0.total_cmp(&b.0));
-            tokens.truncate(TOKENS_PER_SAMPLE);
+        if tokens.len() > tokens_per_sample {
+            tokens.select_nth_unstable_by(tokens_per_sample - 1, |a, b| a.0.total_cmp(&b.0));
+            tokens.truncate(tokens_per_sample);
         }
         let floor = tokens
             .iter()
             .map(|token| token.0)
             .fold(f32::INFINITY, f32::min);
         for &(cost, p, entry) in tokens.iter() {
-            if cost <= floor + BEAM {
+            if cost <= floor + beam {
                 scratch.keep[p][entry] = true;
             }
         }
@@ -1130,6 +1250,15 @@ fn syllable_splits(letters: &str, limit: usize) -> SyllableSplits<'_> {
     found
 }
 
+/// 将无分隔符全拼串切分为至多 `limit` 种 `'` 分隔的合法音节串，供跨笔回溯网格与多笔校准使用。
+pub(crate) fn quanpin_syllable_keys(letters: &str, limit: usize) -> Vec<String> {
+    syllable_splits(letters, limit)
+        .ranges
+        .into_iter()
+        .map(|range| range.key)
+        .collect()
+}
+
 /// 按笔画与串的吻合程度和词典给出的常用程度重排解码出的串。
 ///
 /// `weights` 对一组词典键（以 `'` 连接的音节）回答它认得的每个键下最好那一行的权重。
@@ -1144,16 +1273,57 @@ pub fn rank_by_dictionary(
     rank_by_dictionary_with_prefix(hypotheses, None, weights)
 }
 
+/// 滑行读音假设的来源类型：决定词典重排如何权衡静态词频与几何/外部先验。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlideRankSource {
+    /// 内置纯几何解码器（`GlideMatcher`）或未附真实分数的外部列表：需要完整词典词频与多音节加分。
+    #[default]
+    Geometric,
+    /// 外部已融合词频先验并附真实分数的解码器（如 GlideBeam）：
+    /// 单笔静态词频与音节加分大幅收敛，避免二次放大把空间领先的读音翻盘；
+    /// 跨笔整词桥接、未知词淘汰、个人词频与语境信号仍保持全权重。
+    ExternalScored,
+}
+
+/// 全拼滑行词典重排的附加选项（连滑前文音节、模糊音开关、个人滑行词频加分回调与假设来源）。
+#[derive(Default)]
+pub struct GlideRankOptions<'a> {
+    pub prefix_syllables: Option<&'a str>,
+    pub fuzzy: crate::types::FuzzyPinyinOptions,
+    pub word_bonus: Option<&'a dyn Fn(&str) -> f32>,
+    pub source: GlideRankSource,
+}
+
 /// 同 [`rank_by_dictionary`]，并在连续滑行（已有未上屏组字前缀 `prefix_syllables`，如 `"wo"` 或 `"jin'tian"`）时
 /// 同步查询拼接整词键 `"{prefix}'{key}"`（如 `"wo'men"`）：若与前文凑成高频整词，则赋予连词加分，避免续滑被孤立高频单字反超。
+#[allow(dead_code)]
 pub fn rank_by_dictionary_with_prefix(
     hypotheses: Vec<GlideHypothesis>,
     prefix_syllables: Option<&str>,
     weights: impl FnOnce(&[String]) -> HashMap<String, i64>,
 ) -> Vec<GlideHypothesis> {
+    let options = GlideRankOptions {
+        prefix_syllables,
+        fuzzy: crate::types::FuzzyPinyinOptions::default(),
+        word_bonus: None,
+        source: GlideRankSource::Geometric,
+    };
+    rank_by_dictionary_with_options(hypotheses, &options, weights)
+}
+
+/// 全功能全拼滑行词典重排：
+/// 在跨笔连词桥接与多词组合 DP 的基础上，按需融合模糊音等价键查频与个人滑行词频偏置（`min(ln(count + 1) * 0.4, 1.2)`）。
+pub fn rank_by_dictionary_with_options(
+    hypotheses: Vec<GlideHypothesis>,
+    options: &GlideRankOptions<'_>,
+    weights: impl FnOnce(&[String]) -> HashMap<String, i64>,
+) -> Vec<GlideHypothesis> {
     const SPLITS: usize = 8;
     const MAX_COMP_SYLLABLES: usize = 6;
-    let prefix_syllables = prefix_syllables.filter(|p| !p.is_empty());
+    const MAX_FUZZY_VARIANTS_PER_KEY: usize = 6;
+    let prefix_syllables = options.prefix_syllables.filter(|p| !p.is_empty());
+    let fuzzy = options.fuzzy;
+    let has_fuzzy = fuzzy.rules != 0;
     let splits: Vec<SyllableSplits<'_>> = hypotheses
         .iter()
         .map(|hypothesis| syllable_splits(&hypothesis.letters, SPLITS))
@@ -1169,15 +1339,35 @@ pub fn rank_by_dictionary_with_prefix(
         .sum();
     let mut unique: HashSet<&str> = HashSet::with_capacity(key_capacity);
     let mut keys = Vec::with_capacity(key_capacity);
+    let mut fuzzy_map: HashMap<String, Vec<(String, u8)>> = HashMap::new();
     for hypothesis in &splits {
         for range in &hypothesis.ranges {
             if unique.insert(range.key.as_str()) {
                 keys.push(range.key.clone());
+                if has_fuzzy {
+                    let variants =
+                        fuzzy::fuzzy_key_variants(&range.key, fuzzy, MAX_FUZZY_VARIANTS_PER_KEY);
+                    if !variants.is_empty() {
+                        for (v_key, _) in &variants {
+                            keys.push(v_key.clone());
+                        }
+                        fuzzy_map.insert(range.key.clone(), variants);
+                    }
+                }
             }
             let slice = &hypothesis.syllables[range.range.clone()];
             for &syllable in slice {
                 if unique.insert(syllable) {
                     keys.push(syllable.to_owned());
+                    if has_fuzzy {
+                        let variants = fuzzy::fuzzy_key_variants(syllable, fuzzy, 3);
+                        if !variants.is_empty() {
+                            for (v_key, _) in &variants {
+                                keys.push(v_key.clone());
+                            }
+                            fuzzy_map.insert(syllable.to_owned(), variants);
+                        }
+                    }
                 }
             }
         }
@@ -1193,6 +1383,19 @@ pub fn rank_by_dictionary_with_prefix(
                 combined_buf.push_str(&range.key);
                 if !unique.contains(combined_buf.as_str()) {
                     keys.push(combined_buf.clone());
+                    if has_fuzzy && !fuzzy_map.contains_key(combined_buf.as_str()) {
+                        let variants = fuzzy::fuzzy_key_variants(
+                            &combined_buf,
+                            fuzzy,
+                            MAX_FUZZY_VARIANTS_PER_KEY,
+                        );
+                        if !variants.is_empty() {
+                            for (v_key, _) in &variants {
+                                keys.push(v_key.clone());
+                            }
+                            fuzzy_map.insert(combined_buf.clone(), variants);
+                        }
+                    }
                 }
             }
         }
@@ -1228,30 +1431,71 @@ pub fn rank_by_dictionary_with_prefix(
     keys.sort_unstable();
     keys.dedup();
     let known = weights(&keys);
-    let scores: Vec<f32> = splits
+    let lookup_ln_weight = |key: &str| -> Option<f32> {
+        let mut best = known.get(key).map(|&w| (w.max(0) as f32).ln_1p());
+        if let Some(variants) = fuzzy_map.get(key) {
+            for (v_key, edits) in variants {
+                if let Some(&w) = known.get(v_key.as_str()) {
+                    let penalized = (w.max(0) as f32).ln_1p()
+                        - fuzzy::FUZZY_SYLLABLE_WEIGHT_PENALTY * f32::from(*edits);
+                    best = Some(best.map_or(penalized, |cur| cur.max(penalized)));
+                }
+            }
+        }
+        best
+    };
+    let external_scored = options.source == GlideRankSource::ExternalScored;
+    // 外部带分读音（GlideBeam）已内置静态词频先验：单笔静态词频权重收敛至 0.18，
+    // 但 `syllable_bonus` 沿用 `WORD_SYLLABLE_BONUS`（1.5）以保持词典内单字（百万级）与多字词（十万级）的对数量级对齐，
+    // 避免单字 `jian`/`mian` 借量级差反超双字 `jidan`/`mifan`；跨笔拼接词是外部引擎不可见的增量信号，维持全权重 `DICTIONARY_WEIGHT`。
+    const EXTERNAL_DICTIONARY_WEIGHT: f32 = 0.18;
+    const EXTERNAL_UNKNOWN_COST_PENALTY: f32 = 2.5;
+    let dict_weight = if external_scored {
+        EXTERNAL_DICTIONARY_WEIGHT
+    } else {
+        DICTIONARY_WEIGHT
+    };
+    let syllable_bonus = WORD_SYLLABLE_BONUS;
+    let scored: Vec<(f32, f32)> = splits
         .iter()
         .map(|splits| {
             let mut best_word: Option<f32> = None;
+            let mut best_cross_bonus = 0.0f32;
             let mut best_compositional: Option<f32> = None;
+            let mut best_personal_bonus = 0.0f32;
             let mut sub_buf = String::with_capacity(24);
             for (range, split) in splits.ranges.iter().zip(splits.iter()) {
                 let k = split.len();
+                if let Some(bonus_fn) = options.word_bonus {
+                    best_personal_bonus = best_personal_bonus.max(bonus_fn(&range.key));
+                }
                 if let Some(prefix) = prefix_syllables {
                     sub_buf.clear();
                     sub_buf.push_str(prefix);
                     sub_buf.push('\'');
                     sub_buf.push_str(&range.key);
-                    if let Some(&combined_weight) = known.get(sub_buf.as_str()) {
-                        // 跨笔拼成词典整词时给予 1 个音节桥接加成，帮助续滑消歧（例如 `wo` 后续滑 `men` 胜过 `ren`）。
-                        let combined_score = (combined_weight.max(0) as f32).ln_1p()
-                            + WORD_SYLLABLE_BONUS * (k as f32);
-                        best_word =
-                            Some(best_word.map_or(combined_score, |b| b.max(combined_score)));
+                    if let Some(bonus_fn) = options.word_bonus {
+                        best_personal_bonus = best_personal_bonus.max(bonus_fn(sub_buf.as_str()));
+                    }
+                    if let Some(combined_ln) = lookup_ln_weight(sub_buf.as_str()) {
+                        // 跨笔拼成词典整词时给予桥接加成，帮助续滑消歧（例如 `wo` 后续滑 `men` 胜过 `ren`）。
+                        if external_scored {
+                            let cross_gain =
+                                (DICTIONARY_WEIGHT - EXTERNAL_DICTIONARY_WEIGHT) * combined_ln
+                                    + DICTIONARY_WEIGHT * WORD_SYLLABLE_BONUS * (k as f32);
+                            best_cross_bonus = best_cross_bonus.max(cross_gain);
+                            let combined_score = combined_ln + syllable_bonus * (k as f32);
+                            best_word =
+                                Some(best_word.map_or(combined_score, |b| b.max(combined_score)));
+                        } else {
+                            let combined_score = combined_ln + WORD_SYLLABLE_BONUS * (k as f32);
+                            best_word =
+                                Some(best_word.map_or(combined_score, |b| b.max(combined_score)));
+                        }
                     }
                 }
-                if let Some(&weight) = known.get(&range.key) {
-                    let score = (weight.max(0) as f32).ln_1p()
-                        + WORD_SYLLABLE_BONUS * (k - 1) as f32;
+                if let Some(ln_w) = lookup_ln_weight(&range.key) {
+                    let score = ln_w + syllable_bonus * (k - 1) as f32;
                     best_word = Some(best_word.map_or(score, |b| b.max(score)));
                     continue;
                 }
@@ -1271,8 +1515,8 @@ pub fn rank_by_dictionary_with_prefix(
                                 if start == 0 && span == k {
                                     continue;
                                 }
-                                let weight_opt = if span == 1 {
-                                    known.get(split[start]).copied()
+                                let ln_opt = if span == 1 {
+                                    lookup_ln_weight(split[start])
                                 } else {
                                     sub_buf.clear();
                                     for (idx, &syl) in split[start..start + span].iter().enumerate() {
@@ -1281,13 +1525,13 @@ pub fn rank_by_dictionary_with_prefix(
                                         }
                                         sub_buf.push_str(syl);
                                     }
-                                    known.get(sub_buf.as_str()).copied()
+                                    known.get(sub_buf.as_str()).map(|&w| (w.max(0) as f32).ln_1p())
                                 };
-                                let Some(w) = weight_opt else { continue };
-                                let ln_w = (w.max(0) as f32).ln_1p();
+                                let Some(ln_w) = ln_opt else { continue };
                                 let next_min = base_min.min(ln_w);
                                 let next_sum = base_sum + ln_w;
-                                let next_metric = next_min * 0.65 + (next_sum / (segs + 1) as f32) * 0.35;
+                                let next_metric =
+                                    next_min * 0.65 + (next_sum / (segs + 1) as f32) * 0.35;
                                 let (cur_min, cur_sum) = dp[start + span][segs + 1];
                                 let cur_metric = if cur_sum.is_finite() {
                                     cur_min * 0.65 + (cur_sum / (segs + 1) as f32) * 0.35
@@ -1305,7 +1549,7 @@ pub fn rank_by_dictionary_with_prefix(
                         if sum.is_finite() {
                             let blended = min_w * 0.65 + (sum / segs as f32) * 0.35;
                             let score = blended
-                                + WORD_SYLLABLE_BONUS * 0.5 * (k - segs) as f32
+                                + syllable_bonus * 0.5 * (k - segs) as f32
                                 - COMPOSITIONAL_SPLIT_PENALTY * (segs - 1) as f32;
                             best_compositional =
                                 Some(best_compositional.map_or(score, |b| b.max(score)));
@@ -1313,30 +1557,33 @@ pub fn rank_by_dictionary_with_prefix(
                     }
                 }
             }
-            best_word.or(best_compositional).unwrap_or_else(|| {
-                splits
+            let (lang_discount, extra_penalty) = if let Some(score) = best_word.or(best_compositional)
+            {
+                (dict_weight * score, 0.0)
+            } else {
+                let fallback_ln = splits
                     .iter()
                     .map(|split| {
                         split
                             .iter()
-                            .map(|syllable| {
-                                known
-                                    .get(*syllable)
-                                    .map(|&weight| (weight.max(0) as f32).ln_1p())
-                                    .unwrap_or(0.0)
-                            })
+                            .map(|syllable| lookup_ln_weight(syllable).unwrap_or(0.0))
                             .fold(f32::INFINITY, f32::min)
                     })
-                    .fold(0.0, f32::max)
-                    - UNKNOWN_WORD_COST
-            })
+                    .fold(0.0, f32::max);
+                if external_scored {
+                    (dict_weight * fallback_ln, EXTERNAL_UNKNOWN_COST_PENALTY)
+                } else {
+                    (DICTIONARY_WEIGHT * (fallback_ln - UNKNOWN_WORD_COST), 0.0)
+                }
+            };
+            (lang_discount + best_cross_bonus - extra_penalty, best_personal_bonus)
         })
         .collect();
     let mut ranked: Vec<GlideHypothesis> = hypotheses
         .into_iter()
-        .zip(scores)
-        .map(|(hypothesis, score)| GlideHypothesis {
-            cost: hypothesis.cost - DICTIONARY_WEIGHT * score,
+        .zip(scored)
+        .map(|(hypothesis, (lang_discount, personal_bonus))| GlideHypothesis {
+            cost: hypothesis.cost - lang_discount - personal_bonus,
             ..hypothesis
         })
         .collect();

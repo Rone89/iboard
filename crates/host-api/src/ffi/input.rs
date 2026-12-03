@@ -932,11 +932,12 @@ pub unsafe extern "C" fn msime_client_glide(
             keyboard,
             points,
             readings,
+            reading_scores,
         }) => response(|| {
             with_session(handle, |session| {
                 let preview = session
                     .runtime
-                    .preview_glide(&keyboard, &points, &readings)
+                    .preview_glide_with_scores(&keyboard, &points, &readings, &reading_scores)
                     .map_err(|e| e.to_string())?;
                 if let Some((reading, words)) = preview {
                     let candidates: Vec<serde_json::Value> = words
@@ -955,8 +956,63 @@ pub unsafe extern "C" fn msime_client_glide(
                 }
             })
         }),
+        Ok(ParsedGlideRequest::EnglishOnly {
+            keyboard,
+            points,
+            preview,
+        }) => response(|| {
+            with_session(handle, |session| {
+                let decoded = session
+                    .runtime
+                    .english_glide(&keyboard, &points, preview)
+                    .map_err(|e| e.to_string())?;
+                if let Some((word, words)) = decoded {
+                    let candidates: Vec<serde_json::Value> = words
+                        .into_iter()
+                        .map(|text| serde_json::json!({ "text": text }))
+                        .collect();
+                    Ok(serde_json::json!({
+                        "handled": true,
+                        "view": {
+                            "preedit": word,
+                            "candidates": candidates,
+                        }
+                    }))
+                } else {
+                    Ok(serde_json::json!({ "handled": false }))
+                }
+            })
+        }),
         Err(error) => response(|| Err(error)),
     }
+}
+
+/// 导出当前会话在指定姿态（竖屏/横屏）下学到的 26 键滑行拇指偏移（52 个 `f32`：`[dx_a, dy_a, ..., dx_z, dy_z]`，单位为键宽/键高）。
+/// 尚未达到起效门槛或句柄无效时返回 `false`；有有效偏移时写入 `out_xy_pairs_52` 并返回 `true`。
+///
+/// # Safety
+/// 当 `out_xy_pairs_52` 非空时，调用方必须保证其指向至少 52 个连续可写的 `f32` 元素。
+#[no_mangle]
+pub unsafe extern "C" fn msime_client_glide_calibration_offsets(
+    handle: u64,
+    landscape: bool,
+    out_xy_pairs_52: *mut f32,
+) -> bool {
+    if out_xy_pairs_52.is_null() {
+        return false;
+    }
+    let Ok(Some(offsets)) = with_session(handle, |session| {
+        Ok(session.runtime.glide_calibration_offsets(landscape))
+    }) else {
+        return false;
+    };
+    // SAFETY：调用方保证缓冲区至少容纳 52 个 `f32`。
+    let out = unsafe { std::slice::from_raw_parts_mut(out_xy_pairs_52, 52) };
+    for (idx, (dx, dy)) in offsets.into_iter().enumerate() {
+        out[idx * 2] = dx;
+        out[idx * 2 + 1] = dy;
+    }
+    true
 }
 
 enum ParsedGlideRequest {
@@ -965,6 +1021,12 @@ enum ParsedGlideRequest {
         keyboard: Box<GlideKeyboard>,
         points: Vec<GlidePoint>,
         readings: Vec<String>,
+        reading_scores: Vec<f32>,
+    },
+    EnglishOnly {
+        keyboard: Box<GlideKeyboard>,
+        points: Vec<GlidePoint>,
+        preview: bool,
     },
 }
 
@@ -981,7 +1043,15 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         #[serde(default)]
         readings: Vec<String>,
         #[serde(default)]
+        reading_scores: Vec<f32>,
+        #[serde(default)]
         preview: bool,
+        #[serde(default)]
+        english_only: bool,
+        #[serde(default)]
+        semicolon: Option<[f32; 2]>,
+        #[serde(default)]
+        landscape: bool,
     }
     let request: GlideRequest =
         serde_json::from_slice(bytes).map_err(|_| "invalid glide request")?;
@@ -993,6 +1063,8 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         centers: centers.map(|[x, y]| (x, y)),
         key_width: request.key_width,
         key_height: request.key_height,
+        semicolon: request.semicolon.map(|[x, y]| (x, y)),
+        landscape: request.landscape,
     };
     if !keyboard.is_valid() {
         return Err("invalid glide keyboard".into());
@@ -1028,11 +1100,25 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
     {
         return Err("invalid glide readings".to_owned());
     }
+    if !request.reading_scores.is_empty()
+        && (request.reading_scores.len() != request.readings.len()
+            || request.reading_scores.iter().any(|score| !score.is_finite()))
+    {
+        return Err("invalid glide reading scores".to_owned());
+    }
+    if request.english_only {
+        return Ok(ParsedGlideRequest::EnglishOnly {
+            keyboard: Box::new(keyboard),
+            points,
+            preview: request.preview,
+        });
+    }
     if request.preview {
         return Ok(ParsedGlideRequest::Preview {
             keyboard: Box::new(keyboard),
             points,
             readings: request.readings,
+            reading_scores: request.reading_scores,
         });
     }
     Ok(ParsedGlideRequest::Commit(Action::Glide {
@@ -1040,6 +1126,7 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         points,
         bilingual: request.bilingual,
         readings: request.readings,
+        reading_scores: request.reading_scores,
     }))
 }
 

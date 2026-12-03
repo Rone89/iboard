@@ -102,13 +102,14 @@ impl InputSession {
     pub(super) fn update_mixed_candidates(&mut self) {
         if !self.has_composition() {
             self.glide_selection_pending = false;
-        }
-        if self
-            .pending_glide_calibration
-            .as_ref()
-            .is_some_and(|pending| self.raw_with_cases() != pending.stroke_spelling)
-        {
-            self.pending_glide_calibration = None;
+            self.glide_lattice = None;
+        } else if let Some(lattice) = &self.glide_lattice {
+            let raw = self.raw_with_cases();
+            let joined = lattice.joined_raw();
+            let exact_or_extending = raw == joined || raw.starts_with(&joined);
+            if !exact_or_extending {
+                self.glide_lattice = None;
+            }
         }
         if let Some((spelling, _)) = &self.glide_candidates {
             if self.local_mode == LocalInputMode::None

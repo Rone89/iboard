@@ -25,11 +25,13 @@ impl InputSession {
             .collect();
         let result = self.insert_glide_letters(spelling);
         let combined = self.raw_with_cases().to_owned();
+        let scheme = self.scheme();
+        let fuzzy = self.engine.fuzzy_pinyin_options();
         let mut full: Vec<_> = self
             .engine
             .query_raw_candidates(&combined, &combined)
             .into_iter()
-            .filter(|row| complete_chinese_glide_candidate(row, &combined))
+            .filter(|row| complete_glide_candidate(scheme, row, &combined, fuzzy))
             .take(ranking::CANDIDATE_LIMIT)
             .collect();
         // 整段查询只对纯中文优先；混合短语由完整的各笔候选组合，不交出任何前缀。
@@ -65,7 +67,22 @@ impl InputSession {
         }
         let caret = self.caret_position();
         let mut text = self.raw_with_cases().to_owned();
-        text.insert(caret, char::from(value));
-        Some(self.replace_editing_text(&text, caret + 1))
+        if value == b'\'' {
+            let bytes = text.as_bytes();
+            if (caret > 0 && bytes[caret - 1] == b'\'') || bytes.get(caret) == Some(&b'\'') {
+                return Some(KeyResult::handled());
+            }
+        }
+        let new_caret = if self.should_separate_typed_after_glide(value) {
+            text.insert(caret, '\'');
+            text.insert(caret + 1, char::from(value));
+            caret + 2
+        } else {
+            text.insert(caret, char::from(value));
+            caret + 1
+        };
+        let res = self.replace_editing_text(&text, new_caret);
+        self.sync_glide_lattice_after_edit();
+        Some(res)
     }
 }

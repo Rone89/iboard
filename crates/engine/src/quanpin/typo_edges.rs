@@ -413,29 +413,64 @@ pub(crate) fn collect_priced_quanpin_typo_edges(
 
 /// 纠错整句改动过的每个音节，在对应按键落点下改过去的罚分都不超过 `TouchTuning::show_penalty`：
 /// 说明手指落点本身支持这次邻键改正，运行时（`ordering::runner_up_order_with`）应保留其前排座位而不当作次选读法沉底。
+#[cfg(test)]
 pub(crate) fn touch_supports_correction(
     variants: &[Vec<PricedTypo<'static>>],
     tuning: &TouchTuning,
     segments: &[String],
     corrected_key: &str,
 ) -> bool {
+    typo_touch_evidence(variants, tuning, segments, corrected_key, None).0
+}
+
+/// 提取纠错整句在触点模型与个人习惯上的三项证据：
+/// 1. `touch_supported`：所有改动音节的触点罚分是否都不超过 `TouchTuning::show_penalty`；
+/// 2. `worst_penalty`：改动音节中的最大触点罚分（越小代表手指越贴近目标键，未找到对应变体时取 `NEIGHBOR_COST`）；
+/// 3. `accepted_sum`：改动音节对在个人纠错档案中累计接受次数之和。
+pub(crate) fn typo_touch_evidence(
+    variants: &[Vec<PricedTypo<'static>>],
+    tuning: &TouchTuning,
+    segments: &[String],
+    corrected_key: &str,
+    profile: Option<&PersonalTypoProfile>,
+) -> (bool, f64, i32) {
     let corrected: Vec<&str> = corrected_key.split('\'').collect();
     if corrected.len() != segments.len() || variants.len() != segments.len() {
-        return false;
+        return (false, NEIGHBOR_COST, 0);
     }
-    corrected
-        .iter()
-        .zip(segments)
-        .zip(variants)
-        .all(|((corrected, literal), variants)| {
-            let corrected = normalized_syllable(corrected);
-            if corrected == normalized_syllable(literal) {
-                return true;
+    let mut all_supported = true;
+    let mut changed_any = false;
+    let mut worst_penalty = 0.0f64;
+    let mut accepted_sum = 0i32;
+
+    for ((corrected, literal), slot_variants) in corrected.iter().zip(segments).zip(variants) {
+        let corrected_norm = normalized_syllable(corrected);
+        let literal_norm = normalized_syllable(literal);
+        if corrected_norm == literal_norm {
+            continue;
+        }
+        changed_any = true;
+        if let Some(profile) = profile {
+            accepted_sum = accepted_sum.saturating_add(profile.accepted(literal, &corrected_norm));
+        }
+        if let Some(variant) = slot_variants
+            .iter()
+            .find(|variant| variant.syllable == corrected_norm)
+        {
+            if variant.penalty > tuning.show_penalty {
+                all_supported = false;
             }
-            variants.iter().any(|variant| {
-                variant.syllable == corrected && variant.penalty <= tuning.show_penalty
-            })
-        })
+            worst_penalty = worst_penalty.max(variant.penalty);
+        } else {
+            all_supported = false;
+            worst_penalty = worst_penalty.max(NEIGHBOR_COST);
+        }
+    }
+
+    if !changed_any {
+        return (false, NEIGHBOR_COST, 0);
+    }
+    (all_supported, worst_penalty, accepted_sum)
 }
 
 /// 全拼和双拼带触点时的规划与查词。`variants_at(i)` 给出第 i 个音节已经按纠错开关筛过、按罚分计过价的变体。与 [`collect_span_typo_edges`] 不同，所有位置的所有变体按罚分全局升序排，罚分相同时弱位置优先，所以 96 个键的预算不会被前一两个位置的便宜类型吃光；跨度、去重、查词和缓存相同。

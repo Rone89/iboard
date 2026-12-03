@@ -6,7 +6,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::decode::{
-    build_graph, build_graph_borrowed, decode_graph, decode_graph_resuming, decode_typo_on_graph,
+    build_graph, build_graph_borrowed, decode_graph, decode_graph_resuming,
+    decode_typo_candidates_on_graph_with_policy, decode_typo_on_graph,
     decode_typo_on_graph_with_policy, BeamResume, LatticeOptions, SentencePath, TypoSentence,
 };
 use super::neural::{NeuralReranker, MAX_RERANK_PATHS};
@@ -81,6 +82,8 @@ pub(crate) fn merge_lattice_candidates_with_typo_policy(
 pub(crate) struct DecodedSentences {
     pub(crate) paths: Vec<SentencePath>,
     pub(crate) typo: Option<TypoSentence>,
+    /// 触点多候选模式下的次优纠错整句（排名第 2 及以后）；普通单候选路径保持空 `Vec`，零额外堆分配。
+    pub(crate) extra_typos: Vec<TypoSentence>,
 }
 
 /// `merge_lattice_candidates` 的解码一半：少于两个音节或含不完整音节时为 `None`，与合并时不插入任何行一致。带 `resume` 时字面整句的束搜索从共用前缀的旧图接着解（`decode::BeamPrefixCache`），结果不变。
@@ -91,15 +94,17 @@ pub(crate) fn decode_lattice(
     typo_source: Option<&mut TypoEdgeSource<'_>>,
     resume: Option<&mut BeamResume<'_>>,
 ) -> Option<DecodedSentences> {
-    decode_lattice_with_typo_policy(syllables, lookup, options, typo_source, false, resume)
+    decode_lattice_with_typo_candidates(syllables, lookup, options, typo_source, false, 1, resume)
 }
 
-fn decode_lattice_with_typo_policy(
+/// 支持自定义非领先策略与纠错候选上限的整句解码入口（全拼触点路径收集前若干条纠错整句交给双头网络门控）。
+pub(crate) fn decode_lattice_with_typo_candidates(
     syllables: &[String],
     lookup: &mut LatticeLookup<'_>,
     options: &LatticeOptions<'_>,
     typo_source: Option<&mut TypoEdgeSource<'_>>,
     allow_nonleading_typo: bool,
+    max_typo_candidates: usize,
     resume: Option<&mut BeamResume<'_>>,
 ) -> Option<DecodedSentences> {
     if syllables.len() < 2 || !has_only_complete_pinyin_segments(syllables) {
@@ -112,8 +117,28 @@ fn decode_lattice_with_typo_policy(
         typo_source,
         &graph,
         allow_nonleading_typo,
+        max_typo_candidates,
         resume,
     ))
+}
+
+fn decode_lattice_with_typo_policy(
+    syllables: &[String],
+    lookup: &mut LatticeLookup<'_>,
+    options: &LatticeOptions<'_>,
+    typo_source: Option<&mut TypoEdgeSource<'_>>,
+    allow_nonleading_typo: bool,
+    resume: Option<&mut BeamResume<'_>>,
+) -> Option<DecodedSentences> {
+    decode_lattice_with_typo_candidates(
+        syllables,
+        lookup,
+        options,
+        typo_source,
+        allow_nonleading_typo,
+        1,
+        resume,
+    )
 }
 
 /// 借用缓存行建图的 `decode_lattice`：词典缓存行在建图期间保持借用，避免缓存命中先复制整页行再复制图边字段。
@@ -122,6 +147,27 @@ pub(crate) fn decode_lattice_borrowed<'rows>(
     lookup: &mut impl FnMut(&[String]) -> &'rows [super::decode::LatticeLexeme],
     options: &LatticeOptions<'_>,
     typo_source: Option<&mut TypoEdgeSource<'_>>,
+    resume: Option<&mut BeamResume<'_>>,
+) -> Option<DecodedSentences> {
+    decode_lattice_borrowed_with_typo_candidates(
+        syllables,
+        lookup,
+        options,
+        typo_source,
+        false,
+        1,
+        resume,
+    )
+}
+
+/// 借用缓存行建图并按策略收集多条纠错候选的解码入口。
+pub(crate) fn decode_lattice_borrowed_with_typo_candidates<'rows>(
+    syllables: &[String],
+    lookup: &mut impl FnMut(&[String]) -> &'rows [super::decode::LatticeLexeme],
+    options: &LatticeOptions<'_>,
+    typo_source: Option<&mut TypoEdgeSource<'_>>,
+    allow_nonleading_typo: bool,
+    max_typo_candidates: usize,
     resume: Option<&mut BeamResume<'_>>,
 ) -> Option<DecodedSentences> {
     if syllables.len() < 2 || !has_only_complete_pinyin_segments(syllables) {
@@ -133,7 +179,8 @@ pub(crate) fn decode_lattice_borrowed<'rows>(
         options,
         typo_source,
         &graph,
-        false,
+        allow_nonleading_typo,
+        max_typo_candidates,
         resume,
     ))
 }
@@ -145,7 +192,7 @@ fn decode_graph_sentences(
     typo_source: Option<&mut TypoEdgeSource<'_>>,
     graph: &super::decode::Graph,
 ) -> DecodedSentences {
-    decode_graph_sentences_with_policy(syllables, options, typo_source, graph, false, None)
+    decode_graph_sentences_with_policy(syllables, options, typo_source, graph, false, 1, None)
 }
 
 fn decode_graph_sentences_with_policy(
@@ -154,6 +201,7 @@ fn decode_graph_sentences_with_policy(
     typo_source: Option<&mut TypoEdgeSource<'_>>,
     graph: &super::decode::Graph,
     allow_nonleading_typo: bool,
+    max_typo_candidates: usize,
     resume: Option<&mut BeamResume<'_>>,
 ) -> DecodedSentences {
     let paths = match resume {
@@ -161,25 +209,49 @@ fn decode_graph_sentences_with_policy(
         None => decode_graph(graph, options, None),
     };
     if paths.is_empty() {
-        return DecodedSentences { paths, typo: None };
+        return DecodedSentences {
+            paths,
+            typo: None,
+            extra_typos: Vec::new(),
+        };
     }
-    // Typo spans cover two or three syllables, so a shorter input would only ever be replaced whole. Decoded from the same graph so the dictionary is not asked twice, and from the unreranked best so the typo sentence answers the literal reading.
-    let typo = match typo_source {
+    // 纠错跨度为 2–3 个音节，少于 3 个音节时只会在整句层面整体替换；单候选路径走零额外分配快路径。
+    let (typo, extra_typos) = match typo_source {
         Some(source) if syllables.len() >= 3 => {
             let edges = source(&paths[0]);
             if edges.is_empty() {
-                None
-            } else {
-                if allow_nonleading_typo {
+                (None, Vec::new())
+            } else if max_typo_candidates <= 1 {
+                let single = if allow_nonleading_typo {
                     decode_typo_on_graph_with_policy(graph, options, &paths[0], &edges, true)
                 } else {
                     decode_typo_on_graph(graph, options, &paths[0], &edges)
+                };
+                (single, Vec::new())
+            } else {
+                let mut all = decode_typo_candidates_on_graph_with_policy(
+                    graph,
+                    options,
+                    &paths[0],
+                    &edges,
+                    allow_nonleading_typo,
+                    max_typo_candidates,
+                );
+                if all.is_empty() {
+                    (None, Vec::new())
+                } else {
+                    let rest = all.split_off(1);
+                    (all.into_iter().next(), rest)
                 }
             }
         }
-        _ => None,
+        _ => (None, Vec::new()),
     };
-    DecodedSentences { paths, typo }
+    DecodedSentences {
+        paths,
+        typo,
+        extra_typos,
+    }
 }
 
 /// `merge_lattice_candidates` 的合并一半：把解码出的整句按 `emit`、重排和去重插进候选，返回纠错整句交给调用方安放。
@@ -192,7 +264,11 @@ pub(crate) fn merge_decoded(
     rescoring_context: &str,
     decoded: DecodedSentences,
 ) -> Option<TypoSentence> {
-    let DecodedSentences { paths, typo } = decoded;
+    let DecodedSentences {
+        paths,
+        typo,
+        extra_typos: _,
+    } = decoded;
     if paths.is_empty() {
         return None;
     }
@@ -206,6 +282,43 @@ pub(crate) fn merge_decoded(
         Cow::Owned(paths),
         typo,
     )
+}
+
+/// 合并解码出的整句，并返回字面最优路径与多条纠错候选，供全拼双头纠错门控使用。
+pub(crate) fn merge_decoded_with_typos(
+    candidates: &mut Vec<WordItem>,
+    syllables: &[String],
+    typed_pinyin: &str,
+    options: &LatticeOptions<'_>,
+    rerankers: &mut [NeuralReranker],
+    rescoring_context: &str,
+    decoded: DecodedSentences,
+) -> (Option<SentencePath>, Vec<TypoSentence>) {
+    let DecodedSentences {
+        paths,
+        typo,
+        extra_typos,
+    } = decoded;
+    let literal_best = paths.first().cloned();
+    if paths.is_empty() {
+        return (None, Vec::new());
+    }
+    let _ = merge_decoded_paths(
+        candidates,
+        syllables,
+        typed_pinyin,
+        options,
+        rerankers,
+        rescoring_context,
+        Cow::Owned(paths),
+        None,
+    );
+    let mut all = Vec::with_capacity(usize::from(typo.is_some()) + extra_typos.len());
+    if let Some(first) = typo {
+        all.push(first);
+    }
+    all.extend(extra_typos);
+    (literal_best, all)
 }
 
 /// 缓存命中时先借用路径，只为最终入选的候选复制字段；缓存内容与容量保持不变。
@@ -228,6 +341,38 @@ pub(crate) fn merge_decoded_borrowed(
         Cow::Borrowed(&decoded.paths),
         decoded.typo.clone(),
     )
+}
+
+/// 缓存命中版本的 `merge_decoded_with_typos`，借用缓存路径并返回字面最优路径与全部纠错候选。
+pub(crate) fn merge_decoded_borrowed_with_typos(
+    candidates: &mut Vec<WordItem>,
+    syllables: &[String],
+    typed_pinyin: &str,
+    options: &LatticeOptions<'_>,
+    rerankers: &mut [NeuralReranker],
+    rescoring_context: &str,
+    decoded: &DecodedSentences,
+) -> (Option<SentencePath>, Vec<TypoSentence>) {
+    let literal_best = decoded.paths.first().cloned();
+    if decoded.paths.is_empty() {
+        return (None, Vec::new());
+    }
+    let _ = merge_decoded_paths(
+        candidates,
+        syllables,
+        typed_pinyin,
+        options,
+        rerankers,
+        rescoring_context,
+        Cow::Borrowed(&decoded.paths),
+        None,
+    );
+    let mut all = Vec::with_capacity(usize::from(decoded.typo.is_some()) + decoded.extra_typos.len());
+    if let Some(first) = &decoded.typo {
+        all.push(first.clone());
+    }
+    all.extend(decoded.extra_typos.iter().cloned());
+    (literal_best, all)
 }
 
 #[allow(clippy::too_many_arguments)]

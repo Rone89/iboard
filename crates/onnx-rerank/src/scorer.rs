@@ -154,8 +154,8 @@ impl OnnxScorer {
         })
     }
 
-    /// 跑一次图，把新节点追加进缓存，返回各候选的逐字平均对数概率。
-    fn run(&mut self, cache: Cache, step: StepInputs) -> Result<Vec<f32>, ort::Error> {
+    /// 跑一次图，返回各候选的逐字平均对数概率与输出缓存，不主动改写 `self.cache`。
+    fn run_once(&mut self, cache: Cache, step: StepInputs) -> Result<(Vec<f32>, Cache), ort::Error> {
         let n = step.nodes.len() as i64;
         let b = step.lengths.len() as i64;
         let w = step.width as i64;
@@ -173,12 +173,37 @@ impl OnnxScorer {
         ])?;
         let scores = outputs["scores"].try_extract_tensor::<f32>()?.1.to_vec();
         let missing = || ort::Error::new("lm_step returned no cache");
-        self.cache = Some(Cache {
+        let next = Cache {
             k: outputs.remove("next_k").ok_or_else(missing)?,
             v: outputs.remove("next_v").ok_or_else(missing)?,
             h: outputs.remove("next_h").ok_or_else(missing)?,
             z: outputs.remove("next_z").ok_or_else(missing)?,
-        });
+        };
+        Ok((scores, next))
+    }
+
+    /// 跑一次图，把新节点追加进 `self.cache`，返回各候选的逐字平均对数概率。
+    fn run(&mut self, cache: Cache, step: StepInputs) -> Result<Vec<f32>, ort::Error> {
+        let (scores, next) = self.run_once(cache, step)?;
+        self.cache = Some(next);
+        Ok(scores)
+    }
+
+    /// 在已有非空预热上文缓存时，用一次性单 `[BOS]` 临时缓存计算空前文无条件对数概率，
+    /// 跑完即释放临时缓存，绝不驱逐已预热的 64 字上文 KV-Cache（供九键滑行贝叶斯 PMI 零驱逐复用）。
+    fn score_unconditioned_ephemeral(
+        &mut self,
+        bodies: &[Vec<u32>],
+        longest: usize,
+    ) -> Result<Vec<f32>, ort::Error> {
+        if 1 + longest > self.info.max_positions {
+            return Ok(Vec::new());
+        }
+        let mut tmp_prefixes = PrefixCache::default();
+        let ctx_step = tmp_prefixes.encode_context(&[self.info.bos]);
+        let (_, bos_cache) = self.run_once(self.empty_cache()?, ctx_step)?;
+        let body_step = tmp_prefixes.keystroke(bodies);
+        let (scores, _) = self.run_once(bos_cache, body_step)?;
         Ok(scores)
     }
 
@@ -196,6 +221,14 @@ impl OnnxScorer {
             .map(|c| self.vocabulary.encode(c))
             .collect();
         let longest = bodies.iter().map(Vec::len).max().unwrap_or(0);
+        // 当请求空前文（如九键滑行 PMI 无条件基线）且当前已持有一份非空上文 KV-Cache 时，
+        // 走一次性 `[BOS]` 临时缓存以免驱逐后台已预热好的 64 字上文缓存。
+        if context.is_empty()
+            && self.cache.is_some()
+            && self.context.as_deref().is_some_and(|c| !c.is_empty())
+        {
+            return self.score_unconditioned_ephemeral(&bodies, longest);
+        }
         if !self.encode_context(context, longest)? {
             return Ok(Vec::new());
         }

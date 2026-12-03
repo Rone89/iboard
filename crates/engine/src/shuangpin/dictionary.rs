@@ -1,7 +1,8 @@
 //! `ShuangpinDictionary` (schemes-lang.md §1.7): series generation over decoded quanpin segments, the helpcode caches (overlays.md §5.1), and online rows. Pins, removals, frequency learning and phrases are written by the session through `user_dictionary` (see `ime::registry`), so the reference's word writers are not ported here. The Google sentence lines are gone; the lattice sentence goes in at `whole_sentence_insert_position` with nothing extra (overlays.md §2.2).
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 
 use super::mid_sentence::{
     satisfies_syllable_helpcodes, syllable_helpcode_matches, syllable_helpcodes_signature,
@@ -136,6 +137,11 @@ pub struct ShuangpinDictionary {
     typo_generation: u64,
     /// 当前请求允许纠错整句坐首选（`ShuangpinEngine` 按请求判断：整串带触点、没有辅助码、内置方案），而且 `lead_margin` 不是无穷大。为真时触点签名多一个标记，这样的答案和不允许时的答案各存各的缓存，不允许的请求（例如末尾单辅助码）读到的整句答案与没有首选规则时逐字节相同。
     lead_allowed: bool,
+    /// 双拼 26/27 键滑行映射表（按当前方案惰性堆上构建，避免增大 `ShuangpinDictionary` 栈帧）。
+    glide_table: OnceLock<Box<crate::pinyin::glide::ShuangpinGlideTable>>,
+    /// 按全拼首字母 `a..=z` 懒加载的双拼高频滑行词表缓存（首次双拼滑行时按需在堆上分配）。
+    glide_lexicon_cache:
+        RefCell<Option<Box<[Option<Vec<crate::pinyin::glide::ShuangpinGlideLexiconEntry>>; 26]>>>,
 }
 
 impl ShuangpinDictionary {
@@ -191,6 +197,8 @@ impl ShuangpinDictionary {
             typo_profile,
             typo_generation,
             lead_allowed: false,
+            glide_table: OnceLock::new(),
+            glide_lexicon_cache: RefCell::new(None),
         }
     }
 
@@ -645,7 +653,11 @@ impl ShuangpinDictionary {
                 &options,
                 &mut self.rerankers,
                 &self.rescoring_context,
-                DecodedSentences { paths, typo: None },
+                DecodedSentences {
+                    paths,
+                    typo: None,
+                    extra_typos: Vec::new(),
+                },
             );
             return;
         }
@@ -1095,6 +1107,138 @@ impl ShuangpinDictionary {
         self.double_helpcode_cache.clear();
         self.personal_scored_keys.clear();
         self.typo_span_cache.clear();
+        *self.glide_lexicon_cache.borrow_mut() = None;
+    }
+
+    /// 获取当前双拼方案对应的 26/27 键滑行表（按方案惰性在堆上构建一次）。
+    pub fn glide_table(&self) -> &crate::pinyin::glide::ShuangpinGlideTable {
+        self.glide_table
+            .get_or_init(|| Box::new(crate::pinyin::glide::ShuangpinGlideTable::build(self.profile)))
+            .as_ref()
+    }
+
+    /// 按起手双拼首键集合懒加载对应的双拼高频滑行词表缓存。
+    pub fn with_glide_lexicon_for_shuangpin_starts(
+        &self,
+        shuangpin_starts: &[u8],
+        mut f: impl FnMut(&[crate::pinyin::glide::ShuangpinGlideLexiconEntry]),
+    ) {
+        let qp_initials = self
+            .glide_table()
+            .quanpin_initials_for_shuangpin_starts(shuangpin_starts);
+        let mut cache_guard = self.glide_lexicon_cache.borrow_mut();
+        let cache = cache_guard.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        for initial in qp_initials {
+            if !initial.is_ascii_lowercase() {
+                continue;
+            }
+            let slot = usize::from(initial - b'a');
+            let entries = cache[slot].get_or_insert_with(|| {
+                self.database
+                    .top_shuangpin_glide_lexicon_for_initial(initial, self.profile)
+            });
+            if !entries.is_empty() {
+                f(entries);
+            }
+        }
+    }
+
+    /// 双拼滑行用的全拼规范键权重与语境重排（与 `QuanpinDictionary::best_weights_with_context` 同源，复用双拼持有的静态二元表、搭配语法库与个人模型）。
+    pub fn best_weights_with_context(
+        &self,
+        keys: &[String],
+        extra_context: Option<&str>,
+    ) -> HashMap<String, i64> {
+        let personal = self.personal.model();
+        let has_personal = !personal.is_empty();
+        let extra = extra_context.unwrap_or("").trim();
+        let has_context = !self.rescoring_context.is_empty() || !extra.is_empty();
+        if !has_personal && !has_context {
+            return self
+                .database
+                .query_exact_keys_per_key(keys, 1)
+                .into_iter()
+                .filter_map(|(key, rows)| rows.first().map(|row| (key, row.weight)))
+                .collect();
+        }
+        let mut combined_context = String::new();
+        if !self.rescoring_context.is_empty() {
+            combined_context.push_str(&self.rescoring_context);
+        }
+        if !extra.is_empty() {
+            combined_context.push_str(extra);
+        }
+        let chars: Vec<char> = combined_context.chars().collect();
+        let mut static_prefixes: Vec<String> = Vec::with_capacity(2);
+        for tail_len in [2usize, 1] {
+            if chars.len() >= tail_len {
+                static_prefixes.push(chars[chars.len() - tail_len..].iter().collect());
+            }
+        }
+        let context_window = if !has_personal || chars.is_empty() {
+            None
+        } else {
+            (1..=chars.len().min(3)).rev().find_map(|tail_len| {
+                let suffix: String = chars[chars.len() - tail_len..].iter().collect();
+                let ctx = personal.context(None, Some(&suffix));
+                (ctx.context_total > 0).then_some(ctx)
+            })
+        };
+        let gram_db = self.collocation_db.as_deref().filter(|_| {
+            !combined_context.is_empty() && self.sentence_association.collocation_weight > 0.0
+        });
+        let gram_config = crate::lattice::octagram::GramConfig::default();
+        self.database
+            .query_exact_keys_per_key(keys, 3)
+            .into_iter()
+            .filter_map(|(key, rows)| {
+                let mut best_weight = 0.0f64;
+                for row in rows {
+                    let mut weight = row.weight.max(1) as f64;
+                    if !static_prefixes.is_empty() {
+                        let mut best_pmi = 0.0f32;
+                        for prefix in &static_prefixes {
+                            let pmi = self.sentence_tables.bigram_score(prefix, &row.value);
+                            if pmi > best_pmi {
+                                best_pmi = pmi;
+                            }
+                        }
+                        if best_pmi > 0.0 {
+                            let bigram_factor = (f64::from(best_pmi) * 0.45).min(1.6).exp();
+                            weight *= bigram_factor;
+                        }
+                    }
+                    if let Some(gram) = gram_db {
+                        let gram_score =
+                            gram.query(&combined_context, &row.value, false, &gram_config);
+                        let gram_gain =
+                            (gram_score - gram_config.non_collocation_penalty).max(0.0);
+                        if gram_gain > 0.0 {
+                            let gram_factor = (gram_gain * 0.35).min(2.0).exp();
+                            weight *= gram_factor;
+                        }
+                    }
+                    if has_personal {
+                        let count = personal.word_count(&row.value);
+                        if count > 0 {
+                            let personal_factor = (1.0 + f64::from(count).ln_1p() * 0.75).min(4.0);
+                            weight *= personal_factor;
+                        }
+                        if let Some(ctx) = context_window.as_ref() {
+                            let prob = personal.probability(ctx, &row.value);
+                            if prob > 0.0 {
+                                let context_factor = (1.0 + prob * 6.0).min(3.0);
+                                weight *= context_factor;
+                            }
+                        }
+                    }
+                    if weight > best_weight {
+                        best_weight = weight;
+                    }
+                }
+                (best_weight > 0.0).then_some((key, best_weight.min(i64::MAX as f64) as i64))
+            })
+            .collect()
     }
 }
 

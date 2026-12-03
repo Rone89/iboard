@@ -195,6 +195,7 @@ impl InputSession {
                 text.push(' ');
             }
             if contains_english || selected.source == CandidateSource::EnglishDictionary {
+                self.rejected_glide_readings = None;
                 self.reset_composition();
                 self.chain.reset();
                 return KeyResult::committed(text);
@@ -241,6 +242,7 @@ impl InputSession {
                 }
             }
             self.chain.last_pick = pick;
+            self.rejected_glide_readings = None;
             self.reset_composition();
             return KeyResult {
                 handled: true,
@@ -439,11 +441,14 @@ impl InputSession {
                 )
             };
         let opens_composition = self.phrase_progress.word.is_empty();
-        if self.selection_completes_composition(&selected) {
+        if self.glide_lattice.is_some()
+            && self.selection_completes_composition(&selected)
+        {
             self.observe_confirmed_glide_calibration(&selected);
         } else {
-            self.pending_glide_calibration = None;
+            self.glide_lattice = None;
         }
+        self.rejected_glide_readings = None;
         let transition = self.advance_composition_after_selection(&selected);
         self.record_context_into(
             &mut diagnostic,

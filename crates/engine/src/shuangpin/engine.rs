@@ -782,6 +782,32 @@ impl ShuangpinEngine {
         self.dictionary.find_candidate(key, value)
     }
 
+    pub fn glide_table(&self) -> &crate::pinyin::glide::ShuangpinGlideTable {
+        self.dictionary.glide_table()
+    }
+
+    pub fn with_glide_lexicon_for_shuangpin_starts(
+        &self,
+        shuangpin_starts: &[u8],
+        f: impl FnMut(&[crate::pinyin::glide::ShuangpinGlideLexiconEntry]),
+    ) {
+        self.dictionary
+            .with_glide_lexicon_for_shuangpin_starts(shuangpin_starts, f);
+    }
+
+    pub fn best_weights_with_context(
+        &self,
+        keys: &[String],
+        extra_context: Option<&str>,
+    ) -> std::collections::HashMap<String, i64> {
+        self.dictionary
+            .best_weights_with_context(keys, extra_context)
+    }
+
+    pub fn set_rescoring_context(&mut self, context: &str) {
+        self.dictionary.set_rescoring_context(context);
+    }
+
     fn set_key_touches(&mut self, request: &QueryRequest) {
         self.dictionary.set_key_touches(
             &request.key_touches,

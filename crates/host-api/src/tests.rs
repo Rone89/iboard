@@ -3722,6 +3722,97 @@ fn preview_glide_returns_candidates_without_mutating_active_composition() {
     read(msime_client_destroy(handle));
 }
 
+#[test]
+fn ffi_glide_supports_english_only_reading_scores_semicolon_and_landscape() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["resources", "dictionaries"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        rusqlite::Connection::open(dir.path().join(name).join("msime-english.db"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE english_words(word TEXT,display TEXT,weight INTEGER);
+                 INSERT INTO english_words VALUES('hello','hello',5000),('world','world',4000);",
+            )
+            .unwrap();
+    }
+    let handle = test_host_with_pinyin_fixture(dir.path(), chinese_preferences());
+    read(msime_client_focus(handle, true));
+
+    // 1. `english_only: true` + `landscape: true` 返回纯英文词且不改中文会话状态。
+    let mut en_req: Value = serde_json::from_str(&glide_request("hello")).unwrap();
+    en_req["english_only"] = json!(true);
+    en_req["landscape"] = json!(true);
+    let encoded = en_req.to_string();
+    let en_res = read(unsafe { msime_client_glide(handle, encoded.as_ptr(), encoded.len()) });
+    assert_eq!(en_res["ok"], true, "{en_res}");
+    assert_eq!(en_res["value"]["handled"], true, "{en_res}");
+    assert_eq!(en_res["value"]["view"]["preedit"], "hello", "{en_res}");
+    assert!(
+        en_res["value"]["view"]["candidates"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["text"] == "hello")),
+        "{en_res}"
+    );
+
+    // 2. 合法 `readings` + `reading_scores` + `semicolon` 正常被接受；长度不齐的 `reading_scores` 被拒绝。
+    let mut scored_req: Value = serde_json::from_str(&glide_request("nihao")).unwrap();
+    scored_req["readings"] = json!(["nihao", "ni"]);
+    scored_req["reading_scores"] = json!([-1.2, -4.5]);
+    scored_req["semicolon"] = json!([360.0, 60.0]);
+    scored_req["landscape"] = json!(true);
+    scored_req["preview"] = json!(true);
+    let encoded = scored_req.to_string();
+    let ok_res = read(unsafe { msime_client_glide(handle, encoded.as_ptr(), encoded.len()) });
+    assert_eq!(ok_res["ok"], true, "{ok_res}");
+    assert_eq!(ok_res["value"]["handled"], true, "{ok_res}");
+
+    scored_req["reading_scores"] = json!([-1.2]);
+    let bad = scored_req.to_string();
+    let bad_res = read(unsafe { msime_client_glide(handle, bad.as_ptr(), bad.len()) });
+    assert_eq!(bad_res["ok"], false, "mismatched reading_scores must fail: {bad_res}");
+    read(msime_client_destroy(handle));
+}
+
+#[test]
+fn ffi_glide_calibration_offsets_exports_learned_portrait_and_landscape_bias() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = test_host_with_pinyin_fixture(dir.path(), chinese_preferences());
+    read(msime_client_focus(handle, true));
+
+    // 空指针与未达起效门槛时均返回 false。
+    assert!(!unsafe { msime_client_glide_calibration_offsets(handle, false, std::ptr::null_mut()) });
+    let mut out = [0.0f32; 52];
+    assert!(!unsafe { msime_client_glide_calibration_offsets(handle, false, out.as_mut_ptr()) });
+
+    // 构造右偏 +0.24 键宽的竖屏 `nihao` 轨迹并连续确认 4 次，验证 C ABI 导出竖屏正偏且横屏仍隔离。
+    let mut req: Value = serde_json::from_str(&glide_request("nihao")).unwrap();
+    let kw = req["key_width"].as_f64().unwrap();
+    if let Some(points) = req["points"].as_array_mut() {
+        for p in points {
+            if let Some(arr) = p.as_array_mut() {
+                arr[0] = json!(arr[0].as_f64().unwrap() + kw * 0.24);
+            }
+        }
+    }
+    let encoded = req.to_string();
+    for _ in 0..4 {
+        let g = read(unsafe { msime_client_glide(handle, encoded.as_ptr(), encoded.len()) });
+        assert_eq!(g["ok"], true, "{g}");
+        let gen = g["value"]["view"]["generation"].as_u64().unwrap();
+        let sel = read(msime_client_select(handle, gen, 0));
+        assert_eq!(sel["ok"], true, "{sel}");
+    }
+    assert!(unsafe { msime_client_glide_calibration_offsets(handle, false, out.as_mut_ptr()) });
+    let idx_n = usize::from(b'n' - b'a');
+    assert!(
+        out[idx_n * 2] > 0.04,
+        "expected positive portrait x bias for 'n', got {}",
+        out[idx_n * 2]
+    );
+    assert!(!unsafe { msime_client_glide_calibration_offsets(handle, true, out.as_mut_ptr()) });
+    read(msime_client_destroy(handle));
+}
+
 /// 26 个字母键排成一行，键宽 10、键高 10，`id` 是代次。
 fn touch_geometry_json(id: u32) -> String {
     let keys: Vec<Value> = (0..26)

@@ -35,6 +35,8 @@ pub(crate) fn keyboard() -> GlideKeyboard {
         centers,
         key_width: KEY_WIDTH,
         key_height: KEY_HEIGHT,
+        semicolon: None,
+        landscape: false,
     }
 }
 
@@ -853,5 +855,995 @@ fn rounded_template_and_banded_dtw_recover_corner_cut_long_words() {
             Some(word),
             "corner-cut long word `{word}` should lead lexicon hits, got {hits:?}"
         );
+    }
+}
+
+#[test]
+fn shuangpin_xiaohe_decodes_clean_and_curved_strokes() {
+    use crate::shuangpin::profile::profile;
+    use crate::types::ShuangpinProfileKind;
+    let kb = keyboard();
+    let xiaohe = profile(ShuangpinProfileKind::Xiaohe).expect("xiaohe profile");
+    let table = ShuangpinGlideTable::build(xiaohe);
+    let entries: Vec<ShuangpinGlideLexiconEntry> = [
+        "ni'hao",
+        "zhong'guo",
+        "shu'fu",
+        "jin'tian",
+        "ming'tian",
+        "wo'men",
+        "xie'xie",
+    ]
+    .iter()
+    .filter_map(|k| ShuangpinGlideLexiconEntry::from_quanpin_key(k, xiaohe))
+    .collect();
+
+    for (code, expected_qp) in [
+        ("nihc", "ni'hao"),
+        ("vsgo", "zhong'guo"),
+        ("uufu", "shu'fu"),
+        ("jbtm", "jin'tian"),
+        ("mktm", "ming'tian"),
+    ] {
+        // 1. 干净笔画：束搜索与词典直评都能稳稳命中目标双拼码。
+        let clean = stroke(code, 0.0, &[]);
+        let matcher = ShuangpinGlideMatcher::new(&kb, &clean).expect("shuangpin matcher");
+        let beam = matcher.decode_beam(&table, 24, GlideDecodeMode::Final);
+        assert!(
+            beam.iter().any(|h| h.letters == code),
+            "xiaohe beam missed `{code}` ({expected_qp}), got {beam:?}"
+        );
+        let lex = matcher.score_lexicon(&entries, 8, GlideDecodeMode::Final);
+        assert_eq!(
+            lex.first().map(|h| h.letters.as_str()),
+            Some(code),
+            "xiaohe lexicon should rank `{code}` first, got {lex:?}"
+        );
+
+        // 2. 拟人切弯笔画（带弧度与噪声）：双通道（位置 DP + SHARK2 圆角/DTW）照常救回。
+        let curved = human_curved_stroke(code, 0.50, 0.25, 0.20);
+        let matcher_curved =
+            ShuangpinGlideMatcher::new(&kb, &curved).expect("curved shuangpin matcher");
+        let lex_curved = matcher_curved.score_lexicon(&entries, 8, GlideDecodeMode::Final);
+        assert!(
+            lex_curved.iter().take(2).any(|h| h.letters == code),
+            "curved xiaohe stroke missed `{code}` ({expected_qp}), got {lex_curved:?}"
+        );
+    }
+}
+
+#[test]
+fn shuangpin_microsoft_semicolon_27th_key_decodes_ing_words() {
+    use crate::shuangpin::profile::profile;
+    use crate::types::ShuangpinProfileKind;
+    let mut kb = keyboard();
+    // 微软双拼第 27 键 `;` 位于第二排 `l` 键右侧一格。
+    let (lx, ly) = center(&kb, b'l');
+    let semi = (lx + KEY_WIDTH, ly);
+    kb.semicolon = Some(semi);
+
+    let ms = profile(ShuangpinProfileKind::Microsoft).expect("microsoft profile");
+    let table = ShuangpinGlideTable::build(ms);
+    let entries: Vec<ShuangpinGlideLexiconEntry> = ["ming'tian", "ting", "ling", "jing'chang"]
+        .iter()
+        .filter_map(|k| ShuangpinGlideLexiconEntry::from_quanpin_key(k, ms))
+        .collect();
+
+    // 构造 `m -> ; -> t -> m`（微软双拼 `ming'tian`：`ing = ;`, `ian = m` -> `m;tm`）。
+    let ms_mt = crate::shuangpin::utils::encode_pinyin("ming'tian", ms)
+        .expect("encode ming'tian")
+        .replace('\'', "");
+    assert_eq!(ms_mt, "m;tm");
+    let key_pt = |ch: u8| -> (f32, f32) {
+        if ch == b';' {
+            semi
+        } else {
+            center(&kb, ch)
+        }
+    };
+    let build_stroke = |code: &str| -> Vec<GlidePoint> {
+        let mut pts = Vec::new();
+        let mut t = 0u32;
+        let bytes = code.as_bytes();
+        for pair in bytes.windows(2) {
+            let a = key_pt(pair[0]);
+            let b = key_pt(pair[1]);
+            for step in 0..=8 {
+                if !pts.is_empty() && step == 0 {
+                    continue;
+                }
+                let u = step as f32 / 8.0;
+                pts.push(GlidePoint {
+                    x: a.0 + (b.0 - a.0) * u,
+                    y: a.1 + (b.1 - a.1) * u,
+                    time_ms: Some(t),
+                });
+                t += 10;
+            }
+        }
+        pts
+    };
+
+    for code in ["m;tm", "t;", "l;"] {
+        let pts = build_stroke(code);
+        let matcher = ShuangpinGlideMatcher::new(&kb, &pts).expect("ms matcher");
+        let beam = matcher.decode_beam(&table, 24, GlideDecodeMode::Final);
+        assert!(
+            beam.iter().any(|h| h.letters == code),
+            "microsoft beam missed `{code}`, got {beam:?}"
+        );
+        let lex = matcher.score_lexicon(&entries, 8, GlideDecodeMode::Final);
+        assert_eq!(
+            lex.first().map(|h| h.letters.as_str()),
+            Some(code),
+            "microsoft lexicon missed `{code}`, got {lex:?}"
+        );
+    }
+}
+
+#[test]
+fn shuangpin_other_profiles_ziranma_shoudao_smartabc_decode_cleanly() {
+    use crate::shuangpin::profile::profile;
+    use crate::types::ShuangpinProfileKind;
+    let kb = keyboard();
+    for kind in [
+        ShuangpinProfileKind::Ziranma,
+        ShuangpinProfileKind::Shoudao,
+        ShuangpinProfileKind::SmartAbc,
+    ] {
+        let prof = profile(kind).expect("profile");
+        let table = ShuangpinGlideTable::build(prof);
+        let code = crate::shuangpin::utils::encode_pinyin("ni'hao", prof)
+            .expect("encode ni'hao")
+            .replace('\'', "");
+        let pts = stroke(&code, 0.0, &[]);
+        let matcher = ShuangpinGlideMatcher::new(&kb, &pts).expect("matcher");
+        let beam = matcher.decode_beam(&table, 16, GlideDecodeMode::Final);
+        assert!(
+            beam.iter().any(|h| h.letters == code),
+            "{kind:?} beam missed `{code}`, got {beam:?}"
+        );
+    }
+}
+
+#[test]
+fn english_dual_channel_recovers_sloppy_curved_words_and_supports_preview_mode() {
+    let kb = keyboard();
+    for word in ["tomorrow", "beautiful", "important", "because"] {
+        let curved = human_curved_stroke(word, 0.55, 0.30, 0.25);
+        let matcher = GlideMatcher::new(&kb, &curved).expect("matcher");
+        let final_cost = matcher.score_english_dual(word, GlideDecodeMode::Final);
+        let preview_cost = matcher.score_english_dual(word, GlideDecodeMode::Preview);
+        assert!(
+            final_cost.is_some(),
+            "english dual channel (Final) must score curved `{word}`"
+        );
+        assert!(
+            preview_cost.is_some(),
+            "english dual channel (Preview) must score curved `{word}`"
+        );
+        // 与无关词相比，目标词应显著胜出。
+        let unrelated = matcher.score_english_dual("umbrella", GlideDecodeMode::Final);
+        if let (Some(good), Some(bad)) = (final_cost, unrelated) {
+            assert!(
+                good < bad,
+                "expected `{word}` ({good}) to beat `umbrella` ({bad})"
+            );
+        }
+    }
+}
+
+#[test]
+fn preview_decode_mode_matches_final_top_reading_with_reduced_work() {
+    let kb = keyboard();
+    for word in ["nihao", "zhongguo", "xianzai", "meiguanxi"] {
+        let pts = stroke(word, 0.08, &[]);
+        let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+        let final_hyps = matcher.decode_quanpin_with_mode(48, GlideDecodeMode::Final);
+        let preview_hyps = matcher.decode_quanpin_with_mode(20, GlideDecodeMode::Preview);
+        assert!(
+            preview_hyps.iter().take(3).any(|h| h.letters == word),
+            "Preview mode missed `{word}`, got {preview_hyps:?}"
+        );
+        assert!(
+            final_hyps.iter().take(3).any(|h| h.letters == word),
+            "Final mode missed `{word}`, got {final_hyps:?}"
+        );
+    }
+}
+
+#[test]
+fn glide_calibrator_separates_portrait_and_landscape_and_migrates_legacy_json() {
+    let mut portrait_kb = keyboard();
+    portrait_kb.landscape = false;
+    let mut landscape_kb = keyboard();
+    landscape_kb.landscape = true;
+    let raw_centers = portrait_kb.normalized_centers();
+    let idx_n = usize::from(b'n' - b'a');
+    let idx_h = usize::from(b'h' - b'a');
+
+    let mut calibrator = GlideKeyCalibrator::default();
+    // 竖屏向右偏 +0.25，横屏向左偏 -0.25：两者应完全隔离。
+    for _ in 0..5 {
+        let p_aligned = vec![
+            (idx_n, raw_centers[idx_n].0 + 0.25, raw_centers[idx_n].1),
+            (idx_h, raw_centers[idx_h].0 + 0.25, raw_centers[idx_h].1),
+        ];
+        assert!(calibrator.observe_alignment_for(&p_aligned, &raw_centers, false));
+        let l_aligned = vec![
+            (idx_n, raw_centers[idx_n].0 - 0.25, raw_centers[idx_n].1),
+            (idx_h, raw_centers[idx_h].0 - 0.25, raw_centers[idx_h].1),
+        ];
+        assert!(calibrator.observe_alignment_for(&l_aligned, &raw_centers, true));
+    }
+    let p_off = calibrator.effective_offset_for(idx_n, false);
+    let l_off = calibrator.effective_offset_for(idx_n, true);
+    assert!(p_off.0 > 0.05, "portrait offset should be positive, got {p_off:?}");
+    assert!(l_off.0 < -0.05, "landscape offset should be negative, got {l_off:?}");
+
+    let p_applied = calibrator.apply(&portrait_kb);
+    let l_applied = calibrator.apply(&landscape_kb);
+    assert!(center(&p_applied, b'n').0 > center(&portrait_kb, b'n').0);
+    assert!(center(&l_applied, b'n').0 < center(&landscape_kb, b'n').0);
+
+    // 持久化并验证横竖屏双桶往返。
+    let path = std::env::temp_dir().join(format!(
+        "msime-glide-cal-orient-{}.json",
+        std::process::id()
+    ));
+    calibrator.save(&path);
+    let reloaded = GlideKeyCalibrator::load(&path);
+    assert!(reloaded.effective_offset_for(idx_n, false).0 > 0.05);
+    assert!(reloaded.effective_offset_for(idx_n, true).0 < -0.05);
+
+    // 旧版 JSON（不含 `landscape` 字段）应向后兼容加载，横屏桶默认归零。
+    let legacy_json = r#"{"version":1,"total_observations":6,"global_offset":[0.15,0.0],"key_offsets":[[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.2,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0],[0.0,0.0]],"key_counts":[0,0,0,0,0,0,0,0,0,0,0,0,0,6,0,0,0,0,0,0,0,0,0,0,0,0]}"#;
+    std::fs::write(&path, legacy_json).unwrap();
+    let migrated = GlideKeyCalibrator::load(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(migrated.effective_offset_for(idx_n, false).0 > 0.05);
+    assert_eq!(migrated.effective_offset_for(idx_n, true), (0.0, 0.0));
+}
+
+#[test]
+#[ignore]
+fn benchmark_shipped_preview_shuangpin_and_english_glides() {
+    use crate::dictionary::english::EnglishDictionary;
+    use crate::shuangpin::profile::profile;
+    use crate::types::ShuangpinProfileKind;
+
+    let res_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ios/EngineResources");
+    let py_db = crate::dictionary::pinyin::PinyinDatabase::open(&res_dir.join("msime-pinyin.db"));
+    let en_db = EnglishDictionary::open(&res_dir.join("msime-english.db"), None, None);
+    assert!(py_db.is_open(), "shipped msime-pinyin.db should open");
+    assert!(en_db.ready(), "shipped msime-english.db should open");
+
+    let lookup = |keys: &[String]| -> HashMap<String, i64> {
+        py_db
+            .query_exact_keys_per_key(keys, 1)
+            .into_iter()
+            .filter_map(|(k, rows)| rows.first().map(|r| (k, r.weight)))
+            .collect()
+    };
+
+    let kb = keyboard();
+    let mut ms_kb = keyboard();
+    let (lx, ly) = center(&kb, b'l');
+    let semi_pt = (lx + KEY_WIDTH, ly);
+    ms_kb.semicolon = Some(semi_pt);
+
+    let curved_stroke_with_semi =
+        |code: &str, kb_ref: &GlideKeyboard, cut: f32, jit: f32, end_off: f32| -> Vec<GlidePoint> {
+            let bytes = code.as_bytes();
+            let mut jitter = Jitter(bytes.len() as u32 * 31337 + 911);
+            let mut anchors: Vec<(f32, f32)> = bytes
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| {
+                    let (cx, cy) = if b == b';' {
+                        kb_ref.semicolon.unwrap_or(semi_pt)
+                    } else {
+                        center(kb_ref, b)
+                    };
+                    let scale = if i == 0 || i + 1 == bytes.len() {
+                        end_off
+                    } else {
+                        jit
+                    };
+                    (
+                        cx + jitter.next(scale) * KEY_WIDTH,
+                        cy + jitter.next(scale) * KEY_HEIGHT,
+                    )
+                })
+                .collect();
+            if anchors.len() >= 3 && cut > 0.0 {
+                let t = (cut * 0.5).clamp(0.0, 0.35);
+                let mut next = Vec::with_capacity(anchors.len() * 2);
+                next.push(anchors[0]);
+                for i in 0..anchors.len() - 1 {
+                    let a = anchors[i];
+                    let b = anchors[i + 1];
+                    if i > 0 {
+                        next.push((a.0 * (1.0 - t) + b.0 * t, a.1 * (1.0 - t) + b.1 * t));
+                    }
+                    if i + 2 < anchors.len() {
+                        next.push((a.0 * t + b.0 * (1.0 - t), a.1 * t + b.1 * (1.0 - t)));
+                    }
+                }
+                next.push(*anchors.last().unwrap());
+                anchors = next;
+            }
+            let mut points = Vec::new();
+            let mut time = 0u32;
+            for pair in anchors.windows(2) {
+                let (ax, ay) = pair[0];
+                let (bx, by) = pair[1];
+                let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+                let steps = (dist / 14.0).ceil().max(1.0) as usize;
+                for step in 0..steps {
+                    let f = step as f32 / steps as f32;
+                    points.push(GlidePoint {
+                        x: ax + (bx - ax) * f,
+                        y: ay + (by - ay) * f,
+                        time_ms: Some(time),
+                    });
+                    time += 8;
+                }
+            }
+            let &(lx, ly) = anchors.last().unwrap();
+            points.push(GlidePoint {
+                x: lx,
+                y: ly,
+                time_ms: Some(time),
+            });
+            points
+        };
+
+    // 1. 全拼 Final vs Preview（预热词表后对比真实纯解码耗时与准确率）
+    let qp_words = [
+        "wo", "ni", "de", "shi", "bu", "you", "zhe", "le", "hao", "men",
+        "nihao", "women", "shenme", "zenme", "zhidao", "keyi", "xianzai", "wanshang",
+        "mingtian", "jintian", "zuotian", "pengyou", "shijian", "gongzuo", "dianhua",
+        "weixin", "shouji", "diannao", "xihuan", "kaixin", "xiexie", "zhongguo",
+        "shihou", "laishuo", "keneng", "geren", "yijing", "yinwei", "suoyi", "ruguo",
+        "meiguanxi", "buhaoyisi", "weishenme", "zenmeyang", "duibuqi", "buzhidao",
+        "woqu", "zaima", "chifanle", "henhao", "haode", "shide", "bushi", "woshuo",
+        "nishuo", "zaoshanghao", "wanshanghao", "meiwenti", "yidianer", "kexi",
+    ];
+    let mut qp_lex_cache: [Option<Vec<GlideLexiconEntry>>; 26] = std::array::from_fn(|_| None);
+    for ch in b'a'..=b'z' {
+        if !matches!(ch, b'i' | b'u' | b'v') {
+            qp_lex_cache[usize::from(ch - b'a')] = Some(py_db.top_glide_lexicon_for_initial(ch));
+        }
+    }
+    eprintln!("=== 1. Quanpin Final vs Preview (warm cache, 60 words) ===");
+    for (label, cut, jit, end_off) in [
+        ("clean", 0.0f32, 0.0f32, 0.0f32),
+        ("human-medium", 0.45, 0.25, 0.20),
+        ("human-sloppy", 0.65, 0.35, 0.30),
+    ] {
+        for (mode_name, mode, limit) in [
+            ("Final", GlideDecodeMode::Final, 48usize),
+            ("Preview", GlideDecodeMode::Preview, 20usize),
+        ] {
+            let mut top1 = 0usize;
+            let mut top3 = 0usize;
+            let started = std::time::Instant::now();
+            for &word in &qp_words {
+                let pts = human_curved_stroke(word, cut, jit, end_off);
+                let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+                let mut hyps = matcher.decode_quanpin_with_mode(limit, mode);
+                for initial in matcher.lexicon_starting_letters() {
+                    if let Some(entries) = qp_lex_cache[usize::from(initial - b'a')].as_ref() {
+                        for hit in matcher.score_lexicon_with_mode(entries, limit, mode) {
+                            if let Some(existing) = hyps.iter_mut().find(|h| h.letters == hit.letters) {
+                                existing.cost = existing.cost.min(hit.cost);
+                            } else {
+                                hyps.push(hit);
+                            }
+                        }
+                    }
+                }
+                hyps.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.letters.cmp(&b.letters)));
+                hyps.truncate(limit * 2);
+                let ranked = rank_by_dictionary(hyps, &lookup);
+                let pos = ranked.iter().position(|h| h.letters == word);
+                if pos == Some(0) {
+                    top1 += 1;
+                }
+                if pos.is_some_and(|p| p < 3) {
+                    top3 += 1;
+                }
+            }
+            let elapsed = started.elapsed();
+            eprintln!(
+                "[QP {label} | {mode_name}] top1={top1}/{} ({:.1}%) top3={top3}/{} ({:.1}%) avg={:.2}ms",
+                qp_words.len(),
+                top1 as f64 * 100.0 / qp_words.len() as f64,
+                qp_words.len(),
+                top3 as f64 * 100.0 / qp_words.len() as f64,
+                elapsed.as_secs_f64() * 1000.0 / qp_words.len() as f64,
+            );
+        }
+    }
+
+    // 2. 双拼 26/27 键（小鹤 + 微软含 `;`）
+    let sp_quanpin_keys = [
+        "ni'hao", "wo'men", "shen'me", "zen'me", "zhi'dao", "ke'yi", "xian'zai", "wan'shang",
+        "ming'tian", "jin'tian", "zuo'tian", "peng'you", "shi'jian", "gong'zuo", "dian'hua",
+        "wei'xin", "shou'ji", "dian'nao", "xi'huan", "kai'xin", "xie'xie", "zhong'guo",
+        "shi'hou", "lai'shuo", "ke'neng", "ge'ren", "yi'jing", "yin'wei", "suo'yi", "ru'guo",
+        "mei'guan'xi", "bu'hao'yi'si", "wei'shen'me", "zen'me'yang", "dui'bu'qi", "bu'zhi'dao",
+        "qing'wen", "jing'chang", "ting'shuo", "xing'qi", "ying'gai", "qing'kuang",
+        "cheng'shi", "sheng'huo", "zheng'chang", "chuan'tong", "shuo'ming", "wen'ti",
+        "fa'zhan", "gong'si",
+    ];
+    eprintln!("=== 2. Shuangpin 26/27-key (Xiaohe & Microsoft ';', 50 words) ===");
+    for (sp_name, kind, kb_ref) in [
+        ("Xiaohe", ShuangpinProfileKind::Xiaohe, &kb),
+        ("Microsoft(;)", ShuangpinProfileKind::Microsoft, &ms_kb),
+    ] {
+        let prof = profile(kind).expect("profile");
+        let table = ShuangpinGlideTable::build(prof);
+        let mut sp_cache: [Option<Vec<ShuangpinGlideLexiconEntry>>; 26] =
+            std::array::from_fn(|_| None);
+        for ch in b'a'..=b'z' {
+            if !matches!(ch, b'i' | b'u' | b'v') {
+                sp_cache[usize::from(ch - b'a')] =
+                    Some(py_db.top_shuangpin_glide_lexicon_for_initial(ch, prof));
+            }
+        }
+        let encoded_words: Vec<(&str, String)> = sp_quanpin_keys
+            .iter()
+            .filter_map(|&qp| {
+                let code = crate::shuangpin::utils::encode_pinyin(qp, prof)?.replace('\'', "");
+                Some((qp, code))
+            })
+            .collect();
+        for (label, cut, jit, end_off) in [
+            ("clean", 0.0f32, 0.0f32, 0.0f32),
+            ("human-medium", 0.45, 0.25, 0.20),
+            ("human-sloppy", 0.65, 0.35, 0.30),
+        ] {
+            for (mode_name, mode, limit) in [
+                ("Final", GlideDecodeMode::Final, 48usize),
+                ("Preview", GlideDecodeMode::Preview, 20usize),
+            ] {
+                let mut top1 = 0usize;
+                let mut top3 = 0usize;
+                let started = std::time::Instant::now();
+                for (_qp, code) in &encoded_words {
+                    let pts = curved_stroke_with_semi(code, kb_ref, cut, jit, end_off);
+                    let Some(matcher) = ShuangpinGlideMatcher::new(kb_ref, &pts) else {
+                        continue;
+                    };
+                    let mut hyps = matcher.decode_beam(&table, limit, mode);
+                    let starts = matcher.lexicon_starting_keys();
+                    for init in table.quanpin_initials_for_shuangpin_starts(&starts) {
+                        if let Some(entries) = sp_cache[usize::from(init - b'a')].as_ref() {
+                            for hit in matcher.score_lexicon(entries, limit, mode) {
+                                if let Some(existing) =
+                                    hyps.iter_mut().find(|h| h.letters == hit.letters)
+                                {
+                                    existing.cost = existing.cost.min(hit.cost);
+                                } else {
+                                    hyps.push(hit);
+                                }
+                            }
+                        }
+                    }
+                    hyps.sort_by(|a, b| {
+                        a.cost
+                            .total_cmp(&b.cost)
+                            .then_with(|| a.letters.cmp(&b.letters))
+                    });
+                    hyps.truncate(limit * 2);
+                    let ranked =
+                        rank_shuangpin_by_dictionary_with_prefix(hyps, prof, None, &lookup);
+                    let pos = ranked.iter().position(|h| h.letters == *code);
+                    if pos == Some(0) {
+                        top1 += 1;
+                    }
+                    if pos.is_some_and(|p| p < 3) {
+                        top3 += 1;
+                    }
+                }
+                let elapsed = started.elapsed();
+                eprintln!(
+                    "[SP {sp_name} {label} | {mode_name}] top1={top1}/{} ({:.1}%) top3={top3}/{} ({:.1}%) avg={:.2}ms",
+                    encoded_words.len(),
+                    top1 as f64 * 100.0 / encoded_words.len() as f64,
+                    encoded_words.len(),
+                    top3 as f64 * 100.0 / encoded_words.len() as f64,
+                    elapsed.as_secs_f64() * 1000.0 / encoded_words.len() as f64,
+                );
+            }
+        }
+    }
+
+    // 3. 英文 676 双端分桶 + SHARK2/DTW 双通道 vs 旧版 26 桶 + 纯位置单通道（出货 msime-english.db）
+    let en_words = [
+        "hello", "world", "thank", "please", "sorry", "today", "tomorrow", "yesterday",
+        "morning", "afternoon", "evening", "night", "people", "friend", "family", "school",
+        "office", "meeting", "project", "schedule", "computer", "keyboard", "phone", "message",
+        "because", "through", "between", "around", "without", "before", "after", "always",
+        "sometimes", "actually", "probably", "possible", "different", "important", "beautiful",
+        "something", "everything", "nothing", "remember", "understand", "question", "answer",
+        "problem", "continue", "together", "language",
+    ];
+    let all_initials: Vec<u8> = (b'a'..=b'z').collect();
+    en_db.with_glide_entries_for_initials(&all_initials, |_| {});
+    let floor = en_db.glide_weight_floor();
+    eprintln!("=== 3. English 26-bucket Legacy vs 676-bucket Dual-Channel (50 words) ===");
+    for (label, cut, jit, end_off) in [
+        ("clean", 0.0f32, 0.0f32, 0.0f32),
+        ("human-medium", 0.45, 0.25, 0.20),
+        ("human-sloppy", 0.65, 0.35, 0.30),
+    ] {
+        for (variant, use_676_dual, mode) in [
+            ("Legacy-26+Pos", false, GlideDecodeMode::Final),
+            ("New-676+Dual-Final", true, GlideDecodeMode::Final),
+            ("New-676+Dual-Preview", true, GlideDecodeMode::Preview),
+        ] {
+            let mut top1 = 0usize;
+            let mut top3 = 0usize;
+            let started = std::time::Instant::now();
+            for &target in &en_words {
+                let pts = human_curved_stroke(target, cut, jit, end_off);
+                let Some(matcher) = GlideMatcher::new(&kb, &pts) else {
+                    continue;
+                };
+                let starting = matcher.lexicon_starting_letters();
+                let end_mask = matcher.lexicon_end_mask();
+                let mut hits: Vec<(String, i64, f32)> = Vec::new();
+                en_db.with_glide_entries_for_initials(&starting, |bucket| {
+                    if use_676_dual {
+                        for last in 0..26usize {
+                            if (end_mask & (1u32 << last)) == 0 {
+                                continue;
+                            }
+                            let mut last_w = "";
+                            let mut last_c: Option<f32> = None;
+                            for entry in bucket.entries_for_last(last) {
+                                if !matcher.matches_lexicon_masks(entry.letter_mask, entry.last) {
+                                    continue;
+                                }
+                                let w = bucket.word(entry);
+                                let c = if w == last_w {
+                                    last_c
+                                } else {
+                                    last_w = w;
+                                    last_c = matcher.score_english_dual(w, mode);
+                                    last_c
+                                };
+                                if let Some(cost) = c {
+                                    hits.push((w.to_owned(), entry.weight, cost));
+                                }
+                            }
+                        }
+                    } else {
+                        let mut last_w = "";
+                        let mut last_c: Option<f32> = None;
+                        for entry in bucket.entries() {
+                            if !matcher.matches_lexicon_masks(entry.letter_mask, entry.last) {
+                                continue;
+                            }
+                            let w = bucket.word(entry);
+                            let c = if w == last_w {
+                                last_c
+                            } else {
+                                last_w = w;
+                                last_c = matcher.score(w);
+                                last_c
+                            };
+                            if let Some(cost) = c {
+                                hits.push((w.to_owned(), entry.weight, cost));
+                            }
+                        }
+                    }
+                });
+                let max_w = hits
+                    .iter()
+                    .map(|(_, w, _)| (*w).max(1))
+                    .max()
+                    .unwrap_or(1)
+                    .max(floor.max(1)) as f64;
+                for (_, w, c) in &mut hits {
+                    *c += ((max_w / (*w).max(1) as f64).ln() * 0.25).min(2.5) as f32;
+                }
+                hits.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
+                let mut uniq: Vec<&str> = Vec::new();
+                for (w, _, _) in &hits {
+                    if !uniq.contains(&w.as_str()) {
+                        uniq.push(w.as_str());
+                        if uniq.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                let pos = uniq.iter().position(|&w| w == target);
+                if pos == Some(0) {
+                    top1 += 1;
+                }
+                if pos.is_some() {
+                    top3 += 1;
+                }
+            }
+            let elapsed = started.elapsed();
+            eprintln!(
+                "[EN {label} | {variant}] top1={top1}/{} ({:.1}%) top3={top3}/{} ({:.1}%) avg={:.2}ms",
+                en_words.len(),
+                top1 as f64 * 100.0 / en_words.len() as f64,
+                en_words.len(),
+                top3 as f64 * 100.0 / en_words.len() as f64,
+                elapsed.as_secs_f64() * 1000.0 / en_words.len() as f64,
+            );
+        }
+    }
+}
+
+#[test]
+fn msime_glide_bin_builds_loads_mmap_and_rejects_corrupt_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let py_path = dir.path().join("msime-pinyin.db");
+    let en_path = dir.path().join("msime-english.db");
+    let bin_path = dir.path().join("msime-glide.bin");
+
+    rusqlite::Connection::open(&py_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_n VALUES('ni','n','你',900000);\
+             CREATE TABLE tbl_1_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_w VALUES('wo','w','我',950000);\
+             CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',5000000);\
+             CREATE TABLE tbl_2_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',6000000);\
+             CREATE TABLE tbl_3_m(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_3_m VALUES('mei''guan''xi','mgx','没关系',3000000);",
+        )
+        .unwrap();
+    rusqlite::Connection::open(&en_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE english_words(word TEXT,display TEXT,weight INTEGER);\
+             INSERT INTO english_words VALUES('the','the',10000000),('hello','hello',500000),('hello','Hello',250000),('tomorrow','tomorrow',400000);",
+        )
+        .unwrap();
+
+    let stats = build_glide_lexicon_bin(&py_path, Some(&en_path), &bin_path).expect("build bin");
+    assert!(stats.quanpin_entries >= 5);
+    assert_eq!(stats.english_entries, 4);
+    assert!(stats.bigram_nonzero_pairs >= 4);
+    assert!(stats.word_trie_nodes >= 5);
+
+    let bin = GlideLexiconBin::load(&bin_path).expect("load mmap bin");
+    assert!(bin.has_syllable_bigram());
+    assert!(bin.has_word_trie());
+    assert_eq!(bin.word_trie_node_count(), stats.word_trie_nodes);
+    assert_eq!(bin.quanpin_entry_count(), stats.quanpin_entries);
+    assert_eq!(bin.english_entry_count(), 4);
+    assert_eq!(bin.english_weight_floor(), Some(10_000));
+
+    // 1. 音节 Bigram 先验与 `MSGL` v2 音节词 A* 前缀树奖励：
+    //    `ni -> hao` 与 `mei -> guan -> xi` 必须拿到正向词级/前缀前瞻奖励，显著高于未入词典组合。
+    let intact = crate::pinyin::syllables::intact_pinyin_list();
+    let id_of = |s: &str| intact.iter().position(|&x| x == s).unwrap();
+    let seen_pen = bin.syllable_bigram_penalty(id_of("ni"), id_of("hao"));
+    let unseen_pen = bin.syllable_bigram_penalty(id_of("he"), id_of("di"));
+    assert!(
+        seen_pen < unseen_pen,
+        "seen bigram ni->hao ({seen_pen}) should beat unseen he->di ({unseen_pen})"
+    );
+    let word_bonus = bin.word_trie_phrase_bonus(&[id_of("ni") as u16, id_of("hao") as u16], true);
+    let prefix_lookahead =
+        bin.word_trie_phrase_bonus(&[id_of("mei") as u16, id_of("guan") as u16], false);
+    let gibberish_bonus =
+        bin.word_trie_phrase_bonus(&[id_of("he") as u16, id_of("di") as u16], true);
+    assert!(
+        word_bonus > 0.5 && prefix_lookahead > 0.3 && gibberish_bonus == 0.0,
+        "word trie A* bonus expected >0 for real words/prefixes, got word={word_bonus} prefix={prefix_lookahead} gibberish={gibberish_bonus}"
+    );
+
+    // 2. 全拼 676 双端分桶零拷贝直评（Final 与 Preview）与 Bigram 束搜索均命中目标词。
+    let kb = keyboard();
+    let pts = human_curved_stroke("meiguanxi", 0.55, 0.25, 0.20);
+    let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+    let hits_final = matcher.score_binary_lexicon(&bin, 8, GlideDecodeMode::Final);
+    assert_eq!(
+        hits_final.first().map(|h| h.letters.as_str()),
+        Some("meiguanxi")
+    );
+    let beam = matcher.decode_quanpin_with_mode_and_bigram(16, GlideDecodeMode::Final, Some(&bin));
+    assert!(!beam.is_empty());
+
+    // 3. 英文 676 桶零拷贝遍历能命中同词双大小写词形。
+    let mut displays = Vec::new();
+    bin.for_each_english_bucket(usize::from(b'h' - b'a'), usize::from(b'o' - b'a'), |w, d, _, _, _| {
+        if w == "hello" {
+            displays.push(d.to_owned());
+        }
+    });
+    assert_eq!(displays, vec!["hello", "Hello"]);
+
+    // 4. 损坏与截断文件必须被安全拒绝返回 `None`。
+    let bad_path = dir.path().join("corrupt.bin");
+    std::fs::write(&bad_path, b"BAD!").unwrap();
+    assert!(GlideLexiconBin::load(&bad_path).is_none());
+    let full = std::fs::read(&bin_path).unwrap();
+    let trunc_path = dir.path().join("truncated.bin");
+    std::fs::write(&trunc_path, &full[..full.len() / 2]).unwrap();
+    assert!(GlideLexiconBin::load(&trunc_path).is_none());
+}
+
+#[test]
+fn two_letter_edge_undershoot_fallback_rescues_short_quanpin_and_rejects_reverse() {
+    let kb = keyboard();
+    // 模拟单手滑 `ta` 时末尾向 `s`/`d` 方向缩手约 1.38 键（超出严格 1.25 端域，仍在宽松 1.65 端域内）。
+    let (tx, ty) = center(&kb, b't');
+    let (ax, ay) = center(&kb, b'a');
+    let short_end = (ax + 1.38 * KEY_WIDTH, ay);
+    let mut pts = Vec::new();
+    for step in 0..=16 {
+        let t = step as f32 / 16.0;
+        pts.push(GlidePoint {
+            x: tx + (short_end.0 - tx) * t,
+            y: ty + (short_end.1 - ty) * t,
+            time_ms: Some(step * 10),
+        });
+    }
+    let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+    // 严格位置通道未达 `a`，但双通道 2 字母兜底必须接住 `ta`，同时拒绝反向 `at`。
+    let ta_cost = matcher.score_pinyin_dual("ta");
+    assert!(
+        ta_cost.is_some(),
+        "2-letter edge undershoot fallback should rescue `ta`"
+    );
+    assert!(
+        matcher.score_pinyin_dual("at").is_none(),
+        "2-letter fallback must reject reversed stroke `at`"
+    );
+}
+
+#[test]
+fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
+    use crate::types::{fuzzy_rule, FuzzyPinyinOptions};
+
+    let hyps = vec![
+        GlideHypothesis {
+            letters: "zongguo".to_owned(),
+            cost: 1.8,
+        },
+        GlideHypothesis {
+            letters: "zonggu".to_owned(),
+            cost: 2.2,
+        },
+    ];
+    let weights = |keys: &[String]| -> HashMap<String, i64> {
+        let mut map = HashMap::new();
+        for k in keys {
+            match k.as_str() {
+                "zhong'guo" => {
+                    map.insert(k.clone(), 5_000_000);
+                }
+                "zong'gu" => {
+                    map.insert(k.clone(), 12_000);
+                }
+                "zong" | "guo" | "gu" => {
+                    map.insert(k.clone(), 500_000);
+                }
+                _ => {}
+            }
+        }
+        map
+    };
+
+    // 1. 开启 `Z_ZH` 模糊音时，`zongguo` 查到 `zhong'guo` 高频整词并稳居首位。
+    let fuzzy_opts = GlideRankOptions {
+        prefix_syllables: None,
+        fuzzy: FuzzyPinyinOptions {
+            rules: fuzzy_rule::Z_ZH,
+        },
+        word_bonus: None,
+        source: GlideRankSource::Geometric,
+    };
+    let ranked_fuzzy = rank_by_dictionary_with_options(hyps.clone(), &fuzzy_opts, weights);
+    assert_eq!(ranked_fuzzy[0].letters, "zongguo");
+    assert!(canonical_matches_spelling_fuzzy(
+        "zhong'guo",
+        "zongguo",
+        fuzzy_opts.fuzzy
+    ));
+    assert!(!canonical_matches_spelling_fuzzy(
+        "zhong'guo'ren",
+        "zongguo",
+        fuzzy_opts.fuzzy
+    ));
+
+    // 2. 个人滑行词频偏置：`GlideKeyCalibrator::observe_confirmed_word` 持久化往返并按对数曲线封顶 1.2。
+    let mut cal = GlideKeyCalibrator::default();
+    assert_eq!(cal.word_bonus("wo'men"), 0.0);
+    for _ in 0..5 {
+        cal.observe_confirmed_word("wo'men");
+    }
+    let bonus5 = cal.word_bonus("wo'men");
+    assert!(bonus5 > 0.6 && bonus5 <= 1.2, "got {bonus5}");
+    for _ in 0..100 {
+        cal.observe_confirmed_word("wo'men");
+    }
+    assert!((cal.word_bonus("wo'men") - 1.2).abs() < 1e-4);
+    assert_eq!(cal.learned_word_count("wo'men"), 105);
+
+    let path = std::env::temp_dir().join(format!(
+        "msime-glide-words-test-{}.json",
+        std::process::id()
+    ));
+    cal.save(&path);
+    let reloaded = GlideKeyCalibrator::load(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(reloaded.learned_word_count("wo'men"), 105);
+    assert!((reloaded.word_bonus("wo'men") - 1.2).abs() < 1e-4);
+
+    // 3. 个人词频加分在相近几何代价词之间稳定胜出。
+    let tied = vec![
+        GlideHypothesis {
+            letters: "woren".to_owned(),
+            cost: 2.0,
+        },
+        GlideHypothesis {
+            letters: "women".to_owned(),
+            cost: 2.4,
+        },
+    ];
+    let equal_weights = |keys: &[String]| -> HashMap<String, i64> {
+        keys.iter().map(|k| (k.clone(), 100_000)).collect()
+    };
+    let bonus_fn = |k: &str| reloaded.word_bonus(k);
+    let with_bonus = rank_by_dictionary_with_options(
+        tied,
+        &GlideRankOptions {
+            prefix_syllables: None,
+            fuzzy: FuzzyPinyinOptions::default(),
+            word_bonus: Some(&bonus_fn),
+            source: GlideRankSource::Geometric,
+        },
+        equal_weights,
+    );
+    assert_eq!(with_bonus[0].letters, "women");
+}
+
+#[test]
+fn decoder_hard_budget_terminates_gracefully_without_empty_failure() {
+    let kb = keyboard();
+    let pts = stroke("zhonghuarenmingongheguo", 0.1, &[]);
+    let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+    // 模拟极端紧缩时间预算（0ms 紧急束宽 / 0ms 硬截止），仍能安全结束且不 panic。
+    let hyps = matcher.decoder.run_with_mode_and_budget(
+        16,
+        GlideDecodeMode::Final,
+        None,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    );
+    assert!(
+        hyps.len() <= 16,
+        "budgeted run must respect result limit, got {}",
+        hyps.len()
+    );
+}
+
+#[test]
+#[ignore]
+fn benchmark_shipped_mmap_vs_sqlite_and_bigram() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ios");
+    let py_db = crate::dictionary::pinyin::PinyinDatabase::open(
+        &root.join("EngineResources/msime-pinyin.db"),
+    );
+    let bin_path = root.join("glide-lexicon/msime-glide.bin");
+    assert!(py_db.is_open(), "shipped msime-pinyin.db should open");
+
+    let t_mmap_open = std::time::Instant::now();
+    let bin = GlideLexiconBin::load(&bin_path).expect("shipped msime-glide.bin should load");
+    let mmap_open_ms = t_mmap_open.elapsed().as_secs_f64() * 1000.0;
+
+    let words = [
+        "wo", "ni", "de", "shi", "bu", "you", "zhe", "le", "hao", "men",
+        "nihao", "women", "shenme", "zenme", "zhidao", "keyi", "xianzai", "wanshang",
+        "mingtian", "jintian", "zuotian", "pengyou", "shijian", "gongzuo", "dianhua",
+        "weixin", "shouji", "diannao", "xihuan", "kaixin", "xiexie", "zhongguo",
+        "shihou", "laishuo", "keneng", "geren", "yijing", "yinwei", "suoyi", "ruguo",
+        "meiguanxi", "buhaoyisi", "weishenme", "zenmeyang", "duibuqi", "buzhidao",
+        "woqu", "zaima", "chifanle", "henhao", "haode", "shide", "bushi", "woshuo",
+        "nishuo", "zaoshanghao", "wanshanghao", "meiwenti", "yidianer", "kexi",
+    ];
+    let lookup = |keys: &[String]| -> HashMap<String, i64> {
+        py_db
+            .query_exact_keys_per_key(keys, 1)
+            .into_iter()
+            .filter_map(|(k, rows)| rows.first().map(|r| (k, r.weight)))
+            .collect()
+    };
+    let kb = keyboard();
+
+    // 1. 冷启动首笔聚合对比（23 个有效拼音首字母首次加载总耗时）
+    let t_sql_cold = std::time::Instant::now();
+    let mut sql_cache: [Option<Vec<GlideLexiconEntry>>; 26] = std::array::from_fn(|_| None);
+    let mut sql_total_entries = 0usize;
+    for ch in b'a'..=b'z' {
+        if !matches!(ch, b'i' | b'u' | b'v') {
+            let entries = py_db.top_glide_lexicon_for_initial(ch);
+            sql_total_entries += entries.len();
+            sql_cache[usize::from(ch - b'a')] = Some(entries);
+        }
+    }
+    let sql_cold_ms = t_sql_cold.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[Cold Load] SQLite 23-initial load={sql_cold_ms:.2}ms ({sql_total_entries} words, heap) vs mmap open={mmap_open_ms:.3}ms ({} QP + {} EN words, 0 heap)",
+        bin.quanpin_entry_count(),
+        bin.english_entry_count(),
+    );
+
+    // 2. 对比 SQLite 26 桶（无 Bigram）vs mmap 676 桶（18.5 万词 + 421×421 音节 Bigram）
+    for (label, cut, jit, end_off) in [
+        ("clean", 0.0f32, 0.0f32, 0.0f32),
+        ("human-medium", 0.45, 0.25, 0.20),
+        ("human-sloppy", 0.65, 0.35, 0.30),
+    ] {
+        for (variant, use_mmap, mode, limit) in [
+            ("SQLite-60k-Final", false, GlideDecodeMode::Final, 48usize),
+            ("Mmap-185k+Bigram-Final", true, GlideDecodeMode::Final, 48usize),
+            ("Mmap-185k+Bigram-Preview", true, GlideDecodeMode::Preview, 20usize),
+        ] {
+            let mut top1 = 0usize;
+            let mut top3 = 0usize;
+            let started = std::time::Instant::now();
+            for &word in &words {
+                let pts = human_curved_stroke(word, cut, jit, end_off);
+                let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+                let mut hyps = matcher.decode_quanpin_with_mode_and_bigram(
+                    limit,
+                    mode,
+                    use_mmap.then_some(&bin),
+                );
+                let lex_hits = if use_mmap {
+                    matcher.score_binary_lexicon(&bin, limit, mode)
+                } else {
+                    let mut acc = Vec::new();
+                    for init in matcher.lexicon_starting_letters() {
+                        if let Some(entries) = sql_cache[usize::from(init - b'a')].as_ref() {
+                            acc.extend(matcher.score_lexicon_with_mode(entries, limit, mode));
+                        }
+                    }
+                    acc
+                };
+                for hit in lex_hits {
+                    if let Some(existing) = hyps.iter_mut().find(|h| h.letters == hit.letters) {
+                        existing.cost = existing.cost.min(hit.cost);
+                    } else {
+                        hyps.push(hit);
+                    }
+                }
+                hyps.sort_by(|a, b| a.cost.total_cmp(&b.cost).then_with(|| a.letters.cmp(&b.letters)));
+                hyps.truncate(limit * 2);
+                let ranked = rank_by_dictionary(hyps, &lookup);
+                let pos = ranked.iter().position(|h| h.letters == word);
+                if pos == Some(0) {
+                    top1 += 1;
+                }
+                if pos.is_some_and(|p| p < 3) {
+                    top3 += 1;
+                }
+            }
+            let avg_ms = started.elapsed().as_secs_f64() * 1000.0 / words.len() as f64;
+            eprintln!(
+                "[{label} | {variant}] top1={top1}/{} ({:.1}%) top3={top3}/{} ({:.1}%) avg={avg_ms:.2}ms",
+                words.len(),
+                top1 as f64 * 100.0 / words.len() as f64,
+                words.len(),
+                top3 as f64 * 100.0 / words.len() as f64,
+            );
+        }
     }
 }

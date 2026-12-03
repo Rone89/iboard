@@ -24,6 +24,7 @@ libc.workspace = true
 # Insertion-ordered maps: the Python pipeline iterates dicts in insertion order, and the n-gram tie-break and the emoji extras depend on it.
 indexmap = { version = "2", features = ["serde"] }
 # The quanpin table naming contract, shared with the runtime.
+msime-client-base = { path = "../client-base" }
 msime-engine = { path = "../engine" }
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 regex = "1"

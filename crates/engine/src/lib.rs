@@ -77,6 +77,8 @@ pub use lattice::offensive::{
 pub use nine_key::{GridHelpcodeOp, KeyGrid};
 pub use paths::RuntimePaths;
 pub use pinyin::glide::{GlideKeyboard, GlidePoint};
+#[doc(hidden)]
+pub use pinyin::glide::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use punctuation::{BracketMarks, PunctuationMarks, QuoteMarks};
 pub use session::{Clock, HelpcodeTrigger, Session, SessionOptions, SessionSnapshot};
 pub use types::{

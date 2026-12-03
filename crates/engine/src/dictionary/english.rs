@@ -71,16 +71,29 @@ pub(crate) struct EnglishGlideEntry {
     pub(crate) last: u8,
 }
 
-/// 按起手字母懒加载的高频英文滑行桶；条目按 `(word, weight DESC)` 排序，使同一拼写的不同大小写词形相邻，便于滑行解码只对每个唯一拼写运行一次几何 DP。
+/// 按起手字母懒加载的高频英文滑行桶；内部再按尾字母分出 26 个连续子区间（等效 26×26 = 676 双端桶），
+/// 同子桶内按 `(word, weight DESC)` 排序，既可 O(1) 跳过不匹配尾键的词，又让同一拼写的不同大小写词形相邻并复用单次几何评分。
 pub(crate) struct EnglishGlideBucket {
     arena: String,
     entries: Vec<EnglishGlideEntry>,
+    last_ranges: [(u32, u32); 26],
 }
 
 impl EnglishGlideBucket {
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn entries(&self) -> &[EnglishGlideEntry] {
         &self.entries
+    }
+
+    /// 返回尾字母为 `last`（`0..26`）的连续词条切片，O(1) 索引。
+    #[inline]
+    pub(crate) fn entries_for_last(&self, last: usize) -> &[EnglishGlideEntry] {
+        if last >= 26 {
+            return &[];
+        }
+        let (start, end) = self.last_ranges[last];
+        &self.entries[start as usize..end as usize]
     }
 
     #[inline]
@@ -251,14 +264,16 @@ impl EnglishDictionary {
                 Err(_) => return None,
             }
         }
-        // 按拼写分组、同拼写内按权重降序排列，使大小写词形相邻并复用单次几何 DP 评分。
+        // 先按尾字母分桶（26×26 双端索引），同桶内按拼写分组、同拼写内按权重降序排列，使大小写词形相邻并复用单次几何评分。
         raw.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
+            a.4.cmp(&b.4)
+                .then_with(|| a.0.cmp(&b.0))
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.1.cmp(&b.1))
         });
         let mut arena = String::with_capacity(raw.len() * 8);
         let mut entries = Vec::with_capacity(raw.len());
+        let mut last_ranges = [(0u32, 0u32); 26];
         let mut prev_word_range: Option<(u32, u8)> = None;
         for (word, display, weight, letter_mask, last) in raw {
             let (word_off, word_len) = match prev_word_range {
@@ -286,6 +301,15 @@ impl EnglishDictionary {
                 arena.push_str(&display);
                 (off, display.len() as u8)
             };
+            let entry_index = entries.len() as u32;
+            let last_slot = usize::from(last);
+            if last_slot < 26 {
+                let range = &mut last_ranges[last_slot];
+                if range.0 == range.1 {
+                    range.0 = entry_index;
+                }
+                range.1 = entry_index + 1;
+            }
             entries.push(EnglishGlideEntry {
                 word_off,
                 word_len,
@@ -298,7 +322,11 @@ impl EnglishDictionary {
         }
         arena.shrink_to_fit();
         entries.shrink_to_fit();
-        Some(EnglishGlideBucket { arena, entries })
+        Some(EnglishGlideBucket {
+            arena,
+            entries,
+            last_ranges,
+        })
     }
 
     /// 向已有候选缓冲写入结果；热查询复用候选行和其中的字符串容量。

@@ -56,12 +56,13 @@ pub enum Action {
         single_character: bool,
         strokes: String,
     },
-    /// 滑过字母键的一笔，用宿主自己的坐标；可选携带外部滑行解码器（如 GlideBeam）预解出的读音列表。
+    /// 滑过字母键的一笔，用宿主自己的坐标；可选携带外部滑行解码器（如 GlideBeam）预解出的读音列表与真实分数。
     Glide {
         keyboard: Box<GlideKeyboard>,
         points: Vec<GlidePoint>,
         bilingual: bool,
         readings: Vec<String>,
+        reading_scores: Vec<f32>,
     },
     SelectHighlighted,
     Finish,
@@ -837,8 +838,17 @@ impl<E: InputEngine> Runtime<E> {
             if snapshot.candidate_confident_correction.len() == order.len() {
                 snapshot.candidate_confident_correction.swap(left, right);
             }
+            if snapshot.nine_key_candidate_readings.len() == order.len() {
+                snapshot.nine_key_candidate_readings.swap(left, right);
+            }
+            if snapshot.nine_key_candidate_spellings.len() == order.len() {
+                snapshot.nine_key_candidate_spellings.swap(left, right);
+            }
             engine_order.swap(left, right);
         });
+        if order.first().copied() != Some(0) {
+            sync_nine_key_presentation_leader(&mut self.cached);
+        }
     }
 
     /// 把当前候选座位对应的引擎下标写入可复用缓冲；引擎未建立排列时按座位顺序生成。
@@ -1901,14 +1911,41 @@ impl<E: InputEngine> Runtime<E> {
         })
     }
 
-    /// 只读滑行实时预览：解码轨迹并查询前排中文候选，不触碰当前组字与候选缓存。
+    /// 只读滑行实时预览：解码轨迹并查询前排中文/英文候选，不触碰当前组字与候选缓存。
     pub fn preview_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         readings: &[String],
     ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
-        self.engine.preview_glide(keyboard, points, readings)
+        self.preview_glide_with_scores(keyboard, points, readings, &[])
+    }
+
+    /// 带外部候选真实分数的只读滑行实时预览。
+    pub fn preview_glide_with_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        self.engine
+            .preview_glide_with_scores(keyboard, points, readings, reading_scores)
+    }
+
+    /// 只读纯英文 26 键滑行解码（支持实时预览档与抬手正式档，不改动中文会话状态）。
+    pub fn english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        preview: bool,
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        self.engine.english_glide(keyboard, points, preview)
+    }
+
+    /// 导出当前姿态（竖屏或横屏）26 键滑行校准偏移（归一化键宽/键高单位），供外部滑行引擎（如 GlideBeam）复用同一套拇指偏移学习。
+    pub fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
+        self.engine.glide_calibration_offsets(landscape)
     }
 
     /// Copy the complete candidate generation for an explicitly opened panel.
@@ -3291,7 +3328,14 @@ impl<E: InputEngine> Runtime<E> {
         if snapshot.candidate_confident_correction.len() == count {
             rotate_to_front(&mut snapshot.candidate_confident_correction, promote);
         }
+        if snapshot.nine_key_candidate_readings.len() == count {
+            rotate_to_front(&mut snapshot.nine_key_candidate_readings, promote);
+        }
+        if snapshot.nine_key_candidate_spellings.len() == count {
+            rotate_to_front(&mut snapshot.nine_key_candidate_spellings, promote);
+        }
         rotate_to_front(&mut self.engine_order, promote);
+        sync_nine_key_presentation_leader(&mut self.cached);
         true
     }
 
@@ -3449,6 +3493,8 @@ impl<E: InputEngine> Runtime<E> {
                     key_grid: None,
                     nine_key_spellings: Vec::new(),
                     nine_key_reading: String::new(),
+                    nine_key_candidate_readings: Vec::new(),
+                    nine_key_candidate_spellings: Vec::new(),
                     nine_key_single_character: false,
                     nine_key_strokes: String::new(),
                     grid_helpcode_available: false,
@@ -4264,12 +4310,22 @@ impl<E: InputEngine> Runtime<E> {
                 ref points,
                 bilingual,
                 ref readings,
+                ref reading_scores,
             } => {
                 if bilingual {
-                    self.engine
-                        .bilingual_glide_with_readings(keyboard, points, readings)
+                    self.engine.bilingual_glide_with_readings_and_scores(
+                        keyboard,
+                        points,
+                        readings,
+                        reading_scores,
+                    )
                 } else {
-                    self.engine.glide_with_readings(keyboard, points, readings)
+                    self.engine.glide_with_readings_and_scores(
+                        keyboard,
+                        points,
+                        readings,
+                        reading_scores,
+                    )
                 }
             }
             // A scheme that spells with Space lists it among its spelling symbols (Zhuyin's first tone, or opening its list with no syllable pending), and then the Space command is that key rather than a pick of the highlighted row.
@@ -4532,4 +4588,33 @@ pub(crate) fn wubi_four_code_is_complete(snapshot: &EngineSnapshot) -> bool {
         && msime_client_core::is_ascii_alphabetic(&snapshot.editing_text)
         && snapshot.caret_position == WUBI_COMPLETE_CODE_LENGTH
         && !snapshot.candidates.is_empty()
+}
+
+/// 当运行时重排/提升改写了九宫格首候选时，把 `nine_key_reading` 与 `nine_key_spellings[0]` 同步到新首候选，
+/// 避免顶部拼音条还停留在引擎旧首位候选的读音上。
+fn sync_nine_key_presentation_leader(snapshot: &mut EngineSnapshot) {
+    if !(snapshot.nine_key || snapshot.key_grid.is_some()) || snapshot.grid_helpcode_constrained {
+        return;
+    }
+    let count = snapshot.candidates.len();
+    if snapshot.nine_key_candidate_readings.len() == count {
+        if let Some(reading) = snapshot.nine_key_candidate_readings.first() {
+            snapshot.nine_key_reading.clone_from(reading);
+        }
+    }
+    if snapshot.nine_key_candidate_spellings.len() == count {
+        if let Some(preferred) = snapshot
+            .nine_key_candidate_spellings
+            .first()
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(found) = snapshot
+                .nine_key_spellings
+                .iter()
+                .position(|s| s == preferred)
+            {
+                snapshot.nine_key_spellings[..=found].rotate_right(1);
+            }
+        }
+    }
 }

@@ -33,6 +33,7 @@ mod hanja;
 mod hkcancor;
 mod hong_kong_places;
 mod japanese;
+mod mobile_cleanse;
 mod language_verify;
 mod language_writer;
 mod languages;
@@ -217,6 +218,8 @@ enum Command {
     CleanseReport(CleanseReport),
     /// 从词库 release 的 msime-pinyin.db 写出九宫格切分用的音节频度表（crates/engine/src/nine_key/syllable_frequency.tsv）：单字行的权重，加上音节在多字词里每出现一次计一次的词的权重。
     SyllableFrequency(SyllableFrequency),
+    /// 对移动端拼音词库执行去繁杂/去论坛模板/口语重加权，回补被贪心最长匹配吞掉的口语二元搭配并重建 msime-glide.bin。
+    MobileCleanse(mobile_cleanse::MobileCleanseArgs),
 }
 
 #[derive(Args)]
@@ -2083,6 +2086,9 @@ fn main() -> Result<()> {
     }
     if let Some(Command::SyllableFrequency(frequency)) = &arguments.command {
         return build_syllable_frequency(frequency);
+    }
+    if let Some(Command::MobileCleanse(cleanse)) = &arguments.command {
+        return mobile_cleanse::run(cleanse);
     }
     if let Some(Command::CleanseReport(report)) = &arguments.command {
         return build_cleanse_report(report);

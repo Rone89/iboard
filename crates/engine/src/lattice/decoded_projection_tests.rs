@@ -28,6 +28,7 @@ fn decoded(count: usize, typo: bool) -> DecodedSentences {
             edges: 1,
             literal_score: -2.5,
         }),
+        extra_typos: Vec::new(),
     }
 }
 

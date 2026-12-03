@@ -12,11 +12,14 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 /// 备忘里最多存几条文字的分，超过就清空重来。一次按键束搜索加逐键比较不过百来条，一段上文打下来也就几千条。
 const SCORE_MEMO_LIMIT: usize = 8192;
 
-/// 同一段上文下各条文字的分，几份共用：引擎在束搜索最后一列给整句打过的分，逐键比较整池时直接取，不再跑一遍模型。按模型实际读的上文（[`OnnxScorer::context_tail`]）作键，上文变了就清空。
+/// 同一段上文下各条文字的分，几份共用：引擎在束搜索最后一列给整句打过的分，逐键比较整池时直接取，不再跑一遍模型。
+/// 按模型实际读的上文（[`OnnxScorer::context_tail`]）作键，上文变了就清空 `by_text`；
+/// 空前文无条件分单独缓存在 `uncond_by_text` 中跨上下文持久复用，避免九键滑行贝叶斯 PMI 查询冲毁当前上文备忘。
 #[derive(Default)]
 struct ScoreMemo {
     context: String,
     by_text: HashMap<String, f32>,
+    uncond_by_text: HashMap<String, f32>,
 }
 
 /// 先查备忘，没打过分的文字一次交给模型，结果记进备忘；模型打不了分时返回空表，同 [`OnnxScorer`] 的 `log_probabilities`。锁的次序固定是先备忘后模型。
@@ -32,16 +35,24 @@ fn memoized(
     let mut memo = lock(memo);
     let mut scorer = lock(scorer);
     let tail = scorer.context_tail(context);
-    if memo.context != tail || memo.by_text.len() > SCORE_MEMO_LIMIT {
-        memo.context = tail;
-        memo.by_text.clear();
-    }
+    let table: &mut HashMap<String, f32> = if tail.is_empty() {
+        if memo.uncond_by_text.len() > SCORE_MEMO_LIMIT {
+            memo.uncond_by_text.clear();
+        }
+        &mut memo.uncond_by_text
+    } else {
+        if memo.context != tail || memo.by_text.len() > SCORE_MEMO_LIMIT {
+            memo.context = tail;
+            memo.by_text.clear();
+        }
+        &mut memo.by_text
+    };
     let missing: Vec<&str> = {
         let mut seen = HashSet::new();
         candidates
             .iter()
             .copied()
-            .filter(|text| !memo.by_text.contains_key(*text) && seen.insert(*text))
+            .filter(|text| !table.contains_key(*text) && seen.insert(*text))
             .collect()
     };
     if !missing.is_empty() {
@@ -50,10 +61,10 @@ fn memoized(
             return Vec::new();
         }
         for (text, score) in missing.into_iter().zip(scores) {
-            memo.by_text.insert(text.to_owned(), score);
+            table.insert(text.to_owned(), score);
         }
     }
-    candidates.iter().map(|text| memo.by_text[*text]).collect()
+    candidates.iter().map(|text| table[*text]).collect()
 }
 
 /// 共用重排器在一个会话里的那一份：每次打分时加锁。同一时刻通常只有一个会话在打字，锁几乎不会等。

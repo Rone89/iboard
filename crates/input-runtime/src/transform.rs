@@ -846,6 +846,8 @@ mod desktop {
             let contests = snapshot.candidate_contest.len() == count;
             let touch_supported = snapshot.candidate_touch_supported.len() == count;
             let confident = snapshot.candidate_confident_correction.len() == count;
+            let nine_key_readings = snapshot.nine_key_candidate_readings.len() == count;
+            let nine_key_spellings = snapshot.nine_key_candidate_spellings.len() == count;
             let pick = |slot: &Slot| match *slot {
                 Slot::Seat(seat) => Some(seat),
                 Slot::Insert(_) => None,
@@ -890,6 +892,12 @@ mod desktop {
             }
             if confident {
                 rebuild!(snapshot.candidate_confident_correction, |_: &Slot| false);
+            }
+            if nine_key_readings {
+                rebuild!(snapshot.nine_key_candidate_readings, |_: &Slot| String::new());
+            }
+            if nine_key_spellings {
+                rebuild!(snapshot.nine_key_candidate_spellings, |_: &Slot| String::new());
             }
             rebuild!(self.engine_order, |_: &Slot| INSERTED);
             rebuild!(self.plugins.occurrences, |_: &Slot| 0);
@@ -944,6 +952,8 @@ mod desktop {
             retain_seats(&mut snapshot.candidate_contest, &keep);
             retain_seats(&mut snapshot.candidate_touch_supported, &keep);
             retain_seats(&mut snapshot.candidate_confident_correction, &keep);
+            retain_seats(&mut snapshot.nine_key_candidate_readings, &keep);
+            retain_seats(&mut snapshot.nine_key_candidate_spellings, &keep);
             retain_seats(&mut self.engine_order, &keep);
             retain_seats(&mut self.plugins.occurrences, &keep);
             self.highlighted = self.highlighted.saturating_sub(removed_before_highlight);

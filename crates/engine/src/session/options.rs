@@ -216,6 +216,10 @@ pub struct SessionSnapshot {
     pub nine_key_spellings: Vec<String>,
     /// 九键组字时的读音行：首选候选覆盖的数字显示成它的拼音，其余数字按 `preedit` 原样显示（`xi'an`、`yi'c`、`ni'hao'9`）；首选不是拼音候选时为空。只用于显示，`preedit` 仍是数字。
     pub nine_key_reading: String,
+    /// 与 `candidates` 同序：该候选若居首位时应显示的 `nine_key_reading`（仅九宫格组字填充，26 键为空）。
+    pub nine_key_candidate_readings: Vec<String>,
+    /// 与 `candidates` 同序：该候选对应第一个未锁定音节的拼写（供 `Runtime` 重排后同步旋至 `nine_key_spellings[0]`，26 键为空）。
+    pub nine_key_candidate_spellings: Vec<String>,
     /// 九宫格候选只留单字（`set_nine_key_filter`）。
     pub nine_key_single_character: bool,
     /// 九宫格候选按笔画筛选时所选的笔顺前缀（`hspnz`），否则为空。

@@ -56,11 +56,12 @@ const FORMS: &[(&str, &str, &str)] = &[
 
 pub(super) fn append(
     matcher: &GlideMatcher,
+    mode: GlideDecodeMode,
     mut base_weight: impl FnMut(&str) -> Option<i64>,
     rows: &mut Vec<(String, WordItem, f32)>,
 ) {
     for &(letters, display, base) in FORMS {
-        let Some(cost) = matcher.score(letters) else {
+        let Some(cost) = matcher.score_english_dual(letters, mode) else {
             continue;
         };
         let Some(weight) = base_weight(base) else {

@@ -353,6 +353,18 @@ impl ProviderRegistry {
             })
     }
 
+    /// 批量计算全拼中文候选词在当前上文与个人模型下的对数语境加成；无全拼 provider 时返回全 0。
+    pub fn quanpin_context_log_bonuses(
+        &self,
+        words: &[&str],
+        extra_context: Option<&str>,
+    ) -> Vec<f32> {
+        self.quanpin.as_ref().map_or_else(
+            || vec![0.0; words.len()],
+            |quanpin| quanpin.context_log_bonuses(words, extra_context),
+        )
+    }
+
     /// 按起手字母借用全拼滑行高频词表缓存。
     pub fn with_quanpin_glide_lexicon(
         &self,
@@ -364,10 +376,43 @@ impl ProviderRegistry {
         }
     }
 
-    /// 将最新上屏语境立即同步到全拼词典，避免首笔滑行查询 `quanpin_best_weights` 时读到旧语境。
+    /// 获取双拼 26/27 键滑行映射表（按需懒建双拼 provider）。
+    pub fn shuangpin_glide_table(&mut self) -> Option<&crate::pinyin::glide::ShuangpinGlideTable> {
+        let _ = self.ensure_shuangpin()?;
+        self.shuangpin.as_ref().map(ShuangpinEngine::glide_table)
+    }
+
+    /// 双拼词典里每个全拼规范键最好那一行的权重，并叠加当前未上屏组字前缀词参与二元语境重排。
+    pub fn shuangpin_best_weights_with_context(
+        &self,
+        keys: &[String],
+        extra_context: Option<&str>,
+    ) -> HashMap<String, i64> {
+        self.shuangpin
+            .as_ref()
+            .map_or_else(HashMap::new, |shuangpin| {
+                shuangpin.best_weights_with_context(keys, extra_context)
+            })
+    }
+
+    /// 按起手双拼首键借用双拼滑行高频词表缓存。
+    pub fn with_shuangpin_glide_lexicon(
+        &self,
+        shuangpin_starts: &[u8],
+        f: impl FnMut(&[crate::pinyin::glide::ShuangpinGlideLexiconEntry]),
+    ) {
+        if let Some(shuangpin) = self.shuangpin.as_ref() {
+            shuangpin.with_glide_lexicon_for_shuangpin_starts(shuangpin_starts, f);
+        }
+    }
+
+    /// 将最新上屏语境立即同步到全拼与双拼词典，避免首笔滑行查询语境权重时读到旧语境。
     pub fn set_rescoring_context(&mut self, context: &str) {
         if let Some(quanpin) = self.quanpin.as_mut() {
             quanpin.set_rescoring_context(context);
+        }
+        if let Some(shuangpin) = self.shuangpin.as_mut() {
+            shuangpin.set_rescoring_context(context);
         }
     }
 

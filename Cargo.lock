@@ -3254,6 +3254,7 @@ dependencies = [
  "html-escape",
  "indexmap 2.14.2",
  "libc",
+ "msime-client-base",
  "msime-engine",
  "pinyin",
  "regex",

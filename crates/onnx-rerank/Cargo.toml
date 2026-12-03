@@ -28,5 +28,9 @@ required-features = ["runtime"]
 name = "footprint"
 required-features = ["runtime"]
 
+[[example]]
+name = "ninekey_glide_onnx_eval"
+required-features = ["runtime"]
+
 [lints]
 workspace = true

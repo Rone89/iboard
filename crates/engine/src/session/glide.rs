@@ -3,73 +3,239 @@
 mod composition;
 mod contractions;
 mod ranking;
+mod rerank;
+mod segments;
+mod user_words;
+
+use std::sync::Arc;
+
+pub(super) use segments::{
+    GlideSegment, GlideStrokeLattice, GlideStrokeNode, ReconcileOutcome, MAX_LATTICE_ALTERNATIVES,
+    MAX_LATTICE_SEGMENTS, MAX_LATTICE_STROKES,
+};
+pub(super) use user_words::UserGlideLexiconCache;
 
 use super::input::InputSession;
 use crate::pinyin::glide::{
-    rank_by_dictionary_with_prefix, GlideHypothesis, GlideKeyboard, GlideMatcher, GlidePoint,
-    MAX_GLIDE_LETTERS,
+    canonical_matches_spelling_fuzzy, quanpin_syllable_keys, rank_by_dictionary_with_options,
+    rank_shuangpin_by_dictionary_with_prefix, GlideDecodeMode, GlideHypothesis, GlideKeyboard,
+    GlideLexiconBin, GlideMatcher, GlidePoint, GlideRankOptions, GlideRankSource,
+    ShuangpinGlideMatcher, MAX_GLIDE_LETTERS,
 };
-use crate::types::{CandidateSource, KeyResult, LocalInputMode, SchemeType, WordItem};
+use crate::types::{
+    CandidateSource, FuzzyPinyinOptions, KeyResult, LocalInputMode, SchemeType, WordItem,
+};
 
-/// 待确认单笔滑行轨迹快照：用户随后明确选中并上屏中文候选时，用选中词的真实 `canonical_pinyin` 反向对齐采样点更新拇指键心偏置。
-#[derive(Debug, Clone)]
-pub(super) struct PendingGlideCalibration {
-    pub stroke_spelling: String,
-    pub raw_keyboard: GlideKeyboard,
-    pub points: Vec<GlidePoint>,
+const MAX_REJECTED_READINGS: usize = 8;
+/// 被用户刚退格或取消的滑行读音/组合在紧随重滑时施加的温和惩罚（可被清晰重滑覆盖，但在相近歧义对上稳定翻盘）。
+const REJECTED_READING_PENALTY: f32 = 2.2;
+/// 跨笔回溯维持原前一笔读音的惯性优惠，确保仅当替代跨笔整词具备显著优势时才改写前一笔。
+const BACKTRACK_KEEP_INERTIA: f32 = 0.45;
+
+/// 正式抬手解码交给词典排序的几何候选串数；宽候选池保证共线键与多音节长词在词典重排前不被短串挤出。
+const GLIDE_HYPOTHESES: usize = 48;
+/// 拖动实时预览（55ms 节流）的几何候选串数，与 `GlideDecodeMode::Preview` 协同减半预览算力。
+const PREVIEW_GLIDE_HYPOTHESES: usize = 20;
+
+/// 将单笔全拼或双拼读音投影为规范的 `'` 分隔全拼词典键（至多 `limit` 种切法）。
+fn stroke_to_quanpin_keys(
+    scheme: SchemeType,
+    profile: &'static crate::shuangpin::ShuangpinProfile,
+    spelling: &str,
+    limit: usize,
+) -> Vec<String> {
+    if scheme == SchemeType::Shuangpin {
+        let seg = crate::shuangpin::query::segment_input(spelling, profile);
+        let qp = crate::shuangpin::query::to_quanpin_segmentation(&seg, profile);
+        if qp.is_empty() {
+            Vec::new()
+        } else {
+            vec![qp]
+        }
+    } else {
+        quanpin_syllable_keys(spelling, limit)
+    }
 }
 
-/// 几何交给词典排序的候选串数；宽候选池保证共线键与多音节长词在词典重排前不被短串挤出。
-const GLIDE_HYPOTHESES: usize = 48;
-
-/// 过滤并去重宿主（如 GlideBeam）预先解出的外部拼音读音假设。
-fn sanitize_external_readings(readings: &[String]) -> Vec<String> {
-    let mut cleaned = Vec::new();
-    for reading in readings.iter().take(GLIDE_HYPOTHESES) {
+/// 过滤并去重宿主（如 GlideBeam）预先解出的外部拼音读音假设，并将外部真实分数映射为与内置几何代价同尺度的相对差值。
+/// 返回 `(读音与相对代价列表, 是否携带对齐的外部真实分数)`；未传分数或长度不齐时回退历史 `index * 1.2` 间隔并返回 `false`。
+fn sanitize_external_readings_with_scores(
+    readings: &[String],
+    scores: &[f32],
+) -> (Vec<(String, f32)>, bool) {
+    let mut cleaned: Vec<(String, Option<f32>)> = Vec::new();
+    let has_aligned_scores = scores.len() == readings.len()
+        && scores.len() >= 2
+        && scores.iter().all(|s| s.is_finite());
+    for (index, reading) in readings.iter().take(GLIDE_HYPOTHESES).enumerate() {
         if reading.is_empty()
             || reading.len() > MAX_GLIDE_LETTERS
             || !reading.bytes().all(|b| b.is_ascii_lowercase())
         {
             continue;
         }
-        if !cleaned.iter().any(|existing| existing == reading) {
-            cleaned.push(reading.clone());
+        if !cleaned.iter().any(|(existing, _)| existing == reading) {
+            let score = has_aligned_scores.then(|| scores[index]);
+            cleaned.push((reading.clone(), score));
         }
     }
-    cleaned
+    if cleaned.is_empty() {
+        return (Vec::new(), false);
+    }
+    if !has_aligned_scores || cleaned.len() < 2 {
+        let fallback = cleaned
+            .into_iter()
+            .enumerate()
+            .map(|(index, (reading, _))| (reading, index as f32 * 1.2))
+            .collect();
+        return (fallback, false);
+    }
+    let first_score = cleaned[0].1.unwrap_or(0.0);
+    let last_score = cleaned[cleaned.len() - 1].1.unwrap_or(first_score);
+    let higher_is_better = first_score >= last_score;
+    let all_unit_prob = cleaned
+        .iter()
+        .filter_map(|(_, s)| *s)
+        .all(|s| (0.0..=1.0).contains(&s));
+    let mut raw_deltas = Vec::with_capacity(cleaned.len());
+    for (_, score) in &cleaned {
+        let s = score.unwrap_or(first_score);
+        let delta = if higher_is_better {
+            (first_score - s).max(0.0)
+        } else {
+            (s - first_score).max(0.0)
+        };
+        raw_deltas.push(delta);
+    }
+    let max_delta = raw_deltas.iter().copied().fold(0.0f32, f32::max);
+    if max_delta <= 1e-5 {
+        let flat = cleaned
+            .into_iter()
+            .enumerate()
+            .map(|(index, (reading, _))| (reading, index as f32 * 0.25))
+            .collect();
+        return (flat, true);
+    }
+    let mapped = cleaned
+        .into_iter()
+        .enumerate()
+        .map(|(index, (reading, score))| {
+            let cost = if index == 0 {
+                0.0
+            } else if all_unit_prob && higher_is_better && max_delta <= 1.0 {
+                let s = score.unwrap_or(0.0);
+                if first_score > 1e-4 && s > 1e-4 {
+                    ((first_score / s).ln() * 2.5).min(12.0)
+                } else {
+                    (raw_deltas[index] * 8.0).min(12.0)
+                }
+            } else {
+                let scale = if max_delta > 20.0 {
+                    12.0 / max_delta
+                } else {
+                    1.0
+                };
+                (raw_deltas[index] * scale).min(14.0)
+            };
+            (reading, cost)
+        })
+        .collect();
+    (mapped, true)
 }
 
 /// 词典行的 `pinyin` 可以只是匹配前缀；整笔必须覆盖完整读音，不能替用户补出未滑过的字母。
-fn complete_chinese_glide_candidate(row: &WordItem, spelling: &str) -> bool {
-    !row.word.is_ascii()
-        && [&row.pinyin, &row.canonical_pinyin].iter().all(|reading| {
-            reading
-                .bytes()
-                .filter(|&letter| letter != b'\'')
-                .eq(spelling.bytes().filter(|&letter| letter != b'\''))
-        })
+/// 开启模糊音时，允许 `canonical_pinyin` 与滑行拼写音节数一致且逐音节模糊等价（如 `zongguo` 完整匹配「中国」`zhong'guo`）。
+fn complete_chinese_glide_candidate(
+    row: &WordItem,
+    spelling: &str,
+    fuzzy: FuzzyPinyinOptions,
+) -> bool {
+    if row.word.is_ascii() {
+        return false;
+    }
+    let exact = [&row.pinyin, &row.canonical_pinyin].iter().all(|reading| {
+        reading
+            .bytes()
+            .filter(|&letter| letter != b'\'')
+            .eq(spelling.bytes().filter(|&letter| letter != b'\''))
+    });
+    if exact {
+        return true;
+    }
+    if fuzzy.rules == 0 {
+        return false;
+    }
+    let pinyin_covers = row
+        .pinyin
+        .bytes()
+        .filter(|&letter| letter != b'\'')
+        .eq(spelling.bytes().filter(|&letter| letter != b'\''));
+    pinyin_covers && canonical_matches_spelling_fuzzy(&row.canonical_pinyin, spelling, fuzzy)
 }
 
-/// 预览条展示的读音文本：直接使用最优全拼读音（若无则返回首条）。
+/// 双拼整笔完整覆盖判定：`row.pinyin` 须覆盖整串双拼码，且 `canonical_pinyin` 音节数恰好为双拼码长度的一半。
+fn complete_shuangpin_glide_candidate(row: &WordItem, shuangpin_code: &str) -> bool {
+    if row.word.is_ascii() {
+        return false;
+    }
+    let code_len = shuangpin_code.bytes().filter(|&b| b != b'\'').count();
+    if code_len < 2 || !code_len.is_multiple_of(2) {
+        return false;
+    }
+    let pinyin_matches = row
+        .pinyin
+        .bytes()
+        .filter(|&b| b != b'\'')
+        .eq(shuangpin_code.bytes().filter(|&b| b != b'\''));
+    let syllables_match = row.canonical_pinyin.split('\'').count() == code_len / 2;
+    pinyin_matches && syllables_match
+}
+
+pub(super) fn complete_glide_candidate(
+    scheme: SchemeType,
+    row: &WordItem,
+    spelling: &str,
+    fuzzy: FuzzyPinyinOptions,
+) -> bool {
+    if scheme == SchemeType::Shuangpin {
+        complete_shuangpin_glide_candidate(row, spelling)
+    } else {
+        complete_chinese_glide_candidate(row, spelling, fuzzy)
+    }
+}
+
+/// 预览条展示的读音文本：直接使用最优读音（若无则返回首条）。
 fn rows_reading_hint(best_letters: &str, _ranked: &[GlideHypothesis]) -> String {
     best_letters.to_owned()
 }
 
 impl InputSession {
-    /// 提取当前活跃组字供连续滑行（`had_composition == true`）使用的双重上下文：
-    /// 1. 候选首位中文词（叠入静/动态二元语境重排）；
-    /// 2. 当前编辑拼音末尾 1–2 个有效音节（用于 `rank_by_dictionary_with_prefix` 查跨笔整词，如 `wo` + `men` → `wo'men`）。
+    /// 提取当前活跃组字或最近刚上屏中文词的上下文：
+    /// 1. 活跃组字时返回候选首位中文词 + 当前编辑拼音末尾 1–2 个有效全拼音节（用于跨笔整词桥接，如 `wo` + `men` → `wo'men`）；
+    /// 2. 空组字（首笔滑行）时若同会话刚上屏了中文词，也提供其作为额外二元语境（与宿主同步的 `rescoring_context` 互补），让首笔即享语境重排。
     fn active_glide_context(&self) -> (Option<String>, Option<String>) {
         if !self.has_composition() {
-            return (None, None);
+            let recent_committed = self
+                .chain
+                .previous
+                .as_ref()
+                .filter(|prev| !prev.is_empty() && !prev.is_ascii())
+                .cloned();
+            return (recent_committed, None);
         }
         let extra_context = self
             .candidates()
             .first()
             .filter(|row| !row.word.is_empty() && !row.word.is_ascii())
             .map(|row| row.word.to_string());
-        let editing = self.editing_text();
-        let parts: Vec<&str> = editing
+        let quanpin_source = if self.scheme() == SchemeType::Shuangpin {
+            let raw = self.raw_with_cases();
+            let seg = crate::shuangpin::query::segment_input(raw, self.profile);
+            crate::shuangpin::query::to_quanpin_segmentation(&seg, self.profile)
+        } else {
+            self.editing_text()
+        };
+        let parts: Vec<&str> = quanpin_source
             .split('\'')
             .filter(|part| {
                 !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase())
@@ -84,12 +250,523 @@ impl InputSession {
         (extra_context, prefix_syllables)
     }
 
-    /// 当用户明确上屏候选词时，若存在挂起的单笔滑行快照且允许学习，则按实际选中的中文词读音反向对齐采样点并更新拇指偏移校准器。
-    pub(super) fn observe_confirmed_glide_calibration(&mut self, selected: &WordItem) {
-        let Some(pending) = self.pending_glide_calibration.take() else {
+    /// 懒加载进程共享的零拷贝 `msime-glide.bin`（含 676 桶全拼/英文词表与 `421×421` 音节 Bigram 先验表）。
+    fn glide_lexicon_bin(&mut self) -> Option<Arc<GlideLexiconBin>> {
+        if let Some(cached) = &self.glide_bin {
+            return cached.clone();
+        }
+        let resolved =
+            GlideLexiconBin::resolve(&self.paths, self.helpcode_fallback_resources.as_deref());
+        self.glide_bin = Some(resolved.clone());
+        resolved
+    }
+
+    /// 导出当前姿态（竖屏或横屏）下 26 键学习到的归一化拇指偏移（键宽/键高单位），供外部滑行引擎（如 GlideBeam）共享校准。
+    pub(crate) fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
+        self.glide_calibrator.effective_offsets_for_all(landscape)
+    }
+
+    /// 将被用户刚退格或取消的滑行读音/双笔组合记入短期拒绝列表（上限 8 条）。
+    fn push_rejected_reading(&mut self, reading: String) {
+        if reading.is_empty() {
+            return;
+        }
+        let list = self
+            .rejected_glide_readings
+            .get_or_insert_with(|| Box::new(Vec::new()));
+        if list.iter().any(|existing| existing == &reading) {
+            return;
+        }
+        if list.len() >= MAX_REJECTED_READINGS {
+            list.remove(0);
+        }
+        list.push(reading);
+    }
+
+    /// 用户按下取消（如整笔撤销）或按笔退格时记住末尾被拒绝的滑行读音与跨笔组合，紧随重滑时给予温和惩罚防止反复冒出同一误判。
+    pub(super) fn record_rejected_glide_tail(&mut self) {
+        let Some(lattice) = self.glide_lattice.as_ref() else {
             return;
         };
-        if !self.learning_enabled || selected.word.is_ascii() {
+        let Some(last) = lattice.last_stroke() else {
+            return;
+        };
+        let last_spelling = last.chosen_spelling.clone();
+        let pair_spelling = lattice
+            .prev_spelling_before_last()
+            .map(|prev| format!("{prev}'{last_spelling}"));
+        self.push_rejected_reading(last_spelling);
+        if let Some(pair) = pair_spelling {
+            self.push_rejected_reading(pair);
+        }
+    }
+
+    /// 用户手动键入或退格后同步校验点按 + 滑行混合网格：
+    /// - 末尾追加/回删点按字母时就地维护 `Typed` 段，不破坏已有的滑行笔划节点；
+    /// - 破坏末尾滑行笔划时记入拒绝列表并截断到仍完整保留的前缀分段。
+    pub(super) fn sync_glide_lattice_after_edit(&mut self) {
+        let raw = self.raw_with_cases().to_owned();
+        // 先抓取末尾可能受损的滑行笔划，避免 `reconcile_after_edit` 就地降级为 `Typed` 后丢失被拒读音。
+        let tail_snapshot = self.glide_lattice.as_deref().and_then(|lattice| {
+            let last = lattice.last_stroke()?;
+            let last_spelling = last.chosen_spelling.clone();
+            let pair = lattice
+                .prev_spelling_before_last()
+                .map(|prev| format!("{prev}'{last_spelling}"));
+            Some((last_spelling, pair))
+        });
+        let outcome = {
+            let Some(lattice) = self.glide_lattice.as_mut() else {
+                return;
+            };
+            lattice.reconcile_after_edit(&raw)
+        };
+        match outcome {
+            ReconcileOutcome::Unchanged | ReconcileOutcome::UpdatedTyped => {}
+            ReconcileOutcome::Truncated { kept_segments } => {
+                if let Some((last_spelling, pair)) = tail_snapshot {
+                    self.push_rejected_reading(last_spelling);
+                    if let Some(pair) = pair {
+                        self.push_rejected_reading(pair);
+                    }
+                }
+                if kept_segments == 0 {
+                    self.glide_lattice = None;
+                } else if let Some(lattice) = self.glide_lattice.as_mut() {
+                    lattice.segments.truncate(kept_segments);
+                    if !lattice.has_any_stroke() {
+                        self.glide_lattice = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 按笔退格：当 26 键组字光标在末尾且末尾分段是滑行笔划时，一次弹出一整笔并把该笔（及跨笔组合）记入短期拒绝列表。
+    /// 若末尾是点按字母段、光标不在末尾或无活跃滑行笔划则返回 `None`，交由常规按音节/逐字退格处理。
+    pub(super) fn pop_last_glide_stroke(&mut self) -> Option<KeyResult> {
+        if self.dedicated_english
+            || self.local_mode != LocalInputMode::None
+            || self.conversion.is_some()
+            || !self.has_composition()
+            || !self.lattice_matches_active_tail()
+        {
+            return None;
+        }
+        if self
+            .glide_lattice
+            .as_deref()
+            .and_then(GlideStrokeLattice::last_stroke)
+            .is_none()
+        {
+            return None;
+        }
+        self.record_rejected_glide_tail();
+        let (_, remaining) = self.glide_lattice.as_mut()?.pop_last_stroke()?;
+        let keep_lattice = self
+            .glide_lattice
+            .as_deref()
+            .is_some_and(GlideStrokeLattice::has_any_stroke);
+        self.glide_candidates = None;
+        self.glide_selection_pending = false;
+        if remaining.is_empty() {
+            self.reset_composition();
+            return Some(KeyResult::handled());
+        }
+        if !keep_lattice {
+            self.glide_lattice = None;
+        }
+        let caret = remaining.len();
+        Some(self.replace_editing_text(&remaining, caret))
+    }
+
+    /// 对近期被用户退格/取消拒绝的读音施加温和代价惩罚，帮助歧义词对（如 `zaina` vs `zaima`）在重滑时自然翻盘。
+    fn apply_rejected_penalties(
+        &self,
+        ranked: &mut [GlideHypothesis],
+        prev_spelling: Option<&str>,
+    ) {
+        let Some(rejected) = self.rejected_glide_readings.as_deref() else {
+            return;
+        };
+        if rejected.is_empty() || ranked.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for hyp in ranked.iter_mut() {
+            let single_rejected = rejected.iter().any(|r| r == &hyp.letters);
+            let pair_rejected = prev_spelling.is_some_and(|prev| {
+                rejected.iter().any(|r| {
+                    r.len() == prev.len() + 1 + hyp.letters.len()
+                        && r.starts_with(prev)
+                        && r.as_bytes()[prev.len()] == b'\''
+                        && r.ends_with(&hyp.letters)
+                })
+            });
+            if single_rejected || pair_rejected {
+                hyp.cost += REJECTED_READING_PENALTY;
+                changed = true;
+            }
+        }
+        if changed {
+            ranked.sort_by(|a, b| {
+                a.cost
+                    .total_cmp(&b.cost)
+                    .then_with(|| a.letters.cmp(&b.letters))
+            });
+        }
+    }
+
+    /// 校验 `glide_lattice` 是否与当前活跃 `raw_with_cases()` 完整对齐，且光标位于行尾。
+    pub(in crate::session) fn lattice_matches_active_tail(&self) -> bool {
+        let Some(lattice) = self.glide_lattice.as_deref() else {
+            return false;
+        };
+        if lattice.segments.is_empty() || self.caret_position() != self.editing_text_len() {
+            return false;
+        }
+        lattice.joined_raw() == self.raw_with_cases()
+    }
+
+    /// 全拼组字末尾紧跟一笔完整滑行（`GlideSegment::Stroke`）时，随后点按的小写字母开启新音节（自动补 `'`，避免滑 `ju` 后点 `e` 粘成单音节 `jue`）。
+    /// 双拼每音节固定两键且第 3 键可能是直接辅助码，英文与大写辅助码同样保持原样拼接。
+    pub(in crate::session) fn should_separate_typed_after_glide(&self, value: u8) -> bool {
+        value.is_ascii_lowercase()
+            && self.scheme() == SchemeType::Quanpin
+            && !self.has_active_helpcode()
+            && self.lattice_matches_active_tail()
+            && self
+                .glide_lattice
+                .as_deref()
+                .and_then(GlideStrokeLattice::last_stroke)
+                .is_some()
+            && !self.raw_with_cases().ends_with('\'')
+    }
+
+    /// 当前组字末尾是否为紧跟滑行笔划、由点按自动补 `'` 开启且仅剩 1 个字符的 `Typed` 段（供单次退格一并清掉自动分隔符回到原滑行笔划）。
+    pub(in crate::session) fn has_single_typed_after_glide_separator(&self) -> bool {
+        if !self.lattice_matches_active_tail() {
+            return false;
+        }
+        let Some(lattice) = self.glide_lattice.as_deref() else {
+            return false;
+        };
+        let n = lattice.segments.len();
+        n >= 2
+            && matches!(lattice.segments[n - 2], GlideSegment::Stroke { .. })
+            && matches!(
+                &lattice.segments[n - 1],
+                GlideSegment::Typed {
+                    text,
+                    separated: true
+                } if text.len() == 1
+            )
+    }
+
+    /// 连续滑行轻量跨笔回溯重排（Mini Stroke Lattice）：
+    /// 拿上一笔的 Top-4 读音假设与当前笔的 Top-4 读音假设做 `4×4` 联合词典+语境打分，
+    /// 若替代组合 `(prev_i, curr_j)` 显著优于维持原上一笔（克服惯性优惠 [`BACKTRACK_KEEP_INERTIA`]），返回
+    /// `Some((new_prev_index, new_prev_spelling, chosen_curr_spelling))` 供调用方无缝翻正上一笔。
+    fn resolve_cross_stroke_backtrack(
+        &self,
+        scheme: SchemeType,
+        ranked: &[GlideHypothesis],
+        geom_costs: &std::collections::HashMap<String, f32>,
+        extra_context: Option<&str>,
+    ) -> Option<(usize, String, String)> {
+        if !self.lattice_matches_active_tail() {
+            return None;
+        }
+        let lattice = self.glide_lattice.as_deref()?;
+        let prev_node = lattice.last_stroke()?;
+        let is_shuangpin = scheme == SchemeType::Shuangpin;
+        if prev_node.is_shuangpin != is_shuangpin || prev_node.alternatives.len() < 2 {
+            return None;
+        }
+        let curr_alts: Vec<(String, f32)> = ranked
+            .iter()
+            .take(MAX_LATTICE_ALTERNATIVES)
+            .map(|h| {
+                let g = geom_costs.get(&h.letters).copied().unwrap_or(h.cost);
+                (h.letters.clone(), g)
+            })
+            .collect();
+        if curr_alts.is_empty() {
+            return None;
+        }
+        let prev_alts = &prev_node.alternatives
+            [..prev_node.alternatives.len().min(MAX_LATTICE_ALTERNATIVES)];
+        let prev_keys: Vec<Vec<String>> = prev_alts
+            .iter()
+            .map(|(sp, _)| stroke_to_quanpin_keys(scheme, self.profile, sp, 2))
+            .collect();
+        let curr_keys: Vec<Vec<String>> = curr_alts
+            .iter()
+            .map(|(sp, _)| stroke_to_quanpin_keys(scheme, self.profile, sp, 2))
+            .collect();
+
+        // 单次批量查询所有单项键与跨笔整词键 `prev'curr`。
+        let mut query_keys: Vec<String> = Vec::new();
+        let mut push_unique = |k: String| {
+            if !k.is_empty() && !query_keys.iter().any(|x| x == &k) {
+                query_keys.push(k);
+            }
+        };
+        for ks in &prev_keys {
+            for k in ks {
+                push_unique(k.clone());
+            }
+        }
+        for ks in &curr_keys {
+            for k in ks {
+                push_unique(k.clone());
+            }
+        }
+        for p_ks in &prev_keys {
+            for c_ks in &curr_keys {
+                for pk in p_ks {
+                    for ck in c_ks {
+                        let syls = pk.split('\'').count() + ck.split('\'').count();
+                        if syls <= 6 {
+                            push_unique(format!("{pk}'{ck}"));
+                        }
+                    }
+                }
+            }
+        }
+        if query_keys.is_empty() {
+            return None;
+        }
+        let weights = if is_shuangpin {
+            self.engine
+                .shuangpin_best_weights_with_context(&query_keys, extra_context)
+        } else {
+            self.engine
+                .quanpin_best_weights_with_context(&query_keys, extra_context)
+        };
+        let rejected = self.rejected_glide_readings.as_deref();
+
+        const DICTIONARY_WEIGHT: f32 = 0.7;
+        const WORD_SYLLABLE_BONUS: f32 = 1.5;
+        const COMPOSITIONAL_SPLIT_PENALTY: f32 = 1.95;
+        const UNKNOWN_WORD_COST: f32 = 6.0;
+
+        let mut best_pair: Option<(usize, usize, f32)> = None;
+        for (i, (p_sp, p_geom)) in prev_alts.iter().enumerate() {
+            for (j, (c_sp, c_geom)) in curr_alts.iter().enumerate() {
+                let mut best_lang = f32::NEG_INFINITY;
+                for pk in &prev_keys[i] {
+                    let p_syls = pk.split('\'').count();
+                    let w_p = weights.get(pk).copied().unwrap_or(0);
+                    let s_p = if w_p > 0 {
+                        (w_p as f32).ln_1p() + WORD_SYLLABLE_BONUS * p_syls.saturating_sub(1) as f32
+                    } else {
+                        -UNKNOWN_WORD_COST
+                    };
+                    for ck in &curr_keys[j] {
+                        let c_syls = ck.split('\'').count();
+                        let combined = format!("{pk}'{ck}");
+                        let lang = if let Some(&w_comb) = weights.get(&combined) {
+                            let total_syls = p_syls + c_syls;
+                            (w_comb.max(0) as f32).ln_1p()
+                                + WORD_SYLLABLE_BONUS * total_syls.saturating_sub(1) as f32
+                        } else {
+                            let w_c = weights.get(ck).copied().unwrap_or(0);
+                            let s_c = if w_c > 0 {
+                                (w_c as f32).ln_1p()
+                                    + WORD_SYLLABLE_BONUS * c_syls.saturating_sub(1) as f32
+                            } else {
+                                -UNKNOWN_WORD_COST
+                            };
+                            let min_s = s_p.min(s_c);
+                            let avg_s = (s_p + s_c) * 0.5;
+                            min_s * 0.65 + avg_s * 0.35 - COMPOSITIONAL_SPLIT_PENALTY
+                        };
+                        if lang > best_lang {
+                            best_lang = lang;
+                        }
+                    }
+                }
+                if !best_lang.is_finite() {
+                    continue;
+                }
+                let mut reject_pen = 0.0f32;
+                if let Some(rej) = rejected {
+                    let pair_str = format!("{p_sp}'{c_sp}");
+                    if rej.iter().any(|r| r == c_sp || r == &pair_str) {
+                        reject_pen = REJECTED_READING_PENALTY;
+                    }
+                }
+                let inertia = if i == prev_node.chosen_index {
+                    -BACKTRACK_KEEP_INERTIA
+                } else {
+                    0.0
+                };
+                let score = (*p_geom + *c_geom) - DICTIONARY_WEIGHT * best_lang + reject_pen + inertia;
+                if best_pair.is_none_or(|(_, _, prev_best)| score < prev_best) {
+                    best_pair = Some((i, j, score));
+                }
+            }
+        }
+        let (best_i, best_j, _) = best_pair?;
+        if best_i == prev_node.chosen_index {
+            return None;
+        }
+        Some((best_i, prev_alts[best_i].0.clone(), curr_alts[best_j].0.clone()))
+    }
+
+    /// 将当前笔（含 Top-4 候选几何代价与原始轨迹）记入点按 + 滑行混合分段网格；
+    /// 若用户先点按再滑行，自动把前序点按文本封为 `GlideSegment::Typed`，使跨笔回溯、按笔退格与整句确认校准无缝覆盖混合输入。
+    #[allow(clippy::too_many_arguments)]
+    fn record_glide_stroke_node(
+        &mut self,
+        had_composition: bool,
+        prefix_before_glide: Option<&str>,
+        chosen_spelling: &str,
+        ranked: &[GlideHypothesis],
+        geom_costs: &std::collections::HashMap<String, f32>,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        is_shuangpin: bool,
+    ) {
+        let mut alternatives: Vec<(String, f32)> = Vec::with_capacity(MAX_LATTICE_ALTERNATIVES);
+        for hyp in ranked.iter().take(MAX_LATTICE_ALTERNATIVES) {
+            let geom = geom_costs.get(&hyp.letters).copied().unwrap_or(hyp.cost);
+            if !alternatives.iter().any(|(sp, _)| sp == &hyp.letters) {
+                alternatives.push((hyp.letters.clone(), geom));
+            }
+        }
+        let chosen_index = if let Some(pos) =
+            alternatives.iter().position(|(sp, _)| sp == chosen_spelling)
+        {
+            pos
+        } else {
+            let geom = geom_costs.get(chosen_spelling).copied().unwrap_or(0.0);
+            alternatives.insert(0, (chosen_spelling.to_owned(), geom));
+            alternatives.truncate(MAX_LATTICE_ALTERNATIVES);
+            0
+        };
+        let node = GlideStrokeNode {
+            alternatives,
+            chosen_index,
+            chosen_spelling: chosen_spelling.to_owned(),
+            raw_keyboard: keyboard.clone(),
+            points: points.to_vec(),
+            is_shuangpin,
+        };
+        let current_raw = self.raw_with_cases().to_owned();
+        if !had_composition {
+            let lattice = GlideStrokeLattice {
+                segments: vec![GlideSegment::Stroke {
+                    node,
+                    separated: false,
+                }],
+            };
+            self.glide_lattice = (lattice.joined_raw() == current_raw).then(|| Box::new(lattice));
+            return;
+        }
+        if let Some(lattice) = self.glide_lattice.as_mut() {
+            if lattice.stroke_count() < MAX_LATTICE_STROKES
+                && lattice.segments.len() < MAX_LATTICE_SEGMENTS
+            {
+                // 判定当前笔与前一段之间是否插入了 `'` 分隔符。
+                let prev_joined = lattice.joined_raw();
+                let separated = current_raw
+                    .strip_prefix(&prev_joined)
+                    .is_some_and(|tail| tail.starts_with('\''));
+                lattice.segments.push(GlideSegment::Stroke { node, separated });
+                if lattice.joined_raw() != current_raw {
+                    self.glide_lattice = None;
+                }
+            } else {
+                // 超长连滑停止继续累积，避免内存增长。
+                self.glide_lattice = None;
+            }
+            return;
+        }
+        // 先点按再滑行（`had_composition == true` 且此前无滑行网格）：为点按前缀建 `Typed` 段并挂接本笔 `Stroke`。
+        if let Some(prefix) = prefix_before_glide.filter(|p| !p.is_empty()) {
+            let trimmed = prefix.trim_end_matches('\'');
+            let separated = current_raw
+                .strip_prefix(trimmed)
+                .is_some_and(|tail| tail.starts_with('\''));
+            let lattice = GlideStrokeLattice {
+                segments: vec![
+                    GlideSegment::Typed {
+                        text: trimmed.to_owned(),
+                        separated: false,
+                    },
+                    GlideSegment::Stroke { node, separated },
+                ],
+            };
+            self.glide_lattice = (lattice.joined_raw() == current_raw).then(|| Box::new(lattice));
+        }
+    }
+
+    /// 对单笔轨迹按给定的规范全拼音节列表反向对齐并喂养对应方向（竖屏/横屏）的拇指偏移校准器。
+    fn observe_single_stroke_calibration(
+        &mut self,
+        stroke: &GlideStrokeNode,
+        syllables: &[String],
+    ) {
+        if syllables.is_empty() {
+            return;
+        }
+        let aligned: Vec<(usize, f32, f32)> = if stroke.is_shuangpin {
+            let mut code = String::new();
+            for syl in syllables {
+                let Some(encoded) = crate::shuangpin::utils::encode_pinyin(syl, self.profile)
+                else {
+                    return;
+                };
+                code.push_str(&encoded);
+            }
+            if !(2..=MAX_GLIDE_LETTERS).contains(&code.len()) {
+                return;
+            }
+            let Some(raw_matcher) =
+                ShuangpinGlideMatcher::new(&stroke.raw_keyboard, &stroke.points)
+            else {
+                return;
+            };
+            let Some(pairs) = raw_matcher.align_shuangpin_keys(&code) else {
+                return;
+            };
+            pairs
+                .into_iter()
+                .filter(|(idx, _, _)| *idx < 26)
+                .collect()
+        } else {
+            let mut letters = String::new();
+            for syl in syllables {
+                letters.push_str(syl);
+            }
+            if !(2..=MAX_GLIDE_LETTERS).contains(&letters.len()) {
+                return;
+            }
+            let Some(raw_matcher) = GlideMatcher::new(&stroke.raw_keyboard, &stroke.points) else {
+                return;
+            };
+            let Some(pairs) = raw_matcher.align_letters(&letters) else {
+                return;
+            };
+            pairs
+        };
+        let raw_centers = stroke.raw_keyboard.normalized_centers();
+        let _ = self.glide_calibrator.observe_alignment_for(
+            &aligned,
+            &raw_centers,
+            stroke.raw_keyboard.landscape,
+        );
+    }
+
+    /// 当用户明确上屏候选词时，支持单笔、多笔连滑以及点按 + 滑行混合组字：
+    /// 按选中中文词的规范 `canonical_pinyin` 音节切片，跳过点按段、逐笔反向对齐滑行段更新拇指偏移，并累计个人滑行词频。
+    pub(super) fn observe_confirmed_glide_calibration(&mut self, selected: &WordItem) {
+        let Some(lattice) = self.glide_lattice.take() else {
+            return;
+        };
+        if !self.learning_enabled || selected.word.is_ascii() || !lattice.has_any_stroke() {
             return;
         }
         let reading = if !selected.canonical_pinyin.is_empty() {
@@ -97,39 +774,123 @@ impl InputSession {
         } else {
             selected.pinyin.as_ref()
         };
-        let letters: String = reading
-            .bytes()
-            .filter(|b| b.is_ascii_alphabetic())
-            .map(|b| char::from(b.to_ascii_lowercase()))
+        let confirmed_syllables: Vec<String> = reading
+            .split('\'')
+            .map(|syl| {
+                syl.bytes()
+                    .filter(|b| b.is_ascii_alphabetic())
+                    .map(|b| char::from(b.to_ascii_lowercase()))
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
             .collect();
-        if !(2..=MAX_GLIDE_LETTERS).contains(&letters.len()) {
+        if confirmed_syllables.is_empty() {
             return;
         }
-        let Some(raw_matcher) = GlideMatcher::new(&pending.raw_keyboard, &pending.points) else {
-            return;
-        };
-        let Some(aligned) = raw_matcher.align_letters(&letters) else {
-            return;
-        };
-        let raw_centers = pending.raw_keyboard.normalized_centers();
-        if self
-            .glide_calibrator
-            .observe_alignment(&aligned, &raw_centers)
-            && self.glide_calibrator.should_flush()
-        {
+        // 记录整词个人滑行频度（限 1..=5 音节高频常用词，避免把长句塞进词频表）。
+        if confirmed_syllables.len() <= 5 {
+            let full_key = confirmed_syllables.join("'");
+            self.glide_calibrator.observe_confirmed_word(&full_key);
+        }
+        if lattice.segments.len() == 1 {
+            if let GlideSegment::Stroke { node, .. } = &lattice.segments[0] {
+                self.observe_single_stroke_calibration(node, &confirmed_syllables);
+            }
+        } else {
+            // 多笔连滑或点按 + 滑行混合：各段音节数之和精确匹配最终上屏词音节数时，跳过 `Typed` 段、逐笔校准每个 `Stroke` 段并记录其子词频。
+            let counts: Vec<usize> = lattice
+                .segments
+                .iter()
+                .map(|seg| seg.syllable_count(self.profile))
+                .collect();
+            let total: usize = counts.iter().sum();
+            if total == confirmed_syllables.len() && counts.iter().all(|&c| c > 0) {
+                let mut offset = 0usize;
+                for (seg, count) in lattice.segments.iter().zip(counts) {
+                    let slice = &confirmed_syllables[offset..offset + count];
+                    if let GlideSegment::Stroke { node, .. } = seg {
+                        self.observe_single_stroke_calibration(node, slice);
+                        if slice.len() <= 5 {
+                            self.glide_calibrator.observe_confirmed_word(&slice.join("'"));
+                        }
+                    }
+                    offset += count;
+                }
+            }
+        }
+        if self.glide_calibrator.should_flush() {
             let path = self.paths.user("glide_calibration.json");
             self.glide_calibrator.save(&path);
         }
     }
 
-    /// 合并音节束搜索与词典直评两路全拼几何假设：常用 1–4 音节词直接按 `GlideMatcher` 形状+位置双通道计分永不被束宽挤掉，非整词与长短语继续由束搜索补全。
-    fn decode_quanpin_merged(&self, matcher: &GlideMatcher) -> Vec<GlideHypothesis> {
-        let mut hypotheses = matcher.decode_quanpin(GLIDE_HYPOTHESES);
-        let starting = matcher.lexicon_starting_letters();
+    /// 合并音节束搜索、离线词典直评与个人词库直评三路全拼几何假设：
+    /// 优先使用 `msime-glide.bin`（`MSGL` v2 零拷贝 mmap 676 桶 + `421×421` Bigram + 音节词 A* 前缀树），缺失时无缝回退 SQLite 懒加载，
+    /// 并叠加 `msime_user.db` 中用户自造词与调频词，让自定义人名和短语同样可滑。
+    fn decode_quanpin_merged(
+        &mut self,
+        matcher: &GlideMatcher,
+        mode: GlideDecodeMode,
+    ) -> Vec<GlideHypothesis> {
+        let limit = match mode {
+            GlideDecodeMode::Final => GLIDE_HYPOTHESES,
+            GlideDecodeMode::Preview => PREVIEW_GLIDE_HYPOTHESES,
+        };
+        let bin = self.glide_lexicon_bin();
+        let mut hypotheses =
+            matcher.decode_quanpin_with_mode_and_bigram(limit, mode, bin.as_deref());
+        let mut lexicon_hits = Vec::new();
+        if let Some(bin_ref) = bin.as_deref().filter(|b| b.quanpin_entry_count() > 0) {
+            lexicon_hits.extend(matcher.score_binary_lexicon(bin_ref, limit, mode));
+        } else {
+            let starting = matcher.lexicon_starting_letters();
+            self.engine
+                .with_quanpin_glide_lexicon(&starting, |entries| {
+                    lexicon_hits.extend(matcher.score_lexicon_with_mode(entries, limit, mode));
+                });
+        }
+        // 同步扫描个人词库自造词/常用词缓存（按 `MAX(rowid)` 惰性刷新，命中零 SQLite 扫描开销）。
+        let user_entries = self.glide_user_lexicon.entries(&self.journal_path);
+        if !user_entries.is_empty() {
+            lexicon_hits.extend(matcher.score_lexicon_with_mode(user_entries, 12, mode));
+        }
+        for hit in lexicon_hits {
+            if let Some(existing) = hypotheses.iter_mut().find(|h| h.letters == hit.letters) {
+                existing.cost = existing.cost.min(hit.cost);
+            } else {
+                hypotheses.push(hit);
+            }
+        }
+        hypotheses.sort_by(|a, b| {
+            a.cost
+                .total_cmp(&b.cost)
+                .then_with(|| a.letters.cmp(&b.letters))
+        });
+        hypotheses.truncate(limit * 2);
+        hypotheses
+    }
+
+    /// 合并双拼 26/27 键束搜索与双拼高频词典直评两路几何假设，覆盖小鹤、自然码、微软（含 `;`）、手心、智能 ABC 及自定义方案。
+    fn decode_shuangpin_merged(
+        &mut self,
+        matcher: &ShuangpinGlideMatcher,
+        mode: GlideDecodeMode,
+    ) -> Vec<GlideHypothesis> {
+        let limit = match mode {
+            GlideDecodeMode::Final => GLIDE_HYPOTHESES,
+            GlideDecodeMode::Preview => PREVIEW_GLIDE_HYPOTHESES,
+        };
+        let mut hypotheses = {
+            let Some(table) = self.engine.shuangpin_glide_table() else {
+                return Vec::new();
+            };
+            matcher.decode_beam(table, limit, mode)
+        };
+        let starting = matcher.lexicon_starting_keys();
         let mut lexicon_hits = Vec::new();
         self.engine
-            .with_quanpin_glide_lexicon(&starting, |entries| {
-                lexicon_hits.extend(matcher.score_lexicon(entries, GLIDE_HYPOTHESES));
+            .with_shuangpin_glide_lexicon(&starting, |entries| {
+                lexicon_hits.extend(matcher.score_lexicon(entries, limit, mode));
             });
         for hit in lexicon_hits {
             if let Some(existing) = hypotheses.iter_mut().find(|h| h.letters == hit.letters) {
@@ -143,21 +904,174 @@ impl InputSession {
                 .total_cmp(&b.cost)
                 .then_with(|| a.letters.cmp(&b.letters))
         });
-        hypotheses.truncate(GLIDE_HYPOTHESES * 2);
+        hypotheses.truncate(limit * 2);
         hypotheses
     }
 
-    /// 每笔同时查询拼音和英文；完整候选独立保留，选词不改变中英文模式。
+    /// 英文 26×26 (676) 双端分桶 + SHARK2/Chaikin/DTW 双通道解码与词频归一化（供中英混滑与独立纯英文滑行共用）；
+    /// 优先零拷贝扫描 `msime-glide.bin`，缺失时自动回退 SQLite 懒加载分桶。
+    fn decode_english_words(
+        &mut self,
+        matcher: &GlideMatcher,
+        mode: GlideDecodeMode,
+    ) -> Vec<(String, WordItem, f32)> {
+        let mut english = Vec::new();
+        let starting_en = matcher.lexicon_starting_letters();
+        let end_mask = matcher.lexicon_end_mask();
+        let bin = self.glide_lexicon_bin();
+        let mut bin_weight_floor = None;
+        if let Some(bin_ref) = bin.as_deref().filter(|b| b.english_entry_count() > 0) {
+            bin_weight_floor = bin_ref.english_weight_floor();
+            for &initial in &starting_en {
+                if !initial.is_ascii_lowercase() {
+                    continue;
+                }
+                let first = usize::from(initial - b'a');
+                for last in 0..26usize {
+                    if (end_mask & (1u32 << last)) == 0 {
+                        continue;
+                    }
+                    let mut last_word = String::new();
+                    let mut last_cost: Option<f32> = None;
+                    bin_ref.for_each_english_bucket(first, last, |word, display, weight, mask, entry_last| {
+                        if !matcher.matches_lexicon_masks(mask, entry_last) {
+                            return;
+                        }
+                        let cost = if word == last_word {
+                            last_cost
+                        } else {
+                            last_word.clear();
+                            last_word.push_str(word);
+                            last_cost = matcher.score_english_dual(word, mode);
+                            last_cost
+                        };
+                        if let Some(cost) = cost {
+                            let row = WordItem::new(
+                                word,
+                                display,
+                                weight,
+                                CandidateSource::EnglishDictionary,
+                                "",
+                            );
+                            english.push((word.to_owned(), row, cost));
+                        }
+                    });
+                }
+            }
+        } else {
+            self.queries
+                .english_dictionary()
+                .with_glide_entries_for_initials(&starting_en, |bucket| {
+                    for last in 0..26usize {
+                        if (end_mask & (1u32 << last)) == 0 {
+                            continue;
+                        }
+                        let mut last_word: &str = "";
+                        let mut last_cost: Option<f32> = None;
+                        for entry in bucket.entries_for_last(last) {
+                            if !matcher.matches_lexicon_masks(entry.letter_mask, entry.last) {
+                                continue;
+                            }
+                            let word = bucket.word(entry);
+                            let cost = if word == last_word {
+                                last_cost
+                            } else {
+                                last_word = word;
+                                last_cost = matcher.score_english_dual(word, mode);
+                                last_cost
+                            };
+                            if let Some(cost) = cost {
+                                let row = WordItem::new(
+                                    word,
+                                    bucket.display(entry),
+                                    entry.weight,
+                                    CandidateSource::EnglishDictionary,
+                                    "",
+                                );
+                                english.push((word.to_owned(), row, cost));
+                            }
+                        }
+                    }
+                });
+        }
+        contractions::append(
+            matcher,
+            mode,
+            |base| {
+                self.queries
+                    .english_dictionary()
+                    .query_exact(base)
+                    .map(|row| row.weight)
+            },
+            &mut english,
+        );
+        // 用英文词库常见词频基准作下限，防止滑中文时只碰到一个生僻英文词（如 `zing`）因自身成为批内最大值而拿到 0 频度惩罚。
+        // 不含 `the` 的小型测试夹具退回下限 1，保持既有测试尺度不变。
+        let english_weight_floor =
+            bin_weight_floor.unwrap_or_else(|| self.queries.english_dictionary().glide_weight_floor());
+        // 英文频度归一化：频度最多抵有限几何代价。
+        let english_maximum = english
+            .iter()
+            .map(|(_, row, _)| row.weight.max(1))
+            .max()
+            .unwrap_or(1)
+            .max(english_weight_floor.max(1)) as f64;
+        for (_, row, cost) in &mut english {
+            *cost += ((english_maximum / row.weight.max(1) as f64).ln() * 0.25).min(2.5) as f32;
+        }
+        english
+    }
+
+    /// 只读独立纯英文 26 键滑行解码（供英文键盘模式实时预览与抬手直出候选，绝不改动中文会话组字状态）。
+    pub(super) fn decode_standalone_english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        mode: GlideDecodeMode,
+    ) -> Option<(String, Vec<String>)> {
+        let calibrated = self.glide_calibrator.apply(keyboard);
+        let matcher = GlideMatcher::new(&calibrated, points)?;
+        let mut english = self.decode_english_words(&matcher, mode);
+        if english.is_empty() {
+            return None;
+        }
+        english.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| b.1.weight.cmp(&a.1.weight))
+                .then_with(|| a.1.word.cmp(&b.1.word))
+        });
+        let best_cost = english[0].2;
+        let ceiling = best_cost + 9.0;
+        const ENGLISH_PREVIEW_LIMIT: usize = 9;
+        let mut words = Vec::with_capacity(ENGLISH_PREVIEW_LIMIT);
+        for (_, row, cost) in english {
+            if cost > ceiling && !words.is_empty() {
+                break;
+            }
+            if !words.iter().any(|w: &String| w == row.word.as_ref()) {
+                words.push(row.word.to_string());
+                if words.len() >= ENGLISH_PREVIEW_LIMIT {
+                    break;
+                }
+            }
+        }
+        let best_word = words.first()?.clone();
+        Some((best_word, words))
+    }
+
+    /// 每笔同时查询拼音（全拼或双拼）和英文；完整候选独立保留，选词不改变中英文模式。
     /// 当宿主传入外部读音（如 GlideBeam 解码结果）时，用同一 `GlideMatcher` 计算几何代价后并入中文候选池，与英文候选在同一尺度上竞争。
     pub(super) fn bilingual_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         external_readings: &[String],
+        external_scores: &[f32],
     ) -> KeyResult {
+        let scheme = self.scheme();
         if self.dedicated_english
             || self.local_mode != LocalInputMode::None
-            || self.scheme() != SchemeType::Quanpin
+            || !matches!(scheme, SchemeType::Quanpin | SchemeType::Shuangpin)
             || self.has_active_helpcode()
         {
             return KeyResult::unhandled();
@@ -166,39 +1080,87 @@ impl InputSession {
         let Some(matcher) = GlideMatcher::new(&calibrated, points) else {
             return KeyResult::unhandled();
         };
+        let fuzzy = self.engine.fuzzy_pinyin_options();
+        let had_composition = self.has_composition();
+        let prefix_before_glide = had_composition.then(|| self.raw_with_cases().to_owned());
         let (extra_context, prefix_syllables) = self.active_glide_context();
-        let mut hypotheses = self.decode_quanpin_merged(&matcher);
-        for (rank, reading) in sanitize_external_readings(external_readings)
-            .into_iter()
-            .enumerate()
-        {
-            // 使用含 SHARK2 圆角/DTW 的中文双通道计分，避免手指略微切弯超过严格位置阈值时把 GlideBeam 正确读音直接丢弃。
-            if let Some(geom_cost) = matcher.score_pinyin_dual(&reading) {
-                // 对 GlideBeam 首位读音给予轻微先验优势，但保持与几何/英文同一量纲，不压倒真正的英文滑行。
-                let adjusted = geom_cost - if rank == 0 { 0.4 } else { 0.0 };
-                if let Some(existing) = hypotheses.iter_mut().find(|h| h.letters == reading) {
-                    existing.cost = existing.cost.min(adjusted);
-                } else {
-                    hypotheses.push(GlideHypothesis {
-                        letters: reading,
-                        cost: adjusted,
-                    });
+        let (geom_costs, mut ranked_cn) = if scheme == SchemeType::Shuangpin {
+            let Some(sp_matcher) = ShuangpinGlideMatcher::new(&calibrated, points) else {
+                return KeyResult::unhandled();
+            };
+            let hypotheses = self.decode_shuangpin_merged(&sp_matcher, GlideDecodeMode::Final);
+            let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                .iter()
+                .map(|h| (h.letters.clone(), h.cost))
+                .collect();
+            let profile = self.profile;
+            let ranked_cn = {
+                let engine = &self.engine;
+                rank_shuangpin_by_dictionary_with_prefix(
+                    hypotheses,
+                    profile,
+                    prefix_syllables.as_deref(),
+                    |keys| engine.shuangpin_best_weights_with_context(keys, extra_context.as_deref()),
+                )
+            };
+            (geom_costs, ranked_cn)
+        } else {
+            let mut hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+            for (reading, ext_cost) in
+                sanitize_external_readings_with_scores(external_readings, external_scores).0
+            {
+                // 使用含 SHARK2 圆角/DTW 的中文双通道计分，避免手指略微切弯超过严格位置阈值时把 GlideBeam 正确读音直接丢弃。
+                if let Some(geom_cost) = matcher.score_pinyin_dual(&reading) {
+                    // 依据外部真实分数差给予有限先验优势（最高 0.45），保持与几何/英文同一量纲，不压倒真正的英文滑行。
+                    let prior_bonus = (0.45 - ext_cost * 0.18).max(0.0);
+                    let adjusted = geom_cost - prior_bonus;
+                    if let Some(existing) = hypotheses.iter_mut().find(|h| h.letters == reading) {
+                        existing.cost = existing.cost.min(adjusted);
+                    } else {
+                        hypotheses.push(GlideHypothesis {
+                            letters: reading,
+                            cost: adjusted,
+                        });
+                    }
                 }
             }
-        }
-        // 记录每条读音的纯几何代价作为与英文同尺度竞争的锚点，同时保留 `rank_by_dictionary_with_prefix`
-        // 算出的中文词典多音节加分、组合 DP 与二元语境排序，避免开启中英混滑后中文长词/语境词被短词反超。
-        let geom_costs: std::collections::HashMap<String, f32> = hypotheses
-            .iter()
-            .map(|h| (h.letters.clone(), h.cost))
-            .collect();
-        let ranked_cn = {
-            let engine = &self.engine;
-            rank_by_dictionary_with_prefix(
-                hypotheses,
-                prefix_syllables.as_deref(),
-                |keys| engine.quanpin_best_weights_with_context(keys, extra_context.as_deref()),
+            // 记录每条读音的纯几何代价作为与英文同尺度竞争的锚点，同时保留 `rank_by_dictionary_with_options`
+            // 算出的中文词典多音节加分、组合 DP、模糊音、个人滑行词频与二元语境排序，避免开启中英混滑后中文长词/语境词被短词反超。
+            let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                .iter()
+                .map(|h| (h.letters.clone(), h.cost))
+                .collect();
+            let ranked_cn = {
+                let engine = &self.engine;
+                let calibrator = &self.glide_calibrator;
+                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let opts = GlideRankOptions {
+                    prefix_syllables: prefix_syllables.as_deref(),
+                    fuzzy,
+                    word_bonus: Some(&bonus_fn),
+                    source: GlideRankSource::Geometric,
+                };
+                rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+                    engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                })
+            };
+            (geom_costs, ranked_cn)
+        };
+        let prev_stroke_spelling = self
+            .glide_lattice
+            .as_deref()
+            .and_then(GlideStrokeLattice::last_stroke)
+            .map(|s| s.chosen_spelling.clone());
+        self.apply_rejected_penalties(&mut ranked_cn, prev_stroke_spelling.as_deref());
+        let backtrack = if had_composition {
+            self.resolve_cross_stroke_backtrack(
+                scheme,
+                &ranked_cn,
+                &geom_costs,
+                extra_context.as_deref(),
             )
+        } else {
+            None
         };
         let best_ranked = ranked_cn.first().map_or(f32::INFINITY, |h| h.cost);
         let best_geom = ranked_cn
@@ -206,7 +1168,7 @@ impl InputSession {
             .and_then(|h| geom_costs.get(&h.letters).copied())
             .unwrap_or(f32::INFINITY);
         let selected_cn: Vec<GlideHypothesis> = ranked_cn
-            .into_iter()
+            .iter()
             .take(8)
             .filter_map(|h| {
                 let geom = geom_costs.get(&h.letters).copied()?;
@@ -215,7 +1177,7 @@ impl InputSession {
                 // 次选中文读音按 `best_geom + ranked_delta` 保持中文内部词典与语境序差，且不低于自身几何代价。
                 let effective = (best_geom + ranked_delta).max(geom);
                 Some(GlideHypothesis {
-                    letters: h.letters,
+                    letters: h.letters.clone(),
                     cost: effective,
                 })
             })
@@ -235,7 +1197,7 @@ impl InputSession {
                 .query_raw_candidates(&hypothesis.letters, &hypothesis.letters);
             let complete_rows: Vec<WordItem> = rows
                 .into_iter()
-                .filter(|row| complete_chinese_glide_candidate(row, &hypothesis.letters))
+                .filter(|row| complete_glide_candidate(scheme, row, &hypothesis.letters, fuzzy))
                 .collect();
             let top_weight = complete_rows.first().map_or(1, |row| row.weight.max(1));
             // 首选读音保留前 36 个高频同音词参与中英与次选读音前排竞争（避免 `shi` 的「食、室、识、试、失」等常用字在前排被截断）；
@@ -263,60 +1225,7 @@ impl InputSession {
                 chinese.push((hypothesis.letters.clone(), row, cost));
             }
         }
-        let mut english = Vec::new();
-        let starting_en = matcher.starting_letters();
-        self.queries
-            .english_dictionary()
-            .with_glide_entries_for_initials(&starting_en, |bucket| {
-                let mut last_word: &str = "";
-                let mut last_cost: Option<f32> = None;
-                for entry in bucket.entries() {
-                    if !matcher.matches_strict_masks(entry.letter_mask, entry.last) {
-                        continue;
-                    }
-                    let word = bucket.word(entry);
-                    let cost = if word == last_word {
-                        last_cost
-                    } else {
-                        last_word = word;
-                        last_cost = matcher.score(word);
-                        last_cost
-                    };
-                    if let Some(cost) = cost {
-                        let row = WordItem::new(
-                            word,
-                            bucket.display(entry),
-                            entry.weight,
-                            CandidateSource::EnglishDictionary,
-                            "",
-                        );
-                        english.push((word.to_owned(), row, cost));
-                    }
-                }
-            });
-        contractions::append(
-            &matcher,
-            |base| {
-                self.queries
-                    .english_dictionary()
-                    .query_exact(base)
-                    .map(|row| row.weight)
-            },
-            &mut english,
-        );
-        // 用英文词库常见词频基准作下限，防止滑中文时只碰到一个生僻英文词（如 `zing`）因自身成为批内最大值而拿到 0 频度惩罚。
-        // 不含 `the` 的小型测试夹具退回下限 1，保持既有测试尺度不变。
-        let english_weight_floor = self.queries.english_dictionary().glide_weight_floor();
-        // 英文频度归一化：频度最多抵有限几何代价。
-        let english_maximum = english
-            .iter()
-            .map(|(_, row, _)| row.weight.max(1))
-            .max()
-            .unwrap_or(1)
-            .max(english_weight_floor.max(1)) as f64;
-        for (_, row, cost) in &mut english {
-            *cost += ((english_maximum / row.weight.max(1) as f64).ln() * 0.25).min(2.5) as f32;
-        }
+        let mut english = self.decode_english_words(&matcher, GlideDecodeMode::Final);
         let preference = self
             .candidates()
             .first()
@@ -353,23 +1262,83 @@ impl InputSession {
                 }
             }
         }
-        if self.has_composition() {
-            self.pending_glide_calibration = None;
-            return self.continue_bilingual_glide(&spelling, &rows);
+        let cn_won = rows
+            .first()
+            .is_some_and(|r| !r.word.is_ascii() && r.source != CandidateSource::EnglishDictionary);
+        if had_composition {
+            let mut active_spelling = spelling;
+            let mut active_rows = rows;
+            let mut effective_prefix = prefix_before_glide;
+            if cn_won {
+                if let Some((new_prev_idx, new_prev_sp, chosen_curr_sp)) = backtrack {
+                    // 轻量跨笔回溯：将前一笔改写为更佳跨笔读音并刷新前文候选，再交由 `continue_bilingual_glide` 追加当前笔。
+                    if let Some(lattice) = self.glide_lattice.as_mut() {
+                        if let Some(prev) = lattice.last_stroke_mut() {
+                            prev.chosen_index = new_prev_idx;
+                            prev.chosen_spelling = new_prev_sp;
+                        }
+                        let rewritten_prefix = lattice.joined_raw();
+                        self.glide_candidates = None;
+                        let _ = self.replace_editing_text(&rewritten_prefix, rewritten_prefix.len());
+                        effective_prefix = Some(rewritten_prefix);
+                    }
+                    if chosen_curr_sp != active_spelling {
+                        let refreshed: Vec<WordItem> = self
+                            .engine
+                            .query_raw_candidates(&chosen_curr_sp, &chosen_curr_sp)
+                            .into_iter()
+                            .filter(|row| {
+                                complete_glide_candidate(scheme, row, &chosen_curr_sp, fuzzy)
+                            })
+                            .take(ranking::CANDIDATE_LIMIT)
+                            .collect();
+                        if !refreshed.is_empty() {
+                            active_rows = refreshed;
+                        }
+                        active_spelling = chosen_curr_sp;
+                    }
+                }
+            } else {
+                // 英文胜出时不累积中文校准轨迹。
+                self.glide_lattice = None;
+            }
+            let result = self.continue_bilingual_glide(&active_spelling, &active_rows);
+            if result.handled && cn_won {
+                self.record_glide_stroke_node(
+                    true,
+                    effective_prefix.as_deref(),
+                    &active_spelling,
+                    &ranked_cn,
+                    &geom_costs,
+                    keyboard,
+                    points,
+                    scheme == SchemeType::Shuangpin,
+                );
+            }
+            return result;
         }
         // 候选语言只影响排序，不能替用户决定何时上屏。
         self.leave_conversion();
         let result = self.replace_editing_text(&spelling, spelling.len());
         if result.handled {
-            self.pending_glide_calibration = Some(PendingGlideCalibration {
-                stroke_spelling: self.raw_with_cases().to_owned(),
-                raw_keyboard: keyboard.clone(),
-                points: points.to_vec(),
-            });
+            if cn_won {
+                self.record_glide_stroke_node(
+                    false,
+                    None,
+                    &spelling,
+                    &ranked_cn,
+                    &geom_costs,
+                    keyboard,
+                    points,
+                    scheme == SchemeType::Shuangpin,
+                );
+            } else {
+                self.glide_lattice = None;
+            }
         }
         // 将主读音在词典中的其余完整同音字按词频顺序追加到列表尾部，确保展开候选面板可找到第 17 位以后的全部同音字（如 `shi` 的「食、室、识、试、失…」）。
         for candidate in self.candidates() {
-            if complete_chinese_glide_candidate(candidate, &spelling)
+            if complete_glide_candidate(scheme, candidate, &spelling, fuzzy)
                 && !rows.iter().any(|existing| existing.word == candidate.word)
             {
                 rows.push(candidate.clone());
@@ -380,105 +1349,204 @@ impl InputSession {
         result
     }
 
-    /// 只读实时预览：解码当前滑行轨迹并查询顶栏候选，绝不改动正在进行的组字、光标、候选态或学习记录，因此连滑第二、第三词时也能实时展示中文候选。
+    /// 采集单笔滑行前若干条相近读音的完整覆盖中文候选批次，供 `preview_glide` 与 `glide` 复用，避免重复查询词典。
+    fn collect_single_stroke_batches(
+        &mut self,
+        scheme: SchemeType,
+        ranked: &[GlideHypothesis],
+        fuzzy: FuzzyPinyinOptions,
+    ) -> Vec<rerank::ReadingCandidateBatch> {
+        let Some(best_cost) = ranked.first().map(|h| h.cost) else {
+            return Vec::new();
+        };
+        let cost_ceiling = best_cost + rerank::RERANK_COST_MARGIN;
+        let mut batches: Vec<rerank::ReadingCandidateBatch> =
+            Vec::with_capacity(rerank::MAX_RERANK_READINGS);
+        for (idx, hyp) in ranked
+            .iter()
+            .filter(|h| h.cost <= cost_ceiling)
+            .take(rerank::MAX_RERANK_READINGS)
+            .enumerate()
+        {
+            let raw_rows = self
+                .engine
+                .query_raw_candidates(&hyp.letters, &hyp.letters);
+            let mut complete_rows: Vec<WordItem> = raw_rows
+                .iter()
+                .filter(|row| complete_glide_candidate(scheme, row, &hyp.letters, fuzzy))
+                .cloned()
+                .collect();
+            if complete_rows.is_empty() && idx == 0 {
+                complete_rows = raw_rows;
+            }
+            if !complete_rows.is_empty() {
+                batches.push(rerank::ReadingCandidateBatch {
+                    reading: hyp.letters.clone(),
+                    reading_cost: hyp.cost,
+                    rows: complete_rows,
+                });
+            }
+        }
+        batches
+    }
+
+    /// 对已采集的读音批次执行跨拼音汉字候选联合重排。
+    fn run_cross_pinyin_rerank(
+        &self,
+        scheme: SchemeType,
+        batches: &[rerank::ReadingCandidateBatch],
+        extra_context: Option<&str>,
+        external_scored: bool,
+    ) -> Option<rerank::CrossPinyinRerankOutcome> {
+        if batches.is_empty() {
+            return None;
+        }
+        let profile = if external_scored {
+            rerank::RerankProfile::EXTERNAL_SCORED
+        } else {
+            rerank::RerankProfile::GEOMETRIC
+        };
+        let engine = &self.engine;
+        rerank::rerank_cross_pinyin_candidates(batches, profile, |words| {
+            if scheme == SchemeType::Quanpin {
+                engine.quanpin_context_log_bonuses(words, extra_context)
+            } else {
+                vec![0.0; words.len()]
+            }
+        })
+    }
+
+    /// 对单笔滑行（无未上屏前缀）的前若干条相近读音执行跨拼音汉字候选联合重排，
+    /// 供 `preview_glide` 与 `glide` 共用，确保拖动预览与抬手落字首选完全一致。
+    fn rerank_single_stroke_for_display(
+        &mut self,
+        scheme: SchemeType,
+        ranked: &[GlideHypothesis],
+        fuzzy: FuzzyPinyinOptions,
+        extra_context: Option<&str>,
+        external_scored: bool,
+    ) -> Option<rerank::CrossPinyinRerankOutcome> {
+        let batches = self.collect_single_stroke_batches(scheme, ranked, fuzzy);
+        self.run_cross_pinyin_rerank(scheme, &batches, extra_context, external_scored)
+    }
+
+    /// 只读实时预览：使用快速预览档（`GlideDecodeMode::Preview`）解码当前滑行轨迹并查询顶栏候选，
+    /// 绝不改动正在进行的组字、光标、候选态或学习记录，支持 26 键全拼、26/27 键双拼与专用英文模式。
     pub(super) fn preview_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         external_readings: &[String],
+        external_scores: &[f32],
     ) -> Option<(String, Vec<String>)> {
-        if self.dedicated_english
-            || self.local_mode != LocalInputMode::None
-            || self.scheme() != SchemeType::Quanpin
-        {
+        if self.local_mode != LocalInputMode::None {
             return None;
         }
+        if self.dedicated_english {
+            return self.decode_standalone_english_glide(keyboard, points, GlideDecodeMode::Preview);
+        }
+        let scheme = self.scheme();
+        if !matches!(scheme, SchemeType::Quanpin | SchemeType::Shuangpin) {
+            return None;
+        }
+        let fuzzy = self.engine.fuzzy_pinyin_options();
         let calibrated = self.glide_calibrator.apply(keyboard);
         let (extra_context, prefix_syllables) = self.active_glide_context();
-        let cleaned_external = sanitize_external_readings(external_readings);
-        let ranked = if !cleaned_external.is_empty() {
-            let external_hyps: Vec<GlideHypothesis> = cleaned_external
-                .into_iter()
-                .enumerate()
-                .map(|(index, letters)| GlideHypothesis {
-                    letters,
-                    cost: index as f32 * 1.2,
-                })
-                .collect();
+        let (ranked, external_scored) = if scheme == SchemeType::Shuangpin {
+            let matcher = ShuangpinGlideMatcher::new(&calibrated, points)?;
+            let hypotheses = self.decode_shuangpin_merged(&matcher, GlideDecodeMode::Preview);
+            let profile = self.profile;
             let engine = &self.engine;
-            rank_by_dictionary_with_prefix(
-                external_hyps,
-                prefix_syllables.as_deref(),
-                |keys| engine.quanpin_best_weights_with_context(keys, extra_context.as_deref()),
-            )
-        } else {
-            let matcher = GlideMatcher::new(&calibrated, points)?;
-            let hypotheses = self.decode_quanpin_merged(&matcher);
-            let engine = &self.engine;
-            rank_by_dictionary_with_prefix(
+            let ranked = rank_shuangpin_by_dictionary_with_prefix(
                 hypotheses,
+                profile,
                 prefix_syllables.as_deref(),
-                |keys| engine.quanpin_best_weights_with_context(keys, extra_context.as_deref()),
-            )
+                |keys| engine.shuangpin_best_weights_with_context(keys, extra_context.as_deref()),
+            );
+            (ranked, false)
+        } else {
+            let (cleaned_external, has_real_scores) =
+                sanitize_external_readings_with_scores(external_readings, external_scores);
+            if !cleaned_external.is_empty() {
+                let external_hyps: Vec<GlideHypothesis> = cleaned_external
+                    .into_iter()
+                    .map(|(letters, cost)| GlideHypothesis { letters, cost })
+                    .collect();
+                let engine = &self.engine;
+                let calibrator = &self.glide_calibrator;
+                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let opts = GlideRankOptions {
+                    prefix_syllables: prefix_syllables.as_deref(),
+                    fuzzy,
+                    word_bonus: Some(&bonus_fn),
+                    source: if has_real_scores {
+                        GlideRankSource::ExternalScored
+                    } else {
+                        GlideRankSource::Geometric
+                    },
+                };
+                let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
+                    engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                });
+                (ranked, has_real_scores)
+            } else {
+                let matcher = GlideMatcher::new(&calibrated, points)?;
+                let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Preview);
+                let engine = &self.engine;
+                let calibrator = &self.glide_calibrator;
+                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let opts = GlideRankOptions {
+                    prefix_syllables: prefix_syllables.as_deref(),
+                    fuzzy,
+                    word_bonus: Some(&bonus_fn),
+                    source: GlideRankSource::Geometric,
+                };
+                let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+                    engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                });
+                (ranked, false)
+            }
         };
+        const PREVIEW_LIMIT: usize = 9;
+        if let Some(outcome) = self.rerank_single_stroke_for_display(
+            scheme,
+            &ranked,
+            fuzzy,
+            extra_context.as_deref(),
+            external_scored,
+        ) {
+            let reading = outcome
+                .candidates
+                .first()
+                .filter(|row| complete_glide_candidate(scheme, row, &outcome.chosen_reading, fuzzy))
+                .map(|row| row.canonical_pinyin.to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| rows_reading_hint(&outcome.chosen_reading, &ranked));
+            let words: Vec<String> = outcome
+                .candidates
+                .into_iter()
+                .take(PREVIEW_LIMIT)
+                .map(|row| row.word.to_string())
+                .collect();
+            return Some((reading, words));
+        }
         let best = ranked.first()?;
         let rows = self
             .engine
             .query_raw_candidates(&best.letters, &best.letters);
-        // 优先使用词典返回的带分词读音（如 `mei'guan'xi`），与抬手后的正式组字读音一致，避免顶栏读音跳动。
         let reading = rows
             .first()
-            .filter(|row| complete_chinese_glide_candidate(row, &best.letters))
+            .filter(|row| complete_glide_candidate(scheme, row, &best.letters, fuzzy))
             .map(|row| row.canonical_pinyin.to_string())
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| rows_reading_hint(&best.letters, &ranked));
-        // 滑行实时预览直接渲染在正式候选栏中，给足一整页候选（最多 9 个），并沿用与抬手提交一致的次优读音前置顺序，抬手交接时不跳动。
-        const PREVIEW_LIMIT: usize = 9;
-        let primary_words: Vec<String> = {
-            let mut list = Vec::with_capacity(PREVIEW_LIMIT);
-            for row in rows {
-                if !list.iter().any(|w: &String| w == row.word.as_ref()) {
-                    list.push(row.word.to_string());
-                    if list.len() >= PREVIEW_LIMIT {
-                        break;
-                    }
-                }
-            }
-            list
-        };
-        let is_multi_syllable = best.letters.len() >= 4;
-        let head_count = primary_words.len().min(if is_multi_syllable { 1 } else { 2 });
         let mut words = Vec::with_capacity(PREVIEW_LIMIT);
-        words.extend(primary_words.iter().take(head_count).cloned());
-
-        let alt_limit = if is_multi_syllable { 3 } else { 2 };
-        for alt in ranked
-            .iter()
-            .skip(1)
-            .filter(|alt| alt.letters != best.letters && alt.cost <= best.cost + 5.5)
-            .take(alt_limit)
-        {
-            if words.len() >= PREVIEW_LIMIT {
-                break;
-            }
-            let alt_rows = self
-                .engine
-                .query_raw_candidates(&alt.letters, &alt.letters);
-            if let Some(top) = alt_rows
-                .into_iter()
-                .find(|row| complete_chinese_glide_candidate(row, &alt.letters))
-            {
-                if !words.iter().any(|w| w == top.word.as_ref()) {
-                    words.push(top.word.to_string());
+        for row in rows {
+            if !words.iter().any(|w: &String| w == row.word.as_ref()) {
+                words.push(row.word.to_string());
+                if words.len() >= PREVIEW_LIMIT {
+                    break;
                 }
-            }
-        }
-        for word in primary_words.into_iter().skip(head_count) {
-            if words.len() >= PREVIEW_LIMIT {
-                break;
-            }
-            if !words.iter().any(|w| w == &word) {
-                words.push(word);
             }
         }
         Some((reading, words))
@@ -489,156 +1557,287 @@ impl InputSession {
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         external_readings: &[String],
+        external_scores: &[f32],
     ) -> KeyResult {
         self.exit_date_time_menu();
-        if self.dedicated_english
-            || self.local_mode != LocalInputMode::None
-            || self.scheme() != SchemeType::Quanpin
-        {
+        if self.local_mode != LocalInputMode::None {
+            return KeyResult::unhandled();
+        }
+        if self.dedicated_english {
+            let calibrated = self.glide_calibrator.apply(keyboard);
+            let Some(matcher) = GlideMatcher::new(&calibrated, points) else {
+                return KeyResult::unhandled();
+            };
+            let mut english = self.decode_english_words(&matcher, GlideDecodeMode::Final);
+            if english.is_empty() {
+                return KeyResult::unhandled();
+            }
+            english.sort_by(|a, b| {
+                a.2.total_cmp(&b.2)
+                    .then_with(|| b.1.weight.cmp(&a.1.weight))
+                    .then_with(|| a.1.word.cmp(&b.1.word))
+            });
+            let best_cost = english[0].2;
+            let ceiling = best_cost + 10.0;
+            let mut rows = Vec::new();
+            for (_, row, cost) in english {
+                if cost <= ceiling && !rows.iter().any(|other: &WordItem| other.word == row.word) {
+                    rows.push(row);
+                    if rows.len() == ranking::CANDIDATE_LIMIT {
+                        break;
+                    }
+                }
+            }
+            let Some(best_word) = rows.first().map(|r| r.word.to_string()) else {
+                return KeyResult::unhandled();
+            };
+            self.invalidate_online_requests();
+            self.dedicated_english_preedit = best_word;
+            self.dedicated_english_candidates = rows;
+            self.caret = None;
+            return KeyResult::handled();
+        }
+        let scheme = self.scheme();
+        if !matches!(scheme, SchemeType::Quanpin | SchemeType::Shuangpin) {
             return KeyResult::unhandled();
         }
         // 一笔滑行写进组字，与键入字母一样先退出整句改字。
         let had_composition = self.has_composition();
         self.leave_conversion();
+        let fuzzy = self.engine.fuzzy_pinyin_options();
         let calibrated = self.glide_calibrator.apply(keyboard);
         let (extra_context, prefix_syllables) = self.active_glide_context();
         let prefix_before_glide = had_composition.then(|| self.raw_with_cases().to_owned());
-        let cleaned_external = sanitize_external_readings(external_readings);
-        let ranked = if !cleaned_external.is_empty() {
-            let external_hyps: Vec<GlideHypothesis> = cleaned_external
-                .into_iter()
-                .enumerate()
-                .map(|(index, letters)| GlideHypothesis {
-                    letters,
-                    cost: index as f32 * 1.2,
-                })
-                .collect();
-            let mut has_any_known = false;
-            let ranked_external = {
+        let (geom_costs, mut ranked, external_scored) = if scheme == SchemeType::Shuangpin {
+            if let Some(matcher) = ShuangpinGlideMatcher::new(&calibrated, points) {
+                let hypotheses = self.decode_shuangpin_merged(&matcher, GlideDecodeMode::Final);
+                let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                    .iter()
+                    .map(|h| (h.letters.clone(), h.cost))
+                    .collect();
+                let profile = self.profile;
                 let engine = &self.engine;
-                rank_by_dictionary_with_prefix(
-                    external_hyps,
+                let ranked = rank_shuangpin_by_dictionary_with_prefix(
+                    hypotheses,
+                    profile,
                     prefix_syllables.as_deref(),
-                    |keys| {
-                        let weights =
-                            engine.quanpin_best_weights_with_context(keys, extra_context.as_deref());
+                    |keys| engine.shuangpin_best_weights_with_context(keys, extra_context.as_deref()),
+                );
+                (geom_costs, ranked, false)
+            } else {
+                (std::collections::HashMap::new(), Vec::new(), false)
+            }
+        } else {
+            let (cleaned_external, has_real_scores) =
+                sanitize_external_readings_with_scores(external_readings, external_scores);
+            if !cleaned_external.is_empty() {
+                let external_hyps: Vec<GlideHypothesis> = cleaned_external
+                    .into_iter()
+                    .map(|(letters, cost)| GlideHypothesis { letters, cost })
+                    .collect();
+                let ext_geom: std::collections::HashMap<String, f32> = external_hyps
+                    .iter()
+                    .map(|h| (h.letters.clone(), h.cost))
+                    .collect();
+                let mut has_any_known = false;
+                let ranked_external = {
+                    let engine = &self.engine;
+                    let calibrator = &self.glide_calibrator;
+                    let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                    let opts = GlideRankOptions {
+                        prefix_syllables: prefix_syllables.as_deref(),
+                        fuzzy,
+                        word_bonus: Some(&bonus_fn),
+                        source: if has_real_scores {
+                            GlideRankSource::ExternalScored
+                        } else {
+                            GlideRankSource::Geometric
+                        },
+                    };
+                    rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
+                        let weights = engine
+                            .quanpin_best_weights_with_context(keys, extra_context.as_deref());
                         has_any_known = !weights.is_empty();
                         weights
-                    },
-                )
-            };
-            // 若词典权重表已命中外部读音，直接复用排序结果（零额外 `query_raw_candidates` 开销）；
-            // 仅当词典完全未命中时才惰性检查一次是否可出候选，仍无果则无缝回退内置几何解码，绝不清空已有组字。
-            let usable = has_any_known
-                || ranked_external.first().is_some_and(|hyp| {
-                    !self
-                        .engine
-                        .query_raw_candidates(&hyp.letters, &hyp.letters)
-                        .is_empty()
-                });
-            if usable {
-                ranked_external
+                    })
+                };
+                // 若词典权重表已命中外部读音，直接复用排序结果（零额外 `query_raw_candidates` 开销）；
+                // 仅当词典完全未命中时才惰性检查一次是否可出候选，仍无果则无缝回退内置几何解码，绝不清空已有组字。
+                let usable = has_any_known
+                    || ranked_external.first().is_some_and(|hyp| {
+                        !self
+                            .engine
+                            .query_raw_candidates(&hyp.letters, &hyp.letters)
+                            .is_empty()
+                    });
+                if usable {
+                    (ext_geom, ranked_external, has_real_scores)
+                } else if let Some(matcher) = GlideMatcher::new(&calibrated, points) {
+                    let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+                    let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                        .iter()
+                        .map(|h| (h.letters.clone(), h.cost))
+                        .collect();
+                    let engine = &self.engine;
+                    let calibrator = &self.glide_calibrator;
+                    let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                    let opts = GlideRankOptions {
+                        prefix_syllables: prefix_syllables.as_deref(),
+                        fuzzy,
+                        word_bonus: Some(&bonus_fn),
+                        source: GlideRankSource::Geometric,
+                    };
+                    let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+                        engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                    });
+                    (geom_costs, ranked, false)
+                } else {
+                    (std::collections::HashMap::new(), Vec::new(), false)
+                }
             } else if let Some(matcher) = GlideMatcher::new(&calibrated, points) {
-                let hypotheses = self.decode_quanpin_merged(&matcher);
+                let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+                let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                    .iter()
+                    .map(|h| (h.letters.clone(), h.cost))
+                    .collect();
                 let engine = &self.engine;
-                rank_by_dictionary_with_prefix(
-                    hypotheses,
-                    prefix_syllables.as_deref(),
-                    |keys| engine.quanpin_best_weights_with_context(keys, extra_context.as_deref()),
-                )
+                let calibrator = &self.glide_calibrator;
+                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let opts = GlideRankOptions {
+                    prefix_syllables: prefix_syllables.as_deref(),
+                    fuzzy,
+                    word_bonus: Some(&bonus_fn),
+                    source: GlideRankSource::Geometric,
+                };
+                let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+                    engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                });
+                (geom_costs, ranked, false)
             } else {
-                Vec::new()
+                (std::collections::HashMap::new(), Vec::new(), false)
             }
-        } else if let Some(matcher) = GlideMatcher::new(&calibrated, points) {
-            let hypotheses = self.decode_quanpin_merged(&matcher);
-            let engine = &self.engine;
-            rank_by_dictionary_with_prefix(
-                hypotheses,
-                prefix_syllables.as_deref(),
-                |keys| engine.quanpin_best_weights_with_context(keys, extra_context.as_deref()),
+        };
+        let prev_stroke_spelling = self
+            .glide_lattice
+            .as_deref()
+            .and_then(GlideStrokeLattice::last_stroke)
+            .map(|s| s.chosen_spelling.clone());
+        self.apply_rejected_penalties(&mut ranked, prev_stroke_spelling.as_deref());
+        if ranked.is_empty() {
+            return KeyResult::unhandled();
+        }
+        let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
+            let batches = self.collect_single_stroke_batches(scheme, &ranked, fuzzy);
+            let reranked = self.run_cross_pinyin_rerank(
+                scheme,
+                &batches,
+                extra_context.as_deref(),
+                external_scored,
+            );
+            (batches, reranked)
+        } else {
+            (Vec::new(), None)
+        };
+        let backtrack = if had_composition {
+            self.resolve_cross_stroke_backtrack(
+                scheme,
+                &ranked,
+                &geom_costs,
+                extra_context.as_deref(),
             )
         } else {
-            Vec::new()
+            None
         };
-        let mut ranked_iter = ranked.into_iter();
-        let Some(best) = ranked_iter.next() else {
-            return KeyResult::unhandled();
+        let (chosen_best_letters, chosen_best_cost, result, effective_prefix_before_glide) =
+            if let Some((new_prev_idx, new_prev_sp, chosen_curr_sp)) = backtrack {
+                let mut rewritten_prefix = String::new();
+                if let Some(lattice) = self.glide_lattice.as_mut() {
+                    if let Some(prev) = lattice.last_stroke_mut() {
+                        prev.chosen_index = new_prev_idx;
+                        prev.chosen_spelling = new_prev_sp;
+                    }
+                    rewritten_prefix = lattice.joined_raw();
+                }
+                let combined_text = format!("{rewritten_prefix}'{chosen_curr_sp}");
+                let res = self.replace_editing_text(&combined_text, combined_text.len());
+                let cost = ranked
+                    .iter()
+                    .find(|h| h.letters == chosen_curr_sp)
+                    .map_or(ranked[0].cost, |h| h.cost);
+                (chosen_curr_sp, cost, res, Some(rewritten_prefix))
+            } else if let Some(ref reranked) = single_stroke_rerank {
+                let best_letters = reranked.chosen_reading.clone();
+                let best_cost = ranked
+                    .iter()
+                    .find(|h| h.letters == best_letters)
+                    .map_or(ranked[0].cost, |h| h.cost);
+                let res = self.insert_glide_letters(&best_letters);
+                (best_letters, best_cost, res, prefix_before_glide)
+            } else {
+                let best_letters = ranked[0].letters.clone();
+                let best_cost = ranked[0].cost;
+                let res = self.insert_glide_letters(&best_letters);
+                (best_letters, best_cost, res, prefix_before_glide)
+            };
+        let best = GlideHypothesis {
+            letters: chosen_best_letters,
+            cost: chosen_best_cost,
         };
-        let result = self.insert_glide_letters(&best.letters);
+        let ranked_iter = ranked
+            .iter()
+            .filter(|h| h.letters != best.letters)
+            .cloned();
         if result.handled {
-            if !had_composition {
-                // 记录本次单笔滑行原始轨迹，待用户确认中文候选上屏后学习拇指落点偏置。
-                self.pending_glide_calibration = Some(PendingGlideCalibration {
-                    stroke_spelling: self.raw_with_cases().to_owned(),
-                    raw_keyboard: keyboard.clone(),
-                    points: points.to_vec(),
-                });
-            } else {
-                self.pending_glide_calibration = None;
-            }
+            self.record_glide_stroke_node(
+                had_composition,
+                effective_prefix_before_glide.as_deref(),
+                &best.letters,
+                &ranked,
+                &geom_costs,
+                keyboard,
+                points,
+                scheme == SchemeType::Shuangpin,
+            );
         }
+        let prefix_before_glide = effective_prefix_before_glide;
         if !had_composition && result.handled {
-            // 共线或相近读音（如 `r->u->i` 同时匹配 `ri` 与 `rui`、`z->u->i` 匹配 `zi` 与 `zui`，以及多音节相近整词 `现在/选择`、`谢谢/学学`）
-            // 把代价相近的次优读音候选插到首屏可见前排，避免被主读音 20+ 个冷门同音词挤到屏幕外。
-            let is_multi_syllable = best.letters.len() >= 4;
-            let secondary_limit = best.cost + 5.5;
-            let mut merged = self.candidates().to_vec();
-            let mut insert_at = merged.len().min(if is_multi_syllable { 1 } else { 2 });
-            let mut added_secondary = false;
-            let alt_limit = if is_multi_syllable { 3 } else { 2 };
-            let mut alt_batches: Vec<(bool, Vec<WordItem>)> = Vec::new();
-            for alt in ranked_iter
-                .filter(|alt| alt.letters != best.letters && alt.cost <= secondary_limit)
-                .take(alt_limit)
-            {
-                let close_tie = alt.cost <= best.cost + 1.5;
-                let rows: Vec<WordItem> = self
-                    .engine
-                    .query_raw_candidates(&alt.letters, &alt.letters)
-                    .into_iter()
-                    .filter(|row| complete_chinese_glide_candidate(row, &alt.letters))
-                    .take(if is_multi_syllable { 2 } else { 3 })
-                    .collect();
-                if !rows.is_empty() {
-                    alt_batches.push((close_tie, rows));
+            // 落字后用经 `update_mixed_candidates`（置顶、固定位、动态调频、敏感词后置）处理过的权威候选
+            // 替换胜出读音的批次再生成最终列表，兼顾跨拼音联合重排与会话调频语义。
+            let base_candidates = self.candidates().to_vec();
+            let authoritative_rows: Vec<WordItem> = base_candidates
+                .iter()
+                .filter(|row| complete_glide_candidate(scheme, row, &best.letters, fuzzy))
+                .cloned()
+                .collect();
+            if !authoritative_rows.is_empty() {
+                if let Some(batch) = single_stroke_batches
+                    .iter_mut()
+                    .find(|b| b.reading == best.letters)
+                {
+                    batch.rows = authoritative_rows;
                 }
             }
-            if !is_multi_syllable {
-                for (close_tie, rows) in alt_batches {
-                    if close_tie && insert_at > 1 {
-                        insert_at = merged.len().min(1);
-                    }
-                    for mut row in rows {
-                        if !merged.iter().any(|existing| existing.word == row.word) {
-                            if !row.source.is_dictionary() {
-                                row.source = CandidateSource::Generated;
-                            }
-                            merged.insert(insert_at, row);
-                            insert_at += 1;
-                            added_secondary = true;
-                        }
+            if let Some(reranked) = self.run_cross_pinyin_rerank(
+                scheme,
+                &single_stroke_batches,
+                extra_context.as_deref(),
+                external_scored,
+            ) {
+                let mut merged = reranked.candidates;
+                for row in &base_candidates {
+                    if !merged.iter().any(|existing| existing.word == row.word) {
+                        merged.push(row.clone());
                     }
                 }
-            } else {
-                // 多音节整词先轮转插入每个次优读音的第 1 个词（占前排 1..3 位，一屏可见、一键直选），再补入其余同音备选。
-                for round in 0..2 {
-                    for (_, rows) in &alt_batches {
-                        if let Some(mut row) = rows.get(round).cloned() {
-                            if !merged.iter().any(|existing| existing.word == row.word) {
-                                if !row.source.is_dictionary() {
-                                    row.source = CandidateSource::Generated;
-                                }
-                                merged.insert(insert_at, row);
-                                insert_at += 1;
-                                added_secondary = true;
-                            }
-                        }
-                    }
+                let reordered_head = merged
+                    .iter()
+                    .zip(base_candidates.iter())
+                    .take(8)
+                    .any(|(a, b)| a.word != b.word);
+                if reranked.has_secondary_candidates || reordered_head {
+                    // 纯中文滑行保留常规标点顶字与失焦上屏语义，不设置仅限中英混滑使用的 `glide_selection_pending`。
+                    self.glide_candidates = Some((best.letters, merged));
                 }
-            }
-            if added_secondary {
-                // 纯中文滑行保留常规标点顶字与失焦上屏语义，不设置仅限中英混滑使用的 `glide_selection_pending`。
-                self.glide_candidates = Some((best.letters, merged));
             }
         } else if had_composition && result.handled {
             // 连续滑行第二、第三笔时，同样将代价接近的次优读音拼上原前缀后的高频整词前置到 1..2 位，减少续滑微偏时的整段重打。
@@ -660,7 +1859,7 @@ impl InputSession {
                         .engine
                         .query_raw_candidates(&combined_alt, &combined_alt)
                         .into_iter()
-                        .find(|row| complete_chinese_glide_candidate(row, &combined_alt))
+                        .find(|row| complete_glide_candidate(scheme, row, &combined_alt, fuzzy))
                     {
                         if !merged.iter().any(|existing| existing.word == top.word) {
                             if !top.source.is_dictionary() {

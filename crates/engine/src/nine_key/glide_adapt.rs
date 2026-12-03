@@ -1,0 +1,587 @@
+//! 九键滑行自适应层（项 2 + 项 3）：
+//! 1. **误滑防重复记忆（`NineKeyRejectedGlide`）**：用户取消或退格删空刚滑出的误判词后记录该词与读音，
+//!    紧随其后的重滑自动对其降权，令次优词（如拒「第一」后「地址」、拒「保底」后「草莓」）直接升至首位；
+//!    成功选词上屏或切换输入框（`reset_commit_context`）时立即清空，绝不跨输入框污染。
+//! 2. **8 键分横竖屏拇指偏移校准与个人滑行词频（`NineKeyGlideCalibrator`）**：
+//!    对确认上屏词执行折叠九键逆向对齐，按竖屏/横屏分别以带收缩与硬上限的 EWMA 更新 `2–9` 八个键位的虚拟中心，
+//!    同时维护个人高频九键滑行词计数，持久化到 `nine_key_glide_calibration.json`。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::KEYPAD;
+
+/// 至少累积确认多少次九键滑行词后才启用键心偏移，避免偶发单次误滑影响解码。
+const MIN_TOTAL_OBSERVATIONS: u32 = 2;
+/// 单个对齐数字键允许参与校准的最大欧氏距离（归一化键宽/高单位）：更远的点多为刻意切弯，不计入偏置。
+const MAX_SAMPLE_DISTANCE: f32 = 0.85;
+/// 单次观测残差的分量裁剪上限（键宽/高单位）。
+const MAX_RESIDUAL: f32 = 0.55;
+/// 最终施加到九键键心的有效偏移硬上限（严格小于 0.5，绝不会把键位拖入邻键）。
+const MAX_EFFECTIVE_OFFSET: f32 = 0.40;
+/// 单键与全局偏移的 EWMA 学习率。
+const KEY_ALPHA: f32 = 0.18;
+const GLOBAL_ALPHA: f32 = 0.10;
+/// 单键与全局置信度爬坡样本数。
+const KEY_CONFIDENCE_RAMP: f32 = 6.0;
+const GLOBAL_CONFIDENCE_RAMP: f32 = 8.0;
+const GLOBAL_MAX_WEIGHT: f32 = 0.40;
+/// 个人九键滑行词频表最大条目数。
+const MAX_LEARNED_WORDS: usize = 512;
+/// 个人九键滑行高频词加分系数与封顶（让用户显式确认 3–4 次的偏好词能压过静态高频同码词，如「二手/的时候」「滑行/欢迎」「地址/第一」）。
+const LEARNED_WORD_BONUS_SCALE: f32 = 0.50;
+const LEARNED_WORD_BONUS_MAX: f32 = 1.85;
+/// 每隔多少次有效确认自动落盘一次。
+const SAVE_BATCH_SIZE: u16 = 4;
+/// 单次重试尝试中最多记住的被拒词/读音条数。
+const MAX_REJECTED_ITEMS: usize = 6;
+
+/// 最近一笔活跃九键滑行的轻量快照，供取消/退格记录拒绝词及确认选词后反算键心偏移。
+#[derive(Debug, Clone)]
+pub(super) struct ActiveNineKeyGlideStroke {
+    /// 未校准的原始归一化键心（`2..=9`），确保偏移残差始终相对物理键心计算，防止漂移滚雪球。
+    pub raw_centers: [(f32, f32); 8],
+    /// 重采样归一化轨迹点（键宽/高单位）。
+    pub sample_points: Vec<(f32, f32)>,
+    /// 本笔是否处于横屏姿态。
+    pub landscape: bool,
+    /// 本笔滑行写入后排在首位的词与全拼读音（用户取消或全删时视为拒绝目标）。
+    pub top_word: String,
+    pub top_reading: String,
+    /// 本笔提交进 `digits` 的起始偏移，用于连续滑行时识别最后一段。
+    pub digits_offset: usize,
+}
+
+/// 当前输入尝试中被用户取消或退格拒绝的九键滑行词与读音记忆。
+#[derive(Debug, Clone, Default)]
+pub(super) struct NineKeyRejectedGlide {
+    pub words: Vec<String>,
+    pub readings: Vec<String>,
+}
+
+impl NineKeyRejectedGlide {
+    pub fn record(&mut self, word: &str, reading: &str) {
+        if !word.is_empty() && !self.words.iter().any(|w| w == word) {
+            if self.words.len() >= MAX_REJECTED_ITEMS {
+                self.words.remove(0);
+            }
+            self.words.push(word.to_owned());
+        }
+        if !reading.is_empty() && !self.readings.iter().any(|r| r == reading) {
+            if self.readings.len() >= MAX_REJECTED_ITEMS {
+                self.readings.remove(0);
+            }
+            self.readings.push(reading.to_owned());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.readings.clear();
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.readings.is_empty()
+    }
+}
+
+/// 单一姿态（竖屏或横屏）下的 8 键拇指落点偏移状态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NineKeyOrientationCalibration {
+    #[serde(default = "default_offsets")]
+    key_offsets: [(f32, f32); 8],
+    #[serde(default = "default_counts")]
+    key_counts: [u16; 8],
+    #[serde(default)]
+    global_offset: (f32, f32),
+    #[serde(default)]
+    total_observations: u32,
+}
+
+impl Default for NineKeyOrientationCalibration {
+    fn default() -> Self {
+        Self {
+            key_offsets: default_offsets(),
+            key_counts: default_counts(),
+            global_offset: (0.0, 0.0),
+            total_observations: 0,
+        }
+    }
+}
+
+impl NineKeyOrientationCalibration {
+    fn effective_offset(&self, key_idx: usize) -> (f32, f32) {
+        if self.total_observations < MIN_TOTAL_OBSERVATIONS || key_idx >= 8 {
+            return (0.0, 0.0);
+        }
+        let key_blend = (f32::from(self.key_counts[key_idx]) / KEY_CONFIDENCE_RAMP).min(1.0);
+        let global_blend = ((self.total_observations as f32) / GLOBAL_CONFIDENCE_RAMP).min(1.0)
+            * GLOBAL_MAX_WEIGHT;
+        let (gx, gy) = self.global_offset;
+        let (kx, ky) = self.key_offsets[key_idx];
+        let ox = (gx * global_blend + kx * (0.65 * key_blend))
+            .clamp(-MAX_EFFECTIVE_OFFSET, MAX_EFFECTIVE_OFFSET);
+        let oy = (gy * global_blend + ky * (0.65 * key_blend))
+            .clamp(-MAX_EFFECTIVE_OFFSET, MAX_EFFECTIVE_OFFSET);
+        if ox.is_finite() && oy.is_finite() {
+            (ox, oy)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    fn observe_alignment(
+        &mut self,
+        aligned: &[(usize, f32, f32)],
+        raw_centers: &[(f32, f32); 8],
+    ) -> bool {
+        let mut valid_dx = 0.0f32;
+        let mut valid_dy = 0.0f32;
+        let mut valid_count = 0usize;
+        let mut per_stroke: [(usize, f32, f32); 24] = [(0, 0.0, 0.0); 24];
+        for &(idx, sx, sy) in aligned {
+            if idx >= 8 || !sx.is_finite() || !sy.is_finite() {
+                continue;
+            }
+            let (cx, cy) = raw_centers[idx];
+            let dx = sx - cx;
+            let dy = sy - cy;
+            if dx.hypot(dy) > MAX_SAMPLE_DISTANCE {
+                continue;
+            }
+            let cdx = dx.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+            let cdy = dy.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+            if valid_count < per_stroke.len() {
+                per_stroke[valid_count] = (idx, cdx, cdy);
+            }
+            valid_dx += cdx;
+            valid_dy += cdy;
+            valid_count += 1;
+        }
+        if valid_count < 2 {
+            return false;
+        }
+        let stroke_mean_x = valid_dx / valid_count as f32;
+        let stroke_mean_y = valid_dy / valid_count as f32;
+        if self.total_observations == 0 {
+            self.global_offset = (stroke_mean_x * 0.5, stroke_mean_y * 0.5);
+        } else {
+            self.global_offset.0 =
+                self.global_offset.0 * (1.0 - GLOBAL_ALPHA) + stroke_mean_x * GLOBAL_ALPHA;
+            self.global_offset.1 =
+                self.global_offset.1 * (1.0 - GLOBAL_ALPHA) + stroke_mean_y * GLOBAL_ALPHA;
+        }
+        for &(idx, cdx, cdy) in &per_stroke[..valid_count.min(per_stroke.len())] {
+            let count = self.key_counts[idx];
+            if count == 0 {
+                self.key_offsets[idx] = (cdx * 0.5, cdy * 0.5);
+            } else {
+                self.key_offsets[idx].0 =
+                    self.key_offsets[idx].0 * (1.0 - KEY_ALPHA) + cdx * KEY_ALPHA;
+                self.key_offsets[idx].1 =
+                    self.key_offsets[idx].1 * (1.0 - KEY_ALPHA) + cdy * KEY_ALPHA;
+            }
+            self.key_counts[idx] = count.saturating_add(1);
+        }
+        self.total_observations = self.total_observations.saturating_add(1);
+        true
+    }
+
+    fn sanitize(&mut self) {
+        if !self.global_offset.0.is_finite() || !self.global_offset.1.is_finite() {
+            self.global_offset = (0.0, 0.0);
+        } else {
+            self.global_offset.0 = self.global_offset.0.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+            self.global_offset.1 = self.global_offset.1.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+        }
+        for offset in &mut self.key_offsets {
+            if !offset.0.is_finite() || !offset.1.is_finite() {
+                *offset = (0.0, 0.0);
+            } else {
+                offset.0 = offset.0.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+                offset.1 = offset.1.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
+            }
+        }
+    }
+}
+
+/// 九键 8 键分横竖屏拇指偏移自适应校准器与个人滑行词频表。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct NineKeyGlideCalibrator {
+    #[serde(default = "default_offsets")]
+    key_offsets: [(f32, f32); 8],
+    #[serde(default = "default_counts")]
+    key_counts: [u16; 8],
+    #[serde(default)]
+    global_offset: (f32, f32),
+    #[serde(default)]
+    total_observations: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landscape: Option<Box<NineKeyOrientationCalibration>>,
+    /// 个人已确认九键滑行词计数（按中文词面记录，如 `"地址"`、`"草莓"`、`"医院"`）。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    word_counts: HashMap<String, u32>,
+    #[serde(skip)]
+    dirty_updates: u16,
+}
+
+fn default_offsets() -> [(f32, f32); 8] {
+    [(0.0, 0.0); 8]
+}
+
+fn default_counts() -> [u16; 8] {
+    [0; 8]
+}
+
+impl Default for NineKeyGlideCalibrator {
+    fn default() -> Self {
+        Self {
+            key_offsets: default_offsets(),
+            key_counts: default_counts(),
+            global_offset: (0.0, 0.0),
+            total_observations: 0,
+            landscape: None,
+            word_counts: HashMap::new(),
+            dirty_updates: 0,
+        }
+    }
+}
+
+impl NineKeyGlideCalibrator {
+    pub fn load_or_default(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        let Ok(mut cal) = serde_json::from_slice::<Self>(&bytes) else {
+            return Self::default();
+        };
+        cal.sanitize();
+        cal.dirty_updates = 0;
+        cal
+    }
+
+    pub fn save_if_dirty(&mut self, path: &Path) {
+        if self.dirty_updates == 0 {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(self) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            self.dirty_updates = 0;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    pub fn should_flush(&self) -> bool {
+        self.dirty_updates >= SAVE_BATCH_SIZE
+    }
+
+    pub fn effective_offset_for(&self, key_idx: usize, landscape: bool) -> (f32, f32) {
+        if landscape {
+            return self
+                .landscape
+                .as_deref()
+                .map_or((0.0, 0.0), |l| l.effective_offset(key_idx));
+        }
+        if self.total_observations < MIN_TOTAL_OBSERVATIONS || key_idx >= 8 {
+            return (0.0, 0.0);
+        }
+        let key_blend = (f32::from(self.key_counts[key_idx]) / KEY_CONFIDENCE_RAMP).min(1.0);
+        let global_blend = ((self.total_observations as f32) / GLOBAL_CONFIDENCE_RAMP).min(1.0)
+            * GLOBAL_MAX_WEIGHT;
+        let (gx, gy) = self.global_offset;
+        let (kx, ky) = self.key_offsets[key_idx];
+        let ox = (gx * global_blend + kx * (0.65 * key_blend))
+            .clamp(-MAX_EFFECTIVE_OFFSET, MAX_EFFECTIVE_OFFSET);
+        let oy = (gy * global_blend + ky * (0.65 * key_blend))
+            .clamp(-MAX_EFFECTIVE_OFFSET, MAX_EFFECTIVE_OFFSET);
+        if ox.is_finite() && oy.is_finite() {
+            (ox, oy)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// 将当前姿态学习到的 8 键拇指偏移施加到归一化键心副本，供解码器与整词直评共享。
+    pub fn apply_centers(&self, raw_centers: [(f32, f32); 8], landscape: bool) -> [(f32, f32); 8] {
+        let mut adjusted = raw_centers;
+        for (idx, center) in adjusted.iter_mut().enumerate() {
+            let (ox, oy) = self.effective_offset_for(idx, landscape);
+            center.0 += ox;
+            center.1 += oy;
+        }
+        adjusted
+    }
+
+    /// 个人九键滑行词频加分（`0.0..=LEARNED_WORD_BONUS_MAX`），用于联合重排时温和偏置用户常滑词。
+    pub fn word_bonus(&self, word: &str) -> f32 {
+        let count = self.word_counts.get(word).copied().unwrap_or(0);
+        if count == 0 {
+            return 0.0;
+        }
+        (((count as f32) + 1.0).ln() * LEARNED_WORD_BONUS_SCALE).min(LEARNED_WORD_BONUS_MAX)
+    }
+
+    /// 记录一次确认选词的轨迹对齐与个人词频，返回是否产生状态变更。
+    pub fn observe_confirmed_stroke(
+        &mut self,
+        stroke: &ActiveNineKeyGlideStroke,
+        selected_word: &str,
+        canonical_pinyin: &str,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(keys) = canonical_pinyin_to_collapsed_keys(canonical_pinyin) {
+            if let Some(aligned) =
+                align_collapsed_keys_to_samples(&keys, &stroke.sample_points, &stroke.raw_centers)
+            {
+                let updated = if stroke.landscape {
+                    self.landscape
+                        .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default()))
+                        .observe_alignment(&aligned, &stroke.raw_centers)
+                } else {
+                    let mut bucket = NineKeyOrientationCalibration {
+                        key_offsets: self.key_offsets,
+                        key_counts: self.key_counts,
+                        global_offset: self.global_offset,
+                        total_observations: self.total_observations,
+                    };
+                    let ok = bucket.observe_alignment(&aligned, &stroke.raw_centers);
+                    if ok {
+                        self.key_offsets = bucket.key_offsets;
+                        self.key_counts = bucket.key_counts;
+                        self.global_offset = bucket.global_offset;
+                        self.total_observations = bucket.total_observations;
+                    }
+                    ok
+                };
+                if updated {
+                    changed = true;
+                }
+            }
+        }
+        if !selected_word.is_empty() && !selected_word.is_ascii() {
+            let entry = self
+                .word_counts
+                .entry(selected_word.to_owned())
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            if self.word_counts.len() > MAX_LEARNED_WORDS {
+                if let Some(min_key) = self
+                    .word_counts
+                    .iter()
+                    .min_by_key(|&(_, &c)| c)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.word_counts.remove(&min_key);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            self.dirty_updates = self.dirty_updates.saturating_add(1);
+        }
+        changed
+    }
+
+    fn sanitize(&mut self) {
+        let mut bucket = NineKeyOrientationCalibration {
+            key_offsets: self.key_offsets,
+            key_counts: self.key_counts,
+            global_offset: self.global_offset,
+            total_observations: self.total_observations,
+        };
+        bucket.sanitize();
+        self.key_offsets = bucket.key_offsets;
+        self.global_offset = bucket.global_offset;
+        if let Some(l) = self.landscape.as_deref_mut() {
+            l.sanitize();
+        }
+    }
+}
+
+/// 将规范全拼（如 `"di'zhi"`、`"cao'mei"`）映射为折叠后的九键下标序列（`0..8`，至少 2 键）。
+pub(super) fn canonical_pinyin_to_collapsed_keys(canonical_pinyin: &str) -> Option<Vec<u8>> {
+    let mut keys = Vec::with_capacity(canonical_pinyin.len());
+    for b in canonical_pinyin.bytes() {
+        if !b.is_ascii_lowercase() {
+            continue;
+        }
+        let k = KEYPAD[usize::from(b - b'a')] - b'2';
+        if keys.last() != Some(&k) {
+            keys.push(k);
+        }
+    }
+    (keys.len() >= 2 && keys.len() <= 16).then_some(keys)
+}
+
+/// 单调动态规划将确认词的折叠九键序列逆向对齐到重采样轨迹点，供拇指偏移校准计算各键触点残差。
+pub(super) fn align_collapsed_keys_to_samples(
+    keys: &[u8],
+    samples: &[(f32, f32)],
+    raw_centers: &[(f32, f32); 8],
+) -> Option<Vec<(usize, f32, f32)>> {
+    let m = keys.len();
+    let n = samples.len();
+    if m < 2 || n < m || m > 16 || n > 96 {
+        return None;
+    }
+    let mut dp = vec![vec![f32::INFINITY; n]; m];
+    let mut back = vec![vec![0usize; n]; m];
+    let first = usize::from(keys[0]);
+    let (fcx, fcy) = raw_centers[first];
+    dp[0][0] = (samples[0].0 - fcx).powi(2) + (samples[0].1 - fcy).powi(2);
+
+    for i in 1..m {
+        let key = usize::from(keys[i]);
+        let (cx, cy) = raw_centers[key];
+        let min_j = i;
+        let max_j = if i == m - 1 { n - 1 } else { n - (m - i) };
+        for j in min_j..=max_j {
+            let d2 = (samples[j].0 - cx).powi(2) + (samples[j].1 - cy).powi(2);
+            let mut best_prev = f32::INFINITY;
+            let mut best_idx = 0usize;
+            for prev_j in (i - 1)..j {
+                let cand = dp[i - 1][prev_j];
+                if cand < best_prev {
+                    best_prev = cand;
+                    best_idx = prev_j;
+                }
+            }
+            if best_prev.is_finite() {
+                dp[i][j] = best_prev + d2;
+                back[i][j] = best_idx;
+            }
+        }
+    }
+
+    if !dp[m - 1][n - 1].is_finite() {
+        return None;
+    }
+    let mut path_idx = vec![0usize; m];
+    let mut cur = n - 1;
+    for i in (0..m).rev() {
+        path_idx[i] = cur;
+        if i > 0 {
+            cur = back[i][cur];
+        }
+    }
+    let mut out = Vec::with_capacity(m);
+    for (i, &sample_i) in path_idx.iter().enumerate() {
+        let (sx, sy) = samples[sample_i];
+        out.push((usize::from(keys[i]), sx, sy));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn standard_nine_key_centers() -> [(f32, f32); 8] {
+        [
+            (1.5, 0.5), // 2
+            (2.5, 0.5), // 3
+            (0.5, 1.5), // 4
+            (1.5, 1.5), // 5
+            (2.5, 1.5), // 6
+            (0.5, 2.5), // 7
+            (1.5, 2.5), // 8
+            (2.5, 2.5), // 9
+        ]
+    }
+
+    #[test]
+    fn calibrator_converges_on_systematic_thumb_offset_and_isolates_orientations() {
+        let raw = standard_nine_key_centers();
+        let mut cal = NineKeyGlideCalibrator::default();
+        // 竖屏持续偏右 +0.24、偏下 +0.18 滑行 `di'zhi` (3->4->9->4)
+        let shifted_pts: Vec<(f32, f32)> = [1usize, 2, 7, 2]
+            .iter()
+            .map(|&k| (raw[k].0 + 0.24, raw[k].1 + 0.18))
+            .collect();
+        let stroke = ActiveNineKeyGlideStroke {
+            raw_centers: raw,
+            sample_points: shifted_pts,
+            landscape: false,
+            top_word: "地址".to_string(),
+            top_reading: "di'zhi".to_string(),
+            digits_offset: 0,
+        };
+        for _ in 0..8 {
+            assert!(cal.observe_confirmed_stroke(&stroke, "地址", "di'zhi"));
+        }
+        let (ox, oy) = cal.effective_offset_for(1, false);
+        assert!(ox > 0.10 && ox <= MAX_EFFECTIVE_OFFSET, "ox={ox}");
+        assert!(oy > 0.07 && oy <= MAX_EFFECTIVE_OFFSET, "oy={oy}");
+        // 横屏桶必须保持 0，不串扰
+        assert_eq!(cal.effective_offset_for(1, true), (0.0, 0.0));
+        // 个人高频词加分生效
+        assert!(cal.word_bonus("地址") > 0.5);
+        assert_eq!(cal.word_bonus("第一"), 0.0);
+    }
+
+    #[test]
+    fn calibrator_rejects_outliers_and_round_trips_json() {
+        let raw = standard_nine_key_centers();
+        let mut cal = NineKeyGlideCalibrator::default();
+        // 极端离群点（偏移 1.6 > MAX_SAMPLE_DISTANCE）不得污染偏移
+        let outlier_stroke = ActiveNineKeyGlideStroke {
+            raw_centers: raw,
+            sample_points: vec![(3.9, 2.1), (2.1, 3.1), (4.1, 4.1)],
+            landscape: false,
+            top_word: "草莓".to_string(),
+            top_reading: "cao'mei".to_string(),
+            digits_offset: 0,
+        };
+        cal.observe_confirmed_stroke(&outlier_stroke, "草莓", "cao'mei");
+        assert_eq!(cal.total_observations, 0);
+
+        // 正常样本落盘并重读
+        let normal_stroke = ActiveNineKeyGlideStroke {
+            raw_centers: raw,
+            sample_points: vec![(1.7, 0.6), (2.7, 1.6), (2.7, 0.6), (0.7, 1.6)],
+            landscape: false,
+            top_word: "草莓".to_string(),
+            top_reading: "cao'mei".to_string(),
+            digits_offset: 0,
+        };
+        for _ in 0..4 {
+            cal.observe_confirmed_stroke(&normal_stroke, "草莓", "cao'mei");
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "msime-9k-cal-test-{}.json",
+            std::process::id()
+        ));
+        cal.save_if_dirty(&tmp);
+        let loaded = NineKeyGlideCalibrator::load_or_default(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            loaded.effective_offset_for(0, false),
+            cal.effective_offset_for(0, false)
+        );
+        assert_eq!(loaded.word_bonus("草莓"), cal.word_bonus("草莓"));
+    }
+
+    #[test]
+    fn rejected_glide_records_dedupes_caps_and_clears() {
+        let mut rej = NineKeyRejectedGlide::default();
+        rej.record("第一", "di'yi");
+        rej.record("第一", "di'yi");
+        assert_eq!(rej.words.len(), 1);
+        for i in 0..10 {
+            rej.record(&format!("词{i}"), &format!("ci{i}"));
+        }
+        assert_eq!(rej.words.len(), MAX_REJECTED_ITEMS);
+        rej.clear();
+        assert!(rej.is_empty());
+    }
+}

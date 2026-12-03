@@ -179,3 +179,346 @@ fn pure_chinese_glide_with_secondary_candidates_commits_on_punctuation_and_learn
         words(&session)
     );
 }
+
+#[test]
+fn mixed_tap_and_swipe_preserves_stroke_calibration_and_per_stroke_backspace_undoes_cleanly() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_w VALUES('wo','w','我',90000);\
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('men','m','们',50000);\
+         CREATE TABLE tbl_2_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',500000);\
+         CREATE TABLE tbl_1_q(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_q VALUES('qu','q','去',60000);\
+         CREATE TABLE tbl_1_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_r VALUES('ri','r','日',50000),('rui','r','瑞',42000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session_with(|options| {
+        options.learning = true;
+    });
+
+    // 1. 先点按 `wo`，再滑行 `men`：形成 `[Typed("wo"), Stroke("men")]`，确认上屏「我们」后仍校准滑行段并累计个人滑行词频。
+    assert!(session.character(b'w', false).handled);
+    assert!(session.character(b'o', false).handled);
+    assert!(session.glide(&kb, &stroke("men", 0.0, &[])).handled);
+    assert_eq!(session.snapshot().editing_text, "wo'men");
+    assert_eq!(session.select(0).commit.as_deref(), Some("我们"));
+    assert_eq!(
+        session.input.glide_calibrator.total_observations(),
+        1,
+        "tap-then-swipe commit should still calibrate the swiped stroke"
+    );
+    assert!(
+        session.input.glide_calibrator.learned_word_count("wo'men") >= 1
+            && session.input.glide_calibrator.learned_word_count("men") >= 1,
+        "confirmed glide should record personal glide word counts"
+    );
+
+    // 2. 先滑行 `wo`，再点按 `m e n`（自动插入隔音符切出新音节段）：回删 `n` 不破坏前方滑行段；再敲回 `n` 并上屏仍校准 `wo`。
+    assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
+    for ch in [b'm', b'e', b'n'] {
+        assert!(session.character(ch, false).handled);
+    }
+    assert_eq!(session.snapshot().editing_text, "wo'men");
+    // 末尾是点按段，`pop_last_glide_stroke` 应交还常规退格，不误删整段。
+    assert!(session.pop_last_glide_stroke().is_none());
+    assert!(session.command(Command::Backspace).handled);
+    assert_eq!(session.snapshot().editing_text, "wo'me");
+    assert!(session.character(b'n', false).handled);
+    assert_eq!(session.select(0).commit.as_deref(), Some("我们"));
+    assert_eq!(
+        session.input.glide_calibrator.total_observations(),
+        2,
+        "swipe-then-tap with typed backspace must preserve the swiped stroke calibration"
+    );
+
+    // 3. 多笔连滑（`wo` + `ri`/`rui`）：`pop_last_glide_stroke` 仅弹出最后一笔、保留 `wo`，并把被弹出的读音记入拒绝列表，紧随重滑翻盘。
+    assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
+    assert!(session.glide(&kb, &stroke("rui", 0.0, &[])).handled);
+    let first_tail = session
+        .snapshot()
+        .editing_text
+        .rsplit('\'')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(first_tail == "ri" || first_tail == "rui");
+    let popped = session
+        .pop_last_glide_stroke()
+        .expect("trailing glide stroke should pop cleanly");
+    assert!(popped.handled);
+    assert_eq!(session.snapshot().editing_text, "wo");
+
+    // 立即重滑同一轨迹，被拒读音受罚，应翻到另一候补读音。
+    assert!(session.glide(&kb, &stroke("rui", 0.0, &[])).handled);
+    let second_tail = session
+        .snapshot()
+        .editing_text
+        .rsplit('\'')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        second_tail, first_tail,
+        "re-gliding immediately after per-stroke undo should flip away from rejected {first_tail}"
+    );
+}
+
+#[test]
+fn fuzzy_pinyin_glide_and_user_dictionary_custom_word_and_committed_context() {
+    use crate::types::{fuzzy_rule, FuzzyPinyinOptions};
+
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_2_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_z VALUES('zhong''guo','zg','中国',5000000),('zong''gu','zg','总顾',2000);\
+         CREATE TABLE tbl_1_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_z VALUES('zong','z','总',100000),('zhong','z','中',200000);\
+         CREATE TABLE tbl_1_g(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_g VALUES('guo','g','国',300000),('gu','g','顾',50000);\
+         CREATE TABLE tbl_2_s(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_s VALUES('shui''shan','ss','水杉',1);",
+    );
+    let kb = keyboard();
+
+    // 1. 开启 `Z_ZH` 模糊音时，直接滑 `zongguo` 可精准出「中国」（完整覆盖校验放行模糊音）。
+    let mut fuzzy_session = fixture.session_with(|options| {
+        options.fuzzy_pinyin = FuzzyPinyinOptions {
+            rules: fuzzy_rule::Z_ZH,
+        };
+    });
+    assert!(fuzzy_session.glide(&kb, &stroke("zongguo", 0.0, &[])).handled);
+    let list = words(&fuzzy_session);
+    assert!(
+        list.iter().any(|w| w == "中国"),
+        "fuzzy Z_ZH glide `zongguo` should surface 中国, got {list:?}"
+    );
+
+    // 2. 写入个人词库自定义词条（例如人名 `lin'mo` -> 「林墨」），即使不在离线 `msime-glide.bin` 中也能被滑行精准命中。
+    {
+        let main_db = fixture.paths().dictionary(crate::assets::MAIN_DICTIONARY);
+        let conn = rusqlite::Connection::open(&main_db).expect("open fixture pinyin db");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tbl_2_l(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+             INSERT INTO tbl_2_l VALUES('lin''mo','lm','林墨',800000);",
+        )
+        .expect("insert custom word into fixture db");
+    }
+    crate::user_dictionary::journal::record_user_insert(
+        &fixture.journal(),
+        crate::types::PersonalDictionaryKind::Pinyin,
+        "lin'mo",
+        "林墨",
+        800_000,
+        "",
+    )
+    .expect("record custom user word");
+    let mut user_session = fixture.session();
+    assert!(user_session.glide(&kb, &stroke("linmo", 0.0, &[])).handled);
+    assert_eq!(user_session.snapshot().editing_text, "linmo");
+    let user_words = words(&user_session);
+    assert!(
+        user_words.iter().any(|w| w == "林墨"),
+        "custom user dictionary word 林墨 should be swipeable, got {user_words:?}"
+    );
+}
+
+#[test]
+fn external_scored_readings_preserve_spatial_lead_without_double_counting_frequency() {
+    // 复现真实录制案例：GlideBeam 给出 `rili(4.57)` 显著领先 `duli(3.54)`，
+    // 但水杉词典里「独立」静态词频远高于「日历」。外部读音不应二次放大静态词频把空间第 1 名翻盘。
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_2_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_r VALUES('ri''li','rl','日历',30000),('rui''li','rl','瑞丽',25000);\
+         CREATE TABLE tbl_2_d(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_d VALUES('du''li','dl','独立',900000);\
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('mian','m','面',120000);\
+         CREATE TABLE tbl_1_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_n VALUES('nian','n','年',3600000);",
+    );
+    let mut session = fixture.session();
+    let kb = keyboard();
+
+    let rili_pts = stroke("rili", 0.0, &[]);
+    assert!(
+        session
+            .glide_with_readings_and_scores(
+                &kb,
+                &rili_pts,
+                &["rili".into(), "ruili".into(), "duli".into()],
+                &[4.57, 4.354, 3.544],
+            )
+            .handled
+    );
+    assert_eq!(session.snapshot().editing_text, "rili");
+    assert_eq!(words(&session).first().map(String::as_str), Some("日历"));
+
+    session.command(Command::Cancel);
+    session.reset_context();
+
+    let mian_pts = stroke("mian", 0.0, &[]);
+    assert!(
+        session
+            .glide_with_readings_and_scores(
+                &kb,
+                &mian_pts,
+                &["mian".into(), "nian".into()],
+                &[4.675, 2.383],
+            )
+            .handled
+    );
+    assert_eq!(session.snapshot().editing_text, "mian");
+    assert_eq!(words(&session).first().map(String::as_str), Some("面"));
+}
+
+#[test]
+fn cross_pinyin_context_rerank_lifts_battery_over_click_here_and_matches_preview() {
+    // 成对前文测试：无前文时 `dianci(点此)` 因更高静态词频与略高外部分数排前；
+    // 有个人二元前文「换个 → 电池」时，跨拼音联合重排应将「电池」抬到首位并同步切换组字为 `dianchi`，
+    // 同时实时预览与抬手落字首选完全一致。
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_2_d(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_d VALUES\
+           ('dian''ci','dc','点此',500000),\
+           ('dian''ci','dc','电磁',150000),\
+           ('dian''chi','dc','电池',350000),\
+           ('dian''chi','dc','滇池',40000);\
+         CREATE TABLE tbl_2_h(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_h VALUES('huan''ge','hg','换个',200000);",
+    );
+    let mut session = fixture.session_with(|options| {
+        options.learning = true;
+        options.personal_context = true;
+    });
+    let kb = keyboard();
+    let pts = stroke("dianchi", 0.0, &[]);
+    let readings = vec!["dianci".to_owned(), "dianchi".to_owned()];
+    // `dianci` 领先 0.85，足以在无前文时压过「电池」单次个人词频；
+    // 叠加「换个 → 电池」二元语境后，「电池」才应跨读音翻盘升至首位。
+    let scores = vec![2.85f32, 2.00f32];
+
+    // 先建立「换个 → 电池」的真实个人二元语境（不改静态词典权重，单靠语境消歧）。
+    assert!(session.glide(&kb, &stroke("huange", 0.0, &[])).handled);
+    assert_eq!(session.select(0).commit.as_deref(), Some("换个"));
+    assert!(
+        session
+            .glide_with_readings_and_scores(&kb, &pts, &["dianchi".into()], &[])
+            .handled
+    );
+    assert_eq!(session.select(0).commit.as_deref(), Some("电池"));
+    session.reset_context();
+
+    // 1. 无前文对照：`dianci`（分数略高且静态词频更高）排首位，「电池」保留在前排。
+    let preview_plain = session
+        .preview_glide_with_scores(&kb, &pts, &readings, &scores)
+        .expect("preview without context");
+    assert_eq!(preview_plain.1.first().map(String::as_str), Some("点此"));
+    assert!(
+        session
+            .glide_with_readings_and_scores(&kb, &pts, &readings, &scores)
+            .handled
+    );
+    let plain_words = words(&session);
+    assert_eq!(plain_words.first().map(String::as_str), Some("点此"));
+    assert!(plain_words.iter().take(3).any(|w| w == "电池"));
+    session.command(Command::Cancel);
+    session.reset_context();
+
+    // 2. 带前文「给手机充电，换个」：预览与抬手均应由「电池」反超「点此」，且组字同步切为 `dianchi`。
+    session.set_rescoring_context("给手机充电，换个");
+    let preview_ctx = session
+        .preview_glide_with_scores(&kb, &pts, &readings, &scores)
+        .expect("preview with context");
+    assert_eq!(
+        preview_ctx.1.first().map(String::as_str),
+        Some("电池"),
+        "preview with context should rank 电池 first, got {:?}",
+        preview_ctx.1
+    );
+    assert!(
+        session
+            .glide_with_readings_and_scores(&kb, &pts, &readings, &scores)
+            .handled
+    );
+    assert_eq!(session.snapshot().editing_text, "dianchi");
+    let ctx_words = words(&session);
+    assert_eq!(
+        ctx_words.first().map(String::as_str),
+        Some("电池"),
+        "commit with context should rank 电池 first, got {ctx_words:?}"
+    );
+    assert!(ctx_words.iter().take(4).any(|w| w == "点此"));
+}
+
+#[test]
+fn reset_context_clears_rejected_glide_readings_across_field_switches() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_z VALUES('zui','z','最',900000),('zi','z','自',700000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session();
+    let pts = stroke("zui", 0.0, &[]);
+
+    assert!(session.glide(&kb, &pts).handled);
+    assert_eq!(session.snapshot().editing_text, "zui");
+
+    // 取消后切输入框（宿主调用 `reset_context`），短期拒绝记录必须清零，不能污染下一个输入框的滑行。
+    assert!(session.command(Command::Cancel).handled);
+    session.reset_context();
+    assert!(session.glide(&kb, &pts).handled);
+    assert_eq!(
+        session.snapshot().editing_text,
+        "zui",
+        "reset_context must clear rejected glide readings"
+    );
+}
+
+#[test]
+fn tap_after_glide_separates_syllable_and_single_backspace_restores_glide() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_j(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_j VALUES('ju','j','居',500000),('jue','j','绝',900000);\
+         CREATE TABLE tbl_1_e(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_e VALUES('e','e','鹅',400000);\
+         CREATE TABLE tbl_2_j(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_j VALUES('ju''e','je','巨额',600000);",
+    )
+    .with_english("INSERT INTO english_words VALUES('work','work',5000),('works','works',4000);");
+    let kb = keyboard();
+
+    // 1. 26 键全拼滑行 `ju` 后点按 `e`：自动插入 `'` 切为 `ju'e`（出「巨额」，不并入 `jue`「绝」），单次退格一并清掉自动插入的 `'`。
+    let mut session = fixture.session();
+    assert!(session.glide(&kb, &stroke("ju", 0.0, &[])).handled);
+    assert_eq!(session.snapshot().editing_text, "ju");
+    assert!(session.character(b'e', false).handled);
+    assert_eq!(session.snapshot().editing_text, "ju'e");
+    assert_eq!(words(&session).first().map(String::as_str), Some("巨额"));
+    assert!(session.command(Command::Backspace).handled);
+    assert_eq!(session.snapshot().editing_text, "ju");
+    assert_eq!(words(&session).first().map(String::as_str), Some("居"));
+
+    // 2. 同笔中英混滑：中文滑行 `ju` 后点按 `e` 同样切为 `ju'e`；英文滑行 `work` 后点按 `s` 保持 `works` 不误插 `'`。
+    let mut bi_session = fixture.session();
+    assert!(bi_session.bilingual_glide(&kb, &stroke("ju", 0.0, &[])).handled);
+    assert!(bi_session.character(b'e', false).handled);
+    assert_eq!(bi_session.input.editing_text(), "ju'e");
+    assert!(bi_session.command(Command::Backspace).handled);
+    assert_eq!(bi_session.input.editing_text(), "ju");
+    bi_session.command(Command::Cancel);
+
+    assert!(bi_session.bilingual_glide(&kb, &stroke("work", 0.0, &[])).handled);
+    assert!(bi_session.character(b's', false).handled);
+    assert_eq!(bi_session.input.editing_text(), "works");
+
+    // 3. 双拼模式：2 字母滑行后第 3 键为直接辅码，不插入 `'`。
+    let mut sp_session = fixture.session_with(|options| {
+        options.scheme = SchemeType::Shuangpin;
+        options.shuangpin_profile = ShuangpinProfileKind::Xiaohe;
+    });
+    assert!(sp_session.glide(&kb, &stroke("ju", 0.0, &[])).handled);
+    assert!(sp_session.character(b'e', false).handled);
+    assert!(!sp_session.snapshot().editing_text.contains('\''));
+}

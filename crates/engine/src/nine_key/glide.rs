@@ -3,11 +3,31 @@
 //! 以及音节内重复数字（如 `shi = 744` 滑 `7→4`、`zhong = 94664` 滑 `9→4→6→4`），再经全拼词库按词频择优写入 `NineKeySession`。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use super::glide_adapt::{ActiveNineKeyGlideStroke, NineKeyGlideCalibrator};
+use super::glide_lattice::{
+    build_stroke_segment, decode_multi_stroke_lattice, GlideStrokeSegment, MultiStrokeLatticeResult,
+    MAX_LATTICE_STROKES,
+};
+use super::glide_lexicon::{
+    collapsed_arc_mismatch_penalty, demote_prefix_completions, populate_nine_key_speed_profile,
+    populate_nine_key_turn_and_corners, rank_joint_nine_key_candidates,
+    score_nine_key_binary_lexicon, JointCandidateInput, JointNineKeyCandidate, JointRankingExtras,
+    NineKeyLexiconHit, NINE_KEY_CORNER_ALIGN_RELAX, NINE_KEY_ENDPOINT_ALIGN_WEIGHT,
+    NINE_KEY_FAST_PASS_ALIGN_PENALTY, NINE_KEY_FAST_PASS_SPEED_RATIO,
+    NINE_KEY_SKIPPED_SLOW_VALLEY_COST, REJECTED_GLIDE_PENALTY,
+};
+use super::glide_lm::{
+    expand_fuzzy_glide_readings, rerank_joint_candidates_with_neural_lm, GlideLmBackend,
+};
+use super::glide_prune::{
+    expand_pinyin_sequences_with_trie_options, rerank_same_digit_candidates_by_context,
+    select_diverse_hypotheses, ExpandedSequence, SlotReadings,
+};
 use super::{open_dictionary, KeyGrid, NineKeySession, DIGIT_LIMIT, KEYPAD, SYLLABLE_FREQUENCY};
 use crate::diagnostics;
-use crate::pinyin::glide::{GlideKeyboard, GlidePoint};
+use crate::pinyin::glide::{GlideKeyboard, GlideLexiconBin, GlidePoint};
 use crate::pinyin::syllables::intact_pinyin_list;
 use crate::types::{CandidateSource, KeyResult, SchemeType, SharedString, WordItem};
 
@@ -31,8 +51,9 @@ pub(crate) fn is_nine_key_geometry(keyboard: &GlideKeyboard) -> bool {
     true
 }
 
-/// 九键相邻键中心相距 ~1.08–1.14 个键宽/高，1.15 兼顾微偏触点；起止键收紧到 0.85（无命中时自动回退 1.15），减少起止键邻居误扩散。
-const REACH: f32 = 1.15;
+/// 九键相邻键中心相距 ~1.08–1.14 个键宽/高，1.04 严格小于相邻键心距（防站在键心误泄入邻键产生幻觉键，如 `7→4→6→9→4→6` 误插 `3` 变「深圳」），
+/// 同时保留大幅切角与偏心轨迹可达性，配合键外凸对齐罚分抑制未进入邻键；起止键保持 0.85。
+const REACH: f32 = 1.04;
 const ENDPOINT_REACH: f32 = 0.85;
 const STEP: f32 = 0.25;
 const MAX_SAMPLES: usize = 96;
@@ -43,13 +64,14 @@ const BEAM_WIDTH: usize = 256;
 const HYPOTHESIS_LIMIT: usize = 64;
 const EXPAND_OUTPUT_LIMIT: usize = 32;
 
-/// 实时预览档位参数：搭配位掩码剪枝与零分配 DP，保证高频 55ms 拖动预览流畅且与抬手结果一致。
+/// 实时预览档位参数：搭配位掩码剪枝与零分配 DP，保证高频拖动预览流畅且与抬手结果一致。
 #[derive(Clone, Copy)]
 struct DecodeConfig {
     beam_width: usize,
     tokens_per_sample: usize,
     hypothesis_limit: usize,
     expand_output_limit: usize,
+    is_preview: bool,
 }
 
 impl DecodeConfig {
@@ -58,13 +80,15 @@ impl DecodeConfig {
         tokens_per_sample: TOKENS_PER_SAMPLE,
         hypothesis_limit: HYPOTHESIS_LIMIT,
         expand_output_limit: EXPAND_OUTPUT_LIMIT,
+        is_preview: false,
     };
 
     const PREVIEW: Self = Self {
-        beam_width: 144,
+        beam_width: 120,
         tokens_per_sample: 6,
-        hypothesis_limit: 36,
-        expand_output_limit: 24,
+        hypothesis_limit: 28,
+        expand_output_limit: 20,
+        is_preview: true,
     };
 }
 
@@ -72,17 +96,21 @@ const DWELL_MS: u32 = 115;
 const DWELL_RADIUS: f32 = 0.35;
 const SLOW_WINDOW_MS: u32 = 55;
 const SLOW_SPEED_RATIO: f32 = 0.30;
-const ENDPOINT_EXEMPT_RADIUS: f32 = 0.55;
-const CORNER_COS: f32 = 0.1736; // cos(80°)
-const LINE_WEIGHT: f32 = 0.55;
-const SKIPPED_DWELL_COST: f32 = 1.6;
-const SKIPPED_SLOW_COST: f32 = 0.40;
-const SKIPPED_CORNER_COST: f32 = 0.45;
-const BACKTRACK_COST: f32 = 1.2;
+pub(super) const ENDPOINT_EXEMPT_RADIUS: f32 = 0.55;
+pub(super) const CORNER_COS: f32 = 0.1736; // cos(80°)
+pub(super) const LINE_WEIGHT: f32 = 0.55;
+/// 线段垂直偏离的二次凸惩罚系数：小偏移温和，刻意跨弯走直线捷径（如「水果」→「说」）按平方迅速抬升代价。
+pub(super) const LINE_QUAD_WEIGHT: f32 = 0.55;
+pub(super) const SKIPPED_DWELL_COST: f32 = 1.6;
+pub(super) const SKIPPED_SLOW_COST: f32 = 0.40;
+pub(super) const SKIPPED_CORNER_COST: f32 = 0.45;
+pub(super) const BACKTRACK_COST: f32 = 1.2;
 const ALIGN_WEIGHT: f32 = 1.4;
-const SYLLABLE_COST: f32 = 0.42;
-const BOUNDARY_REPEAT_COST: f32 = 0.10;
-const INTRA_REPEAT_COST: f32 = 0.08;
+const SYLLABLE_COST: f32 = 0.32;
+/// 物理轨迹上边界同键（如 `caomei = 226|634`）与音节内重键（如 `baozi = 226|94`、`dizhi = 34|944`）共享同一几何曲线，
+/// 仅保留极轻微平局微调，绝不压过真实词频与整词匹配。
+const BOUNDARY_REPEAT_COST: f32 = 0.02;
+const INTRA_REPEAT_COST: f32 = 0.02;
 const COMPOSITIONAL_BREAK_COST: f32 = 0.60;
 const COMPOSITIONAL_BIGRAM_BONUS: f32 = 0.35;
 const CROSS_STROKE_MAX_BONUS: f32 = 1.35;
@@ -91,19 +119,24 @@ const SECONDARY_SCORE_MARGIN: f32 = 2.2;
 const SECONDARY_CLOSE_TIE_MARGIN: f32 = 0.7;
 /// 同路径次优拼音注入「选拼音」栏的代价容忍窗口，覆盖 `24/224/244`、`26/226`、`74/744`、`94/944` 等重键折叠组合。
 const ALT_SPELLING_MARGIN: f32 = 3.0;
-const ALT_SPELLING_LIMIT: usize = 8;
-/// 起手键上出现明显原地回环/折返（如刻意在 `2` 上描 `c→a` 再滑向 `4`）时，给首键重复音节（`224`/`226`/`334` 等）的几何加权。
-const START_REPEAT_LOOP_BONUS: f32 = 0.65;
+const ALT_SPELLING_LIMIT: usize = 10;
+/// 起手键上出现明显原地回环/折返（如刻意在 `2` 上微晃 `c→a` 再滑向 `6`）时，给首键重复音节（`226`/`224`/`334` 等）的几何加权。
+pub(super) const START_REPEAT_LOOP_BONUS: f32 = 0.90;
 /// 末键上出现明显原地回环/折返（如刻意滑 `2→4` 后在 `4` 上画小环打 `chi = 244`，或 `7→4` 尾环打 `shi = 744`）时，给尾键重复音节的几何加权。
-const END_REPEAT_LOOP_BONUS: f32 = 0.95;
+pub(super) const END_REPEAT_LOOP_BONUS: f32 = 0.95;
 
 #[derive(Clone, Copy)]
-struct Sample {
-    x: f32,
-    y: f32,
-    slow: bool,
-    dwell: bool,
-    corner: bool,
+pub(super) struct Sample {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) slow: bool,
+    pub(super) dwell: bool,
+    pub(super) corner: bool,
+    pub(super) turn: f32,
+    /// 平滑各向同性相对速度（`1.0` 为整笔中位速度，无时间戳或匀速轨迹保持 `1.0`）。
+    pub(super) rel_speed: f32,
+    /// 蓄意减速谷强度（`0.0..=1.0`，非极大值抑制后每个停顿键至多触发 1 处）。
+    pub(super) slow_valley: f32,
 }
 
 struct DigitSyllable {
@@ -123,6 +156,8 @@ struct DigitSyllable {
     ends_with_repeat: bool,
     /// 该数字串对应的按频度降序排列的前若干个合法全拼读音（用于词库查权）。
     readings: Vec<&'static str>,
+    /// 与 `readings` 一一对应的 `intact_pinyin_list` 音节下标，供零拷贝词前缀树 O(log deg) 步进。
+    reading_syl_ids: Vec<u16>,
     /// 音节先验惩罚（高频音节接近 0，生僻音节略高）。
     prior_penalty: f32,
 }
@@ -150,8 +185,8 @@ fn build_syllable_table() -> DigitSyllableTable {
     }
     let max_freq = freqs.values().copied().max().unwrap_or(1).max(1) as f64;
 
-    let mut grouped: HashMap<Vec<u8>, Vec<(&'static str, u64)>> = HashMap::new();
-    for &syl in intact_pinyin_list() {
+    let mut grouped: HashMap<Vec<u8>, Vec<(&'static str, u16, u64)>> = HashMap::new();
+    for (syl_idx, &syl) in intact_pinyin_list().iter().enumerate() {
         let mut digits = Vec::with_capacity(syl.len());
         let mut valid = true;
         for &b in syl.as_bytes() {
@@ -165,18 +200,21 @@ fn build_syllable_table() -> DigitSyllableTable {
             continue;
         }
         let weight = freqs.get(syl).copied().unwrap_or(1).max(1);
-        grouped.entry(digits).or_default().push((syl, weight));
+        grouped
+            .entry(digits)
+            .or_default()
+            .push((syl, syl_idx as u16, weight));
     }
 
-    let mut entries: Vec<(Vec<u8>, Vec<(&'static str, u64)>)> = grouped.into_iter().collect();
+    let mut entries: Vec<(Vec<u8>, Vec<(&'static str, u16, u64)>)> = grouped.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut syllables = Vec::with_capacity(entries.len());
     let mut by_first_key: [Vec<u16>; 8] = Default::default();
 
     for (digits, mut readings) in entries {
-        readings.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        let total_weight = readings.iter().map(|(_, w)| *w).sum::<u64>().max(1) as f64;
+        readings.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+        let total_weight = readings.iter().map(|(_, _, w)| *w).sum::<u64>().max(1) as f64;
         // 单键单字母元音音节（`a`/`e`/`o`）在多字词中间极少单独成音节，增加轻微先验惩罚，防止在束剪枝里挤掉真实双键音节（如 `me`/`de`）。
         let single_vowel_penalty = if digits.len() == 1 { 0.35 } else { 0.0 };
         let prior_penalty =
@@ -200,7 +238,13 @@ fn build_syllable_table() -> DigitSyllableTable {
         let ends_with_repeat =
             digits.len() >= 2 && digits[digits.len() - 1] == digits[digits.len() - 2];
         // 保留前 8 个读音，覆盖高密度九键数字串（如 `74`/`94`/`926`/`7426`）里的全部常用音节。
-        let top_readings: Vec<&'static str> = readings.into_iter().take(8).map(|(r, _)| r).collect();
+        let top_pairs: Vec<(&'static str, u16)> = readings
+            .into_iter()
+            .take(8)
+            .map(|(r, syl_id, _)| (r, syl_id))
+            .collect();
+        let top_readings: Vec<&'static str> = top_pairs.iter().map(|&(r, _)| r).collect();
+        let reading_syl_ids: Vec<u16> = top_pairs.iter().map(|&(_, id)| id).collect();
         let id = syllables.len() as u16;
         let first = usize::from(keys[0]);
         syllables.push(DigitSyllable {
@@ -212,6 +256,7 @@ fn build_syllable_table() -> DigitSyllableTable {
             starts_with_repeat,
             ends_with_repeat,
             readings: top_readings,
+            reading_syl_ids,
             prior_penalty,
         });
         by_first_key[first].push(id);
@@ -233,7 +278,7 @@ fn iso_scales(keyboard: &GlideKeyboard) -> (f32, f32) {
 }
 
 #[inline]
-fn iso_distance_xy(ax: f32, ay: f32, bx: f32, by: f32, iso_x: f32, iso_y: f32) -> f32 {
+pub(super) fn iso_distance_xy(ax: f32, ay: f32, bx: f32, by: f32, iso_x: f32, iso_y: f32) -> f32 {
     ((bx - ax) * iso_x).hypot((by - ay) * iso_y)
 }
 
@@ -424,55 +469,6 @@ fn slow_locations(points: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<(f32, f3
     slows
 }
 
-/// 在物理等距采样点上做 ±3 步真实屏幕弦角拐点检测与 ±3 邻域非极大值抑制，每个真实急转只标 1 个峰值采样。
-fn mark_corners(
-    samples: &mut [Sample],
-    head: (f32, f32),
-    tail: (f32, f32),
-    iso_x: f32,
-    iso_y: f32,
-) {
-    let n = samples.len();
-    if n < 9 {
-        return;
-    }
-    let mut sharpness = vec![0.0f32; n];
-    for i in 3..(n - 3) {
-        let s = samples[i];
-        let d_head = iso_distance_xy(s.x, s.y, head.0, head.1, iso_x, iso_y);
-        let d_tail = iso_distance_xy(s.x, s.y, tail.0, tail.1, iso_x, iso_y);
-        if d_head <= ENDPOINT_EXEMPT_RADIUS || d_tail <= ENDPOINT_EXEMPT_RADIUS {
-            continue;
-        }
-        let ax = (s.x - samples[i - 3].x) * iso_x;
-        let ay = (s.y - samples[i - 3].y) * iso_y;
-        let bx = (samples[i + 3].x - s.x) * iso_x;
-        let by = (samples[i + 3].y - s.y) * iso_y;
-        let la = ax.hypot(ay);
-        let lb = bx.hypot(by);
-        if la < 0.35 || lb < 0.35 {
-            continue;
-        }
-        let cos = ((ax * bx + ay * by) / (la * lb)).clamp(-1.0, 1.0);
-        if cos <= CORNER_COS {
-            sharpness[i] = 1.0 - cos;
-        }
-    }
-    for i in 3..(n - 3) {
-        let score = sharpness[i];
-        if score <= 0.0 {
-            continue;
-        }
-        let lo = i.saturating_sub(3);
-        let hi = (i + 3).min(n - 1);
-        let is_peak = (lo..=hi)
-            .all(|j| j == i || sharpness[j] < score || (sharpness[j] == score && j > i));
-        if is_peak {
-            samples[i].corner = true;
-        }
-    }
-}
-
 fn resample(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<Sample> {
     let collapsed = collapse_stationary_jitter(trimmed, iso_x, iso_y);
     if collapsed.len() < 2 {
@@ -490,6 +486,7 @@ fn resample(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<Sample> {
     }
     let count = ((total / STEP).ceil() as usize + 1).clamp(2, MAX_SAMPLES);
     let mut samples = Vec::with_capacity(count);
+    let mut sample_times_ms: Vec<Option<f32>> = Vec::with_capacity(count);
     let mut seg = 0usize;
     for i in 0..count {
         let target = total * (i as f32) / ((count - 1) as f32);
@@ -507,12 +504,20 @@ fn resample(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<Sample> {
         let p1 = collapsed[seg + 1];
         let x = p0.x + (p1.x - p0.x) * t;
         let y = p0.y + (p1.y - p0.y) * t;
+        let time_ms = match (p0.time_ms, p1.time_ms) {
+            (Some(t0), Some(t1)) => Some(t0 as f32 + (t1 as f32 - t0 as f32) * t),
+            _ => None,
+        };
+        sample_times_ms.push(time_ms);
         samples.push(Sample {
             x,
             y,
             slow: false,
             dwell: false,
             corner: false,
+            turn: 0.0,
+            rel_speed: 1.0,
+            slow_valley: 0.0,
         });
     }
 
@@ -546,7 +551,8 @@ fn resample(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<Sample> {
                 samples[idx].slow = true;
             }
         }
-        mark_corners(&mut samples, head, tail, iso_x, iso_y);
+        populate_nine_key_turn_and_corners(&mut samples, iso_x, iso_y);
+        populate_nine_key_speed_profile(&mut samples, &sample_times_ms, head, tail, iso_x, iso_y);
     }
     samples
 }
@@ -567,7 +573,7 @@ fn detect_start_key_repeat(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> bo
             break;
         }
         let seg = point_iso_distance(prev, p, iso_x, iso_y);
-        if seg >= 0.14 {
+        if seg >= 0.12 {
             local_arc += seg;
             prev = p;
         }
@@ -575,7 +581,7 @@ fn detect_start_key_repeat(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> bo
             max_r = r;
         }
     }
-    max_r >= 0.16 && local_arc >= 0.45 && local_arc >= max_r * 1.8
+    max_r >= 0.13 && local_arc >= 0.34 && local_arc >= max_r * 1.65
 }
 
 /// 检测末键上是否出现主动回环/往复动作（如 `2→4` 在 `4` 上描小环打 `chi = 244`）：
@@ -628,24 +634,35 @@ impl MatchScratch {
     }
 }
 
-struct NineKeyDecoder {
-    count: usize,
-    samples: Vec<Sample>,
-    align: [Vec<f32>; 8],
-    reach: [Vec<usize>; 8],
+pub(super) struct NineKeyDecoder {
+    pub(super) count: usize,
+    pub(super) samples: Vec<Sample>,
+    pub(super) align: [Vec<f32>; 8],
+    pub(super) reach: [Vec<usize>; 8],
     /// 各键可达的最后采样点下标，O(1) 排除已过期的后续键。
     max_reach: [Option<usize>; 8],
     /// 整笔轨迹可达的全部键位掩码。
-    present_mask: u8,
+    pub(super) present_mask: u8,
     /// `future_mask[t]` 为在采样点 `> t` 上仍可达的键位掩码，供束搜索 O(1) 跳过不可达音节。
     future_mask: Vec<u8>,
     /// 起点（sample 0）与终点（last_sample）的收紧可达掩码，避免正中起滑时误扩散到四邻键。
-    start_mask: u8,
-    end_mask: u8,
+    pub(super) start_mask: u8,
+    pub(super) end_mask: u8,
+    /// 中段采样点在某键中心附近（`cell_d <= 0.58`）出现真实停留或减速谷（`dwell / slow_valley / slow`）的键位掩码，
+    /// 供 O(1) 区分「在中键 `5` 蓄意停顿分音节」与「沿 `6↔4`/`8↔2`/`7↔3` 共线无停顿直掠穿过中键 `5`」。
+    pub(super) key_paused_mask: u8,
     /// 起手键上检测到主动回环/折返手势时为真，偏好首两位同键音节（如 `224`/`226`/`334`）。
-    has_start_repeat: bool,
+    pub(super) has_start_repeat: bool,
     /// 末键上检测到主动回环/折返手势时为真，偏好末两位同键音节（如 `244`/`744`/`944`/`33`）。
-    has_end_repeat: bool,
+    pub(super) has_end_repeat: bool,
+    /// 整笔重采样轨迹的各向同性总弧长，供防单字/过短捷径护栏计算路径覆盖比。
+    pub(super) arc_length: f32,
+    /// 各向同性键心坐标，供整词与束搜索共享路径长度计算。
+    pub(super) iso_centers: [(f32, f32); 8],
+    /// 预计算的各向同性采样点坐标，供 `segment_cost` O(1) 检查有向位移。
+    iso_samples: Vec<(f32, f32)>,
+    /// 预计算的 `from -> to` 单位方向与段长 `(ux, uy, len)`，防零步假折返（如 `7→4` 交界处偷塞 `4→7→4`）。
+    seg_dir: [(f32, f32, f32); 64],
     /// `lines[from * 8 + to]` 存从 `from` 到 `to` 线段的前缀代价和（长度 `count`）。
     lines: Vec<Vec<f32>>,
 }
@@ -661,6 +678,50 @@ impl NineKeyDecoder {
     ) -> Self {
         let count = samples.len();
         let last = count - 1;
+        // 冷启动瞬时共模拇指平移补偿（对标 Gboard Spatial Translation Invariance）：
+        // 若起止两点均落在各自最近键的清晰内部（|dx|, |dy| <= 0.34）且偏移同向，则提取保守共模偏移
+        // `0.85 * min(|d0|, |d1|)`（上限 ±0.20 键格）作用于本次解码的几何对齐，
+        // 居中轨迹偏移为 0（零影响），且调用方已预先拷贝原始 `sample_points` 供离线校准器学习真实手型。
+        let mut samples = samples;
+        if count >= 2 {
+            let nearest_delta = |pt: &Sample| -> (f32, f32) {
+                let mut best_d2 = f32::INFINITY;
+                let mut best = (0.0f32, 0.0f32);
+                for &(cx, cy) in &centers {
+                    let dx = pt.x - cx;
+                    let dy = pt.y - cy;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = (dx, dy);
+                    }
+                }
+                best
+            };
+            let (dx0, dy0) = nearest_delta(&samples[0]);
+            let (dx1, dy1) = nearest_delta(&samples[last]);
+            let shift_x = if dx0 * dx1 > 0.0 && dx0.abs() <= 0.34 && dx1.abs() <= 0.34 {
+                dx0.signum() * dx0.abs().min(dx1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            let shift_y = if dy0 * dy1 > 0.0 && dy0.abs() <= 0.34 && dy1.abs() <= 0.34 {
+                dy0.signum() * dy0.abs().min(dy1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            if shift_x != 0.0 || shift_y != 0.0 {
+                for s in &mut samples {
+                    s.x -= shift_x;
+                    s.y -= shift_y;
+                }
+            }
+        }
+        let iso_centers = centers.map(|(x, y)| (x * iso_x, y * iso_y));
+        let iso_samples: Vec<(f32, f32)> = samples
+            .iter()
+            .map(|s| (s.x * iso_x, s.y * iso_y))
+            .collect();
         let aspect = (iso_x / iso_y).max(1.0);
         // 宽扁九键（`80×49pt`）纵向略窄，对 `align` 纵向偏心给温和阻尼（约 0.84），避免 49pt 键高上的微抖惩罚过重，同时保持相邻行中心判别力。
         let y_align_scale = (1.0 / aspect.powf(0.35)).clamp(0.82, 1.0);
@@ -670,6 +731,7 @@ impl NineKeyDecoder {
         let mut present_mask = 0u8;
         let mut start_mask = 0u8;
         let mut end_mask = 0u8;
+        let mut key_paused_mask = 0u8;
         for k in 0..8 {
             let (cx, cy) = centers[k];
             let mut a = Vec::with_capacity(count);
@@ -678,8 +740,46 @@ impl NineKeyDecoder {
                 let dx = s.x - cx;
                 let dy = s.y - cy;
                 let cell_d = dx.hypot(dy);
-                let align_d_sq = dx * dx + (dy * y_align_scale) * (dy * y_align_scale);
-                a.push(align_d_sq * ALIGN_WEIGHT);
+                if i > 1
+                    && i + 2 < count
+                    && cell_d <= 0.58
+                    && (s.dwell || s.slow_valley > 0.15 || s.slow)
+                {
+                    key_paused_mask |= 1u8 << k;
+                }
+                let align_d_sq = if cell_d > 0.65 {
+                    cell_d * cell_d
+                } else {
+                    dx * dx + (dy * y_align_scale) * (dy * y_align_scale)
+                };
+                let align_cost = if i == 0 || i == last {
+                    align_d_sq * ALIGN_WEIGHT * NINE_KEY_ENDPOINT_ALIGN_WEIGHT
+                } else {
+                    let corner_relax = if cell_d > 0.80 {
+                        1.0
+                    } else {
+                        1.0 + NINE_KEY_CORNER_ALIGN_RELAX * s.turn
+                    };
+                    let mut c = align_d_sq * (ALIGN_WEIGHT / corner_relax);
+                    // 键体半宽为 0.50；平直掠过显著超出键外（> 0.65）的未进入邻键施加严厉二次凸惩罚（18.0）防白嫖邻键；
+                    // 真实拐弯点（`s.turn >= 0.25`）温和放宽切角门槛，避免 24% 自然圆角切弯把目标键罚死。
+                    let out_threshold = if s.turn >= 0.25 {
+                        0.65 + (0.22 * s.turn.min(0.85))
+                    } else {
+                        0.65
+                    };
+                    if cell_d > out_threshold {
+                        let out = cell_d - out_threshold;
+                        let out_weight = if s.turn >= 0.25 { 9.5 } else { 18.0 };
+                        c += out * out * out_weight;
+                    }
+                    if s.rel_speed > NINE_KEY_FAST_PASS_SPEED_RATIO && s.turn < 0.25 {
+                        let excess = (s.rel_speed - NINE_KEY_FAST_PASS_SPEED_RATIO).min(2.0);
+                        c += excess * NINE_KEY_FAST_PASS_ALIGN_PENALTY;
+                    }
+                    c
+                };
+                a.push(align_cost);
                 if cell_d <= REACH {
                     r.push(i);
                 }
@@ -735,6 +835,7 @@ impl NineKeyDecoder {
             1.0
         };
         let mut lines = vec![Vec::new(); 64];
+        let mut seg_dir = [(0.0f32, 0.0f32, 0.0f32); 64];
         for from in 0..8 {
             if reach[from].is_empty() {
                 continue;
@@ -749,6 +850,7 @@ impl NineKeyDecoder {
                 let dy = (by - ay) * iso_y;
                 let len_sq = (dx * dx + dy * dy).max(1e-6);
                 let len = len_sq.sqrt();
+                seg_dir[from * 8 + to] = (dx / len, dy / len, len);
                 let mut prefix = Vec::with_capacity(count);
                 let mut acc = 0.0f32;
                 let mut prev_proj = 0.0f32;
@@ -759,19 +861,33 @@ impl NineKeyDecoder {
                     let perp_x = vx - dx * proj;
                     let perp_y = vy - dy * proj;
                     let dist = perp_x.hypot(perp_y);
-                    let mut step_cost = dist * LINE_WEIGHT * line_scale;
+                    // 凸型垂直偏离代价：小幅贴近保持温和，大偏离跳过拐点走捷径按平方迅速抬升，遏制高频单字劫持多字词。
+                    let mut step_cost =
+                        dist * (LINE_WEIGHT + LINE_QUAD_WEIGHT * dist) * line_scale;
                     if i > 0 {
                         let backtrack = (prev_proj - proj).max(0.0) * len;
                         step_cost += backtrack * BACKTRACK_COST;
                     }
                     prev_proj = proj;
-                    if s.dwell {
-                        step_cost += SKIPPED_DWELL_COST;
-                    } else if s.slow {
-                        step_cost += SKIPPED_SLOW_COST;
-                    }
-                    if s.corner {
-                        step_cost += SKIPPED_CORNER_COST;
+                    // 仅在真正出现停顿/减速/拐点事件时才检查是否远离起止键（键格平方距离，零开方）：
+                    // 宽扁九键（`80×49pt`）下横向 `iso_x ≈ 1.28`，改用键格半径 `0.62`（远小于邻键距 `1.0`）
+                    // 既能严防跳过其他键拐点，又避免将落在目标键边缘的 24% 自然切角拐点误罚。
+                    if s.dwell || s.slow_valley > 0.0 || s.slow || s.corner {
+                        let d_from_sq = (s.x - ax).powi(2) + (s.y - ay).powi(2);
+                        let d_to_sq = (s.x - bx).powi(2) + (s.y - by).powi(2);
+                        const ENDPOINT_NEAR_CELL_SQ: f32 = 0.62 * 0.62;
+                        if d_from_sq > ENDPOINT_NEAR_CELL_SQ && d_to_sq > ENDPOINT_NEAR_CELL_SQ {
+                            if s.dwell {
+                                step_cost += SKIPPED_DWELL_COST;
+                            } else if s.slow_valley > 0.0 {
+                                step_cost += s.slow_valley * NINE_KEY_SKIPPED_SLOW_VALLEY_COST;
+                            } else if s.slow {
+                                step_cost += SKIPPED_SLOW_COST;
+                            }
+                            if s.corner {
+                                step_cost += SKIPPED_CORNER_COST;
+                            }
+                        }
                     }
                     acc += step_cost;
                     prefix.push(acc);
@@ -790,22 +906,43 @@ impl NineKeyDecoder {
             future_mask,
             start_mask,
             end_mask,
+            key_paused_mask,
             has_start_repeat,
             has_end_repeat,
+            arc_length,
+            iso_centers,
+            iso_samples,
+            seg_dir,
             lines,
         }
     }
 
     #[inline]
-    fn segment_cost(&self, from: usize, to: usize, a: usize, b: usize) -> f32 {
+    pub(super) fn segment_cost(&self, from: usize, to: usize, a: usize, b: usize) -> f32 {
         if a >= b {
             return 0.0;
         }
         let line = &self.lines[from * 8 + to];
-        if line.is_empty() || b <= a + 1 {
-            return 0.0;
+        let line_cost = if line.is_empty() || b <= a + 1 {
+            0.0
+        } else {
+            (line[b - 1] - line[a]).max(0.0)
+        };
+        // 有向位移护栏：即便 `b == a + 1`（相邻采样点，无中间点），若手指实际运动方向与 `from -> to` 相反
+        // （如直线 `7→4→6` 在 `7|4` 交界偷塞 `4→7` 变「视频」、直线 `9→4` 偷塞 `4→5` 变「自己」），施加明确回退罚分。
+        let (ux, uy, len) = self.seg_dir[from * 8 + to];
+        if len <= 0.0 {
+            return line_cost;
         }
-        (line[b - 1] - line[a]).max(0.0)
+        let pa = self.iso_samples[a];
+        let pb = self.iso_samples[b];
+        let progress = (pb.0 - pa.0) * ux + (pb.1 - pa.1) * uy;
+        let min_progress = (len * 0.20).min(0.25);
+        if progress < min_progress {
+            line_cost + (min_progress + 0.40 - progress) * 2.6
+        } else {
+            line_cost
+        }
     }
 
     /// 计算从状态 `(prev_key, start_at)` 匹配整个音节 `syl` 到各可达末采样点的最优增量代价。
@@ -920,7 +1057,9 @@ impl NineKeyDecoder {
         let allow_end_repeat_bonus = self.has_end_repeat
             && syl.ends_with_repeat
             && !(prev_key.is_none() && syl.keys.len() == 1 && self.has_start_repeat);
-        let extra = SYLLABLE_COST + syl.prior_penalty + repeat_penalty - start_repeat_bonus;
+        // 音节频率先验 `syl.prior_penalty` 仅用于 `prune_beam` 剪枝排序，不写入纯几何代价 `delta`，
+        // 彻底消除与词典整词权重双重计权（防止高频 `de(33)` 让「道德感」「得给」在几何阶段反超「饭店」「弟弟」）。
+        let extra = SYLLABLE_COST + repeat_penalty - start_repeat_bonus;
 
         let last_sample = self.count - 1;
         scratch.results.clear();
@@ -965,6 +1104,8 @@ struct NineKeyHypothesis {
     digits: String,
     syllable_ids: Vec<u16>,
     geom_cost: f32,
+    /// 仅作几何代价平局时的音节频率先验排序，不参与最终词典打分。
+    prior: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -974,11 +1115,13 @@ struct BeamState {
     last_key: usize,
     sample_at: usize,
     cost: f32,
+    /// 仅用于 `prune_beam` 排序的累计音节频率先验，不进入最终几何代价 `cost`。
+    prior: f32,
 }
 
 impl BeamState {
     #[inline]
-    fn from_first(syl_id: u16, last_key: usize, sample_at: usize, cost: f32) -> Self {
+    fn from_first(syl_id: u16, last_key: usize, sample_at: usize, cost: f32, prior: f32) -> Self {
         let mut syllable_ids = [0u16; MAX_SYLLABLES];
         syllable_ids[0] = syl_id;
         Self {
@@ -987,11 +1130,19 @@ impl BeamState {
             last_key,
             sample_at,
             cost,
+            prior,
         }
     }
 
     #[inline]
-    fn extended(&self, syl_id: u16, last_key: usize, sample_at: usize, cost: f32) -> Self {
+    fn extended(
+        &self,
+        syl_id: u16,
+        last_key: usize,
+        sample_at: usize,
+        cost: f32,
+        prior: f32,
+    ) -> Self {
         let mut syllable_ids = self.syllable_ids;
         let idx = usize::from(self.len);
         syllable_ids[idx] = syl_id;
@@ -1001,7 +1152,13 @@ impl BeamState {
             last_key,
             sample_at,
             cost,
+            prior,
         }
+    }
+
+    #[inline]
+    fn ranked_cost(&self) -> f32 {
+        self.cost + self.prior
     }
 
     #[inline]
@@ -1037,21 +1194,30 @@ fn extract_nine_key_centers(keyboard: &GlideKeyboard) -> Option<[(f32, f32); 8]>
     Some(centers)
 }
 
+struct DecodedNineKeyStroke {
+    hypotheses: Vec<NineKeyHypothesis>,
+    lexicon_hits: Vec<NineKeyLexiconHit>,
+    raw_centers: [(f32, f32); 8],
+    sample_points: Vec<(f32, f32)>,
+}
+
 fn decode_nine_key_hypotheses(
     keyboard: &GlideKeyboard,
     points: &[GlidePoint],
     config: DecodeConfig,
-) -> Vec<NineKeyHypothesis> {
+    bin: Option<&GlideLexiconBin>,
+    calibrator: Option<&NineKeyGlideCalibrator>,
+) -> Option<DecodedNineKeyStroke> {
     if points.len() < 2
         || points
             .iter()
             .any(|p| !p.x.is_finite() || !p.y.is_finite())
     {
-        return Vec::new();
+        return None;
     }
-    let Some(centers) = extract_nine_key_centers(keyboard) else {
-        return Vec::new();
-    };
+    let raw_centers = extract_nine_key_centers(keyboard)?;
+    let centers = calibrator
+        .map_or(raw_centers, |cal| cal.apply_centers(raw_centers, keyboard.landscape));
     let (iso_x, iso_y) = iso_scales(keyboard);
     let normalized_points: Vec<GlidePoint> = points
         .iter()
@@ -1072,8 +1238,13 @@ fn decode_nine_key_hypotheses(
     let has_start_repeat = detect_start_key_repeat(trimmed, iso_x, iso_y);
     let samples = resample(trimmed, iso_x, iso_y);
     if samples.len() < 2 {
-        return Vec::new();
+        return None;
     }
+    let sample_points: Vec<(f32, f32)> = if config.is_preview {
+        Vec::new()
+    } else {
+        samples.iter().map(|s| (s.x, s.y)).collect()
+    };
 
     let decoder = NineKeyDecoder::new(
         centers,
@@ -1083,12 +1254,60 @@ fn decode_nine_key_hypotheses(
         has_start_repeat,
         has_end_repeat,
     );
+    // 整词直评通道（`msime-glide.bin` 存在时数毫秒直达真实整词 + SHARK2 圆角兜底），
+    // 同时在有整词通道时收紧音节束预算（仅作组合词/跨笔/生僻词兜底），同步提准降延迟。
+    let lexicon_hits = if let Some(b) = bin {
+        let lex_limit = if config.is_preview { 24 } else { 48 };
+        score_nine_key_binary_lexicon(b, &decoder, centers, iso_x, iso_y, lex_limit, config.is_preview)
+    } else {
+        Vec::new()
+    };
+    let effective_config = if !lexicon_hits.is_empty() {
+        // `MSGL` v3 九键折叠路径索引已全量直评 1–5 音节词库时，音节束搜索只需作组合词/跨笔/生僻词兜底；
+        // 对超长 4 字轨迹（`arc_length > 14.0`，如词表外生僻 4 字词「谷歌邮箱」）保持 `144` 束宽防漏召回，
+        // 搭配下方步内 `(last_key, sample_at)` 分组去重仍可保持极低耗时。
+        let has_v3 = bin.is_some_and(GlideLexiconBin::has_nine_key_index);
+        let is_long = decoder.arc_length > 11.0;
+        DecodeConfig {
+            beam_width: if config.is_preview {
+                if has_v3 { 48 } else { 84 }
+            } else if is_long || !has_v3 {
+                144
+            } else {
+                64
+            },
+            tokens_per_sample: if config.is_preview {
+                4
+            } else if is_long {
+                6
+            } else if has_v3 {
+                4
+            } else {
+                5
+            },
+            hypothesis_limit: if config.is_preview {
+                18
+            } else if is_long {
+                40
+            } else if has_v3 {
+                24
+            } else {
+                32
+            },
+            expand_output_limit: config.expand_output_limit,
+            is_preview: config.is_preview,
+        }
+    } else {
+        config
+    };
+
     let last_sample = decoder.count - 1;
     let table = syllable_table();
+    let has_syl_bigram = bin.is_some_and(GlideLexiconBin::has_syllable_bigram);
     let mut scratch = MatchScratch::new();
 
-    let mut beam: Vec<BeamState> = Vec::with_capacity(config.beam_width);
-    let mut next_beam: Vec<BeamState> = Vec::with_capacity(config.beam_width);
+    let mut beam: Vec<BeamState> = Vec::with_capacity(effective_config.beam_width);
+    let mut next_beam: Vec<BeamState> = Vec::with_capacity(effective_config.beam_width);
     let mut completed: Vec<NineKeyHypothesis> = Vec::new();
 
     // 第 1 个音节：只从 sample 0 可达的键位起滑，并用 `present_mask` O(1) 跳过轨迹未触达的音节。
@@ -1111,33 +1330,50 @@ fn decode_nine_key_hypotheses(
                     if (syl.keys.len() >= 2 || syl.digits.len() >= 2)
                         && (decoder.end_mask & (1u8 << end_key)) != 0
                     {
+                        let arc_pen = collapsed_arc_mismatch_penalty(&syl.keys, 1, &decoder);
                         completed.push(NineKeyHypothesis {
                             digits: String::from_utf8_lossy(&syl.digits).into_owned(),
                             syllable_ids: vec![syl_id],
-                            geom_cost: cost,
+                            geom_cost: cost + arc_pen,
+                            prior: syl.prior_penalty,
                         });
                     }
                 } else {
-                    beam.push(BeamState::from_first(syl_id, end_key, end_at, cost));
+                    beam.push(BeamState::from_first(
+                        syl_id,
+                        end_key,
+                        end_at,
+                        cost,
+                        syl.prior_penalty,
+                    ));
                 }
             }
         }
     }
 
-    prune_beam(&mut beam, decoder.count, config);
+    prune_beam(&mut beam, decoder.count, effective_config);
 
+    let mut state_groups: HashMap<(usize, usize), Vec<BeamState>> = HashMap::with_capacity(64);
     for _step in 1..MAX_SYLLABLES {
         if beam.is_empty() {
             break;
         }
         next_beam.clear();
+        // 按 `(last_key, sample_at)` 分组：`match_syllable` 仅依赖 `(syl_id, last_key, sample_at)`，
+        // 同组内多条不同历史前缀共享一次 DP 结果，数学完全等价、长轨迹计算量直降 8–12×。
+        state_groups.clear();
         for &state in &beam {
-            let future_mask = decoder.future_mask[state.sample_at];
-            // 从当前状态扩展下一个音节：允许从同一键续接（边界同键连字）或滑向任意后续可达键。
+            state_groups
+                .entry((state.last_key, state.sample_at))
+                .or_default()
+                .push(state);
+        }
+        for (&(last_key, sample_at), states) in &state_groups {
+            let future_mask = decoder.future_mask[sample_at];
             for next_first in 0..8 {
-                let same_key = next_first == state.last_key;
+                let same_key = next_first == last_key;
                 if !same_key
-                    && decoder.max_reach[next_first].is_none_or(|max_t| max_t <= state.sample_at)
+                    && decoder.max_reach[next_first].is_none_or(|max_t| max_t <= sample_at)
                 {
                     continue;
                 }
@@ -1158,57 +1394,114 @@ fn decode_nine_key_hypotheses(
                     let end_key = usize::from(*syl.keys.last().unwrap());
                     let (matches, match_count) = decoder.match_syllable(
                         syl,
-                        Some(state.last_key),
-                        state.sample_at,
+                        Some(last_key),
+                        sample_at,
                         &mut scratch,
                     );
-                    for &(end_at, delta) in &matches[..match_count] {
-                        let total_cost = state.cost + delta;
-                        let extended = state.extended(syl_id, end_key, end_at, total_cost);
-                        if end_at == last_sample {
-                            if (decoder.end_mask & (1u8 << end_key)) == 0 {
-                                continue;
+                    if match_count == 0 {
+                        continue;
+                    }
+                    for &state in states {
+                        // 在束搜索剪枝阶段前移 `421×421` 音节 Bigram 转移先验（仅作用于 `prior`，不污染纯几何代价 `cost`），
+                        // 尽早压低不合汉语声韵组合的碎音节假路径，为真实多音节词腾出束宽。
+                        let bigram_prior = if has_syl_bigram {
+                            let b = bin.expect("checked has_syllable_bigram");
+                            let prev_syl = &table.syllables[usize::from(
+                                state.syllable_ids[usize::from(state.len - 1)],
+                            )];
+                            let mut best_bg = f32::INFINITY;
+                            for &p_id in prev_syl.reading_syl_ids.iter().take(3) {
+                                for &c_id in syl.reading_syl_ids.iter().take(3) {
+                                    let p = b.syllable_bigram_penalty(
+                                        usize::from(p_id),
+                                        usize::from(c_id),
+                                    );
+                                    if p < best_bg {
+                                        best_bg = p;
+                                    }
+                                }
                             }
-                            let ids = extended.ids();
-                            let mut digits = String::with_capacity(ids.len() * 4);
-                            for &id in ids {
-                                digits.push_str(
-                                    std::str::from_utf8(&table.syllables[usize::from(id)].digits)
-                                        .unwrap_or(""),
+                            if best_bg.is_finite() {
+                                best_bg * 0.45
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        for &(end_at, delta) in &matches[..match_count] {
+                            let total_cost = state.cost + delta;
+                            let total_prior = state.prior + syl.prior_penalty + bigram_prior;
+                            let extended =
+                                state.extended(syl_id, end_key, end_at, total_cost, total_prior);
+                            if end_at == last_sample {
+                                if (decoder.end_mask & (1u8 << end_key)) == 0 {
+                                    continue;
+                                }
+                                let ids = extended.ids();
+                                let mut digits = String::with_capacity(ids.len() * 4);
+                                let mut collapsed_keys = [0u8; 24];
+                                let mut collapsed_len = 0usize;
+                                for &id in ids {
+                                    let entry = &table.syllables[usize::from(id)];
+                                    digits.push_str(
+                                        std::str::from_utf8(&entry.digits).unwrap_or(""),
+                                    );
+                                    for &k in &entry.keys {
+                                        if collapsed_len == 0
+                                            || collapsed_keys[collapsed_len - 1] != k
+                                        {
+                                            if collapsed_len < collapsed_keys.len() {
+                                                collapsed_keys[collapsed_len] = k;
+                                                collapsed_len += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                let arc_pen = collapsed_arc_mismatch_penalty(
+                                    &collapsed_keys[..collapsed_len],
+                                    ids.len(),
+                                    &decoder,
                                 );
+                                completed.push(NineKeyHypothesis {
+                                    digits,
+                                    syllable_ids: ids.to_vec(),
+                                    geom_cost: total_cost + arc_pen,
+                                    prior: total_prior,
+                                });
+                            } else if end_at > sample_at {
+                                next_beam.push(extended);
                             }
-                            completed.push(NineKeyHypothesis {
-                                digits,
-                                syllable_ids: ids.to_vec(),
-                                geom_cost: total_cost,
-                            });
-                        } else if end_at > state.sample_at {
-                            next_beam.push(extended);
                         }
                     }
                 }
             }
         }
-        prune_beam(&mut next_beam, decoder.count, config);
+        prune_beam(&mut next_beam, decoder.count, effective_config);
         std::mem::swap(&mut beam, &mut next_beam);
     }
 
     completed.sort_by(|a, b| {
-        a.geom_cost
-            .total_cmp(&b.geom_cost)
+        (a.geom_cost + a.prior * 0.08)
+            .total_cmp(&(b.geom_cost + b.prior * 0.08))
+            .then_with(|| a.geom_cost.total_cmp(&b.geom_cost))
             .then_with(|| a.digits.cmp(&b.digits))
     });
-    let mut deduped = Vec::with_capacity(config.hypothesis_limit);
-    let mut seen: HashSet<String> = HashSet::new();
-    for hyp in completed {
-        if seen.insert(hyp.digits.clone()) {
-            deduped.push(hyp);
-            if deduped.len() == config.hypothesis_limit {
-                break;
-            }
-        }
+    let hypotheses = select_diverse_hypotheses(
+        completed,
+        effective_config.hypothesis_limit,
+        |hyp| hyp.digits.as_str(),
+        |hyp| hyp.syllable_ids.clone(),
+    );
+    if hypotheses.is_empty() && lexicon_hits.is_empty() {
+        return None;
     }
-    deduped
+    Some(DecodedNineKeyStroke {
+        hypotheses,
+        lexicon_hits,
+        raw_centers,
+        sample_points,
+    })
 }
 
 /// 先按 `(last_key, len, syllable_ids)` 零分配全局去重（同一音节串只保留最优采样落点），再按采样进度 `sample_at` 分桶剪枝，
@@ -1217,7 +1510,7 @@ fn prune_beam(beam: &mut Vec<BeamState>, sample_count: usize, config: DecodeConf
     if beam.is_empty() {
         return;
     }
-    beam.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    beam.sort_by(|a, b| a.ranked_cost().total_cmp(&b.ranked_cost()));
     let mut best_by_path: HashSet<(usize, u8, [u16; MAX_SYLLABLES])> =
         HashSet::with_capacity(beam.len().min(config.beam_width * 2));
     let mut buckets: Vec<Vec<BeamState>> = (0..sample_count).map(|_| Vec::new()).collect();
@@ -1232,8 +1525,8 @@ fn prune_beam(beam: &mut Vec<BeamState>, sample_count: usize, config: DecodeConf
         if bucket.is_empty() {
             continue;
         }
-        let floor = bucket[0].cost;
-        bucket.retain(|state| state.cost <= floor + 6.0);
+        let floor = bucket[0].ranked_cost();
+        bucket.retain(|state| state.ranked_cost() <= floor + 6.0);
         bucket.truncate(config.tokens_per_sample);
     }
     // 逆向从高进度采样桶往回轮询，优先保住已经推进更远的多音节前缀（如 3–4 字词），避免早期短采样桶吃光配额。
@@ -1252,41 +1545,26 @@ fn prune_beam(beam: &mut Vec<BeamState>, sample_count: usize, config: DecodeConf
     *beam = kept;
 }
 
-/// 为每条数字假设按「各槽读音名次和」升序展开高频音节序列（上限 `output_limit` 条），供词典单次批量查权与组合词分段打分。
-/// 相比按槽顺序截断，按名次和排序可确保 `mei'guan'xi`（`xi` 在 `94` 上排第 3）、`zao'shang'hao`（`zao` 在 `926` 上排第 5）等组合不会被前面的低频笛卡尔积挤掉。
+/// 为每条数字假设展开高频音节序列（上限 `output_limit` 条），供词典单次批量查权与组合词分段打分：
+/// 存在零拷贝 `msime-glide.bin` 词前缀树时优先保留真实词前缀与完整词，并预留有限离线兜底席位；缺失时退回按名次和升序展开。
 fn expand_pinyin_sequences(
     syllable_ids: &[u16],
     table: &DigitSyllableTable,
     output_limit: usize,
-) -> Vec<Vec<&'static str>> {
-    let per_slot = match syllable_ids.len() {
-        1 => 6,
-        2 => 6,
-        3 => 5,
-        _ => 4,
-    };
-    let expand_beam = (output_limit * 3).max(48);
-    let mut current: Vec<(u16, Vec<&'static str>)> = vec![(0, Vec::with_capacity(syllable_ids.len()))];
-    for &id in syllable_ids {
-        let readings = &table.syllables[usize::from(id)].readings;
-        let mut next: Vec<(u16, Vec<&'static str>)> = Vec::new();
-        for (rank_sum, prefix) in &current {
-            for (r_idx, &r) in readings.iter().take(per_slot).enumerate() {
-                let mut seq = Vec::with_capacity(prefix.len() + 1);
-                seq.extend_from_slice(prefix);
-                seq.push(r);
-                next.push((*rank_sum + r_idx as u16, seq));
+    bin: Option<&GlideLexiconBin>,
+    preserve_off_trie: bool,
+) -> Vec<ExpandedSequence> {
+    let slots: Vec<SlotReadings<'_>> = syllable_ids
+        .iter()
+        .map(|&id| {
+            let syl = &table.syllables[usize::from(id)];
+            SlotReadings {
+                readings: &syl.readings,
+                syl_ids: &syl.reading_syl_ids,
             }
-        }
-        if next.len() > expand_beam {
-            next.sort_by_key(|(sum, _)| *sum);
-            next.truncate(expand_beam);
-        }
-        current = next;
-    }
-    current.sort_by_key(|(sum, _)| *sum);
-    current.truncate(output_limit);
-    current.into_iter().map(|(_, seq)| seq).collect()
+        })
+        .collect();
+    expand_pinyin_sequences_with_trie_options(&slots, output_limit, bin, preserve_off_trie)
 }
 
 /// 评估一条音节序列的词典匹配惩罚：
@@ -1295,9 +1573,12 @@ fn expand_pinyin_sequences(
 /// - 未命中整词的多音节组合短语（如 `wo'qu`「我去」、`ni'chi`「你吃」）改用二元/单音节最优分段 DP 打分，避免被 3.5 的生僻词悬崖误杀。
 fn score_sequence_dictionary(
     seq: &[&str],
+    collapsed_len: usize,
+    exceeds_single_span: bool,
     weights: &HashMap<String, i64>,
     max_weight: f64,
     prefix_tails: &[String],
+    trie_priors: Option<(&GlideLexiconBin, f32)>,
 ) -> (f32, Option<String>, i64) {
     let n = seq.len();
     let full_key = seq.join("'");
@@ -1332,11 +1613,52 @@ fn score_sequence_dictionary(
 
     if let Some(&w) = weights.get(&full_key) {
         if w > 0 {
-            let rel = ((max_weight / w as f64).ln() as f32 * 0.42).clamp(0.0, 3.5);
-            let phrase_bonus = if n >= 2 {
-                1.05 * ((n - 1).min(3) as f32)
+            let sqlite_rel = ((max_weight / w as f64).ln() as f32 * 0.42).clamp(0.0, 3.5);
+            let rel = if let Some((bin, min_trie_cost)) = trie_priors {
+                if let Some(trie_cost) = bin.word_trie_reading_cost(&full_key) {
+                    let trie_rel =
+                        ((trie_cost - min_trie_cost) * (0.42 / 0.22)).clamp(0.0, 3.5);
+                    sqlite_rel * 0.25 + trie_rel * 0.75
+                } else if full_key.len() >= 2 {
+                    (sqlite_rel + 0.75).clamp(0.0, 3.5)
+                } else {
+                    sqlite_rel
+                }
             } else {
-                0.0
+                sqlite_rel
+            };
+            // 按折叠键长分级的多音节整词加分（与 `rank_joint_nine_key_candidates` 保持一致）：
+            // 2–6 键区间存在大量高频单音节（如 `这`/`想`/`小`/`找`/`天`/`见`/`快`/`水`/`成`/`双`/`装`），
+            // 控制 2 音节加分不压过同路径高频单字，7 键及以上（无任何合法单音节）再恢复完整多音节补偿；
+            // 3 音节起边际增量严格小于 `SYLLABLE_COST`（0.42），杜绝凭空幻觉插字。
+            let phrase_bonus = if exceeds_single_span {
+                match n {
+                    0 | 1 => 0.0,
+                    2 => 1.05,
+                    3 => 1.27,
+                    _ => 1.43,
+                }
+            } else {
+                match n {
+                    0 | 1 => 0.0,
+                    2 => match collapsed_len {
+                        0..=3 => 0.10,
+                        4 => 0.26,
+                        5 => 0.18,
+                        6 => 0.24,
+                        _ => 0.85,
+                    },
+                    3 => match collapsed_len {
+                        0..=3 => 0.24,
+                        4..=6 => 0.44,
+                        _ => 1.05,
+                    },
+                    _ => match collapsed_len {
+                        0..=3 => 0.34,
+                        4..=6 => 0.58,
+                        _ => 1.20,
+                    },
+                }
             };
             let eff_w = w.max(best_cross_weight);
             return (apply_cross_bonus(rel - phrase_bonus), Some(full_key), eff_w);
@@ -1396,9 +1718,12 @@ fn score_sequence_dictionary(
 struct ScoredNineKeyHypothesis {
     digits: String,
     syllable_ids: Vec<u16>,
+    /// 纯几何代价（不含词频与音节先验），供跨数字串联合中文重排统一计分。
+    geom_cost: f32,
     score: f32,
-    /// 该假设命中的全部整词拼音键及其权重（按权重降序，最多保留 4 条），避免像 `224 (cai/bai)`、`226 (ban/bao/can/cao)` 只保留一条而漏掉同键高频读音。
-    top_full_keys: Vec<(String, i64)>,
+    /// 该假设命中的整词拼音键、权重及其自身纯几何代价 `(pinyin_key, weight, reading_geom_cost)`，
+    /// 保留单音节与双音节读音各自独立的 `geom_cost`（防止同数字串下 `5824 据此` 白嫖单音节 `快` 的几何代价）。
+    top_full_keys: Vec<(String, i64, f32)>,
     /// 该假设展开后的首条拼音序列（用于在无整词命中时回退作组合词预览读音）。
     fallback_reading: Option<String>,
 }
@@ -1416,9 +1741,14 @@ struct ActiveNineKeyContext {
 
 struct ScoredGlideBatch {
     scored: Vec<ScoredNineKeyHypothesis>,
+    /// 开启模糊音时由几何前排读音展开出的 `(fuzzy_reading, source_digits, adjusted_geom_cost)`。
+    fuzzy_readings: Vec<(String, String, f32)>,
     weights: HashMap<String, i64>,
     max_weight: f64,
     context: ActiveNineKeyContext,
+    raw_centers: [(f32, f32); 8],
+    sample_points: Vec<(f32, f32)>,
+    landscape: bool,
 }
 
 fn is_valid_pinyin_reading(s: &str) -> bool {
@@ -1427,6 +1757,27 @@ fn is_valid_pinyin_reading(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b == b'\'')
         && !s.starts_with('\'')
         && !s.ends_with('\'')
+}
+
+/// 校验全拼读音 `reading`（可含 `'`）映射出的九键数字串是否与 `digits` 逐位一致，
+/// 用于连续两笔滑行跨笔前缀回溯时过滤首字母/数字项与半截音节。
+fn reading_matches_digits(reading: &str, digits: &str) -> bool {
+    if reading.is_empty() || digits.is_empty() {
+        return false;
+    }
+    let mut di = digits.bytes();
+    for b in reading.bytes() {
+        if b == b'\'' {
+            continue;
+        }
+        if !b.is_ascii_lowercase() {
+            return false;
+        }
+        if di.next() != Some(KEYPAD[usize::from(b - b'a')]) {
+            return false;
+        }
+    }
+    di.next().is_none()
 }
 
 /// 从已排序的假设列表里筛出同路径相近次优读音键，供 `preview_glide` 与 `glide` 共用，保证拖动预览与抬手候选同序一致。
@@ -1442,7 +1793,7 @@ fn collect_secondary_runners(
         if alt.digits == best_digits || alt.score > best_score + SECONDARY_SCORE_MARGIN {
             continue;
         }
-        for (key, weight) in &alt.top_full_keys {
+        for (key, weight, _) in &alt.top_full_keys {
             let w = (*weight).max(1) as f64;
             let eff = alt.score + ((max_weight / w).ln() as f32 * 0.25).clamp(0.0, 2.0);
             if let Some(existing) = runners.iter_mut().find(|(k, _, _)| k == key) {
@@ -1514,20 +1865,64 @@ impl NineKeySession {
         }
     }
 
-    /// 统一执行「几何束搜索 + 展开拼音 + 含上下文/跨笔整词批量查权 + 假设打分排序」，供实时预览与抬手提交共用。
+    /// 懒加载进程共享的零拷贝 `msime-glide.bin`（含音节词前缀树与音节二元表），缺失时返回 `None` 优雅退回名次展开。
+    fn glide_lexicon_bin(&mut self) -> Option<Arc<GlideLexiconBin>> {
+        if let Some(cached) = &self.glide_bin {
+            return cached.clone();
+        }
+        let resolved =
+            GlideLexiconBin::resolve(&self.paths, self.helpcode_fallback_resources.as_deref());
+        self.glide_bin = Some(resolved.clone());
+        resolved
+    }
+
+    /// 批量查询候选全拼读音在清洗词前缀树中的量化稀疏度代价；无前缀树时返回空切片由调用方按 SQLite 权重排序。
+    fn word_trie_reading_costs<'a>(
+        &mut self,
+        readings: impl Iterator<Item = &'a str>,
+    ) -> Vec<Option<f32>> {
+        let Some(bin) = self.glide_lexicon_bin() else {
+            return Vec::new();
+        };
+        if !bin.has_word_trie() {
+            return Vec::new();
+        }
+        readings
+            .map(|reading| bin.word_trie_reading_cost(reading))
+            .collect()
+    }
+
+    /// 懒加载九键 8 键拇指偏移自适应校准器（仅在 `self.learning` 开启时生效）。
+    fn ensure_glide_calibrator(&mut self) {
+        if self.learning && self.glide_calibrator.is_none() {
+            let path = self.paths.user("nine_key_glide_calibration.json");
+            self.glide_calibrator = Some(NineKeyGlideCalibrator::load_or_default(&path));
+        }
+    }
+
+    /// 统一执行「校准键心 + 整词双通道直评 + 几何束搜索 + 词前缀引导展开拼音 + 含上下文/跨笔整词批量查权 + 假设打分排序」，供实时预览与抬手提交共用。
     fn score_glide_hypotheses(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         config: DecodeConfig,
     ) -> Option<ScoredGlideBatch> {
-        let hypotheses = decode_nine_key_hypotheses(keyboard, points, config);
-        if hypotheses.is_empty() {
-            return None;
-        }
         let context = self.active_glide_context();
+        let glide_bin = self.glide_lexicon_bin();
+        self.ensure_glide_calibrator();
+        let cal_ref = if self.learning {
+            self.glide_calibrator.as_ref()
+        } else {
+            None
+        };
+        let decoded =
+            decode_nine_key_hypotheses(keyboard, points, config, glide_bin.as_deref(), cal_ref)?;
+        let hypotheses = decoded.hypotheses;
+        let lexicon_hits = decoded.lexicon_hits;
+        let raw_centers = decoded.raw_centers;
+        let sample_points = decoded.sample_points;
         let table = syllable_table();
-        let mut seqs_per_hyp: Vec<Vec<Vec<&'static str>>> = Vec::with_capacity(hypotheses.len());
+        let mut seqs_per_hyp: Vec<Vec<ExpandedSequence>> = Vec::with_capacity(hypotheses.len());
         let mut all_keys: Vec<String> = Vec::new();
         let mut unique_keys: HashSet<String> = HashSet::new();
         let mut push_key = |key: String| {
@@ -1535,10 +1930,22 @@ impl NineKeySession {
                 all_keys.push(key);
             }
         };
-        for hyp in &hypotheses {
-            let seqs = expand_pinyin_sequences(&hyp.syllable_ids, table, config.expand_output_limit);
-            for seq in &seqs {
+        let mut fuzzy_seeds: Vec<(String, String, f32)> = Vec::new();
+        let fuzzy_enabled = self.fuzzy.rules != 0;
+        for (h_idx, hyp) in hypotheses.iter().enumerate() {
+            let seqs = expand_pinyin_sequences(
+                &hyp.syllable_ids,
+                table,
+                config.expand_output_limit,
+                glide_bin.as_deref(),
+                fuzzy_enabled,
+            );
+            for (s_idx, item) in seqs.iter().enumerate() {
+                let seq = &item.seq;
                 let full_key = seq.join("'");
+                if fuzzy_enabled && h_idx < 28 && s_idx < 8 {
+                    fuzzy_seeds.push((full_key.clone(), hyp.digits.clone(), hyp.geom_cost));
+                }
                 if !context.prefix_tails.is_empty() && seq.len() <= 3 {
                     for tail in &context.prefix_tails {
                         let tail_syls = tail.bytes().filter(|&b| b == b'\'').count() + 1;
@@ -1548,7 +1955,14 @@ impl NineKeySession {
                     }
                 }
                 push_key(full_key);
-                if seq.len() >= 2 {
+                // 已由零拷贝词前缀树确认为完整词典词的序列，必定在 `weights` 命中整词，无需追加组合拆词子键；
+                // 在存在 `MSGL` 整词直评与词前缀树时，仅对前排高几何优先假设展开树外拆词子键，把 4 字长滑 SQLite 查词量压低 ~3×。
+                let allow_subkeys = !item.on_word_trie
+                    && seq.len() >= 2
+                    && (lexicon_hits.is_empty()
+                        || !glide_bin.as_deref().is_some_and(GlideLexiconBin::has_word_trie)
+                        || (h_idx < 16 && s_idx < 6));
+                if allow_subkeys {
                     for &syl in seq {
                         push_key(syl.to_owned());
                     }
@@ -1561,6 +1975,38 @@ impl NineKeySession {
             }
             seqs_per_hyp.push(seqs);
         }
+        // 把整词直评通道命中的全拼键直接并入同一批次查权（覆盖切角、偏心与边界重键折叠词）。
+        for (hit_idx, hit) in lexicon_hits.iter().enumerate() {
+            if fuzzy_enabled && hit_idx < 12 {
+                fuzzy_seeds.push((hit.pinyin_key.clone(), hit.digits.clone(), hit.geom_cost));
+            }
+            if !context.prefix_tails.is_empty() && hit.syl_count <= 3 {
+                for tail in &context.prefix_tails {
+                    let tail_syls = tail.bytes().filter(|&b| b == b'\'').count() + 1;
+                    if tail_syls + hit.syl_count <= 4 {
+                        push_key(format!("{tail}'{}", hit.pinyin_key));
+                    }
+                }
+            }
+            push_key(hit.pinyin_key.clone());
+        }
+        drop(push_key);
+        let fuzzy_readings = if fuzzy_enabled {
+            let expanded = expand_fuzzy_glide_readings(
+                &fuzzy_seeds,
+                self.fuzzy,
+                8,
+                if config.is_preview { 24 } else { 56 },
+            );
+            for (fk, _, _) in &expanded {
+                if unique_keys.insert(fk.clone()) {
+                    all_keys.push(fk.clone());
+                }
+            }
+            expanded
+        } else {
+            Vec::new()
+        };
 
         let options = self.dictionary_options();
         let paths = &self.paths;
@@ -1572,37 +2018,189 @@ impl NineKeySession {
         let weights =
             dictionary.best_weights_with_context(&all_keys, context.extra_context.as_deref());
         let max_weight = weights.values().copied().max().unwrap_or(0).max(1) as f64;
+        let trie_priors = glide_bin
+            .as_deref()
+            .filter(|bin| bin.has_word_trie())
+            .and_then(|bin| {
+                let min_cost = weights
+                    .iter()
+                    .filter(|(_, &w)| w > 0)
+                    .filter_map(|(k, _)| bin.word_trie_reading_cost(k))
+                    .reduce(f32::min)?;
+                Some((bin, min_cost))
+            });
 
-        let mut scored: Vec<ScoredNineKeyHypothesis> = Vec::with_capacity(hypotheses.len());
+        let mut best_single_hyp_geom = f32::INFINITY;
+        let mut best_single_from_len = [f32::INFINITY; 17];
+        for h in &hypotheses {
+            if h.syllable_ids.len() == 1 {
+                best_single_hyp_geom = best_single_hyp_geom.min(h.geom_cost);
+                let clen = super::glide_lexicon::collapsed_digit_len(&h.digits).min(16);
+                best_single_from_len[clen] = best_single_from_len[clen].min(h.geom_cost);
+            }
+        }
+        for h in &lexicon_hits {
+            if h.syl_count == 1 {
+                best_single_hyp_geom = best_single_hyp_geom.min(h.geom_cost);
+                let clen = super::glide_lexicon::collapsed_digit_len(&h.digits).min(16);
+                best_single_from_len[clen] = best_single_from_len[clen].min(h.geom_cost);
+            }
+        }
+        for k in (0..16).rev() {
+            best_single_from_len[k] = best_single_from_len[k].min(best_single_from_len[k + 1]);
+        }
+
+        let mut scored: Vec<ScoredNineKeyHypothesis> =
+            Vec::with_capacity(hypotheses.len() + lexicon_hits.len());
+        let mut by_digits: HashMap<String, usize> =
+            HashMap::with_capacity(hypotheses.len() + lexicon_hits.len());
         for (i, hyp) in hypotheses.into_iter().enumerate() {
+            let hyp_collapsed_len = super::glide_lexicon::collapsed_digit_len(&hyp.digits);
+            let hyp_exceeds_single = hyp_collapsed_len >= 4
+                && hyp.geom_cost + 0.05 < best_single_from_len[hyp_collapsed_len.min(16)]
+                && hyp.geom_cost <= best_single_hyp_geom + 0.45;
             let mut best_dict_pen = 3.5f32;
-            let mut top_full_keys: Vec<(String, i64)> = Vec::new();
-            for seq in &seqs_per_hyp[i] {
-                let (pen, full_key, full_w) =
-                    score_sequence_dictionary(seq, &weights, max_weight, &context.prefix_tails);
+            let mut top_full_keys: Vec<(String, i64, f32)> = Vec::new();
+            for item in &seqs_per_hyp[i] {
+                let (pen, full_key, full_w) = score_sequence_dictionary(
+                    &item.seq,
+                    hyp_collapsed_len,
+                    hyp_exceeds_single,
+                    &weights,
+                    max_weight,
+                    &context.prefix_tails,
+                    trie_priors,
+                );
                 if pen < best_dict_pen {
                     best_dict_pen = pen;
                 }
                 if let Some(key) = full_key {
-                    if let Some(existing) = top_full_keys.iter_mut().find(|(k, _)| k == &key) {
+                    if let Some(existing) = top_full_keys.iter_mut().find(|(k, _, _)| k == &key) {
                         if full_w > existing.1 {
                             existing.1 = full_w;
                         }
+                        if hyp.geom_cost < existing.2 {
+                            existing.2 = hyp.geom_cost;
+                        }
                     } else {
-                        top_full_keys.push((key, full_w));
+                        top_full_keys.push((key, full_w, hyp.geom_cost));
                     }
                 }
             }
             top_full_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            top_full_keys.truncate(4);
-            let fallback_reading = seqs_per_hyp[i].first().map(|seq| seq.join("'"));
-            scored.push(ScoredNineKeyHypothesis {
-                digits: hyp.digits,
-                syllable_ids: hyp.syllable_ids,
-                score: hyp.geom_cost + best_dict_pen,
-                top_full_keys,
-                fallback_reading,
-            });
+            top_full_keys.truncate(10);
+            let fallback_reading = seqs_per_hyp[i].first().map(|item| item.seq.join("'"));
+            let cand_score = hyp.geom_cost + best_dict_pen;
+            if let Some(&idx) = by_digits.get(&hyp.digits) {
+                let entry = &mut scored[idx];
+                if hyp.geom_cost < entry.geom_cost {
+                    entry.geom_cost = hyp.geom_cost;
+                }
+                if cand_score < entry.score {
+                    entry.score = cand_score;
+                    entry.syllable_ids = hyp.syllable_ids;
+                    if fallback_reading.is_some() {
+                        entry.fallback_reading = fallback_reading;
+                    }
+                }
+                for (key, full_w, key_geom) in top_full_keys {
+                    if let Some(existing) = entry.top_full_keys.iter_mut().find(|(k, _, _)| k == &key) {
+                        if full_w > existing.1 {
+                            existing.1 = full_w;
+                        }
+                        if key_geom < existing.2 {
+                            existing.2 = key_geom;
+                        }
+                    } else {
+                        entry.top_full_keys.push((key, full_w, key_geom));
+                    }
+                }
+                entry
+                    .top_full_keys
+                    .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                entry.top_full_keys.truncate(10);
+            } else {
+                by_digits.insert(hyp.digits.clone(), scored.len());
+                scored.push(ScoredNineKeyHypothesis {
+                    digits: hyp.digits,
+                    syllable_ids: hyp.syllable_ids,
+                    geom_cost: hyp.geom_cost,
+                    score: cand_score,
+                    top_full_keys,
+                    fallback_reading,
+                });
+            }
+        }
+        // 将整词直评命中项并入 `scored`：同数字串取更优纯几何代价并合并全拼键（每条读音保留自身几何代价），新数字串直接加入竞争。
+        for hit in lexicon_hits {
+            let hit_collapsed_len = super::glide_lexicon::collapsed_digit_len(&hit.digits);
+            let hit_exceeds_single = hit_collapsed_len >= 4
+                && hit.geom_cost + 0.05 < best_single_from_len[hit_collapsed_len.min(16)]
+                && hit.geom_cost <= best_single_hyp_geom + 0.45;
+            let seq: Vec<&str> = hit.pinyin_key.split('\'').collect();
+            let (pen, full_key, full_w) = score_sequence_dictionary(
+                &seq,
+                hit_collapsed_len,
+                hit_exceeds_single,
+                &weights,
+                max_weight,
+                &context.prefix_tails,
+                trie_priors,
+            );
+            let Some(key) = full_key else {
+                continue;
+            };
+            let cand_score = hit.geom_cost + pen;
+            if let Some(&idx) = by_digits.get(&hit.digits) {
+                let entry = &mut scored[idx];
+                if hit.geom_cost < entry.geom_cost {
+                    entry.geom_cost = hit.geom_cost;
+                }
+                if cand_score < entry.score {
+                    entry.score = cand_score;
+                }
+                if let Some(existing) = entry.top_full_keys.iter_mut().find(|(k, _, _)| k == &key) {
+                    if full_w > existing.1 {
+                        existing.1 = full_w;
+                    }
+                    if hit.geom_cost < existing.2 {
+                        existing.2 = hit.geom_cost;
+                    }
+                } else {
+                    entry.top_full_keys.push((key, full_w, hit.geom_cost));
+                    entry
+                        .top_full_keys
+                        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    entry.top_full_keys.truncate(10);
+                }
+            } else {
+                by_digits.insert(hit.digits.clone(), scored.len());
+                scored.push(ScoredNineKeyHypothesis {
+                    digits: hit.digits,
+                    syllable_ids: Vec::new(),
+                    geom_cost: hit.geom_cost,
+                    score: cand_score,
+                    top_full_keys: vec![(key, full_w, hit.geom_cost)],
+                    fallback_reading: Some(hit.pinyin_key),
+                });
+            }
+        }
+        // 若该假设已知的全部完整读音都被当前尝试拒绝，在假设层同样施压，防止回退路径仍输出被拒读音。
+        if !self.rejected_glide.readings.is_empty() {
+            for hyp in &mut scored {
+                let all_rejected = if !hyp.top_full_keys.is_empty() {
+                    hyp.top_full_keys
+                        .iter()
+                        .all(|(k, _, _)| self.rejected_glide.readings.iter().any(|r| r == k))
+                } else {
+                    hyp.fallback_reading
+                        .as_deref()
+                        .is_some_and(|r| self.rejected_glide.readings.iter().any(|x| x == r))
+                };
+                if all_rejected {
+                    hyp.score += REJECTED_GLIDE_PENALTY;
+                }
+            }
         }
         scored.sort_by(|a, b| {
             a.score
@@ -1612,10 +2210,769 @@ impl NineKeySession {
 
         Some(ScoredGlideBatch {
             scored,
+            fuzzy_readings,
             weights,
             max_weight,
             context,
+            raw_centers,
+            sample_points,
+            landscape: keyboard.landscape,
         })
+    }
+
+    /// 跨数字串联合中文候选重排（空态起滑）：从所有几何相近的数字串假设中汇总全拼键（含开启模糊音时的等价读音），
+    /// 一次批量取词并叠加零 SQL 语境加成、个人滑行词频加分、误滑拒绝避重罚分与键盘神经 LM 语义消歧，
+    /// 保证 `preview_glide` 与 `glide` 给出完全一致的中文候选顺序。
+    fn build_joint_candidates_for_batch(
+        &mut self,
+        batch: &ScoredGlideBatch,
+        limit: usize,
+    ) -> Vec<JointNineKeyCandidate> {
+        let Some(best) = batch.scored.first() else {
+            return Vec::new();
+        };
+        let best_score = best.score;
+        // value: `(digits, geom_cost, is_fuzzy)`
+        let mut key_meta: HashMap<String, (String, f32, bool)> = HashMap::with_capacity(48);
+        let mut query_keys: Vec<String> = Vec::with_capacity(48);
+        for (rank, hyp) in batch.scored.iter().enumerate() {
+            if rank > 0 && hyp.score > best_score + SECONDARY_SCORE_MARGIN {
+                break;
+            }
+            for (key, _, reading_geom) in &hyp.top_full_keys {
+                if let Some(existing) = key_meta.get_mut(key) {
+                    if *reading_geom < existing.1 {
+                        existing.0 = hyp.digits.clone();
+                        existing.1 = *reading_geom;
+                        existing.2 = false;
+                    }
+                } else if query_keys.len() < 48 {
+                    key_meta.insert(key.clone(), (hyp.digits.clone(), *reading_geom, false));
+                    query_keys.push(key.clone());
+                }
+            }
+            if query_keys.len() >= 48 {
+                break;
+            }
+        }
+        // 开启模糊音时把已命中词典的模糊等价读音并入同一批次查词（若绕路精确键代价更高则以低代价模糊键覆盖）。
+        for (fuzzy_key, source_digits, fuzzy_geom) in &batch.fuzzy_readings {
+            if batch.weights.get(fuzzy_key).copied().unwrap_or(0) <= 0 {
+                continue;
+            }
+            if let Some(existing) = key_meta.get_mut(fuzzy_key) {
+                if *fuzzy_geom < existing.1 {
+                    existing.0 = source_digits.clone();
+                    existing.1 = *fuzzy_geom;
+                    existing.2 = true;
+                }
+            } else if query_keys.len() < 72 {
+                key_meta.insert(
+                    fuzzy_key.clone(),
+                    (source_digits.clone(), *fuzzy_geom, true),
+                );
+                query_keys.push(fuzzy_key.clone());
+            }
+        }
+        if query_keys.is_empty() {
+            return Vec::new();
+        }
+        let options = self.dictionary_options();
+        let paths = &self.paths;
+        let rescoring_context = &self.rescoring_context;
+        let dictionary = self
+            .dictionary
+            .get_or_insert_with(|| open_dictionary(paths, options));
+        dictionary.set_rescoring_context(rescoring_context);
+        let exact_map = dictionary.exact_rows_for_keys(&query_keys, 5);
+
+        let mut owned_rows: Vec<(String, String, String, i64, f32, bool)> = Vec::new();
+        for key in &query_keys {
+            let Some((digits, geom_cost, is_fuzzy)) = key_meta.get(key) else {
+                continue;
+            };
+            if let Some(rows) = exact_map.get(key) {
+                for row in rows {
+                    owned_rows.push((
+                        row.value.clone(),
+                        row.key.clone(),
+                        digits.clone(),
+                        row.weight,
+                        *geom_cost,
+                        *is_fuzzy,
+                    ));
+                }
+            }
+        }
+        if owned_rows.is_empty() {
+            return Vec::new();
+        }
+        let ctx_bonuses = if !self.rescoring_context.is_empty()
+            || batch.context.extra_context.is_some()
+        {
+            let words: Vec<&str> = owned_rows.iter().map(|r| r.0.as_str()).collect();
+            dictionary.context_log_bonuses(&words, batch.context.extra_context.as_deref())
+        } else {
+            Vec::new()
+        };
+        let has_context = !self.rescoring_context.trim().is_empty()
+            || batch.context.extra_context.is_some();
+        let personal_bonuses: Vec<f32> = if self.learning {
+            if let Some(cal) = self.glide_calibrator.as_ref() {
+                owned_rows
+                    .iter()
+                    .map(|r| {
+                        let b = cal.word_bonus(&r.0);
+                        if has_context {
+                            (b * 0.30).min(0.45)
+                        } else {
+                            b
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let glide_trie_costs =
+            self.word_trie_reading_costs(owned_rows.iter().map(|r| r.1.as_str()));
+        let fuzzy_flags: Vec<bool> = owned_rows.iter().map(|r| r.5).collect();
+        let inputs: Vec<JointCandidateInput<'_>> = owned_rows
+            .iter()
+            .map(|(word, canonical, digits, weight, geom_cost, _)| JointCandidateInput {
+                word: word.as_str(),
+                canonical_pinyin: canonical.as_str(),
+                digits: digits.as_str(),
+                weight: *weight,
+                geom_cost: *geom_cost,
+            })
+            .collect();
+        let extras = JointRankingExtras {
+            rejected_words: &self.rejected_glide.words,
+            rejected_readings: &self.rejected_glide.readings,
+            personal_bonuses: &personal_bonuses,
+            glide_trie_costs: &glide_trie_costs,
+            combo_stitches: &[],
+            fuzzy_flags: &fuzzy_flags,
+        };
+        let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
+
+        // 当存在明确前文语境且已挂载键盘神经模型（宿主共享 `SentenceScorer` 或内置 `neural_keyboard`）时，
+        // 对几何护栏内的同路径竞争候选执行贝叶斯 PMI 语义消歧，打破同路径高频词静态词频死锁。
+        let has_lm =
+            self.sentence_scorer.0.is_some() || self.sentence_association.neural_keyboard;
+        if has_lm && ranked.len() >= 2 {
+            let mut combined_ctx = String::new();
+            if !self.rescoring_context.is_empty() {
+                combined_ctx.push_str(&self.rescoring_context);
+            }
+            if let Some(extra) = batch.context.extra_context.as_deref() {
+                combined_ctx.push_str(extra);
+            }
+            if !combined_ctx.trim().is_empty() {
+                if let Some(scorer) = self.sentence_scorer.0.as_deref() {
+                    let mut backend = GlideLmBackend::Scorer(scorer);
+                    rerank_joint_candidates_with_neural_lm(
+                        &mut ranked,
+                        &combined_ctx,
+                        false,
+                        &mut backend,
+                        &mut self.glide_lm_uncond_cache,
+                    );
+                } else {
+                    let paths = &self.paths;
+                    let keyboard = self.keyboard.get_or_insert_with(|| {
+                        super::shared_sentence_model(
+                            &paths.resource(crate::assets::NEURAL_MODEL_KEYBOARD),
+                        )
+                        .map(|model| {
+                            super::NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+                        })
+                    });
+                    if let Some(reranker) = keyboard.as_mut() {
+                        let mut backend = GlideLmBackend::Reranker(reranker);
+                        rerank_joint_candidates_with_neural_lm(
+                            &mut ranked,
+                            &combined_ctx,
+                            false,
+                            &mut backend,
+                            &mut self.glide_lm_uncond_cache,
+                        );
+                    }
+                }
+            }
+        }
+        ranked
+    }
+
+    /// 连续多笔九键滑行联合重排（`had_composition == true`）：
+    /// 同步查询「已有前缀（含同码/上一笔备选读音回溯）+ 本笔读音」的跨笔整词与本笔独立词，并用 `rescoring_context + prefix_word`
+    /// 完整上下文统一竞争排序，返回 `(JointNineKeyCandidate, is_whole_dict_word, stroke_digits, replacement_prefix_digits)` 列表，
+    /// 供 `preview_glide` 与 `glide` 共用。
+    fn build_joint_consecutive_candidates_for_batch(
+        &mut self,
+        batch: &ScoredGlideBatch,
+        prefix_reading: &str,
+        prefix_word: Option<&str>,
+        limit: usize,
+    ) -> Vec<(JointNineKeyCandidate, bool, String, Option<String>)> {
+        let Some(best) = batch.scored.first() else {
+            return Vec::new();
+        };
+        let best_score = best.score;
+        let mut key_meta: HashMap<String, (String, f32)> = HashMap::with_capacity(18);
+        let mut stroke_keys: Vec<String> = Vec::with_capacity(18);
+        for (rank, hyp) in batch.scored.iter().enumerate() {
+            if rank > 0 && hyp.score > best_score + SECONDARY_SCORE_MARGIN {
+                break;
+            }
+            for (key, _, reading_geom) in &hyp.top_full_keys {
+                if let Some(existing) = key_meta.get_mut(key) {
+                    if *reading_geom < existing.1 {
+                        existing.0 = hyp.digits.clone();
+                        existing.1 = *reading_geom;
+                    }
+                } else if stroke_keys.len() < 16 {
+                    key_meta.insert(key.clone(), (hyp.digits.clone(), *reading_geom));
+                    stroke_keys.push(key.clone());
+                }
+            }
+            if stroke_keys.len() >= 16 {
+                break;
+            }
+        }
+        if stroke_keys.is_empty() {
+            return Vec::new();
+        }
+
+        // 收集前缀读音候选 `(reading, replacement_prefix_digits, alt_pen)`：
+        // 1) 当前首候选前缀读音（零代价）；
+        // 2) 同数字串其他完整读音（如 `226` 下的 `cao`/`bao`/`can`，`326` 下的 `fan`/`dao`，`486` 下的 `huo`）；
+        // 3) 若未锁定且上一笔为单段整笔滑行，纳入 `glide_alt_spellings` 中的跨数字串备选单音节（如 `26` -> `cao(226)`、`94226` -> `zhao(9426)`），
+        //    实现类似 Gboard 的跨笔词网格回溯。
+        let mut prefix_alts: Vec<(String, Option<String>, f32)> = Vec::with_capacity(14);
+        prefix_alts.push((prefix_reading.to_owned(), None, 0.0));
+        if self.locked.is_empty() {
+            if self.splits.is_empty() {
+                for sp in &self.spellings {
+                    if prefix_alts.len() >= 6 {
+                        break;
+                    }
+                    let s = sp.as_str();
+                    if reading_matches_digits(s, &self.digits)
+                        && !prefix_alts.iter().any(|(r, _, _)| r == s)
+                    {
+                        prefix_alts.push((s.to_owned(), None, 0.05));
+                    }
+                }
+                if self.caret_position() == self.digits.len()
+                    && self.glide_alt_offset == 0
+                    && self.glide_alt_base_digits == self.digits
+                {
+                    for (sp, repl_digits) in &self.glide_alt_spellings {
+                        if prefix_alts.len() >= 11 {
+                            break;
+                        }
+                        if reading_matches_digits(sp, repl_digits)
+                            && !prefix_alts.iter().any(|(r, _, _)| r == sp)
+                        {
+                            let repl = (repl_digits != &self.digits).then(|| repl_digits.clone());
+                            let pen = if repl.is_some() { 0.12 } else { 0.05 };
+                            prefix_alts.push((sp.clone(), repl, pen));
+                        }
+                    }
+                }
+            }
+            if self.caret_position() == self.digits.len() {
+                for (pr, full_d) in &self.glide_prefix_alts {
+                    if prefix_alts.len() >= 14 {
+                        break;
+                    }
+                    if reading_matches_digits(pr, full_d)
+                        && !prefix_alts.iter().any(|(r, _, _)| r == pr)
+                    {
+                        let repl = (full_d != &self.digits).then(|| full_d.clone());
+                        let pen = if repl.is_some() { 0.12 } else { 0.05 };
+                        prefix_alts.push((pr.clone(), repl, pen));
+                    }
+                }
+            }
+        }
+
+        let mut query_keys: Vec<String> =
+            Vec::with_capacity(stroke_keys.len() * (prefix_alts.len() + 1));
+        for key in &stroke_keys {
+            for (pr, _, _) in &prefix_alts {
+                query_keys.push(format!("{pr}'{key}"));
+            }
+            query_keys.push(key.clone());
+        }
+        let options = self.dictionary_options();
+        let paths = &self.paths;
+        let rescoring_context = &self.rescoring_context;
+        let dictionary = self
+            .dictionary
+            .get_or_insert_with(|| open_dictionary(paths, options));
+        dictionary.set_rescoring_context(rescoring_context);
+        let exact_map = dictionary.exact_rows_for_keys(&query_keys, 3);
+
+        // 收集跨笔整词与组合词（`prefix_word + stroke_word`），分别按合适上下文求二元/三元加成。
+        // `(word, canonical, combined_digits, stroke_digits, repl_prefix_digits, weight, geom_cost)`
+        let mut whole_rows: Vec<(String, String, String, String, Option<String>, i64, f32)> =
+            Vec::new();
+        // `(combined_word, tail_word, canonical, stroke_digits, weight, geom_cost)`
+        let mut combo_rows: Vec<(String, String, String, String, i64, f32)> = Vec::new();
+        for key in &stroke_keys {
+            let Some((digits, geom_cost)) = key_meta.get(key) else {
+                continue;
+            };
+            for (pr, repl_prefix, alt_pen) in &prefix_alts {
+                let combined_key = format!("{pr}'{key}");
+                if let Some(rows) = exact_map.get(&combined_key) {
+                    let eff_prefix_digits = repl_prefix.as_deref().unwrap_or(&self.digits);
+                    let combined_digits = format!("{eff_prefix_digits}{digits}");
+                    for row in rows {
+                        whole_rows.push((
+                            row.value.clone(),
+                            row.key.clone(),
+                            combined_digits.clone(),
+                            digits.clone(),
+                            repl_prefix.clone(),
+                            row.weight,
+                            (*geom_cost + *alt_pen - 0.85).max(0.0),
+                        ));
+                    }
+                }
+            }
+            if let (Some(pw), Some(rows)) = (prefix_word, exact_map.get(key)) {
+                for row in rows {
+                    // 合成词（如「到+没」「找+上」「品+新」）施加跨笔拆词代价，并不盗用整词 `word_trie` / `phrase_bonus`，
+                    // 避免单字千万级词频压死真实跨笔整词（如「倒霉」「招商」「拼音」「草莓」），
+                    // 同时在无整词命中的场景（如「去+医院」vs「去+资源」）下仍公平按语境竞争。
+                    combo_rows.push((
+                        format!("{pw}{}", row.value),
+                        row.value.clone(),
+                        format!("{prefix_reading}'{}", row.key),
+                        digits.clone(),
+                        row.weight,
+                        *geom_cost + 1.65,
+                    ));
+                }
+            }
+        }
+        if whole_rows.is_empty() && combo_rows.is_empty() {
+            return Vec::new();
+        }
+        let has_whole = !whole_rows.is_empty();
+
+        let whole_ctx = if !self.rescoring_context.is_empty() && has_whole {
+            let words: Vec<&str> = whole_rows.iter().map(|r| r.0.as_str()).collect();
+            dictionary.context_log_bonuses(&words, None)
+        } else {
+            vec![0.0; whole_rows.len()]
+        };
+        let combo_ctx = if (!self.rescoring_context.is_empty() || prefix_word.is_some())
+            && !combo_rows.is_empty()
+        {
+            // 对本笔词部分用 `rescoring_context + prefix_word` 打语境分（如 `"明天" + "去"` → `"医院"` 胜 `"资源"`）。
+            let tail_words: Vec<&str> = combo_rows.iter().map(|r| r.1.as_str()).collect();
+            dictionary.context_log_bonuses(&tail_words, prefix_word)
+        } else {
+            vec![0.0; combo_rows.len()]
+        };
+
+        // `(word, canonical, score_digits, stroke_digits, repl_prefix, weight, geom_cost, is_whole, personal_tail)`
+        let mut all_owned: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            f32,
+            bool,
+            String,
+        )> = Vec::with_capacity(whole_rows.len() + combo_rows.len());
+        let mut ctx_bonuses: Vec<f32> = Vec::with_capacity(whole_rows.len() + combo_rows.len());
+        let mut combo_stitches: Vec<bool> = Vec::with_capacity(whole_rows.len() + combo_rows.len());
+        for (idx, (word, canonical, combined_digits, stroke_digits, repl_prefix, weight, geom_cost))
+            in whole_rows.into_iter().enumerate()
+        {
+            ctx_bonuses.push(whole_ctx.get(idx).copied().unwrap_or(0.0));
+            combo_stitches.push(false);
+            all_owned.push((
+                word.clone(),
+                canonical,
+                combined_digits,
+                stroke_digits,
+                repl_prefix,
+                weight,
+                geom_cost,
+                true,
+                word,
+            ));
+        }
+        for (idx, (combined_word, tail_word, canonical, stroke_digits, raw_weight, geom_cost)) in
+            combo_rows.into_iter().enumerate()
+        {
+            // 存在真实跨笔整词时，将单字尾词的千万级字频按 1/30 归一化，避免与二字词词频量级错位。
+            let norm_weight = if has_whole && tail_word.chars().count() == 1 {
+                (raw_weight / 30).max(1)
+            } else {
+                raw_weight
+            };
+            ctx_bonuses.push(combo_ctx.get(idx).copied().unwrap_or(0.0));
+            combo_stitches.push(true);
+            all_owned.push((
+                combined_word,
+                canonical,
+                stroke_digits.clone(),
+                stroke_digits,
+                None,
+                norm_weight,
+                geom_cost,
+                false,
+                tail_word,
+            ));
+        }
+
+        let personal_bonuses: Vec<f32> = if self.learning {
+            if let Some(cal) = self.glide_calibrator.as_ref() {
+                all_owned
+                    .iter()
+                    .map(|r| cal.word_bonus(&r.0).max(cal.word_bonus(&r.8)))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        // 按最终选中词记录最佳 `(is_whole, stroke_digits, repl_prefix, geom_cost)`，供调用方写回 `digits`。
+        let mut word_meta: HashMap<String, (bool, String, Option<String>, f32)> =
+            HashMap::with_capacity(all_owned.len());
+        for row in &all_owned {
+            let entry = word_meta.entry(row.0.clone()).or_insert_with(|| {
+                (row.7, row.3.clone(), row.4.clone(), row.6)
+            });
+            // 整词优先于同字面拼词；同类别取几何更优者。
+            if (row.7 && !entry.0) || (row.7 == entry.0 && row.6 < entry.3) {
+                *entry = (row.7, row.3.clone(), row.4.clone(), row.6);
+            }
+        }
+        // 仅对真实跨笔整词查 `word_trie`，拼词置 `None`，防止「到没」盗用「倒霉」的前缀树读音先验。
+        let whole_trie_costs = self.word_trie_reading_costs(
+            all_owned
+                .iter()
+                .filter(|r| r.7)
+                .map(|r| r.1.as_str()),
+        );
+        let mut glide_trie_costs: Vec<Option<f32>> = Vec::with_capacity(all_owned.len());
+        if !whole_trie_costs.is_empty() {
+            let mut wi = 0usize;
+            for r in &all_owned {
+                if r.7 {
+                    glide_trie_costs.push(whole_trie_costs.get(wi).copied().flatten());
+                    wi += 1;
+                } else {
+                    glide_trie_costs.push(None);
+                }
+            }
+        }
+        let inputs: Vec<JointCandidateInput<'_>> = all_owned
+            .iter()
+            .map(
+                |(word, canonical, score_digits, _, _, weight, geom_cost, _, _)| {
+                    JointCandidateInput {
+                        word: word.as_str(),
+                        canonical_pinyin: canonical.as_str(),
+                        digits: score_digits.as_str(),
+                        weight: *weight,
+                        geom_cost: *geom_cost,
+                    }
+                },
+            )
+            .collect();
+        let extras = JointRankingExtras {
+            rejected_words: &self.rejected_glide.words,
+            rejected_readings: &self.rejected_glide.readings,
+            personal_bonuses: &personal_bonuses,
+            glide_trie_costs: &glide_trie_costs,
+            combo_stitches: &combo_stitches,
+            fuzzy_flags: &[],
+        };
+        let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
+        let has_lm =
+            self.sentence_scorer.0.is_some() || self.sentence_association.neural_keyboard;
+        if has_lm && ranked.len() >= 2 {
+            if let Some(scorer) = self.sentence_scorer.0.as_deref() {
+                let mut backend = GlideLmBackend::Scorer(scorer);
+                rerank_joint_candidates_with_neural_lm(
+                    &mut ranked,
+                    &self.rescoring_context,
+                    true,
+                    &mut backend,
+                    &mut self.glide_lm_uncond_cache,
+                );
+            } else {
+                let paths = &self.paths;
+                let keyboard = self.keyboard.get_or_insert_with(|| {
+                    super::shared_sentence_model(
+                        &paths.resource(crate::assets::NEURAL_MODEL_KEYBOARD),
+                    )
+                    .map(|model| {
+                        super::NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+                    })
+                });
+                if let Some(reranker) = keyboard.as_mut() {
+                    let mut backend = GlideLmBackend::Reranker(reranker);
+                    rerank_joint_candidates_with_neural_lm(
+                        &mut ranked,
+                        &self.rescoring_context,
+                        true,
+                        &mut backend,
+                        &mut self.glide_lm_uncond_cache,
+                    );
+                }
+            }
+        }
+        ranked
+            .into_iter()
+            .map(|cand| {
+                let (is_whole, stroke_digits, repl_prefix) = word_meta
+                    .get(&cand.word)
+                    .map(|(w, sd, rp, _)| (*w, sd.clone(), rp.clone()))
+                    .unwrap_or_else(|| (false, cand.digits.clone(), None));
+                (cand, is_whole, stroke_digits, repl_prefix)
+            })
+            .collect()
+    }
+
+    /// 从单笔排序结果提取紧凑的词网格笔段节点（保留同路径高频与重键读音，供后续连滑多笔词网格回溯）。
+    fn extract_stroke_segment(batch: &ScoredGlideBatch) -> GlideStrokeSegment {
+        let Some(best) = batch.scored.first() else {
+            return GlideStrokeSegment {
+                options: Vec::new(),
+            };
+        };
+        let best_score = best.score;
+        let max_w = batch.max_weight.max(1.0);
+        let mut items: Vec<(String, String, f32, f32)> = Vec::with_capacity(24);
+        for (rank, hyp) in batch.scored.iter().enumerate() {
+            if rank > 0 && hyp.score > best_score + 2.8 {
+                break;
+            }
+            if !hyp.top_full_keys.is_empty() {
+                for (key, w, reading_geom) in &hyp.top_full_keys {
+                    let w_rel = ((max_w / (*w).max(1) as f64).ln() as f32 * 0.20).clamp(0.0, 2.0);
+                    let rank_base = hyp.score + (*reading_geom - hyp.geom_cost).max(0.0);
+                    items.push((key.clone(), hyp.digits.clone(), *reading_geom, rank_base + w_rel));
+                }
+            } else if let Some(ref fb) = hyp.fallback_reading {
+                items.push((fb.clone(), hyp.digits.clone(), hyp.geom_cost, hyp.score + 0.5));
+            }
+        }
+        build_stroke_segment(items)
+    }
+
+    /// 按笔退格：当九键当前组字为连续滑行产出且光标在末尾、未锁定时，一次原子弹出一整笔并记入短期避重列表：
+    /// - 单笔滑行：清空组字并将被拒首词/读音写入 `rejected_glide`；
+    /// - 多笔滑行（`2..=6` 笔）：弹出最后一笔、将末尾被拒词写入 `rejected_glide`，并以单次调用恢复前 `m-1` 笔的最优组字，
+    ///   完整保留前序 `glide_strokes` 供用户紧随重滑最后一笔时继续跨笔回溯。
+    pub(crate) fn pop_last_glide_stroke(&mut self) -> Option<KeyResult> {
+        if !self.active()
+            || self.grid != KeyGrid::NineKey
+            || self.caret_position() != self.digits.len()
+            || !self.locked.is_empty()
+            || self.browse_spelling.is_some()
+            || self.initial.is_some()
+            || self.glide_strokes.is_empty()
+        {
+            return None;
+        }
+        if let Some(stroke) = self.active_glide_stroke.take() {
+            if !stroke.top_word.is_empty() || !stroke.top_reading.is_empty() {
+                self.rejected_glide
+                    .record(&stroke.top_word, &stroke.top_reading);
+            }
+        }
+        if self.glide_strokes.len() <= 1 {
+            self.clear_composition();
+            return Some(KeyResult::handled());
+        }
+
+        let mut remaining = self.glide_strokes.clone();
+        if let Some(popped_seg) = remaining.pop() {
+            if let Some(first_opt) = popped_seg.options.first() {
+                self.rejected_glide.record("", &first_opt.reading);
+            }
+        }
+
+        if remaining.len() >= 2 {
+            let lattice = self.decode_lattice_for_batch(&remaining, 16, true);
+            if let Some(best_lat) = lattice.first() {
+                let full_digits = best_lat.full_digits.clone();
+                let split_offsets = best_lat.split_offsets.clone();
+                let joint_cands: Vec<(JointNineKeyCandidate, bool)> = lattice
+                    .into_iter()
+                    .map(|r| (r.candidate, r.is_single_whole_word))
+                    .collect();
+                let result = self.push_glide_lattice_fast(
+                    &full_digits,
+                    split_offsets,
+                    joint_cands,
+                    remaining,
+                );
+                if result.handled {
+                    return Some(result);
+                }
+            }
+        } else if let Some(first_seg) = remaining.first() {
+            let query_keys: Vec<String> = first_seg
+                .options
+                .iter()
+                .map(|o| o.reading.clone())
+                .collect();
+            if !query_keys.is_empty() {
+                let options = self.dictionary_options();
+                let paths = &self.paths;
+                let rescoring_context = self.rescoring_context.clone();
+                let dictionary = self
+                    .dictionary
+                    .get_or_insert_with(|| open_dictionary(paths, options));
+                dictionary.set_rescoring_context(&rescoring_context);
+                let exact_map = dictionary.exact_rows_for_keys(&query_keys, 4);
+                let mut owned_rows: Vec<(String, String, String, i64, f32)> = Vec::new();
+                for opt in &first_seg.options {
+                    if let Some(rows) = exact_map.get(&opt.reading) {
+                        for row in rows {
+                            owned_rows.push((
+                                row.value.clone(),
+                                row.key.clone(),
+                                opt.digits.clone(),
+                                row.weight,
+                                opt.geom_cost,
+                            ));
+                        }
+                    }
+                }
+                if !owned_rows.is_empty() {
+                    let ctx_bonuses = if !rescoring_context.is_empty() {
+                        let words: Vec<&str> = owned_rows.iter().map(|r| r.0.as_str()).collect();
+                        dictionary.context_log_bonuses(&words, None)
+                    } else {
+                        Vec::new()
+                    };
+                    let personal_bonuses: Vec<f32> = if self.learning {
+                        if let Some(cal) = self.glide_calibrator.as_ref() {
+                            owned_rows.iter().map(|r| cal.word_bonus(&r.0)).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let glide_trie_costs =
+                        self.word_trie_reading_costs(owned_rows.iter().map(|r| r.1.as_str()));
+                    let inputs: Vec<JointCandidateInput<'_>> = owned_rows
+                        .iter()
+                        .map(|(w, py, d, wt, g)| JointCandidateInput {
+                            word: w.as_str(),
+                            canonical_pinyin: py.as_str(),
+                            digits: d.as_str(),
+                            weight: *wt,
+                            geom_cost: *g,
+                        })
+                        .collect();
+                    let extras = JointRankingExtras {
+                        rejected_words: &[],
+                        rejected_readings: &[],
+                        personal_bonuses: &personal_bonuses,
+                        glide_trie_costs: &glide_trie_costs,
+                        combo_stitches: &[],
+                        fuzzy_flags: &[],
+                    };
+                    let ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, 24);
+                    if let Some(leader) = ranked.first() {
+                        let top_digits = leader.digits.clone();
+                        let joint_cands: Vec<(JointNineKeyCandidate, bool)> =
+                            ranked.into_iter().map(|c| (c, true)).collect();
+                        self.digits.clear();
+                        self.splits.clear();
+                        self.caret = None;
+                        let result =
+                            self.push_glide_digits_fast(&top_digits, Vec::new(), joint_cands);
+                        if result.handled {
+                            self.glide_strokes = remaining;
+                            return Some(result);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.clear_composition();
+        Some(KeyResult::handled())
+    }
+
+    /// 连续 2–6 笔九键滑行词网格解码：将已有笔段与本笔拼成跨笔 DAG，统一执行 K-Best Viterbi + 键盘神经 LM 整句终审。
+    fn decode_lattice_for_batch(
+        &mut self,
+        trial_segments: &[GlideStrokeSegment],
+        limit: usize,
+        use_neural_lm: bool,
+    ) -> Vec<MultiStrokeLatticeResult> {
+        let glide_bin = self.glide_lexicon_bin();
+        let options = self.dictionary_options();
+        let paths = &self.paths;
+        let rescoring_context = self.rescoring_context.clone();
+        let dictionary = self
+            .dictionary
+            .get_or_insert_with(|| open_dictionary(paths, options));
+        dictionary.set_rescoring_context(&rescoring_context);
+        let cal_ref = if self.learning {
+            self.glide_calibrator.as_ref()
+        } else {
+            None
+        };
+        let lm_backend = if !use_neural_lm {
+            None
+        } else if let Some(scorer) = self.sentence_scorer.0.as_deref() {
+            Some(GlideLmBackend::Scorer(scorer))
+        } else if self.sentence_association.neural_keyboard {
+            let paths = &self.paths;
+            self.keyboard
+                .get_or_insert_with(|| {
+                    super::shared_sentence_model(
+                        &paths.resource(crate::assets::NEURAL_MODEL_KEYBOARD),
+                    )
+                    .map(|model| {
+                        super::NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+                    })
+                })
+                .as_mut()
+                .map(GlideLmBackend::Reranker)
+        } else {
+            None
+        };
+        let dictionary = self
+            .dictionary
+            .as_ref()
+            .expect("dictionary opened above");
+        decode_multi_stroke_lattice(
+            trial_segments,
+            dictionary,
+            glide_bin.as_deref(),
+            &rescoring_context,
+            cal_ref,
+            &self.rejected_glide.words,
+            &self.rejected_glide.readings,
+            lm_backend,
+            &mut self.glide_lm_uncond_cache,
+            limit,
+        )
     }
 
     /// 只读实时预览九键滑行：解出最佳拼音串与前若干个中文候选，绝不改动当前正在进行的九键组字与锁定前缀。
@@ -1633,14 +2990,53 @@ impl NineKeySession {
             return None;
         }
         let batch = self.score_glide_hypotheses(keyboard, points, DecodeConfig::PREVIEW)?;
+        const PREVIEW_LIMIT: usize = 9;
+        if self.active()
+            && self.locked.is_empty()
+            && self.caret_position() == self.digits.len()
+            && !self.glide_strokes.is_empty()
+            && self.glide_strokes.len() < MAX_LATTICE_STROKES
+        {
+            let seg = Self::extract_stroke_segment(&batch);
+            if !seg.options.is_empty() {
+                let mut trial = self.glide_strokes.clone();
+                trial.push(seg);
+                let lattice = self.decode_lattice_for_batch(&trial, PREVIEW_LIMIT, false);
+                if !lattice.is_empty() {
+                    let reading = lattice[0].candidate.canonical_pinyin.clone();
+                    let words: Vec<String> =
+                        lattice.into_iter().map(|r| r.candidate.word).collect();
+                    return Some((reading, words));
+                }
+            }
+        }
+        if let Some(prefix_r) = batch.context.full_prefix_reading.clone() {
+            let prefix_w = batch.context.prefix_word.clone();
+            let joint = self.build_joint_consecutive_candidates_for_batch(
+                &batch,
+                &prefix_r,
+                prefix_w.as_deref(),
+                PREVIEW_LIMIT,
+            );
+            if !joint.is_empty() {
+                let reading = joint[0].0.canonical_pinyin.clone();
+                let words: Vec<String> = joint.into_iter().map(|(c, _, _, _)| c.word).collect();
+                return Some((reading, words));
+            }
+        } else {
+            let joint = self.build_joint_candidates_for_batch(&batch, PREVIEW_LIMIT);
+            if !joint.is_empty() {
+                let reading = joint[0].canonical_pinyin.clone();
+                let words: Vec<String> = joint.into_iter().map(|c| c.word).collect();
+                return Some((reading, words));
+            }
+        }
         let best = batch.scored.first()?;
         let reading = best
             .top_full_keys
             .first()
-            .map(|(k, _)| k.clone())
+            .map(|(k, _, _)| k.clone())
             .or_else(|| best.fallback_reading.clone())?;
-
-        const PREVIEW_LIMIT: usize = 9;
         let runners = collect_secondary_runners(
             &batch.scored,
             &best.digits,
@@ -1659,7 +3055,7 @@ impl NineKeySession {
         };
         if let Some(prefix_r) = prefix_reading {
             push_query(format!("{prefix_r}'{reading}"));
-            for (k, _) in &best.top_full_keys {
+            for (k, _, _) in &best.top_full_keys {
                 push_query(format!("{prefix_r}'{k}"));
             }
             for (k, _, _) in &runners {
@@ -1667,7 +3063,7 @@ impl NineKeySession {
             }
         }
         if best.top_full_keys.len() > 1 {
-            for (k, _) in &best.top_full_keys {
+            for (k, _, _) in &best.top_full_keys {
                 push_query(k.clone());
             }
         }
@@ -1691,7 +3087,7 @@ impl NineKeySession {
         if best.top_full_keys.len() > 1 {
             // 同一数字串含多读音时（如 `24` -> `bi/ci/ai`），按词频合并展示，与 `NineKeySession::refresh` 首屏一致。
             let mut primary_rows = Vec::new();
-            for (k, _) in &best.top_full_keys {
+            for (k, _, _) in &best.top_full_keys {
                 if let Some(rows) = exact_map.get(k) {
                     primary_rows.extend(rows.iter());
                 }
@@ -1734,7 +3130,7 @@ impl NineKeySession {
             if let Some(rows) = exact_map.get(&best_combined_key) {
                 primary_combined_rows.extend(rows.iter());
             }
-            for (k, _) in &best.top_full_keys {
+            for (k, _, _) in &best.top_full_keys {
                 let ck = format!("{prefix_r}'{k}");
                 if ck != best_combined_key {
                     if let Some(rows) = exact_map.get(&ck) {
@@ -1815,50 +3211,178 @@ impl NineKeySession {
         let Some(batch) = self.score_glide_hypotheses(keyboard, points, DecodeConfig::FULL) else {
             return KeyResult::unhandled();
         };
+        let current_stroke_seg = Self::extract_stroke_segment(&batch);
+
+        // 连续 2–6 笔九键滑行词网格快速路径：在全部历史笔段上执行 K-Best Viterbi + 键盘神经 LM 整句终审，
+        // 支持任意前序笔段的自动回溯改写（如「我想爱报废 -> 我想吃草莓」「去楼下去快递 -> 去楼下取快递」「普遍是买水果 -> 去超市买水果」）。
+        if had_composition
+            && caret_at_end_before
+            && self.locked.is_empty()
+            && self.initial.is_none()
+            && !self.single_character
+            && !self.single_character_only
+            && self.strokes.is_empty()
+            && self.browse_spelling.is_none()
+            && !self.glide_strokes.is_empty()
+            && self.glide_strokes.len() < MAX_LATTICE_STROKES
+            && !current_stroke_seg.options.is_empty()
+        {
+            let mut trial = self.glide_strokes.clone();
+            trial.push(current_stroke_seg.clone());
+            let lattice = self.decode_lattice_for_batch(&trial, 16, true);
+            if let Some(best_lat) = lattice.first() {
+                if !best_lat.full_digits.is_empty()
+                    && best_lat.full_digits.len() <= DIGIT_LIMIT
+                    && best_lat
+                        .full_digits
+                        .bytes()
+                        .all(|b| self.grid.is_code(b))
+                {
+                    let full_digits = best_lat.full_digits.clone();
+                    let split_offsets = best_lat.split_offsets.clone();
+                    let joint_cands: Vec<(JointNineKeyCandidate, bool)> = lattice
+                        .into_iter()
+                        .map(|r| (r.candidate, r.is_single_whole_word))
+                        .collect();
+                    let digits_before = self.digits.len();
+                    let result = self.push_glide_lattice_fast(
+                        &full_digits,
+                        split_offsets,
+                        joint_cands,
+                        trial,
+                    );
+                    if result.handled && self.active() {
+                        let (top_word, top_reading) = self
+                            .candidates
+                            .first()
+                            .map(|c| (c.word.to_string(), c.canonical_pinyin.to_string()))
+                            .unwrap_or_default();
+                        self.active_glide_stroke = Some(ActiveNineKeyGlideStroke {
+                            raw_centers: batch.raw_centers,
+                            sample_points: batch.sample_points,
+                            landscape: batch.landscape,
+                            top_word,
+                            top_reading,
+                            digits_offset: digits_before.min(self.digits.len()),
+                        });
+                    }
+                    return result;
+                }
+            }
+        }
+
+        let mut joint_prefix_replacement: Option<String> = None;
+        let mut joint_stroke_digits: Option<String> = None;
+        let mut next_prefix_alts: Vec<(String, String)> = Vec::new();
+        let joint_candidates: Vec<(JointNineKeyCandidate, bool)> = if !had_composition {
+            self.build_joint_candidates_for_batch(&batch, 32)
+                .into_iter()
+                .map(|c| (c, true))
+                .collect()
+        } else if let Some(prefix_r) = batch.context.full_prefix_reading.clone() {
+            let prefix_w = batch.context.prefix_word.clone();
+            let consec = self.build_joint_consecutive_candidates_for_batch(
+                &batch,
+                &prefix_r,
+                prefix_w.as_deref(),
+                16,
+            );
+            if let Some((_, _, stroke_d, repl_p)) = consec.first() {
+                joint_stroke_digits = Some(stroke_d.clone());
+                joint_prefix_replacement = repl_p.clone();
+            }
+            if self.locked.is_empty() && caret_at_end_before {
+                let leader_reading = consec.first().map(|(c, _, _, _)| c.canonical_pinyin.as_str());
+                // 第一遍优先保留跨笔整词（如 `周瑜 zhou'yu`、`周五 zhou'wu`），防止被拼词（如 `之后+与`）占满。
+                for pass in 0..2 {
+                    for (c, is_whole, _, _) in &consec {
+                        if next_prefix_alts.len() >= 5 {
+                            break;
+                        }
+                        if (pass == 0 && !*is_whole) || (pass == 1 && *is_whole) {
+                            continue;
+                        }
+                        if Some(c.canonical_pinyin.as_str()) != leader_reading
+                            && reading_matches_digits(&c.canonical_pinyin, &c.digits)
+                            && !next_prefix_alts.iter().any(|(r, _)| r == &c.canonical_pinyin)
+                        {
+                            next_prefix_alts.push((c.canonical_pinyin.clone(), c.digits.clone()));
+                        }
+                    }
+                }
+            }
+            consec
+                .into_iter()
+                .map(|(c, is_whole, _, _)| (c, is_whole))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let scored = batch.scored;
         let weights = batch.weights;
         let max_weight = batch.max_weight;
         let context = batch.context;
+        let raw_centers = batch.raw_centers;
+        let sample_points = batch.sample_points;
+        let landscape = batch.landscape;
         let table = syllable_table();
 
         let best = &scored[0];
-        let best_digits = best.digits.clone();
+        let best_digits = joint_stroke_digits
+            .or_else(|| joint_candidates.first().map(|(c, _)| c.digits.clone()))
+            .unwrap_or_else(|| best.digits.clone());
         let best_score = best.score;
         let best_first_digit = best_digits.as_bytes().first().copied();
 
         // 收集同路径因重键折叠而落选的合法首音节拼音（如 `2→4` 选了 `24` 后附带 `cai`/`bai` -> `224`、`chi` -> `244`），
         // 写入 `glide_alt_spellings` 供「选拼音」栏直接展示并一键无损切换数字串。
         let mut alt_spellings_scored: Vec<(String, String, f32)> = Vec::new();
-        for alt in scored.iter().skip(1) {
+        for alt in scored.iter() {
             if alt.digits == best_digits
                 || alt.score > best_score + ALT_SPELLING_MARGIN
                 || alt.digits.as_bytes().first().copied() != best_first_digit
             {
                 continue;
             }
-            let Some(&first_syl_id) = alt.syllable_ids.first() else {
-                continue;
-            };
-            let syl = &table.syllables[usize::from(first_syl_id)];
-            for (r_idx, &reading) in syl.readings.iter().enumerate() {
-                let dict_bonus = weights
-                    .get(reading)
-                    .copied()
-                    .filter(|&w| w > 0)
-                    .map_or(0.35, |w| {
-                        ((max_weight / w as f64).ln() as f32 * 0.12).clamp(0.0, 0.35)
-                    });
-                let rank_cost = alt.score + r_idx as f32 * 0.14 + dict_bonus;
-                if let Some(existing) = alt_spellings_scored
-                    .iter_mut()
-                    .find(|(s, _, _)| s == reading)
-                {
-                    if rank_cost < existing.2 {
-                        existing.1 = alt.digits.clone();
-                        existing.2 = rank_cost;
+            if let Some(&first_syl_id) = alt.syllable_ids.first() {
+                let syl = &table.syllables[usize::from(first_syl_id)];
+                for (r_idx, &reading) in syl.readings.iter().enumerate() {
+                    let dict_bonus = weights
+                        .get(reading)
+                        .copied()
+                        .filter(|&w| w > 0)
+                        .map_or(0.35, |w| {
+                            ((max_weight / w as f64).ln() as f32 * 0.12).clamp(0.0, 0.35)
+                        });
+                    let rank_cost = alt.score + r_idx as f32 * 0.14 + dict_bonus;
+                    if let Some(existing) = alt_spellings_scored
+                        .iter_mut()
+                        .find(|(s, _, _)| s == reading)
+                    {
+                        if rank_cost < existing.2 {
+                            existing.1 = alt.digits.clone();
+                            existing.2 = rank_cost;
+                        }
+                    } else {
+                        alt_spellings_scored
+                            .push((reading.to_owned(), alt.digits.clone(), rank_cost));
                     }
-                } else {
-                    alt_spellings_scored.push((reading.to_owned(), alt.digits.clone(), rank_cost));
+                }
+            } else if let Some((first_key, _, _)) = alt.top_full_keys.first() {
+                if let Some(first_reading) = first_key.split('\'').next().filter(|s| !s.is_empty()) {
+                    let rank_cost = alt.score + 0.10;
+                    if let Some(existing) = alt_spellings_scored
+                        .iter_mut()
+                        .find(|(s, _, _)| s == first_reading)
+                    {
+                        if rank_cost < existing.2 {
+                            existing.1 = alt.digits.clone();
+                            existing.2 = rank_cost;
+                        }
+                    } else {
+                        alt_spellings_scored
+                            .push((first_reading.to_owned(), alt.digits.clone(), rank_cost));
+                    }
                 }
             }
         }
@@ -1869,163 +3393,154 @@ impl NineKeySession {
             .map(|(spelling, digits, _)| (spelling, digits))
             .collect();
 
-        let digits_before = self.digits.len();
-        let result = self.push_glide_digits(&best_digits, alt_spellings);
-        let full_inserted_at_end = caret_at_end_before
-            && self.caret_position() == self.digits.len()
-            && self.digits.len() == digits_before + best_digits.len();
+        // 若跨笔联合整词通过上一笔备选数字串胜出（如首笔 `2→6` 落了 `26 按`，续滑 `6→3→4` 拼出 `226634 草莓`，
+        // 或首笔 `9→4→2→6` 落了 `94226 一般`，续滑 `7→4→2→6→4` 拼出 `942674264 招商`），安全回溯替换未锁定的前缀数字串。
+        if let Some(repl_prefix) = joint_prefix_replacement {
+            if had_composition
+                && caret_at_end_before
+                && self.locked.is_empty()
+                && !repl_prefix.is_empty()
+                && repl_prefix.bytes().all(|b| self.grid.is_code(b))
+            {
+                self.digits = repl_prefix;
+                self.splits.clear();
+                self.caret = None;
+            }
+        }
 
-        // 空态起滑且存在同路径相近次优数字串（如 `6→4→2→6` 的 `64426` 你好 vs `6426` 年/面、`2→4` 的 `24` 比/次 vs `224` 才/白 与 `244` 吃）时，
-        // 把次优读音的前若干高频词并入候选前排（保留首位不变），点选后一次消费整段滑行数字并干净上屏。
-        if !had_composition && result.handled && !self.candidates.is_empty() && full_inserted_at_end {
-            let runners =
-                collect_secondary_runners(&scored, &best_digits, best_score, max_weight, 3);
-            if !runners.is_empty() {
-                let alt_keys: Vec<String> = runners.iter().map(|(k, _, _)| k.clone()).collect();
-                let options = self.dictionary_options();
-                let paths = &self.paths;
-                let dictionary = self
-                    .dictionary
-                    .get_or_insert_with(|| open_dictionary(paths, options));
-                let exact_map = dictionary.exact_rows_for_keys(&alt_keys, 3);
-                let mut insert_at = self.candidates.len().min(2);
-                let full_digits = SharedString::from(self.digits.as_str());
-                for (key, _, alt_score) in runners {
-                    let close_tie = alt_score <= best_score + SECONDARY_CLOSE_TIE_MARGIN;
-                    if close_tie && insert_at > 1 {
-                        insert_at = self.candidates.len().min(1);
-                    }
-                    let take_limit = if close_tie { 3 } else { 2 };
-                    if let Some(rows) = exact_map.get(&key) {
-                        for row in rows.iter().take(take_limit) {
-                            if self
-                                .candidates
-                                .iter()
-                                .any(|existing| existing.word.as_str() == row.value.as_str())
-                            {
-                                continue;
-                            }
-                            let item = WordItem {
-                                pinyin: full_digits.clone(),
-                                canonical_pinyin: SharedString::from(row.key.as_str()),
-                                word: SharedString::from(row.value.as_str()),
-                                weight: row.weight,
-                                source: CandidateSource::Generated,
-                                scheme: SchemeType::Quanpin,
-                                fixed_position: 0,
-                                fuzzy: false,
-                                corrected_from: SharedString::default(),
-                                sentence_association: false,
-                                sentence_words: Vec::new(),
-                                touch_supported: false,
-                                confident_correction: false,
-                            };
-                            self.candidates.insert(insert_at, item);
-                            if !self.contests.is_empty() {
-                                self.contests.insert(insert_at.min(self.contests.len()), 0);
-                            }
-                            insert_at += 1;
+        let digits_before = self.digits.len();
+        let can_fast_commit = !joint_candidates.is_empty()
+            && caret_at_end_before
+            && self.locked.is_empty()
+            && self.initial.is_none()
+            && !self.single_character
+            && !self.single_character_only
+            && self.strokes.is_empty()
+            && self.browse_spelling.is_none()
+            && !self.english_only
+            && self.pinyin
+            && digits_before + best_digits.len() <= DIGIT_LIMIT;
+        let result = if can_fast_commit {
+            self.push_glide_digits_fast(&best_digits, alt_spellings, joint_candidates)
+        } else {
+            let res = self.push_glide_digits(&best_digits, alt_spellings);
+            let full_inserted_at_end = caret_at_end_before
+                && self.caret_position() == self.digits.len()
+                && self.digits.len() == digits_before + best_digits.len();
+            if res.handled && !self.candidates.is_empty() && full_inserted_at_end {
+                demote_prefix_completions(&mut self.candidates, &mut self.contests, self.digits.len());
+                if !joint_candidates.is_empty() {
+                    let full_digits = SharedString::from(self.digits.as_str());
+                    let keep_contests = self.contests.len() == self.candidates.len();
+                    let mut pinned: Vec<(WordItem, u8)> = Vec::new();
+                    let mut rest: Vec<(WordItem, u8)> = Vec::new();
+                    for (idx, item) in self.candidates.drain(..).enumerate() {
+                        let c = if keep_contests { self.contests[idx] } else { 0u8 };
+                        if item.fixed_position > 0 {
+                            pinned.push((item, c));
+                        } else {
+                            rest.push((item, c));
                         }
                     }
-                }
-            }
-        } else if had_composition
-            && result.handled
-            && !self.candidates.is_empty()
-            && full_inserted_at_end
-        {
-            // 连续滑行第二、三笔时，同样将同路径相近次优读音与已有前缀拼成整词并入 1..2 位，减少续滑微偏时的整段重打。
-            if let Some(prefix_reading) = context.full_prefix_reading.as_deref() {
-                let runners =
-                    collect_secondary_runners(&scored, &best_digits, best_score, max_weight, 2);
-                if !runners.is_empty() {
-                    let mut query_keys: Vec<String> = Vec::with_capacity(runners.len() * 2);
-                    for (key, _, _) in &runners {
-                        query_keys.push(format!("{prefix_reading}'{key}"));
-                        query_keys.push(key.clone());
+                    self.contests.clear();
+                    let mut merged: Vec<(WordItem, u8)> =
+                        Vec::with_capacity(pinned.len() + joint_candidates.len() + rest.len());
+                    let mut seen: HashSet<String> = HashSet::with_capacity(32);
+                    for (item, c) in pinned {
+                        seen.insert(item.word.to_string());
+                        merged.push((item, c));
                     }
+                    for (cand, is_dict_word) in joint_candidates {
+                        if !seen.insert(cand.word.clone()) {
+                            continue;
+                        }
+                        let item = WordItem {
+                            pinyin: full_digits.clone(),
+                            canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
+                            word: SharedString::from(cand.word.as_str()),
+                            weight: cand.weight,
+                            source: if is_dict_word {
+                                CandidateSource::Database
+                            } else {
+                                CandidateSource::Generated
+                            },
+                            scheme: SchemeType::Quanpin,
+                            fixed_position: 0,
+                            fuzzy: false,
+                            corrected_from: SharedString::default(),
+                            sentence_association: false,
+                            sentence_words: Vec::new(),
+                            touch_supported: false,
+                            confident_correction: false,
+                        };
+                        merged.push((item, 0));
+                    }
+                    for (item, c) in rest {
+                        if seen.insert(item.word.to_string()) {
+                            merged.push((item, c));
+                        }
+                    }
+                    for (item, c) in merged {
+                        self.candidates.push(item);
+                        if keep_contests {
+                            self.contests.push(c);
+                        }
+                    }
+                    if had_composition && self.sentence_association.neural_keyboard {
+                        let mut reranked = std::mem::take(&mut self.candidates);
+                        self.rerank_sentences(&mut reranked);
+                        self.candidates = reranked;
+                        if keep_contests && self.contests.len() != self.candidates.len() {
+                            self.contests.resize(self.candidates.len(), 0);
+                        }
+                    }
+                } else if !had_composition
+                    && (!self.rescoring_context.is_empty() || context.extra_context.is_some())
+                {
+                    let full_len = self.digits.len();
                     let options = self.dictionary_options();
                     let paths = &self.paths;
+                    let rescoring_context = &self.rescoring_context;
                     let dictionary = self
                         .dictionary
                         .get_or_insert_with(|| open_dictionary(paths, options));
-                    let exact_map = dictionary.exact_rows_for_keys(&query_keys, 2);
-                    let mut insert_at = self.candidates.len().min(1);
-                    let full_digits = SharedString::from(self.digits.as_str());
-                    for (key, _, alt_score) in runners {
-                        let combined_key = format!("{prefix_reading}'{key}");
-                        let close_tie = alt_score <= best_score + SECONDARY_CLOSE_TIE_MARGIN;
-                        let take_limit = if close_tie { 2 } else { 1 };
-                        let mut inserted_any = false;
-                        if let Some(rows) = exact_map.get(&combined_key) {
-                            for row in rows.iter().take(take_limit) {
-                                if self
-                                    .candidates
-                                    .iter()
-                                    .any(|existing| existing.word.as_str() == row.value.as_str())
-                                {
-                                    continue;
-                                }
-                                let item = WordItem {
-                                    pinyin: full_digits.clone(),
-                                    canonical_pinyin: SharedString::from(row.key.as_str()),
-                                    word: SharedString::from(row.value.as_str()),
-                                    weight: row.weight,
-                                    source: CandidateSource::Generated,
-                                    scheme: SchemeType::Quanpin,
-                                    fixed_position: 0,
-                                    fuzzy: false,
-                                    corrected_from: SharedString::default(),
-                                    sentence_association: false,
-                                    sentence_words: Vec::new(),
-                                    touch_supported: false,
-                                    confident_correction: false,
-                                };
-                                self.candidates.insert(insert_at, item);
-                                if !self.contests.is_empty() {
-                                    self.contests.insert(insert_at.min(self.contests.len()), 0);
-                                }
-                                insert_at += 1;
-                                inserted_any = true;
-                            }
-                        }
-                        if !inserted_any {
-                            if let (Some(prefix_word), Some(rows)) =
-                                (context.prefix_word.as_deref(), exact_map.get(&key))
-                            {
-                                if let Some(row) = rows.first() {
-                                    let combined_word = format!("{prefix_word}{}", row.value);
-                                    if !self.candidates.iter().any(|existing| {
-                                        existing.word.as_str() == combined_word.as_str()
-                                    }) {
-                                        let item = WordItem {
-                                            pinyin: full_digits.clone(),
-                                            canonical_pinyin: SharedString::from(combined_key.as_str()),
-                                            word: SharedString::from(combined_word.as_str()),
-                                            weight: row.weight,
-                                            source: CandidateSource::Generated,
-                                            scheme: SchemeType::Quanpin,
-                                            fixed_position: 0,
-                                            fuzzy: false,
-                                            corrected_from: SharedString::default(),
-                                            sentence_association: false,
-                                            sentence_words: Vec::new(),
-                                            touch_supported: false,
-                                            confident_correction: false,
-                                        };
-                                        self.candidates.insert(insert_at, item);
-                                        if !self.contests.is_empty() {
-                                            self.contests
-                                                .insert(insert_at.min(self.contests.len()), 0);
-                                        }
-                                        insert_at += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    dictionary.set_rescoring_context(rescoring_context);
+                    let extra_ctx = context.extra_context.as_deref();
+                    rerank_same_digit_candidates_by_context(&mut self.candidates, full_len, |words| {
+                        dictionary.context_log_bonuses(words, extra_ctx)
+                    });
                 }
+                self.sync_reading_and_spellings_from_leader();
             }
+            res
+        };
+        let full_inserted_at_end = caret_at_end_before
+            && self.caret_position() == self.digits.len()
+            && self.digits.len() == digits_before + best_digits.len();
+        if full_inserted_at_end && self.locked.is_empty() && !next_prefix_alts.is_empty() {
+            self.glide_prefix_alts = next_prefix_alts;
+        }
+        if result.handled && self.active() {
+            if !had_composition
+                && caret_at_end_before
+                && self.locked.is_empty()
+                && !current_stroke_seg.options.is_empty()
+            {
+                self.glide_strokes = vec![current_stroke_seg];
+            }
+            let (top_word, top_reading) = self
+                .candidates
+                .first()
+                .map(|c| (c.word.to_string(), c.canonical_pinyin.to_string()))
+                .unwrap_or_default();
+            self.active_glide_stroke = Some(ActiveNineKeyGlideStroke {
+                raw_centers,
+                sample_points,
+                landscape,
+                top_word,
+                top_reading,
+                digits_offset: digits_before,
+            });
         }
         result
     }
@@ -2076,10 +3591,325 @@ impl NineKeySession {
         self.refresh();
         KeyResult::handled()
     }
+
+    /// 滑行快路径提交：复用跨数字串联合重排出的真实词典候选，跳过点击态 24+ 路全切分与整句词网格重算（省去 40–60ms），
+    /// 同时完整维护左栏「选拼音」、首音节部分选词备选、敏感词后置、固定位与顶部读音同步。
+    fn push_glide_digits_fast(
+        &mut self,
+        digits: &str,
+        alt_spellings: Vec<(String, String)>,
+        joint_candidates: Vec<(JointNineKeyCandidate, bool)>,
+    ) -> KeyResult {
+        if digits.is_empty() || !digits.bytes().all(|b| self.grid.is_code(b)) {
+            return KeyResult::unhandled();
+        }
+        self.clear_glide_alt_spellings();
+        self.browse_spelling = None;
+        let mut caret = self.caret_position();
+        if self.active() && caret > 0 && !self.splits.contains(&caret) {
+            let at = self.splits.partition_point(|&split| split < caret);
+            self.splits.insert(at, caret);
+        }
+        let inserted_at = caret;
+        self.digits.insert_str(caret, digits);
+        caret += digits.len();
+        if caret == self.digits.len() && !alt_spellings.is_empty() {
+            self.glide_alt_offset = inserted_at;
+            self.glide_alt_base_digits = digits.to_owned();
+            self.glide_alt_spellings = alt_spellings;
+        }
+        self.set_caret(caret);
+
+        // 1) 微秒级计算左栏「选拼音」列表（与 `refresh()` 保持完全一致，含同路径重键备选）。
+        let grid = self.grid;
+        let spelling_table = grid.spelling_table();
+        let prior = self
+            .prior
+            .get_or_insert_with(|| super::SyllablePrior::shipped(spelling_table));
+        spelling_table.spellings_for_into(
+            &self.digits,
+            0,
+            self.splits.first().copied(),
+            prior,
+            &mut self.spellings,
+            &mut self.spelling_match_indices,
+        );
+        if !self.glide_alt_spellings.is_empty()
+            && self.glide_alt_offset == 0
+            && self.digits == self.glide_alt_base_digits
+        {
+            for (spelling, _) in &self.glide_alt_spellings {
+                if !self.spellings.iter().any(|s| s == spelling) {
+                    self.spellings.push(spelling.clone());
+                }
+            }
+        }
+
+        // 2) 直接装配跨数字串联合重排候选，并附带首音节单字以支持用户部分选首字。
+        let full_digits = SharedString::from(self.digits.as_str());
+        let mut candidates: Vec<WordItem> = Vec::with_capacity(joint_candidates.len() + 8);
+        let mut seen: HashSet<String> = HashSet::with_capacity(joint_candidates.len() + 8);
+        for (cand, is_dict_word) in joint_candidates {
+            if !seen.insert(cand.word.clone()) {
+                continue;
+            }
+            candidates.push(WordItem {
+                pinyin: full_digits.clone(),
+                canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
+                word: SharedString::from(cand.word.as_str()),
+                weight: cand.weight,
+                source: if is_dict_word {
+                    CandidateSource::Database
+                } else {
+                    CandidateSource::Generated
+                },
+                scheme: SchemeType::Quanpin,
+                fixed_position: 0,
+                fuzzy: cand.fuzzy,
+                corrected_from: SharedString::default(),
+                sentence_association: false,
+                sentence_words: Vec::new(),
+                touch_supported: false,
+                confident_correction: false,
+            });
+        }
+        // 附带首位候选的首音节单字，支持部分选词（例如滑出「你好」后仍可只选首字「你」）。
+        if let Some(first_syl) = candidates
+            .first()
+            .and_then(|c| c.canonical_pinyin.split('\'').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            let first_len = grid.syllable_code_len(&first_syl);
+            if first_len > 0 && first_len < self.digits.len() {
+                let prefix_digits = SharedString::from(&self.digits[..first_len]);
+                let options = self.dictionary_options();
+                let paths = &self.paths;
+                let dictionary = self
+                    .dictionary
+                    .get_or_insert_with(|| open_dictionary(paths, options));
+                let rows = dictionary.exact_rows_for_keys(&[first_syl.clone()], 6);
+                if let Some(list) = rows.get(&first_syl) {
+                    for row in list {
+                        if seen.insert(row.value.clone()) {
+                            candidates.push(WordItem {
+                                pinyin: prefix_digits.clone(),
+                                canonical_pinyin: SharedString::from(row.key.as_str()),
+                                word: SharedString::from(row.value.as_str()),
+                                weight: row.weight,
+                                source: CandidateSource::Database,
+                                scheme: SchemeType::Quanpin,
+                                fixed_position: 0,
+                                fuzzy: false,
+                                corrected_from: SharedString::default(),
+                                sentence_association: false,
+                                sentence_words: Vec::new(),
+                                touch_supported: false,
+                                confident_correction: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3) 完整应用敏感词后置与用户固定位规则，保持与点击态一致。
+        let vulgar = self.offensive_words();
+        crate::offensive_placement::keep_off_first_page(
+            &mut candidates,
+            self.first_page_rows.get(),
+            |item| crate::offensive_placement::grid_demotion(item, &vulgar),
+        );
+        if self.rescoring_context.trim().is_empty() {
+            let journal = self.paths.user(crate::assets::USER_JOURNAL);
+            let position_context = format!("nine-key:{}:", self.digits);
+            crate::user_dictionary::positions::apply_fixed_positions(
+                &journal,
+                &position_context,
+                &mut candidates,
+                false,
+                None,
+                false,
+            );
+        }
+        crate::offensive_placement::evict_after_positions(
+            &mut candidates,
+            self.first_page_rows.get(),
+            |item| crate::offensive_placement::grid_demotion(item, &vulgar),
+        );
+
+        if self.mixed_candidates_enabled && matches!(self.grid, KeyGrid::NineKey) {
+            crate::mixed_cn_en::insert_for_nine_key(&self.digits, &mut candidates);
+        }
+        self.candidates = candidates;
+        self.contests.clear();
+        self.completions_discounted = false;
+        self.sentence_seeds.clear();
+        if let Some(leader_py) = self
+            .candidates
+            .first()
+            .map(|c| c.canonical_pinyin.to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.sentence_seeds.push(leader_py);
+        }
+        self.append_key_choices(0);
+        self.sync_reading_and_spellings_from_leader();
+        KeyResult::handled()
+    }
+
+    /// 多笔词网格快路径提交：用词网格回溯后的完整 `full_digits` 与笔段切分整体覆盖未锁定数字串，
+    /// 保留连续滑行笔段队列 `next_strokes`，同时完整维护左栏「选拼音」、首音节部分选词、固定位与敏感词后置。
+    fn push_glide_lattice_fast(
+        &mut self,
+        full_digits: &str,
+        split_offsets: Vec<usize>,
+        joint_candidates: Vec<(JointNineKeyCandidate, bool)>,
+        next_strokes: Vec<GlideStrokeSegment>,
+    ) -> KeyResult {
+        if full_digits.is_empty() || !full_digits.bytes().all(|b| self.grid.is_code(b)) {
+            return KeyResult::unhandled();
+        }
+        self.clear_glide_alt_spellings();
+        self.browse_spelling = None;
+        self.digits.clear();
+        self.digits.push_str(full_digits);
+        self.splits = split_offsets
+            .into_iter()
+            .filter(|&s| s > 0 && s < self.digits.len())
+            .collect();
+        self.splits.sort_unstable();
+        self.splits.dedup();
+        self.set_caret(self.digits.len());
+        self.glide_strokes = next_strokes;
+
+        let grid = self.grid;
+        let spelling_table = grid.spelling_table();
+        let prior = self
+            .prior
+            .get_or_insert_with(|| super::SyllablePrior::shipped(spelling_table));
+        spelling_table.spellings_for_into(
+            &self.digits,
+            0,
+            self.splits.first().copied(),
+            prior,
+            &mut self.spellings,
+            &mut self.spelling_match_indices,
+        );
+
+        let full_digits_shared = SharedString::from(self.digits.as_str());
+        let mut candidates: Vec<WordItem> = Vec::with_capacity(joint_candidates.len() + 8);
+        let mut seen: HashSet<String> = HashSet::with_capacity(joint_candidates.len() + 8);
+        for (cand, is_dict_word) in joint_candidates {
+            if !seen.insert(cand.word.clone()) {
+                continue;
+            }
+            candidates.push(WordItem {
+                pinyin: full_digits_shared.clone(),
+                canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
+                word: SharedString::from(cand.word.as_str()),
+                weight: cand.weight,
+                source: if is_dict_word {
+                    CandidateSource::Database
+                } else {
+                    CandidateSource::Generated
+                },
+                scheme: SchemeType::Quanpin,
+                fixed_position: 0,
+                fuzzy: cand.fuzzy,
+                corrected_from: SharedString::default(),
+                sentence_association: false,
+                sentence_words: Vec::new(),
+                touch_supported: false,
+                confident_correction: false,
+            });
+        }
+        if let Some(first_syl) = candidates
+            .first()
+            .and_then(|c| c.canonical_pinyin.split('\'').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            let first_len = grid.syllable_code_len(&first_syl);
+            if first_len > 0 && first_len < self.digits.len() {
+                let prefix_digits = SharedString::from(&self.digits[..first_len]);
+                let options = self.dictionary_options();
+                let paths = &self.paths;
+                let dictionary = self
+                    .dictionary
+                    .get_or_insert_with(|| open_dictionary(paths, options));
+                let rows = dictionary.exact_rows_for_keys(&[first_syl.clone()], 6);
+                if let Some(list) = rows.get(&first_syl) {
+                    for row in list {
+                        if seen.insert(row.value.clone()) {
+                            candidates.push(WordItem {
+                                pinyin: prefix_digits.clone(),
+                                canonical_pinyin: SharedString::from(row.key.as_str()),
+                                word: SharedString::from(row.value.as_str()),
+                                weight: row.weight,
+                                source: CandidateSource::Database,
+                                scheme: SchemeType::Quanpin,
+                                fixed_position: 0,
+                                fuzzy: false,
+                                corrected_from: SharedString::default(),
+                                sentence_association: false,
+                                sentence_words: Vec::new(),
+                                touch_supported: false,
+                                confident_correction: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let vulgar = self.offensive_words();
+        crate::offensive_placement::keep_off_first_page(
+            &mut candidates,
+            self.first_page_rows.get(),
+            |item| crate::offensive_placement::grid_demotion(item, &vulgar),
+        );
+        if self.rescoring_context.trim().is_empty() {
+            let journal = self.paths.user(crate::assets::USER_JOURNAL);
+            let position_context = format!("nine-key:{}:", self.digits);
+            crate::user_dictionary::positions::apply_fixed_positions(
+                &journal,
+                &position_context,
+                &mut candidates,
+                false,
+                None,
+                false,
+            );
+        }
+        crate::offensive_placement::evict_after_positions(
+            &mut candidates,
+            self.first_page_rows.get(),
+            |item| crate::offensive_placement::grid_demotion(item, &vulgar),
+        );
+        if self.mixed_candidates_enabled && matches!(self.grid, KeyGrid::NineKey) {
+            crate::mixed_cn_en::insert_for_nine_key(&self.digits, &mut candidates);
+        }
+
+        self.candidates = candidates;
+        self.contests.clear();
+        self.completions_discounted = false;
+        self.sentence_seeds.clear();
+        if let Some(leader_py) = self
+            .candidates
+            .first()
+            .map(|c| c.canonical_pinyin.to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.sentence_seeds.push(leader_py);
+        }
+        self.append_key_choices(0);
+        self.sync_reading_and_spellings_from_leader();
+        KeyResult::handled()
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::paths::RuntimePaths;
     use crate::types::{
@@ -2089,7 +3919,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn nine_key_keyboard() -> GlideKeyboard {
+    pub(in crate::nine_key) fn nine_key_keyboard() -> GlideKeyboard {
         // 标准 3×3 九宫格坐标（键宽 80pt，键高 49pt，间隙 6/7pt）：
         // Row 0: [1]  [2:ABC]  [3:DEF]
         // Row 1: [4:GHI] [5:JKL] [6:MNO]
@@ -2119,10 +3949,12 @@ mod tests {
             centers,
             key_width,
             key_height,
+            semicolon: None,
+            landscape: false,
         }
     }
 
-    fn stroke_digits(keyboard: &GlideKeyboard, path: &str) -> Vec<GlidePoint> {
+    pub(in crate::nine_key) fn stroke_digits(keyboard: &GlideKeyboard, path: &str) -> Vec<GlidePoint> {
         let mut points = Vec::new();
         let mut time_ms = 0u32;
         let coords: Vec<(f32, f32)> = path
@@ -2147,9 +3979,9 @@ mod tests {
         points
     }
 
-    struct TempNineKey {
+    pub(in crate::nine_key) struct TempNineKey {
         dir: PathBuf,
-        session: NineKeySession,
+        pub(in crate::nine_key) session: NineKeySession,
     }
 
     impl Drop for TempNineKey {
@@ -2158,7 +3990,7 @@ mod tests {
         }
     }
 
-    fn test_session(sql: &str) -> TempNineKey {
+    pub(in crate::nine_key) fn test_session(sql: &str) -> TempNineKey {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -2767,5 +4599,697 @@ mod tests {
             .expect("连滑第三笔预览应拼接前缀词");
         assert_eq!(third_reading, "wo'men'qu");
         assert_eq!(third_words.first().map(String::as_str), Some("我们去"));
+    }
+
+    #[test]
+    fn nine_key_rejected_glide_promotes_runner_up_and_clears_on_commit_or_reset() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_d VALUES('di''yi','dy','第一',2500000),('di''zhi','dz','地址',600000);",
+        );
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "3494");
+
+        // 1) 首滑命中高频「第一」
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("第一")
+        );
+
+        // 2) 用户取消后紧随重滑：防重复记忆应把「地址」直接推到首位
+        harness.session.command(crate::types::Command::Cancel);
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("地址")
+        );
+
+        // 3) 用户把「地址」逐字退格删空后再次重滑，再清空拒绝（模拟切换输入框）应恢复「第一」
+        while harness.session.active() {
+            harness.session.command(crate::types::Command::Backspace);
+        }
+        harness.session.clear_rejected_glide();
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("第一")
+        );
+
+        // 4) 取消并选词上屏「地址」后，拒绝记忆自动清空，下一笔滑行恢复正常排序
+        harness.session.command(crate::types::Command::Cancel);
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("地址")
+        );
+        let commit = harness.session.select(0);
+        assert_eq!(commit.commit.as_deref(), Some("地址"));
+        assert!(harness.session.rejected_glide.is_empty());
+    }
+
+    #[test]
+    fn nine_key_glide_calibrator_learns_confirmed_word_and_persists_file() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_c VALUES('cao''mei','cm','草莓',600000);\
+             CREATE TABLE tbl_2_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_b VALUES('bao''di','bd','保底',900000);",
+        );
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "2634");
+
+        // 学习关闭时不落盘校准文件
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(harness.session.select(0).commit.as_deref(), Some("保底"));
+        assert!(
+            !harness
+                .session
+                .paths
+                .user("nine_key_glide_calibration.json")
+                .exists(),
+            "learning=false 时不得写入校准文件"
+        );
+
+        // 开启学习后连续 4 次显式选中「草莓」，验证校准器落盘并把「草莓」提升至首位
+        harness.session.learning = true;
+        for _ in 0..4 {
+            assert!(harness.session.glide(&kb, &stroke).handled);
+            let idx = harness
+                .session
+                .snapshot()
+                .candidates
+                .iter()
+                .position(|c| c.word.as_str() == "草莓")
+                .expect("草莓应在联合候选中");
+            assert_eq!(harness.session.select(idx).commit.as_deref(), Some("草莓"));
+        }
+        assert!(
+            harness
+                .session
+                .paths
+                .user("nine_key_glide_calibration.json")
+                .exists(),
+            "确认 4 次滑行词后应落盘 nine_key_glide_calibration.json"
+        );
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("草莓")
+        );
+    }
+
+    #[test]
+    fn nine_key_straight_26_exposes_cao_bao_ban_can_without_homophone_starvation() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_a VALUES('an','a','按',1200000),('an','a','安',900000),('an','a','案',800000),('an','a','暗',700000);\
+             CREATE TABLE tbl_1_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_b VALUES('ban','b','办',950000),('ban','b','般',600000),('ban','b','版',580000),('ban','b','半',500000),\
+             ('bao','b','包',420000),('bao','b','报',280000),('bo','b','播',130000);\
+             CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_c VALUES('cao','c','操',110000),('cao','c','草',108000),('can','c','参',78000);",
+        );
+        let kb = nine_key_keyboard();
+        // 直线滑 2→6（无需首键画圈）：每个同路径读音的首选字都应进入首屏前 7 位，且「选拼音」包含 cao
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "26")).handled);
+        let snap = harness.session.snapshot();
+        let top8: Vec<&str> = snap
+            .candidates
+            .iter()
+            .take(8)
+            .map(|c| c.word.as_str())
+            .collect();
+        for expected in ["按", "办", "包", "操", "参"] {
+            assert!(
+                top8.contains(&expected),
+                "直线滑 2→6 首屏前 8 位应包含「{expected}」，实际={top8:?}"
+            );
+        }
+        assert!(
+            snap.candidates.iter().any(|c| c.word.as_str() == "草"),
+            "候选栏应包含「草」"
+        );
+        assert!(
+            snap.nine_key_spellings.iter().any(|s| s == "cao"),
+            "选拼音栏应暴露 cao，实际={:?}",
+            snap.nine_key_spellings
+        );
+    }
+
+    #[test]
+    fn nine_key_glide_uses_fallback_glide_bin_and_syncs_reading_and_spellings() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhang''liao','zl','张辽',205464);\
+             CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_x VALUES('xiang''jiao','xj','香蕉',78522);",
+        );
+        // 模拟 iOS 包目录结构：主 `resources` 为在线更新目录（不含 glide-lexicon），
+        // `helpcode_fallback_resources` 指向随包 `EngineResources`，兄弟目录 `glide-lexicon/msime-glide.bin` 携带清洗词频。
+        let bundle_dir = harness.dir.join("fallback-bundle");
+        let fallback_dir = bundle_dir.join("EngineResources");
+        let glide_dir = bundle_dir.join("glide-lexicon");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::create_dir_all(&glide_dir).unwrap();
+        let cleansed_db = harness.dir.join("cleansed.db");
+        let conn = Connection::open(&cleansed_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhang''liao','zl','张辽',25000);\
+             CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_x VALUES('xiang''jiao','xj','香蕉',240000);",
+        )
+        .unwrap();
+        drop(conn);
+        crate::pinyin::glide::build_glide_lexicon_bin(
+            &cleansed_db,
+            None,
+            &glide_dir.join("msime-glide.bin"),
+        )
+        .unwrap();
+
+        harness
+            .session
+            .set_helpcode_fallback_resources(Some(fallback_dir));
+
+        let kb = nine_key_keyboard();
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "942645426")).handled);
+        let snap = harness.session.snapshot();
+        assert_eq!(
+            snap.candidates.first().map(|c| c.word.as_str()),
+            Some("香蕉"),
+            "应通过 fallback msime-glide.bin 清洗先验将香蕉排至首位，实际={:?}",
+            snap.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        assert_eq!(snap.nine_key_reading, "xiang'jiao");
+        assert_eq!(
+            snap.nine_key_spellings.first().map(String::as_str),
+            Some("xiang")
+        );
+    }
+
+    #[test]
+    fn nine_key_glide_joint_promotion_syncs_reading_and_spellings_without_trie() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhang''liao','zl','张辽',205464);\
+             CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_x VALUES('xiang''jiao','xj','香蕉',78522);",
+        );
+        harness.session.learning = true;
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "942645426");
+
+        // 连续显式选中「香蕉」，仅提高滑行校准个人加分而不改底层固定阈值差时，联合重排会率先把「香蕉」提前，
+        // 必须同步改写 `nine_key_reading` 与 `nine_key_spellings[0]`，不能停留在 `refresh()` 的「zhang'liao / zhang」。
+        for _ in 0..4 {
+            assert!(harness.session.glide(&kb, &stroke).handled);
+            let snap = harness.session.snapshot();
+            let idx = snap
+                .candidates
+                .iter()
+                .position(|c| c.word.as_str() == "香蕉")
+                .expect("香蕉应在候选中");
+            assert_eq!(harness.session.select(idx).commit.as_deref(), Some("香蕉"));
+        }
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        let snap = harness.session.snapshot();
+        assert_eq!(snap.candidates.first().map(|c| c.word.as_str()), Some("香蕉"));
+        assert_eq!(snap.nine_key_reading, "xiang'jiao");
+        assert_eq!(
+            snap.nine_key_spellings.first().map(String::as_str),
+            Some("xiang")
+        );
+    }
+
+    #[test]
+    fn nine_key_straight_746_and_94_do_not_hallucinate_reversal_words() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_p VALUES('pin','p','品',147715),('pin','p','拼',37605);\
+             CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_q VALUES('qin','q','亲',300000);\
+             CREATE TABLE tbl_2_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_s VALUES('shi''pin','sp','视频',2428524);\
+             CREATE TABLE tbl_1_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_x VALUES('xi','x','系',346957);\
+             CREATE TABLE tbl_1_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_y VALUES('yi','y','以',900000);\
+             CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zi''ji','zj','自己',12526012);",
+        );
+        let kb = nine_key_keyboard();
+
+        // 直线滑 7→4→6（从未折返 7）：不得幻觉出 744746「视频」抢占首位。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "746")).handled);
+        let snap746 = harness.session.snapshot();
+        assert_ne!(
+            snap746.candidates.first().map(|c| c.word.as_str()),
+            Some("视频"),
+            "直线 7→4→6 不得幻觉折返为「视频」，实际={:?}",
+            snap746.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        assert!(
+            snap746.candidates.iter().take(6).any(|c| c.word.as_str() == "拼"),
+            "直线 7→4→6 前 6 位应包含「拼」，实际={:?}",
+            snap746.candidates.iter().take(6).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.select(0);
+
+        // 直线滑 9→4（从未折返 5）：不得幻觉出 9454「自己」抢占首位。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "94")).handled);
+        let snap94 = harness.session.snapshot();
+        assert_ne!(
+            snap94.candidates.first().map(|c| c.word.as_str()),
+            Some("自己"),
+            "直线 9→4 不得幻觉折返为「自己」，实际={:?}",
+            snap94.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nine_key_consecutive_two_stroke_backtracks_alt_prefix_and_beats_single_char_combo() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_a VALUES('an','a','按',1183359);\
+             CREATE TABLE tbl_1_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_b VALUES('ban','b','办',907683);\
+             CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_c VALUES('cao','c','草',106352);\
+             CREATE TABLE tbl_1_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_d VALUES('dao','d','到',1500000);\
+             CREATE TABLE tbl_1_m(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_m VALUES('mei','m','没',1781529);\
+             CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_c VALUES('cao''mei','cm','草莓',60260);\
+             CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_d VALUES('dao''mei','dm','倒霉',55264);",
+        );
+        let kb = nine_key_keyboard();
+
+        // 场景 1：首笔直滑 2→6 落了 `26 按`，紧接着续滑 6→3→4（mei）应通过备选前缀回溯到 `226634 草莓` 排第 1。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "26")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "634")).handled);
+        let snap_cm = harness.session.snapshot();
+        assert_eq!(
+            snap_cm.candidates.first().map(|c| c.word.as_str()),
+            Some("草莓"),
+            "两笔 2→6 + 6→3→4 应跨笔回溯命中「草莓」，实际={:?}",
+            snap_cm.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.select(0);
+
+        // 场景 2：首笔 3→2→6（到）+ 次笔 6→3→4（没，单字权 178 万 vs 整词「倒霉」5.5 万），整词「倒霉」必须胜过拼词「到没」。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "326")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "634")).handled);
+        let snap_dm = harness.session.snapshot();
+        assert_eq!(
+            snap_dm.candidates.first().map(|c| c.word.as_str()),
+            Some("倒霉"),
+            "两笔 3→2→6 + 6→3→4 整词「倒霉」应排在单字拼词「到没」之前，实际={:?}",
+            snap_dm.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nine_key_746_with_pause_or_upper_edge_does_not_hallucinate_shipin_qian_or_sikao() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_q VALUES('qin','q','亲',189512),('qian','q','前',2467993);\
+             CREATE TABLE tbl_1_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_p VALUES('pin','p','品',147715);\
+             CREATE TABLE tbl_2_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_s VALUES('shi''pin','sp','视频',2428524),('si''kao','sk','思考',1200701);",
+        );
+        let kb = nine_key_keyboard();
+        let center_of = |d: u8| -> (f32, f32) { kb.centers[DIGIT_REP_INDICES[usize::from(d - b'2')]] };
+        let (x7, y7) = center_of(b'7');
+        let (x4, y4) = center_of(b'4');
+        let (x6, _y6) = center_of(b'6');
+
+        // 1) 7->4 略偏右并停顿 900ms 再滑向 6：不得幻觉出「视频 (744746)」。
+        let mut pause_pts = Vec::new();
+        let mut t = 0u32;
+        for i in 0..=8 {
+            let u = i as f32 / 8.0;
+            pause_pts.push(GlidePoint {
+                x: x7 + 0.25 * kb.key_width + (x4 - x7) * u,
+                y: y7 + (y4 - y7) * u,
+                time_ms: Some(t),
+            });
+            t += 15;
+        }
+        for _ in 0..8 {
+            pause_pts.push(GlidePoint {
+                x: x4 + 0.25 * kb.key_width,
+                y: y4,
+                time_ms: Some(t),
+            });
+            t += 110;
+        }
+        for i in 1..=10 {
+            let u = i as f32 / 10.0;
+            pause_pts.push(GlidePoint {
+                x: x4 + 0.25 * kb.key_width + (x6 - x4 - 0.25 * kb.key_width) * u,
+                y: y4,
+                time_ms: Some(t),
+            });
+            t += 15;
+        }
+        assert!(harness.session.glide(&kb, &pause_pts).handled);
+        let snap_pause = harness.session.snapshot();
+        assert_ne!(
+            snap_pause.candidates.first().map(|c| c.word.as_str()),
+            Some("视频"),
+            "停顿 7→4→6 不得幻觉为「视频」，实际={:?}",
+            snap_pause.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.select(0);
+
+        // 2) 7->4 后沿第 2 行键体上沿（y4 - 0.30*H）平直滑向 6：不得幻觉出「前 (7426)」或「思考 (74526)」。
+        let mut edge_pts = Vec::new();
+        let mut t2 = 0u32;
+        let y_edge = y4 - 0.30 * kb.key_height;
+        for i in 0..=8 {
+            let u = i as f32 / 8.0;
+            edge_pts.push(GlidePoint {
+                x: x7 + (x4 - x7) * u,
+                y: y7 + (y_edge - y7) * u,
+                time_ms: Some(t2),
+            });
+            t2 += 15;
+        }
+        for i in 1..=12 {
+            let u = i as f32 / 12.0;
+            edge_pts.push(GlidePoint {
+                x: x4 + (x6 - x4) * u,
+                y: y_edge,
+                time_ms: Some(t2),
+            });
+            t2 += 15;
+        }
+        assert!(harness.session.glide(&kb, &edge_pts).handled);
+        let snap_edge = harness.session.snapshot();
+        let top_word = snap_edge.candidates.first().map(|c| c.word.as_str());
+        assert!(
+            top_word != Some("前") && top_word != Some("思考"),
+            "上沿平直 7→4→6 不得幻觉为「前」或「思考」，实际={:?}",
+            snap_edge.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.select(0);
+
+        // 3) 真实滑行 7→4→2→6（前）与 7→4→7→4→6（视频）仍正常命中首位。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "7426")).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("前")
+        );
+        harness.session.select(0);
+
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "74746")).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("视频")
+        );
+    }
+
+    #[test]
+    fn nine_key_zhuang_alibaba_and_three_stroke_backtrack() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_z VALUES('zhuang','z','装',323888),('zhou','z','周',329361);\
+             INSERT INTO tbl_1_z VALUES('zhuang','z','装',323888),('zhou','z','周',329361);\
+             CREATE TABLE tbl_1_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_y VALUES('yu','y','与',500000);\
+             CREATE TABLE tbl_1_t(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_t VALUES('tong','t','同',500000);\
+             CREATE TABLE tbl_2_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_y VALUES('yi''yang','yy','一样',4803035),('yi''hou','yh','以后',2910954);\
+             CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhou''yu','zy','周瑜',45963),('zhi''hou','zh','之后',7211254);\
+             CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_c VALUES('can''jia','cj','参加',620512);\
+             CREATE TABLE tbl_4_a(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_4_a VALUES('a''li''ba''ba','albb','阿里巴巴',151782);\
+             CREATE TABLE tbl_3_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_3_z VALUES('zhou''yu''tong','zyt','周雨彤',5630);",
+        );
+        let kb = nine_key_keyboard();
+
+        // 1) 9->4->8->2->6->4 优先「装 (948264)」而非「一样 (949264)」。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "948264")).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("装")
+        );
+        harness.session.select(0);
+
+        // 2) 3 笔连滑：9->4->6->8（落「之后」）+ 9->8（落「之后与」，但保留「周瑜」为备选前缀）+ 8->6->4 应回溯命中「周雨彤」。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "9468")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "98")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "8664")).handled);
+        let snap3 = harness.session.snapshot();
+        assert_eq!(
+            snap3.candidates.first().map(|c| c.word.as_str()),
+            Some("周雨彤"),
+            "3 笔连滑应跨笔回溯命中「周雨彤」，实际={:?}",
+            snap3.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn nine_key_glide_supports_fuzzy_pinyin_and_shared_sentence_scorer() {
+        struct ContextScorer;
+        impl crate::ordering::SentenceScorer for ContextScorer {
+            fn log_probabilities(&self, context: &str, candidates: &[&str]) -> Vec<f32> {
+                candidates
+                    .iter()
+                    .map(|&w| match (context.is_empty(), w) {
+                        (false, "地址") => -2.8,
+                        (false, "第一") => -5.4,
+                        (true, "地址") => -4.8,
+                        (true, "第一") => -3.5,
+                        _ => -7.5,
+                    })
+                    .collect()
+            }
+        }
+
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',800000);\
+             CREATE TABLE tbl_2_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_s VALUES('shen''me','sm','什么',900000);\
+             CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_d VALUES('di''yi','dy','第一',1200000),('di''zhi','dz','地址',450000);",
+        );
+        let kb = nine_key_keyboard();
+
+        // 1) 模糊音 `N_L` + `S_SH`：滑 `li'hao (54426)` 召回「你好」，滑 `sen'me (73663)` 召回「什么」。
+        harness.session.fuzzy = crate::types::FuzzyPinyinOptions {
+            rules: crate::types::fuzzy_rule::N_L | crate::types::fuzzy_rule::S_SH,
+        };
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "5426")).handled);
+        let snap_nl = harness.session.snapshot();
+        assert!(
+            snap_nl.candidates.iter().take(3).any(|c| c.word == "你好"),
+            "开启 n/l 模糊音后滑 li'hao 应召回「你好」，实际={:?}",
+            snap_nl.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.command(crate::Command::Cancel);
+
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "7363")).handled);
+        let snap_ssh = harness.session.snapshot();
+        assert!(
+            snap_ssh.candidates.iter().take(3).any(|c| c.word == "什么"),
+            "开启 s/sh 模糊音后滑 sen'me 应召回「什么」，实际={:?}",
+            snap_ssh.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.command(crate::Command::Cancel);
+
+        // 2) 真实宿主链路：`neural_keyboard == false`，仅通过 `set_sentence_scorer` 挂载共享打分器即可在带前文时把「地址」翻盘至首位。
+        harness.session.set_rescoring_context("把你的收货");
+        harness
+            .session
+            .set_sentence_scorer(Some(std::sync::Arc::new(ContextScorer)));
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "3494")).handled);
+        let snap_ctx = harness.session.snapshot();
+        assert_eq!(
+            snap_ctx.candidates.first().map(|c| c.word.as_str()),
+            Some("地址"),
+            "挂载共享 SentenceScorer 后带前文滑 3494 应由「地址」胜出，实际={:?}",
+            snap_ctx.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+        harness.session.command(crate::Command::Cancel);
+        assert!(
+            harness.session.glide_strokes.is_empty(),
+            "取消组字后必须清空多笔词网格笔段队列防串笔"
+        );
+    }
+
+    #[test]
+    fn nine_key_pop_last_glide_stroke_undoes_one_stroke_and_preserves_prior_lattice() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_z VALUES('zhou','z','周',329361);\
+             CREATE TABLE tbl_1_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_y VALUES('yu','y','与',500000);\
+             CREATE TABLE tbl_1_t(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_t VALUES('tong','t','同',500000);\
+             CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhou''yu','zy','周瑜',45963),('zhi''hou','zh','之后',7211254);\
+             CREATE TABLE tbl_3_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_3_z VALUES('zhou''yu''tong','zyt','周雨彤',5630);",
+        );
+        let kb = nine_key_keyboard();
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "9468")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "98")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "8664")).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("周雨彤")
+        );
+        assert_eq!(harness.session.glide_strokes.len(), 3);
+
+        // 1) 单次按笔退格：弹出第 3 笔，自动退回前 2 笔词网格状态并保留 2 条历史笔段。
+        let popped = harness
+            .session
+            .pop_last_glide_stroke()
+            .expect("三笔连滑应支持原子按笔退格");
+        assert!(popped.handled);
+        assert_eq!(harness.session.glide_strokes.len(), 2);
+        assert!(harness.session.active());
+
+        // 2) 再滑回第 3 笔 `8664`：前 2 笔笔段仍在，仍可跨 3 笔回溯命中「周雨彤」。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "8664")).handled);
+        assert!(
+            harness
+                .session
+                .snapshot()
+                .candidates
+                .iter()
+                .take(3)
+                .any(|c| c.word == "周雨彤"),
+            "退一笔重滑后前序笔段仍应存活并可回溯命中周雨彤"
+        );
+
+        // 3) 连续三次按笔退格应把 3 笔逐笔清空。
+        assert!(harness.session.pop_last_glide_stroke().is_some());
+        assert_eq!(harness.session.glide_strokes.len(), 2);
+        assert!(harness.session.pop_last_glide_stroke().is_some());
+        assert_eq!(harness.session.glide_strokes.len(), 1);
+        assert!(harness.session.pop_last_glide_stroke().is_some());
+        assert!(!harness.session.active());
+        assert!(harness.session.glide_strokes.is_empty());
+    }
+
+    #[test]
+    fn nine_key_glide_secondary_selection_does_not_pin_recent_over_context() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_c VALUES('cao''mei','cm','草莓',800000);\
+             CREATE TABLE tbl_2_b(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_b VALUES('bao''di','bd','保底',300000);",
+        );
+        let kb = nine_key_keyboard();
+        let pts = stroke_digits(&kb, "2634");
+        assert!(harness.session.glide(&kb, &pts).handled);
+        let idx = harness
+            .session
+            .snapshot()
+            .candidates
+            .iter()
+            .position(|c| c.word == "保底")
+            .expect("保底应在候选列表中");
+        assert!(idx > 0, "空前文下草莓应排在保底之前");
+
+        // 从次位手动选出「保底」，不应写入 `remember_recent` 硬置顶污染后续同路径输入。
+        assert!(harness.session.select(idx).handled);
+        harness.session.set_rescoring_context("下午买了新鲜的");
+        assert!(harness.session.glide(&kb, &pts).handled);
+        assert_eq!(
+            harness.session.snapshot().candidates.first().map(|c| c.word.as_str()),
+            Some("草莓"),
+            "有前文时不应被上次滑行次位点选的保底硬置顶压过草莓"
+        );
+    }
+
+    #[test]
+    fn nine_key_tap_after_glide_splits_syllable_and_single_backspace_restores_stroke() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_j VALUES('ju','j','居',500000),('jue','j','绝',950000);\
+             CREATE TABLE tbl_1_e(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_e VALUES('e','e','鹅',400000);\
+             CREATE TABLE tbl_2_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_j VALUES('ju''e','je','巨额',650000);",
+        );
+        let kb = nine_key_keyboard();
+        // 先滑行 `58`（`ju`），再补按 `3`（`e`）：必须自动分音节为 `58'3`（「巨额」），不能合成为 `583`（「绝」）。
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "58")).handled);
+        assert_eq!(harness.session.snapshot().nine_key_reading, "ju");
+        assert!(harness.session.character(b'3').handled);
+        let snap_after_tap = harness.session.snapshot();
+        assert_eq!(snap_after_tap.preedit, "58'3");
+        assert_eq!(snap_after_tap.nine_key_reading, "ju'e");
+        assert_eq!(
+            snap_after_tap.candidates.first().map(|c| c.word.as_str()),
+            Some("巨额"),
+            "九键滑行 ju(58) 后补按 e(3) 应切分为 ju'e 而非合成 jue，实际={:?}",
+            snap_after_tap.candidates.iter().take(4).map(|c| &c.word).collect::<Vec<_>>()
+        );
+
+        // 单次退格应一并删掉补按数字与自动插入的切分点，无损恢复到滑行 `58`（「居」）。
+        assert!(harness.session.command(crate::Command::Backspace).handled);
+        let snap_restored = harness.session.snapshot();
+        assert_eq!(snap_restored.preedit, "58");
+        assert_eq!(snap_restored.nine_key_reading, "ju");
+        assert_eq!(
+            snap_restored.candidates.first().map(|c| c.word.as_str()),
+            Some("居")
+        );
+    }
+
+    #[test]
+    fn nine_key_single_char_glide_resists_same_path_and_collinear_two_char_hijack() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_k(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_k VALUES('kuai','k','快',878000);\
+             CREATE TABLE tbl_2_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_j VALUES('ju''ci','jc','据此',420000),('jia''ban','jb','加班',357000);\
+             CREATE TABLE tbl_1_j(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_j VALUES('jian','j','见',1800000);\
+             CREATE TABLE tbl_1_t(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_t VALUES('tian','t','天',1450000);\
+             CREATE TABLE tbl_2_t(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_t VALUES('ti''gao','tg','提高',1260000);\
+             CREATE TABLE tbl_1_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_x VALUES('xiang','x','想',3200000);\
+             CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_x VALUES('xiao''mi','xm','小米',518000);\
+             CREATE TABLE tbl_1_h(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_h VALUES('huan','h','换',620000);\
+             CREATE TABLE tbl_2_g(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_g VALUES('gu''lao','gl','古老',450000);",
+        );
+        let kb = nine_key_keyboard();
+        for (digits, expected_char) in [
+            ("5824", "快"),
+            ("5426", "见"),
+            ("8426", "天"),
+            ("94264", "想"),
+            ("4826", "换"),
+        ] {
+            harness.session.command(crate::Command::Cancel);
+            assert!(harness.session.glide(&kb, &stroke_digits(&kb, digits)).handled);
+            let snap = harness.session.snapshot();
+            assert_eq!(
+                snap.candidates.first().map(|c| c.word.as_str()),
+                Some(expected_char),
+                "九键单字滑行 {digits} 首选应保持单字「{expected_char}」而非双字词，实际={:?}",
+                snap.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+            );
+        }
     }
 }

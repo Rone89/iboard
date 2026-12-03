@@ -376,6 +376,49 @@ impl PinyinDatabase {
         entries
     }
 
+    /// 按全拼首字母加载 1–4 音节高频词并实时投影为指定双拼方案的滑行词典条目（按双拼码去重，支持所有内置及自定义方案）。
+    pub fn top_shuangpin_glide_lexicon_for_initial(
+        &self,
+        initial: u8,
+        profile: &crate::shuangpin::ShuangpinProfile,
+    ) -> Vec<crate::pinyin::glide::ShuangpinGlideLexiconEntry> {
+        let Some(connection) = &self.connection else {
+            return Vec::new();
+        };
+        if !initial.is_ascii_lowercase() || matches!(initial, b'i' | b'u' | b'v') {
+            return Vec::new();
+        }
+        let ch = char::from(initial);
+        const TABLE_LIMITS: [(usize, i64); 4] = [(1, 64), (2, 1_400), (3, 1_000), (4, 500)];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut entries = Vec::new();
+        for (syllables, limit) in TABLE_LIMITS {
+            let table = format!("tbl_{syllables}_{ch}");
+            let sql = format!(
+                "SELECT key FROM {table} GROUP BY key ORDER BY MAX(weight) DESC LIMIT ?1"
+            );
+            let Ok(mut stmt) = connection.prepare_cached(&sql) else {
+                continue;
+            };
+            let Ok(mut rows) = stmt.query([limit]) else {
+                continue;
+            };
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(key) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                if let Some(entry) =
+                    crate::pinyin::glide::ShuangpinGlideLexiconEntry::from_quanpin_key(&key, profile)
+                {
+                    if seen.insert(entry.code.as_ref().to_owned()) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+        entries
+    }
+
     /// Up to `per_key_limit` rows per complete key; keys without rows are absent (QQ:1356-1396).
     pub fn query_exact_keys_per_key(
         &self,

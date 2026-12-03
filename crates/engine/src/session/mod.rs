@@ -93,6 +93,7 @@ impl Session {
             options.single_character_only,
         );
         nine_key.set_stroke_dictionary(options.stroke_dictionary.clone());
+        nine_key.set_helpcode_fallback_resources(options.helpcode_fallback_resources.clone());
         nine_key.set_mixed_expressive(options.expressive);
         nine_key.set_mixed_candidates_enabled(options.mixed_candidates);
         nine_key.set_inline_date_time(
@@ -219,12 +220,37 @@ impl Session {
         self.input.engine.set_touch_tuning(tuning);
     }
 
+    /// 按笔退格：当 26 键或九键组字光标位于末尾且末尾分段是滑行笔划时，一次弹出一整笔并记入短期拒绝列表
+    ///（供 `SegmentCommand::Backspace` 优先调用）；不命中时返回 `None` 交由常规音节/逐字退格处理。
+    pub fn pop_last_glide_stroke(&mut self) -> Option<KeyResult> {
+        let result = if self.nine_key.active() {
+            self.nine_key.pop_last_glide_stroke()?
+        } else {
+            self.input.pop_last_glide_stroke()?
+        };
+        self.candidates_may_change();
+        self.prediction.clear();
+        self.input.pending_touch = None;
+        Some(result)
+    }
+
     /// 只读实时滑行预览：不改动正在进行的组字、预测或学习状态，返回当前轨迹最可能的读音与顶栏候选。
     pub fn preview_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         readings: &[String],
+    ) -> Option<(String, Vec<String>)> {
+        self.preview_glide_with_scores(keyboard, points, readings, &[])
+    }
+
+    /// 带外部候选真实分数的只读实时滑行预览。
+    pub fn preview_glide_with_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
     ) -> Option<(String, Vec<String>)> {
         if self.key_grid == Some(KeyGrid::NineKey)
             && crate::nine_key::is_nine_key_geometry(keyboard)
@@ -237,12 +263,34 @@ impl Session {
         if self.nine_key.active() {
             return None;
         }
-        self.input.preview_glide(keyboard, points, readings)
+        self.input
+            .preview_glide(keyboard, points, readings, reading_scores)
     }
 
-    /// 滑过字母键的一笔：它最可能拼出的全拼字母写到光标处，与已有组字之间用 `'` 隔开。不是全拼、在本地模式或专用英文里、九键数字正在组字，以及没有串跟得上这一笔时，不处理。
+    /// 只读纯英文 26 键滑行解码（供宿主英文键盘模式预览与抬手直出，不改动中文会话组字状态）。
+    pub fn english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        preview: bool,
+    ) -> Option<(String, Vec<String>)> {
+        let mode = if preview {
+            crate::pinyin::glide::GlideDecodeMode::Preview
+        } else {
+            crate::pinyin::glide::GlideDecodeMode::Final
+        };
+        self.input
+            .decode_standalone_english_glide(keyboard, points, mode)
+    }
+
+    /// 导出当前姿态（竖屏或横屏）下 26 键学习到的归一化滑行拇指偏移（键宽/键高单位），供外部滑行引擎（如 GlideBeam）同步施加。
+    pub fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
+        self.input.glide_calibration_offsets(landscape)
+    }
+
+    /// 滑过字母键的一笔：它最可能拼出的拼音字母（全拼、双拼或专用英文）写到光标处，与已有组字之间用 `'` 隔开。
     pub fn glide(&mut self, keyboard: &GlideKeyboard, points: &[GlidePoint]) -> KeyResult {
-        self.glide_with_readings(keyboard, points, &[])
+        self.glide_with_readings_and_scores(keyboard, points, &[], &[])
     }
 
     /// 滑过字母键的一笔，支持宿主附带外部解码器（如 GlideBeam）预解出的读音假设，统一复用会话的 `'` 续滑分隔、个人词频重排与次优读音候选合并。
@@ -252,6 +300,17 @@ impl Session {
         points: &[GlidePoint],
         readings: &[String],
     ) -> KeyResult {
+        self.glide_with_readings_and_scores(keyboard, points, readings, &[])
+    }
+
+    /// 带外部读音与真实分数的滑行一笔。
+    pub fn glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> KeyResult {
         self.candidates_may_change();
         self.prediction.clear();
         self.input.pending_touch = None;
@@ -267,16 +326,16 @@ impl Session {
         if self.nine_key.active() {
             return KeyResult::unhandled();
         }
-        self.input.glide(keyboard, points, readings)
+        self.input.glide(keyboard, points, readings, reading_scores)
     }
 
-    /// 一笔同时提供全拼与英文的完整候选；只在全拼字母层使用，不改变会话模式。
+    /// 一笔同时提供拼音（全拼或双拼）与英文的完整候选；不改变会话模式。
     pub fn bilingual_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
     ) -> KeyResult {
-        self.bilingual_glide_with_readings(keyboard, points, &[])
+        self.bilingual_glide_with_readings_and_scores(keyboard, points, &[], &[])
     }
 
     /// 支持附带外部读音假设的中英混合滑行。
@@ -286,6 +345,17 @@ impl Session {
         points: &[GlidePoint],
         readings: &[String],
     ) -> KeyResult {
+        self.bilingual_glide_with_readings_and_scores(keyboard, points, readings, &[])
+    }
+
+    /// 支持附带外部读音假设与真实分数的中英混合滑行。
+    pub fn bilingual_glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> KeyResult {
         self.candidates_may_change();
         self.prediction.clear();
         self.input.pending_touch = None;
@@ -301,7 +371,8 @@ impl Session {
         if self.nine_key.active() {
             return KeyResult::unhandled();
         }
-        self.input.bilingual_glide(keyboard, points, readings)
+        self.input
+            .bilingual_glide(keyboard, points, readings, reading_scores)
     }
 
     /// 混合滑行的未确认组字只接受明确选词，不由宿主边界隐式上屏。
@@ -817,6 +888,7 @@ impl Session {
         self.prediction.clear();
         self.input.pending_touch = None;
         self.input.reset_commit_context();
+        self.nine_key.clear_rejected_glide();
     }
 
     /// 宿主的即时隐私门禁；关闭时清掉建议，用户偏好仍保留。
@@ -836,7 +908,8 @@ impl Session {
         &mut self,
         scorer: Option<std::sync::Arc<dyn crate::ordering::SentenceScorer>>,
     ) {
-        self.input.set_sentence_scorer(scorer);
+        self.input.set_sentence_scorer(scorer.clone());
+        self.nine_key.set_sentence_scorer(scorer);
     }
 
     pub fn set_sentence_pool(&mut self, paths: usize) {
@@ -1076,6 +1149,8 @@ impl Session {
             } else {
                 String::new()
             },
+            nine_key_candidate_readings: Vec::new(),
+            nine_key_candidate_spellings: Vec::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
             grid_helpcode_available: false,

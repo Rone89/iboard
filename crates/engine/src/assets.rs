@@ -11,6 +11,9 @@ pub const ENGLISH_DICTIONARY: &str = "msime-english.db";
 /// Lattice n-gram tables, copied beside each generation.
 pub const BIGRAM_TABLE: &str = "msime-bigram.bin";
 pub const TRIGRAM_TABLE: &str = "msime-trigram.bin";
+/// 离线编译的零拷贝 mmap 滑行词库与音节二元先验表（MSGL v1）：可选，优先在资源根目录或其兄弟目录 `glide-lexicon/` 查找，缺席时自动回退 SQLite 懒加载。
+pub const GLIDE_LEXICON: &str = "msime-glide.bin";
+pub const GLIDE_LEXICON_DIRECTORY: &str = "glide-lexicon";
 /// Emoji, kaomoji and symbol catalogs; read-only resource.
 pub const OTHER_DICTIONARY: &str = "msime-others.db";
 pub const JAPANESE_MODEL: &str = "msime-japanese.dat";

@@ -1,0 +1,594 @@
+//! 多笔连续九键滑行词网格解码器（对标 Gboard Multi-Stroke Word Lattice）。
+//!
+//! 解决旧版 `build_joint_consecutive_candidates_for_batch` 把前序滑行焊死为单一 `prefix_word` 的结构性上限：
+//! - 每笔滑行仅保留一个轻量 `GlideStrokeSegment`（至多 12 条 `(reading, digits, geom_cost)`）；
+//! - 连续滑行 `m >= 2` 笔（未锁定、光标在末尾）时，在 `0..=m` 笔段边界上构造小型词网格 DAG：
+//!   1. 单段边 `[i, i+1)` 覆盖该笔所有高优读音（含同路径重键变体如 `2→4` 的 `ai/bi/ci/cai/chi/bai`）；
+//!   2. 跨段整词边 `[i, i+2)`、`[i, i+3)` 优先经零拷贝 `WordTrie` 剪枝只保留真实词典整词（如 `草+莓 -> 草莓`、`不+好+意思 -> 不好意思`）；
+//!   3. 单次批量查词后执行 K-Best Viterbi（`BEAM = 18`），叠加词频、清洗先验、跨笔整词奖励与零 SQL 语境转移（静态 Bigram + `.gram` + 个人模型）；
+//!   4. 终态 Top-10 完整候选句交由键盘神经 LM（`sentence-model.safetensors`）做整句语义终审，
+//!      胜出句自动回溯修正前几笔的错判数字串（如 `我想爱报废 -> 我想吃草莓`、`去楼下去快递 -> 去楼下取快递`、`普遍是买水果 -> 去超市买水果`）。
+
+use std::collections::{HashMap, HashSet};
+
+use super::glide_adapt::NineKeyGlideCalibrator;
+use super::glide_lexicon::JointNineKeyCandidate;
+use super::glide_lm::{rerank_joint_candidates_with_neural_lm, GlideLmBackend};
+use crate::pinyin::glide::GlideLexiconBin;
+use crate::quanpin::dictionary::QuanpinDictionary;
+
+/// 多笔词网格最多保留的连续笔段数（覆盖 6 笔长句，兼顾延迟与内存）。
+pub(super) const MAX_LATTICE_STROKES: usize = 6;
+/// 每笔保留的最多备选读音条数。
+const MAX_OPTIONS_PER_STROKE: usize = 12;
+/// 词网格每层 Viterbi 束宽。
+const LATTICE_BEAM_WIDTH: usize = 32;
+/// 单次跨 2–3 笔合词奖励系数（每多合并一笔给予的整词优势，抑制高频单字把真实跨笔整词拆散，同时不过度压制高频 1+2 短语）。
+const CROSS_SPAN_WHOLE_BONUS: f32 = 1.05;
+/// 多词段拆分的边界代价（第 2 段起每多拆一个独立词段施加轻度代价，使真实跨笔整词稳定胜过同音单字拼接）。
+const SPAN_BREAK_COST: f32 = 0.42;
+/// 词网格内零 SQL 语境转移权重（静态 Bigram + Trigram + `.gram` + 个人转移）。
+const LATTICE_CONTEXT_WEIGHT: f32 = 0.95;
+
+/// 单笔滑行中的一条高优读音选项。
+#[derive(Debug, Clone)]
+pub(super) struct GlideStrokeOption {
+    pub reading: String,
+    pub digits: String,
+    pub geom_cost: f32,
+}
+
+/// 一笔九键滑行的紧凑网格段节点。
+#[derive(Debug, Clone)]
+pub(super) struct GlideStrokeSegment {
+    pub options: Vec<GlideStrokeOption>,
+}
+
+/// 词网格解出的一条完整多笔候选路径（携带完整回溯数字串与笔段切分点）。
+#[derive(Debug, Clone)]
+pub(super) struct MultiStrokeLatticeResult {
+    pub candidate: JointNineKeyCandidate,
+    /// 该路径覆盖全 `m` 笔的完整数字串（可能已自动回溯修正前几笔数字）。
+    pub full_digits: String,
+    /// 各笔段对应的数字切分偏移（不含 `0` 与末尾），用于回写 `NineKeySession.splits`。
+    pub split_offsets: Vec<usize>,
+    /// 该路径是否由单个词典整词覆盖全部 `m` 笔（用于设置 `CandidateSource::Database`）。
+    pub is_single_whole_word: bool,
+}
+
+/// 从单笔排序结果构造紧凑的 `GlideStrokeSegment`（按几何与词典综合优先级保留至多 12 条去重读音）。
+pub(super) fn build_stroke_segment(
+    candidates: impl IntoIterator<Item = (String, String, f32, f32)>,
+) -> GlideStrokeSegment {
+    // 输入元组：`(reading, digits, geom_cost, rank_score)`
+    let mut best_by_reading: HashMap<String, (String, f32, f32)> = HashMap::with_capacity(24);
+    for (reading, digits, geom_cost, rank_score) in candidates {
+        if reading.is_empty() || digits.is_empty() {
+            continue;
+        }
+        match best_by_reading.get_mut(&reading) {
+            Some(entry) => {
+                if rank_score < entry.2 {
+                    entry.0 = digits;
+                    entry.1 = geom_cost;
+                    entry.2 = rank_score;
+                }
+            }
+            None => {
+                best_by_reading.insert(reading, (digits, geom_cost, rank_score));
+            }
+        }
+    }
+    let mut list: Vec<(String, String, f32, f32)> = best_by_reading
+        .into_iter()
+        .map(|(r, (d, g, s))| (r, d, g, s))
+        .collect();
+    list.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+    list.truncate(MAX_OPTIONS_PER_STROKE);
+    let options = list
+        .into_iter()
+        .map(|(reading, digits, geom_cost, _)| GlideStrokeOption {
+            reading,
+            digits,
+            geom_cost,
+        })
+        .collect();
+    GlideStrokeSegment { options }
+}
+
+struct SpanEdgeSpec {
+    start: usize,
+    end: usize,
+    reading: String,
+    digits: String,
+    geom_cost: f32,
+    /// 各原始笔段的数字长度，用于计算回写切分点。
+    seg_digit_lens: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct BeamPath {
+    word: String,
+    canonical_pinyin: String,
+    digits: String,
+    split_offsets: Vec<usize>,
+    last_word: String,
+    geom_cost: f32,
+    score: f32,
+    min_weight: i64,
+    span_count: usize,
+}
+
+/// 在 `segments`（`2..=MAX_LATTICE_STROKES` 笔）上执行多笔词网格 K-Best Viterbi 解码，
+/// 并可选调用随包键盘神经 LM 对终态整句做语义终审重排。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_multi_stroke_lattice(
+    segments: &[GlideStrokeSegment],
+    dictionary: &QuanpinDictionary,
+    glide_bin: Option<&GlideLexiconBin>,
+    rescoring_context: &str,
+    calibrator: Option<&NineKeyGlideCalibrator>,
+    rejected_words: &[String],
+    rejected_readings: &[String],
+    mut lm_backend: Option<GlideLmBackend<'_>>,
+    uncond_cache: &mut HashMap<String, f32>,
+    limit: usize,
+) -> Vec<MultiStrokeLatticeResult> {
+    let m = segments.len();
+    if m < 2 || limit == 0 || segments.iter().any(|s| s.options.is_empty()) {
+        return Vec::new();
+    }
+    let has_trie = glide_bin.is_some_and(GlideLexiconBin::has_word_trie);
+
+    // 1) 生成全部合法跨度边 `[start, end)`（1 笔单段 + 2..=3 笔跨段整词），并用 `WordTrie` 零拷贝预剪枝跨段整词。
+    let mut edges_by_start: Vec<Vec<SpanEdgeSpec>> = (0..m).map(|_| Vec::new()).collect();
+    let mut unique_keys: HashSet<String> = HashSet::with_capacity(m * 16);
+    let mut query_keys: Vec<String> = Vec::with_capacity(m * 16);
+    let mut push_query = |key: &str| {
+        if unique_keys.insert(key.to_owned()) {
+            query_keys.push(key.to_owned());
+        }
+    };
+
+    for i in 0..m {
+        // 单段边 `[i, i+1)`
+        for opt in &segments[i].options {
+            push_query(&opt.reading);
+            edges_by_start[i].push(SpanEdgeSpec {
+                start: i,
+                end: i + 1,
+                reading: opt.reading.clone(),
+                digits: opt.digits.clone(),
+                geom_cost: opt.geom_cost,
+                seg_digit_lens: vec![opt.digits.len()],
+            });
+        }
+        // 跨 2 段整词边 `[i, i+2)`
+        if i + 2 <= m {
+            let cap0 = segments[i].options.len().min(7);
+            let cap1 = segments[i + 1].options.len().min(7);
+            for o0 in &segments[i].options[..cap0] {
+                let s0 = o0.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+                if s0 >= 4 {
+                    continue;
+                }
+                for o1 in &segments[i + 1].options[..cap1] {
+                    let s1 = o1.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+                    if s0 + s1 > 4 {
+                        continue;
+                    }
+                    let combined = format!("{}'{}", o0.reading, o1.reading);
+                    if has_trie
+                        && glide_bin
+                            .expect("checked has_word_trie")
+                            .word_trie_reading_cost(&combined)
+                            .is_none()
+                    {
+                        continue;
+                    }
+                    push_query(&combined);
+                    edges_by_start[i].push(SpanEdgeSpec {
+                        start: i,
+                        end: i + 2,
+                        reading: combined,
+                        digits: format!("{}{}", o0.digits, o1.digits),
+                        geom_cost: o0.geom_cost + o1.geom_cost,
+                        seg_digit_lens: vec![o0.digits.len(), o1.digits.len()],
+                    });
+                }
+            }
+        }
+        // 跨 3 段整词边 `[i, i+3)`：有 `WordTrie` 时零拷贝剪枝覆盖 5×5×5；无 `.bin`（单测/离线兜底）时取紧凑 4×4×3，
+        // 保证如 `周+雨+彤`、`不+好+意思`、`没+有+关系` 无论是否随包带 `.bin` 都能稳定跨 3 笔回溯命中。
+        if i + 3 <= m {
+            let cap0 = segments[i].options.len().min(if has_trie { 5 } else { 4 });
+            let cap1 = segments[i + 1].options.len().min(if has_trie { 5 } else { 4 });
+            let cap2 = segments[i + 2].options.len().min(if has_trie { 5 } else { 3 });
+            for o0 in &segments[i].options[..cap0] {
+                let s0 = o0.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+                if s0 >= 3 {
+                    continue;
+                }
+                for o1 in &segments[i + 1].options[..cap1] {
+                    let s1 = o1.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+                    if s0 + s1 >= 4 {
+                        continue;
+                    }
+                    for o2 in &segments[i + 2].options[..cap2] {
+                        let s2 = o2.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+                        if s0 + s1 + s2 > 4 {
+                            continue;
+                        }
+                        let combined = format!("{}'{}'{}", o0.reading, o1.reading, o2.reading);
+                        if has_trie
+                            && glide_bin
+                                .expect("checked has_word_trie")
+                                .word_trie_reading_cost(&combined)
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        push_query(&combined);
+                        edges_by_start[i].push(SpanEdgeSpec {
+                            start: i,
+                            end: i + 3,
+                            reading: combined,
+                            digits: format!("{}{}{}", o0.digits, o1.digits, o2.digits),
+                            geom_cost: o0.geom_cost + o1.geom_cost + o2.geom_cost,
+                            seg_digit_lens: vec![
+                                o0.digits.len(),
+                                o1.digits.len(),
+                                o2.digits.len(),
+                            ],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if query_keys.is_empty() {
+        return Vec::new();
+    }
+
+    // 2) 单次批量查词：每个跨度读音取前 4 个高频真实词典词（同时保留同音高频字如「去/取」「很/跟」）。
+    let exact_map = dictionary.exact_rows_for_keys(&query_keys, 4);
+
+    // 预计算每个跨度终点层 `(start, end)` 的最大权重与最小 `word_trie` 代价，用于同层归一化。
+    let mut layer_max_weight: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut layer_min_trie: HashMap<(usize, usize), f32> = HashMap::new();
+    for i in 0..m {
+        for edge in &edges_by_start[i] {
+            if let Some(rows) = exact_map.get(&edge.reading) {
+                let key = (edge.start, edge.end);
+                for row in rows {
+                    let w = row.weight.max(1) as f64;
+                    let entry = layer_max_weight.entry(key).or_insert(1.0);
+                    if w > *entry {
+                        *entry = w;
+                    }
+                }
+                if has_trie {
+                    if let Some(tc) = glide_bin
+                        .expect("checked has_word_trie")
+                        .word_trie_reading_cost(&edge.reading)
+                    {
+                        let entry = layer_min_trie.entry(key).or_insert(tc);
+                        if tc < *entry {
+                            *entry = tc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) K-Best Viterbi 逐层推进 `pos = 0..m`。
+    let mut beams: Vec<Vec<BeamPath>> = (0..=m).map(|_| Vec::new()).collect();
+    beams[0].push(BeamPath {
+        word: String::new(),
+        canonical_pinyin: String::new(),
+        digits: String::new(),
+        split_offsets: Vec::new(),
+        last_word: String::new(),
+        geom_cost: 0.0,
+        score: 0.0,
+        min_weight: i64::MAX,
+        span_count: 0,
+    });
+
+    for pos in 0..m {
+        if beams[pos].is_empty() {
+            continue;
+        }
+        // 取当前层按 `score` 排序的前 `LATTICE_BEAM_WIDTH` 条去重前缀状态。
+        let current_beam = std::mem::take(&mut beams[pos]);
+        // 收集当前层全部合法出边词面，按唯一 `extra_context` 批量算零 SQL 语境加成。
+        let mut edge_candidates: Vec<(&SpanEdgeSpec, &str, &str, i64, f32)> = Vec::new();
+        // 计算当前单段 `segments[pos]` 内合法单音节覆盖的最大折叠键数与最小几何代价，
+        // 使不存在等长单音节解释的 4+ 键词段（如 `9636 我们` 对捷径 `936 问`）保住整词加分，而等长单字段（如 `9426 找/一般`）仍优先单字。
+        let mut seg_best_single_geom = f32::INFINITY;
+        let mut seg_best_single_from_len = [f32::INFINITY; 17];
+        for opt in &segments[pos].options {
+            if !opt.reading.contains('\'') {
+                seg_best_single_geom = seg_best_single_geom.min(opt.geom_cost);
+                let clen = super::glide_lexicon::collapsed_digit_len(&opt.digits).min(16);
+                seg_best_single_from_len[clen] =
+                    seg_best_single_from_len[clen].min(opt.geom_cost);
+            }
+        }
+        for k in (0..16).rev() {
+            seg_best_single_from_len[k] =
+                seg_best_single_from_len[k].min(seg_best_single_from_len[k + 1]);
+        }
+        for edge in &edges_by_start[pos] {
+            let Some(rows) = exact_map.get(&edge.reading) else {
+                continue;
+            };
+            let span_len = edge.end - edge.start;
+            let key = (edge.start, edge.end);
+            let max_w = layer_max_weight.get(&key).copied().unwrap_or(1.0).max(1.0);
+            let min_tc = layer_min_trie.get(&key).copied();
+            let reading_max = rows.first().map_or(1, |r| r.weight.max(1)) as f64;
+            let trie_cost = if has_trie {
+                glide_bin
+                    .expect("checked has_word_trie")
+                    .word_trie_reading_cost(&edge.reading)
+            } else {
+                None
+            };
+            let whole_bonus = if span_len >= 2 {
+                CROSS_SPAN_WHOLE_BONUS * (span_len - 1) as f32
+            } else {
+                0.0
+            };
+            for row in rows {
+                let sqlite_rel =
+                    ((max_w / row.weight.max(1) as f64).ln() as f32 * 0.42).clamp(0.0, 3.8);
+                let rel_freq = if let Some(min_t) = min_tc {
+                    if let Some(tc) = trie_cost {
+                        let within_rel = ((reading_max / row.weight.max(1) as f64).ln() as f32
+                            * 0.42)
+                            .clamp(0.0, 3.8);
+                        let trie_rel =
+                            ((tc - min_t) * (0.42 / 0.22) + within_rel).clamp(0.0, 3.8);
+                        sqlite_rel * 0.25 + trie_rel * 0.75
+                    } else {
+                        (sqlite_rel + 0.65).clamp(0.0, 3.8)
+                    }
+                } else {
+                    sqlite_rel
+                };
+                let syl_n = row.key.bytes().filter(|&b| b == b'\'').count() + 1;
+                let collapsed_len = super::glide_lexicon::collapsed_digit_len(&edge.digits);
+                let single_span_exceeds = span_len == 1
+                    && collapsed_len >= 4
+                    && edge.geom_cost + 0.05 < seg_best_single_from_len[collapsed_len.min(16)]
+                    && edge.geom_cost <= seg_best_single_geom + 0.45;
+                let phrase_bonus = match syl_n {
+                    0 | 1 => 0.0,
+                    2 if span_len == 1 => {
+                        if single_span_exceeds {
+                            0.78
+                        } else {
+                            match collapsed_len {
+                                0..=3 => 0.10,
+                                4..=6 => 0.14,
+                                _ => 0.78,
+                            }
+                        }
+                    }
+                    2 => 0.85,
+                    3 => 1.08,
+                    _ => 1.24,
+                };
+                let personal_bonus = calibrator.map_or(0.0, |c| c.word_bonus(&row.value));
+                let edge_base =
+                    edge.geom_cost + rel_freq - phrase_bonus - whole_bonus - personal_bonus;
+                edge_candidates.push((edge, row.value.as_str(), row.key.as_str(), row.weight, edge_base));
+            }
+        }
+        if edge_candidates.is_empty() {
+            continue;
+        }
+        let edge_words: Vec<&str> = edge_candidates.iter().map(|e| e.1).collect();
+
+        // 按完整前缀 `state.word` 缓存当前层的 `context_log_bonuses`，同时解锁 Bigram + Trigram + `.gram` 4-gram 语境转移。
+        let mut ctx_cache: HashMap<String, Vec<f32>> = HashMap::with_capacity(current_beam.len());
+        for state in &current_beam {
+            let ctx_key = state.word.clone();
+            let bonuses = ctx_cache.entry(ctx_key).or_insert_with(|| {
+                let extra = (!state.word.is_empty()).then_some(state.word.as_str());
+                if !rescoring_context.is_empty() || extra.is_some() {
+                    dictionary.context_log_bonuses(&edge_words, extra)
+                } else {
+                    vec![0.0; edge_words.len()]
+                }
+            });
+
+            for (e_idx, &(edge, word, canonical, weight, edge_base)) in
+                edge_candidates.iter().enumerate()
+            {
+                let ctx_bonus = bonuses.get(e_idx).copied().unwrap_or(0.0) * LATTICE_CONTEXT_WEIGHT;
+                let mut next_word = String::with_capacity(state.word.len() + word.len());
+                next_word.push_str(&state.word);
+                next_word.push_str(word);
+
+                let mut next_py =
+                    String::with_capacity(state.canonical_pinyin.len() + canonical.len() + 1);
+                if !state.canonical_pinyin.is_empty() {
+                    next_py.push_str(&state.canonical_pinyin);
+                    next_py.push('\'');
+                }
+                next_py.push_str(canonical);
+
+                let mut next_digits = String::with_capacity(state.digits.len() + edge.digits.len());
+                next_digits.push_str(&state.digits);
+                let mut next_splits = state.split_offsets.clone();
+                let mut cursor = state.digits.len();
+                for &seg_len in &edge.seg_digit_lens {
+                    if cursor > 0 && !next_splits.contains(&cursor) {
+                        next_splits.push(cursor);
+                    }
+                    cursor += seg_len;
+                }
+                next_digits.push_str(&edge.digits);
+
+                let break_cost = if state.span_count > 0 {
+                    SPAN_BREAK_COST
+                } else {
+                    0.0
+                };
+                let next_score = state.score + edge_base + break_cost - ctx_bonus;
+                let next_geom = state.geom_cost + edge.geom_cost;
+                beams[edge.end].push(BeamPath {
+                    word: next_word,
+                    canonical_pinyin: next_py,
+                    digits: next_digits,
+                    split_offsets: next_splits,
+                    last_word: word.to_owned(),
+                    geom_cost: next_geom,
+                    score: next_score,
+                    min_weight: state.min_weight.min(weight),
+                    span_count: state.span_count + 1,
+                });
+            }
+        }
+
+        // 对下一层即时去重剪枝，避免状态数指数爆炸。
+        for target_pos in (pos + 1)..=m {
+            if beams[target_pos].len() > LATTICE_BEAM_WIDTH * 2 {
+                prune_lattice_beam(&mut beams[target_pos], LATTICE_BEAM_WIDTH);
+            }
+        }
+    }
+
+    let mut finals = std::mem::take(&mut beams[m]);
+    if finals.is_empty() {
+        return Vec::new();
+    }
+    prune_lattice_beam(&mut finals, limit.max(LATTICE_BEAM_WIDTH));
+
+    // 4) 转为联合候选结构，应用误滑拒绝罚分，并用键盘神经 LM 做整句终审重排。
+    let mut meta_by_word: HashMap<String, (String, Vec<usize>, bool)> =
+        HashMap::with_capacity(finals.len());
+    let mut joint_list: Vec<JointNineKeyCandidate> = Vec::with_capacity(finals.len());
+    for path in finals {
+        let rejected_pen = if rejected_words.iter().any(|w| w == &path.word)
+            || rejected_readings.iter().any(|r| r == &path.canonical_pinyin)
+        {
+            super::glide_lexicon::REJECTED_GLIDE_PENALTY
+        } else {
+            0.0
+        };
+        let is_single_whole = path.span_count == 1;
+        let final_score = path.score + rejected_pen;
+        meta_by_word.insert(
+            path.word.clone(),
+            (path.digits.clone(), path.split_offsets, is_single_whole),
+        );
+        joint_list.push(JointNineKeyCandidate {
+            word: path.word,
+            canonical_pinyin: path.canonical_pinyin,
+            digits: path.digits,
+            weight: if path.min_weight == i64::MAX {
+                1
+            } else {
+                path.min_weight
+            },
+            geom_cost: path.geom_cost,
+            joint_score: final_score,
+            fuzzy: false,
+        });
+    }
+    joint_list.sort_by(|a, b| {
+        a.joint_score
+            .total_cmp(&b.joint_score)
+            .then_with(|| b.weight.cmp(&a.weight))
+            .then_with(|| a.word.cmp(&b.word))
+    });
+
+    if let Some(ref mut backend) = lm_backend {
+        rerank_joint_candidates_with_neural_lm(
+            &mut joint_list,
+            rescoring_context,
+            true,
+            backend,
+            uncond_cache,
+        );
+    }
+
+    joint_list.truncate(limit);
+    joint_list
+        .into_iter()
+        .filter_map(|cand| {
+            let (full_digits, split_offsets, is_single_whole_word) =
+                meta_by_word.remove(&cand.word)?;
+            Some(MultiStrokeLatticeResult {
+                candidate: cand,
+                full_digits,
+                split_offsets,
+                is_single_whole_word,
+            })
+        })
+        .collect()
+}
+
+fn prune_lattice_beam(list: &mut Vec<BeamPath>, width: usize) {
+    list.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.span_count.cmp(&b.span_count))
+            .then_with(|| b.min_weight.cmp(&a.min_weight))
+    });
+    let mut seen: HashSet<String> = HashSet::with_capacity(width * 2);
+    let mut kept: Vec<BeamPath> = Vec::with_capacity(width);
+    let mut deferred: Vec<BeamPath> = Vec::new();
+    // 限制单一尾词最多占一半束宽，为同前缀的次高频同音续字（如「去楼下+取」vs「去楼下+去」）留出存活席位，
+    // 使其能够活到下一笔被强语境搭配（如「取+快递」）与神经 LM 挽救翻盘。
+    let per_tail_cap = (width / 3).max(4);
+    let mut tail_counts: HashMap<String, usize> = HashMap::with_capacity(width);
+    for path in list.drain(..) {
+        if !seen.insert(path.word.clone()) {
+            continue;
+        }
+        let tc = tail_counts.entry(path.last_word.clone()).or_insert(0);
+        if *tc < per_tail_cap && kept.len() < width {
+            *tc += 1;
+            kept.push(path);
+        } else if deferred.len() < width {
+            deferred.push(path);
+        }
+    }
+    for path in deferred {
+        if kept.len() >= width {
+            break;
+        }
+        kept.push(path);
+    }
+    kept.sort_by(|a, b| {
+        a.score
+            .total_cmp(&b.score)
+            .then_with(|| a.span_count.cmp(&b.span_count))
+            .then_with(|| b.min_weight.cmp(&a.min_weight))
+    });
+    *list = kept;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_stroke_segment_dedupes_and_caps_options() {
+        let seg = build_stroke_segment(vec![
+            ("chi".to_string(), "244".to_string(), 0.5, 1.0),
+            ("chi".to_string(), "244".to_string(), 0.4, 0.8),
+            ("ai".to_string(), "24".to_string(), 0.45, 0.9),
+        ]);
+        assert_eq!(seg.options.len(), 2);
+        assert_eq!(seg.options[0].reading, "chi");
+        assert!((seg.options[0].geom_cost - 0.4).abs() < 1e-5);
+        assert_eq!(seg.options[1].reading, "ai");
+    }
+}

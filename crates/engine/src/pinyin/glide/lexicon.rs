@@ -38,24 +38,24 @@ impl GlideLexiconEntry {
 }
 
 /// SHARK2 形状通道的固定重采样点数（全部在栈上完成，零堆分配）。
-const SHAPE_POINTS: usize = 24;
+pub(super) const SHAPE_POINTS: usize = 24;
 /// 形状与位置带状 DTW 的时间偏移带宽（±2 步，约 ±8% 弧长弹性，吸收快慢不均与不对称切弯）。
 const DTW_BAND: usize = 2;
 /// 词典直评通道对缩手/圆角切弯的放宽邻域半径（键宽单位）：避免单手滑长词时边缘键（`a`/`q`/`i`/`o`）被硬拒。
-const LEXICON_NEAR_DISTANCE: f32 = 2.45;
-const LEXICON_ENDPOINT_NEAR: f32 = 1.65;
+pub(super) const LEXICON_NEAR_DISTANCE: f32 = 2.45;
+pub(super) const LEXICON_ENDPOINT_NEAR: f32 = 1.65;
 /// 形状归一化均方误差、绝对位置均方误差、局部峰值偏移、方向一致性、弧长比例与基础偏置，对齐束搜索几何代价尺度（防止干净笔画上形状通道反超精确位置匹配）。
 const SHAPE_MSE_SCALE: f32 = 34.0;
 const LOC_MSE_SCALE: f32 = 4.2;
 const LOC_PEAK_SCALE: f32 = 2.1;
 const SHAPE_DIR_SCALE: f32 = 4.0;
 const SHAPE_ARC_RATIO_SCALE: f32 = 5.0;
-const SHAPE_BASE_BIAS: f32 = 2.15;
-const SHAPE_ROUNDED_BIAS: f32 = 0.25;
-const SHAPE_LETTER_SCALE: f32 = LETTER_COST;
+pub(super) const SHAPE_BASE_BIAS: f32 = 2.15;
+pub(super) const SHAPE_ROUNDED_BIAS: f32 = 0.25;
+pub(super) const SHAPE_LETTER_SCALE: f32 = LETTER_COST;
 
 /// 快速计算折线总弧长，供重采样与 DTW 之前做 O(len) 弧长门控早退。
-fn polyline_arc_len(points: &[(f32, f32)]) -> f32 {
+pub(super) fn polyline_arc_len(points: &[(f32, f32)]) -> f32 {
     let mut total = 0.0f32;
     for pair in points.windows(2) {
         total += ((pair[1].0 - pair[0].0).powi(2) + (pair[1].1 - pair[0].1).powi(2)).sqrt();
@@ -64,7 +64,7 @@ fn polyline_arc_len(points: &[(f32, f32)]) -> f32 {
 }
 
 /// 对折线中间拐点执行一轮 Chaikin 圆角切弯（`t = 0.25`，首尾锚点不动），模拟真实人手拇指弧线切弯后的模板形状。
-fn smooth_polyline_corners(
+pub(super) fn smooth_polyline_corners(
     points: &[(f32, f32)],
     out: &mut [(f32, f32); MAX_GLIDE_LETTERS * 2],
 ) -> usize {
@@ -99,7 +99,7 @@ fn smooth_polyline_corners(
 
 /// 在栈上计算两条定长重采样折线的有界 Sakoe-Chiba 带状 DTW 均方误差（零堆分配）；
 /// 当某一行最小累计误差已超过 `max_mse * SHAPE_POINTS` 时立即早退，与无早退版本数学等价但跳过绝大多数不匹配词条的后半段计算。
-fn banded_dtw_mse_bounded(
+pub(super) fn banded_dtw_mse_bounded(
     a: &[(f32, f32); SHAPE_POINTS],
     b: &[(f32, f32); SHAPE_POINTS],
     max_mse: f32,
@@ -140,7 +140,7 @@ fn banded_dtw_mse_bounded(
 }
 
 /// 把归一化坐标折线按等弧长重采样成 `SHAPE_POINTS` 个点，返回 `(原始采样, 零均值归一化形状, 单位切向, 总弧长)`。
-fn resample_polyline(
+pub(super) fn resample_polyline(
     points: &[(f32, f32)],
 ) -> (
     [(f32, f32); SHAPE_POINTS],
@@ -228,7 +228,7 @@ fn resample_polyline(
 /// 英文词表与拼音共用同一套轨迹几何；英文的连续重复字母不要求手指重复画一遍。
 /// 预计算起点/终点/可达字母位掩码以及 SHARK2 24 点归一化形状模板，让双语滑行与中文整词直评都能零堆分配完成 O(1) 剪枝与形状+位置双通道计分。
 pub struct GlideMatcher {
-    decoder: Decoder,
+    pub(super) decoder: Decoder,
     centers: [(f32, f32); 26],
     start_mask: u32,
     end_mask: u32,
@@ -242,6 +242,7 @@ pub struct GlideMatcher {
     stroke_arc_len: f32,
     start_point: (f32, f32),
     end_point: (f32, f32),
+    pause_anchors: Vec<geometry::PauseAnchor>,
 }
 
 impl GlideMatcher {
@@ -312,6 +313,7 @@ impl GlideMatcher {
         }
         let sample_coords: Vec<(f32, f32)> = samples.iter().map(|s| (s.x, s.y)).collect();
         let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) = resample_polyline(&sample_coords);
+        let pause_anchors = geometry::collect_pause_anchors(&samples);
         Some(Self {
             decoder,
             centers,
@@ -327,18 +329,41 @@ impl GlideMatcher {
             stroke_arc_len,
             start_point,
             end_point,
+            pause_anchors,
         })
     }
 
     /// 直接复用已构建的 `Decoder` 解码全拼假设，避免双语滑行时对同一笔轨迹重复重采样与重建 26×26 连线前缀表。
+    #[allow(dead_code)]
     pub fn decode_quanpin(&self, limit: usize) -> Vec<GlideHypothesis> {
+        self.decode_quanpin_with_mode(limit, GlideDecodeMode::Final)
+    }
+
+    /// 按算力档位（`Final` / `Preview`）解码全拼假设。
+    #[allow(dead_code)]
+    pub fn decode_quanpin_with_mode(
+        &self,
+        limit: usize,
+        mode: GlideDecodeMode,
+    ) -> Vec<GlideHypothesis> {
+        self.decode_quanpin_with_mode_and_bigram(limit, mode, None)
+    }
+
+    /// 按算力档位（`Final` / `Preview`）及可选的离线 `421×421` 音节 Bigram 表解码全拼假设。
+    pub fn decode_quanpin_with_mode_and_bigram(
+        &self,
+        limit: usize,
+        mode: GlideDecodeMode,
+        bigram: Option<&GlideLexiconBin>,
+    ) -> Vec<GlideHypothesis> {
         if limit == 0 {
             return Vec::new();
         }
-        self.decoder.run(limit)
+        self.decoder.run_with_mode(limit, mode, bigram)
     }
 
     /// 只查询起点附近的首字母，每个首字母的词数另有上限。
+    #[allow(dead_code)]
     pub fn starting_letters(&self) -> Vec<u8> {
         (0..26u8)
             .filter(|&letter| (self.start_mask & (1u32 << letter)) != 0)
@@ -346,11 +371,28 @@ impl GlideMatcher {
             .collect()
     }
 
+    /// 放宽邻域的尾字母位掩码（供 26×26 双端分桶 O(1) 选桶）。
+    #[inline]
+    pub fn lexicon_end_mask(&self) -> u32 {
+        self.lex_end_mask
+    }
+
     /// 扫描同一首字母桶内的词典词条，用宽松缩手位掩码 O(1) 剪枝，对多音节词结合 SHARK2 形状+方向双通道与位置 DP 计分，返回代价最低的至多 `limit` 条假设。
+    #[allow(dead_code)]
     pub fn score_lexicon(
         &self,
         entries: &[GlideLexiconEntry],
         limit: usize,
+    ) -> Vec<GlideHypothesis> {
+        self.score_lexicon_with_mode(entries, limit, GlideDecodeMode::Final)
+    }
+
+    /// 按算力档位扫描中文词典直评桶（`Preview` 跳过第二套 Chaikin 圆角模板以减半拖动中 CPU 开销）。
+    pub fn score_lexicon_with_mode(
+        &self,
+        entries: &[GlideLexiconEntry],
+        limit: usize,
+        mode: GlideDecodeMode,
     ) -> Vec<GlideHypothesis> {
         if limit == 0 || entries.is_empty() {
             return Vec::new();
@@ -362,7 +404,7 @@ impl GlideMatcher {
             {
                 continue;
             }
-            if let Some(cost) = self.score_pinyin_dual(&entry.letters) {
+            if let Some(cost) = self.score_pinyin_dual_with_mode(&entry.letters, mode) {
                 results.push(GlideHypothesis {
                     letters: entry.letters.as_ref().to_owned(),
                     cost,
@@ -385,7 +427,123 @@ impl GlideMatcher {
         results
     }
 
-    /// 供中文整词直评查询的起手字母（比英文略宽容，允许首点微偏到邻键）。
+    /// 零拷贝扫描 `msime-glide.bin` 的 676 (`26×26`) 双端全拼滑行桶：
+    /// 仅访问匹配 `lex_start_mask × lex_end_mask` 的少量连续子桶；
+    /// 结合桶内词频降序高优截断（`Final` 650 / `Preview` 180）、硬时间预算保护（`Final` 12ms / `Preview` 5ms）
+    /// 与可容许长度下界（`len × 0.45 > cutoff`）分支定界剪枝，覆盖高密大桶同时杜绝抬手卡顿。
+    pub fn score_binary_lexicon(
+        &self,
+        bin: &GlideLexiconBin,
+        limit: usize,
+        mode: GlideDecodeMode,
+    ) -> Vec<GlideHypothesis> {
+        if limit == 0 || bin.quanpin_entry_count() == 0 {
+            return Vec::new();
+        }
+        let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
+        let (per_bucket_cap, budget) = match mode {
+            GlideDecodeMode::Final => (650usize, std::time::Duration::from_millis(16 * debug_scale)),
+            GlideDecodeMode::Preview => (180usize, std::time::Duration::from_millis(8 * debug_scale)),
+        };
+        let started = std::time::Instant::now();
+        let mut evaluated = 0usize;
+        let mut timed_out = false;
+        let mut results: Vec<GlideHypothesis> = Vec::with_capacity(limit + 1);
+        let mut cutoff = f32::INFINITY;
+        let mut max_len = 0usize;
+        // 起手与收尾候选字母按距首尾采样点距离升序排列，确保最贴近落点的主桶最先收紧分支定界 `cutoff`，
+        // 避免邻键桶按字母序抢先耗光时间预算导致真实起手桶被饿死。
+        let mut start_order = [0usize; 26];
+        let mut start_len = 0usize;
+        let mut end_order = [0usize; 26];
+        let mut end_len = 0usize;
+        for letter in 0..26usize {
+            if (self.lex_start_mask & (1u32 << letter)) != 0 {
+                start_order[start_len] = letter;
+                start_len += 1;
+            }
+            if (self.lex_end_mask & (1u32 << letter)) != 0 {
+                end_order[end_len] = letter;
+                end_len += 1;
+            }
+        }
+        start_order[..start_len].sort_by(|&a, &b| {
+            let da = (self.start_point.0 - self.centers[a].0).powi(2)
+                + (self.start_point.1 - self.centers[a].1).powi(2);
+            let db = (self.start_point.0 - self.centers[b].0).powi(2)
+                + (self.start_point.1 - self.centers[b].1).powi(2);
+            da.total_cmp(&db)
+        });
+        end_order[..end_len].sort_by(|&a, &b| {
+            let da = (self.end_point.0 - self.centers[a].0).powi(2)
+                + (self.end_point.1 - self.centers[a].1).powi(2);
+            let db = (self.end_point.0 - self.centers[b].0).powi(2)
+                + (self.end_point.1 - self.centers[b].1).powi(2);
+            da.total_cmp(&db)
+        });
+        'outer: for &first in &start_order[..start_len] {
+            for &last in &end_order[..end_len] {
+                if timed_out {
+                    break 'outer;
+                }
+                let keep_going = bin.for_each_quanpin_bucket_filtered_budgeted(
+                    first,
+                    last,
+                    self.lex_near_mask,
+                    &mut max_len,
+                    per_bucket_cap,
+                    |letters, live_max_len| {
+                        evaluated += 1;
+                        if evaluated & 31 == 0 && !results.is_empty() && started.elapsed() >= budget
+                        {
+                            timed_out = true;
+                            return false;
+                        }
+                        let Some(cost) = self.score_pinyin_dual_with_mode(letters, mode) else {
+                            return true;
+                        };
+                        if cost >= cutoff {
+                            return true;
+                        }
+                        results.push(GlideHypothesis {
+                            letters: letters.to_owned(),
+                            cost,
+                        });
+                        if results.len() > limit {
+                            // 维护容量为 `limit` 的有序小窗，动态收紧分支定界阈值 `cutoff` 与 `max_len`。
+                            let mut worst_idx = 0usize;
+                            let mut worst_cost = results[0].cost;
+                            for (i, item) in results.iter().enumerate().skip(1) {
+                                if item.cost > worst_cost {
+                                    worst_cost = item.cost;
+                                    worst_idx = i;
+                                }
+                            }
+                            results.swap_remove(worst_idx);
+                            cutoff = results
+                                .iter()
+                                .map(|h| h.cost)
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            // 拼音字母串的严格可容许下界为 `letters_len * 0.45`（非重复字母 0.55、边界连辅音 0.30），超过此长度的词绝无可能击败 `cutoff`。
+                            *live_max_len = ((cutoff / 0.45).floor() as usize).max(2);
+                        }
+                        true
+                    },
+                );
+                if !keep_going {
+                    break 'outer;
+                }
+            }
+        }
+        results.sort_by(|a, b| {
+            a.cost
+                .total_cmp(&b.cost)
+                .then_with(|| a.letters.cmp(&b.letters))
+        });
+        results
+    }
+
+    /// 供中文整词直评与英文 SHARK2 双通道查询的起手字母（允许首点微偏到邻键）。
     pub fn lexicon_starting_letters(&self) -> Vec<u8> {
         (0..26u8)
             .filter(|&letter| (self.lex_start_mask & (1u32 << letter)) != 0)
@@ -393,11 +551,16 @@ impl GlideMatcher {
             .collect()
     }
 
-    /// 中文词典整词双通道计分（保证严格单调：未进严格邻域的词绝不会比同等形状下已进严格邻域的词更便宜）：
-    /// - 命中严格位置 DP（`tight = Some(t)`）且 `< 5` 独立键位的干净短词：若平均每键位置代价不高则直接保真，
-    ///   防止短词微偏被异形词借形状通道反超；若切弯导致 `t` 显著偏高或 `>= 5` 独立键位长词，则与圆角+DTW 形状通道取 `t.min(s)`；
-    /// - 未进严格邻域的缩手整词（`tight == None`）：采用 `s + SHAPE_OUT_OF_REACH_PENALTY`（`+1.5`）救援。
+    /// 中文词典整词双通道计分（保证严格单调：未进严格邻域的词绝不会比同等形状下已进严格邻域的词更便宜）。
     pub(crate) fn score_pinyin_dual(&self, word: &str) -> Option<f32> {
+        self.score_pinyin_dual_with_mode(word, GlideDecodeMode::Final)
+    }
+
+    pub(crate) fn score_pinyin_dual_with_mode(
+        &self,
+        word: &str,
+        mode: GlideDecodeMode,
+    ) -> Option<f32> {
         const SHAPE_OUT_OF_REACH_PENALTY: f32 = 1.5;
         let tight = self.score_pinyin(word);
         let unique_len = word
@@ -415,13 +578,111 @@ impl GlideMatcher {
             if unique_len < 5 && t < unique_len as f32 * 1.45 {
                 return Some(t);
             }
-            if let Some(s) = self.score_shape_channel(word) {
+            if let Some(s) = self.score_shape_channel(word, mode, true) {
                 return Some(t.min(s));
             }
             return Some(t);
         }
-        self.score_shape_channel(word)
+        if unique_len == 2 {
+            return self
+                .score_two_letter_fallback(word)
+                .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY);
+        }
+        self.score_shape_channel(word, mode, true)
             .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
+    }
+
+    /// 2 字母高频全拼短词（如 `ta`/`ma`/`wo`/`ni`/`bu`/`qu`/`de`/`le`）单手边缘缩手兜底：
+    /// 仅在严格位置 DP 因首/尾端略超 `1.25` 键而落空时触发，要求首尾落在宽松端域（`1.65` 键）内、方向同向且弧长不过长，零堆分配。
+    fn score_two_letter_fallback(&self, word: &str) -> Option<f32> {
+        let bytes = word.as_bytes();
+        if bytes.len() != 2 || !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase() {
+            return None;
+        }
+        let first = usize::from(bytes[0] - b'a');
+        let last = usize::from(bytes[1] - b'a');
+        if first == last
+            || (self.lex_start_mask & (1u32 << first)) == 0
+            || (self.lex_end_mask & (1u32 << last)) == 0
+        {
+            return None;
+        }
+        let sc = self.centers[first];
+        let ec = self.centers[last];
+        let seg_dx = ec.0 - sc.0;
+        let seg_dy = ec.1 - sc.1;
+        let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
+        if seg_len < 0.5 {
+            return None;
+        }
+        let u_dx = self.end_point.0 - self.start_point.0;
+        let u_dy = self.end_point.1 - self.start_point.1;
+        let u_len = (u_dx * u_dx + u_dy * u_dy).sqrt();
+        if u_len < 0.45 {
+            return None;
+        }
+        // 方向同向约束，避免反向短划（如 `am` 误命中 `ma`）
+        let dir_cos = (u_dx * seg_dx + u_dy * seg_dy) / (u_len * seg_len);
+        if dir_cos < 0.45 {
+            return None;
+        }
+        // 弧长约束，避免明显多拐弯长划误落到 2 字母直连词
+        if self.stroke_arc_len > seg_len * 1.55 + 0.85 {
+            return None;
+        }
+        let start_d2 = (self.start_point.0 - sc.0).powi(2) + (self.start_point.1 - sc.1).powi(2);
+        let end_d2 = (self.end_point.0 - ec.0).powi(2) + (self.end_point.1 - ec.1).powi(2);
+        let endpoint_cost = (start_d2 + end_d2) / ALIGN_SCALE * ENDPOINT_ALIGN_WEIGHT;
+        // 计算轨迹中段点到理想线段 `sc -> ec` 的均方偏移
+        let inv_seg_sq = 1.0 / (seg_len * seg_len);
+        let mut line_d2_sum = 0.0f32;
+        for &(px, py) in &self.stroke_raw {
+            let t = (((px - sc.0) * seg_dx + (py - sc.1) * seg_dy) * inv_seg_sq).clamp(0.0, 1.0);
+            let qx = sc.0 + seg_dx * t;
+            let qy = sc.1 + seg_dy * t;
+            line_d2_sum += (px - qx).powi(2) + (py - qy).powi(2);
+        }
+        let mean_line_d2 = line_d2_sum / SHAPE_POINTS as f32;
+        if mean_line_d2 > 1.8 {
+            return None;
+        }
+        let dir_penalty = (1.0 - dir_cos).max(0.0) * 2.4;
+        let cost = 2.0 * LETTER_COST + endpoint_cost + mean_line_d2 * 2.2 + dir_penalty;
+        cost.is_finite().then_some(cost)
+    }
+
+    /// 英文词表双通道计分（对称复刻中文 SHARK2+Chaikin 圆角+带状 DTW 兜底）：
+    /// - 英文连续重复字母（如 `tomorrow` 的 `rr`、`letter` 的 `tt`）滑行时自然折叠不额外收重复罚分；
+    /// - 干净笔画上严格位置 DP 直接短路保真；大角度切弯或缩手长英文词由 SHARK2 形状+DTW 通道救援，并与中文保持同一量纲。
+    pub(crate) fn score_english_dual(&self, word: &str, mode: GlideDecodeMode) -> Option<f32> {
+        const SHAPE_OUT_OF_REACH_PENALTY: f32 = 1.5;
+        let tight = self.score(word);
+        let unique_len = word
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .filter(|&(i, &b)| i == 0 || word.as_bytes()[i - 1] != b)
+            .count();
+        if let Some(t) = tight {
+            if t <= SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE {
+                return Some(t);
+            }
+            if unique_len < 5 && t < unique_len as f32 * 1.45 {
+                return Some(t);
+            }
+            if let Some(s) = self.score_shape_channel(word, mode, false) {
+                return Some(t.min(s));
+            }
+            return Some(t);
+        }
+        self.score_shape_channel(word, mode, false)
+            .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
+    }
+
+    /// O(1) 宽松双通道位掩码预检，供 26×26 双端分桶内的英文词条剪枝。
+    #[inline]
+    pub(crate) fn matches_lexicon_masks(&self, letter_mask: u32, last: u8) -> bool {
+        (self.lex_end_mask & (1u32 << last)) != 0 && (letter_mask & !self.lex_near_mask) == 0
     }
 
     /// 评估单条理想模板折线（锐角或圆角）与用户轨迹的 SHARK2 形状 + 位置 DTW + 局部峰值偏移 + 切向 + 弧长代价。
@@ -495,8 +756,13 @@ impl GlideMatcher {
         cost.is_finite().then_some(cost)
     }
 
-    /// SHARK2 形状+方向+首尾锚点通道（支持 `>= 3` 独立键位，同步评估锐角与 Chaikin 圆角切弯模板，零堆分配）。
-    fn score_shape_channel(&self, word: &str) -> Option<f32> {
+    /// SHARK2 形状+方向+首尾锚点通道（支持 `>= 3` 独立键位，`Final` 模式同步评估锐角与 Chaikin 圆角切弯模板，`Preview` 仅评估锐角模板以省算力，零堆分配）。
+    fn score_shape_channel(
+        &self,
+        word: &str,
+        mode: GlideDecodeMode,
+        charge_repeats: bool,
+    ) -> Option<f32> {
         let bytes = word.as_bytes();
         if !(3..=MAX_GLIDE_LETTERS).contains(&bytes.len()) {
             return None;
@@ -523,7 +789,9 @@ impl GlideMatcher {
                 return None;
             }
             if idx == prev_idx {
-                repeats += 1;
+                if charge_repeats {
+                    repeats += 1;
+                }
                 continue;
             }
             coords[len] = self.centers[idx];
@@ -533,7 +801,12 @@ impl GlideMatcher {
         if len < 3 {
             return None;
         }
-        let sharp = self.eval_shape_template(&coords[..len], first, last, len, repeats, 0.0);
+        let pause_penalty = geometry::uncovered_pause_penalty(&self.pause_anchors, &coords[..len]);
+        let sharp = self.eval_shape_template(&coords[..len], first, last, len, repeats, pause_penalty);
+        // `Preview` 档若锐角模板已足够清晰则跳过圆角以省算力；锐角落空或代价偏高时仍补算圆角模板，减少拖动预览与抬手精解的跳词。
+        if mode == GlideDecodeMode::Preview && sharp.is_some_and(|s| s < 3.8) {
+            return sharp;
+        }
         let mut rounded_buf = [(0.0f32, 0.0f32); MAX_GLIDE_LETTERS * 2];
         let rlen = smooth_polyline_corners(&coords[..len], &mut rounded_buf);
         let rounded = self.eval_shape_template(
@@ -542,7 +815,7 @@ impl GlideMatcher {
             last,
             len,
             repeats,
-            SHAPE_ROUNDED_BIAS,
+            SHAPE_ROUNDED_BIAS + pause_penalty,
         );
         match (sharp, rounded) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -657,6 +930,7 @@ impl GlideMatcher {
     }
 
     /// O(1) 严格位置通道位掩码预检：与 `score` 内对终点键与可达字母集的判定完全等价，供英文滑行词表零分配剪枝。
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn matches_strict_masks(&self, letter_mask: u32, last: u8) -> bool {
         (self.end_mask & (1u32 << last)) != 0 && (letter_mask & !self.near_mask) == 0

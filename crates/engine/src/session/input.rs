@@ -147,8 +147,14 @@ pub(super) struct InputSession {
     pub glide_prefers_english: Option<bool>,
     /// 单手拇指滑行键心偏移在线自适应校准器（持久化到 `user_data/glide_calibration.json`）。
     pub glide_calibrator: crate::pinyin::glide::GlideKeyCalibrator,
-    /// 最近一笔待确认的纯中文单笔滑行轨迹，用于用户明确选词上屏后反算各键真实落点残差。
-    pub pending_glide_calibration: Option<super::glide::PendingGlideCalibration>,
+    /// 可选的零拷贝 mmap 滑行词库与 421×421 音节 Bigram 表（首次滑行时按需解析并共享进程缓存）。
+    pub glide_bin: Option<Option<Arc<crate::pinyin::glide::GlideLexiconBin>>>,
+    /// 个人词库自造词/调频词的 26 键全拼滑行轻量缓存（按 `msime_user.db` `MAX(rowid)` 惰性增量同步）。
+    pub glide_user_lexicon: super::glide::UserGlideLexiconCache,
+    /// 当前活跃组字中点按 + 滑行的轻量分段混合网格（含 `Typed` 与 `Stroke` 分段，兼作跨笔回溯、按笔退格与整句确认后的校准学习源）。
+    pub glide_lattice: Option<Box<super::glide::GlideStrokeLattice>>,
+    /// 当前输入尝试中被用户退格或取消拒绝的滑行读音/跨笔组合，避免紧随其后重滑时反复冒出同一误判（成功选词上屏后清空）。
+    pub rejected_glide_readings: Option<Box<Vec<String>>>,
     /// Caret-prefix decoding (overlays.md §7.6).
     pub prefix_active: bool,
     pub prefix_query_input: String,
@@ -283,7 +289,10 @@ impl InputSession {
             glide_calibrator: crate::pinyin::glide::GlideKeyCalibrator::load(
                 &paths.user("glide_calibration.json"),
             ),
-            pending_glide_calibration: None,
+            glide_bin: None,
+            glide_user_lexicon: super::glide::UserGlideLexiconCache::default(),
+            glide_lattice: None,
+            rejected_glide_readings: None,
             prefix_active: false,
             prefix_query_input: String::new(),
             prefix_candidates: Vec::new(),
@@ -530,12 +539,18 @@ impl InputSession {
             SchemeKey::Symbol(value)
         };
         // 必须在 `handle_key` 之前交出：它会同步刷新候选。只有双拼方案收，大写字母（辅助码）和标记不带触点。
+        if self.should_separate_typed_after_glide(value) {
+            let _ = self.engine.handle_key(SchemeKey::Apostrophe);
+        }
         if matches!(key, SchemeKey::Letter(letter) if letter.is_ascii_lowercase())
             || key == SchemeKey::Semicolon
         {
             self.engine.set_pending_touch(touch);
         }
         let changed = self.engine.handle_key(key);
+        if changed {
+            self.sync_glide_lattice_after_edit();
+        }
         self.update_mixed_candidates();
         // A key the scheme ignores (a fifth wubi letter, a second apostrophe) leaves the preedit alone and goes back to the host.
         if !changed {
@@ -1145,6 +1160,7 @@ impl InputSession {
             }
             Command::Cancel => {
                 // Nothing reached the host, so the chain still ends where it did; only the composition is over.
+                self.record_rejected_glide_tail();
                 self.reset_composition();
                 self.chain.same_composition = false;
                 KeyResult::handled()
@@ -1778,7 +1794,7 @@ impl InputSession {
     pub fn reset_composition(&mut self) {
         self.glide_candidates = None;
         self.glide_selection_pending = false;
-        self.pending_glide_calibration = None;
+        self.glide_lattice = None;
         self.date_time_menu_page = None;
         self.helpcode_entry = None;
         self.caret = None;
@@ -1837,6 +1853,7 @@ impl InputSession {
         self.helpcode_entry = None;
         self.end_uppercase_run();
         self.chain.reset();
+        self.rejected_glide_readings = None;
         // A list reordered for the forgotten context must not stay on screen.
         if self.personal_reranked {
             self.update_mixed_candidates();
@@ -2408,7 +2425,12 @@ impl InputSession {
             self.local_preedit.pop();
             return KeyResult::handled().with_diagnostic(self.update_local_candidates());
         }
+        let strip_auto_glide_sep = self.has_single_typed_after_glide_separator();
         self.engine.handle_key(SchemeKey::Backspace);
+        if strip_auto_glide_sep && self.raw_with_cases().ends_with('\'') {
+            self.engine.handle_key(SchemeKey::Backspace);
+        }
+        self.sync_glide_lattice_after_edit();
         self.update_mixed_candidates();
         self.discard_abandoned_phrase_progress();
         self.invalidate_online_requests();

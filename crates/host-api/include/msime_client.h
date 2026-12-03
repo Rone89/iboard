@@ -1015,6 +1015,9 @@ char *msime_client_set_nine_key_filter(uint64_t session, bool single_character,
  * View.requires_candidate_selection 为 true 时，组字等待用户明确选词；缺省 false。
  * 宿主确认键可发送 MSIME_COMMIT_CANDIDATE 选择高亮项，不能发送原文提交或结束组字代替选词。 */
 char *msime_client_glide(uint64_t session, const uint8_t *request, size_t length);
+/* 导出当前会话在指定姿态（竖屏/横屏）下学到的 26 键滑行归一化拇指偏移（52 个 float：a..z 依次为 dx, dy，单位为键宽/键高），
+ * 供外部滑行引擎（如 GlideBeam）与内置校准器共享键心补偿。尚未达到起效门槛或参数无效时返回 false。 */
+bool msime_client_glide_calibration_offsets(uint64_t session, bool landscape, float *out_xy_pairs_52);
 enum MsimeCandidateEdge { MSIME_FIRST_HAN = 0, MSIME_LAST_HAN = 1 };
 /* Engine selects one Han character and clears composition on success.
  * A candidate without Han text is unhandled and keeps composition; no fallback

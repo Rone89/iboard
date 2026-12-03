@@ -3,6 +3,11 @@
 //! The digits stay the composition: a chosen spelling only rewrites its span of digits and is remembered in `locked`, and every candidate's `pinyin` is the run of digits it consumes, so selection advances the same way whichever reading produced the row.
 
 mod glide;
+mod glide_adapt;
+mod glide_lattice;
+mod glide_lexicon;
+mod glide_lm;
+mod glide_prune;
 mod grid_helpcode;
 
 pub(crate) use glide::is_nine_key_geometry;
@@ -386,6 +391,10 @@ pub struct NineKeySession {
     rescoring_context: String,
     /// 键盘模型，`neural_keyboard` 打开后第一次重排时加载；内层 `None` 是模型读不到。九键不让词库在每条切分里各重排一次，见 `rerank_sentences`。
     keyboard: Option<Option<NeuralReranker>>,
+    /// 宿主经 `Session::set_sentence_scorer` 传入的共享键盘模型打分器（真实移动端开启「整句联想增强」时挂载，供九键滑行零额外内存复用）。
+    sentence_scorer: crate::ordering::SentenceScorerHandle,
+    /// 九键滑行贝叶斯 PMI 消歧的无条件对数概率缓存（`word -> log P(word | "")`，上限 512 项，切换模型时清空）。
+    glide_lm_uncond_cache: HashMap<String, f32>,
     /// 键盘模型最近几次给出的整句顺序，最新的在后，见 `rerank_sentences`。换掉模型（关掉 `neural_keyboard`）时清空。
     rerank_cache: Vec<RerankEntry>,
     /// 把选中的词记进 26 键共用的个人上下文模型（`SessionOptions::personal_context`，还要 `learning`），简拼行据此把用户用过的词排到前面（#6185）。
@@ -429,6 +438,10 @@ pub struct NineKeySession {
     single_character_only: bool,
     /// Opened on first use.
     dictionary: Option<QuanpinDictionary>,
+    /// 懒加载的零拷贝 `msime-glide.bin`（含词前缀树与音节二元表），供九键滑行拼音展开剪枝复用。
+    glide_bin: Option<Option<std::sync::Arc<crate::pinyin::glide::GlideLexiconBin>>>,
+    /// 包内只读资源回退目录（主资源指向在线更新包时，仍能从随包目录找到 `glide-lexicon/msime-glide.bin`）。
+    helpcode_fallback_resources: Option<PathBuf>,
     /// 每个音节及其前缀的频度，`SyllablePrior::shipped` 在第一次查词前按内嵌的音节频度表建好，给切分路径排序用。
     prior: Option<SyllablePrior<'static>>,
     english: Option<EnglishDictionary>,
@@ -460,8 +473,30 @@ pub struct NineKeySession {
     glide_alt_offset: usize,
     glide_alt_base_digits: String,
     glide_alt_spellings: Vec<(String, String)>,
+    /// 连续多笔九键滑行时保留的前序备选整词前缀 `(canonical_pinyin, full_digits)`，供第 3 笔及后续续滑回溯（如 `以后+与` -> `周雨彤`）。
+    glide_prefix_alts: Vec<(String, String)>,
+    /// 连续多笔九键滑行的紧凑词网格笔段队列（对标 Gboard Multi-Stroke Word Lattice），支持任意 2–6 笔联合 Viterbi 回溯。
+    glide_strokes: Vec<glide_lattice::GlideStrokeSegment>,
+    /// 九键 8 键分横竖屏拇指偏移校准器与个人滑行词频（惰性从 `nine_key_glide_calibration.json` 载入）。
+    glide_calibrator: Option<glide_adapt::NineKeyGlideCalibrator>,
+    /// 当前活跃的九键滑行轨迹快照，供取消/删空记录拒绝与确认选词后反算键心偏移。
+    active_glide_stroke: Option<glide_adapt::ActiveNineKeyGlideStroke>,
+    /// 九键滑行落笔后紧接点按数字键时自动插入的音节分隔偏移，供回删首枚追加数字时同步清除自动 `'`。
+    auto_glide_split: Option<usize>,
+    /// 最近一次已上屏的九键滑行 `(word, canonical_pinyin)`，供秒删回滚（`undo_last_learning`）同步记为误滑拒绝。
+    last_committed_glide: Option<(String, String)>,
+    /// 当前输入尝试中被用户取消或退格拒绝的滑行词/读音，成功选词上屏或切换输入框后清空。
+    rejected_glide: glide_adapt::NineKeyRejectedGlide,
     /// 最近一次九键选词产生的自动学习记录，用于上屏后秒删一键回滚防误学。
     last_learning: Option<LastNineKeyLearning>,
+}
+
+impl Drop for NineKeySession {
+    fn drop(&mut self) {
+        if let Some(cal) = self.glide_calibrator.as_mut() {
+            cal.save_if_dirty(&self.paths.user("nine_key_glide_calibration.json"));
+        }
+    }
 }
 
 /// 九键最近一次选词的自动学习快照（只记录非手动置顶的自动权重/槽位/个人计数变更）。
@@ -552,6 +587,8 @@ impl NineKeySession {
             first_page_rows: FirstPageRows::default(),
             rescoring_context: String::new(),
             keyboard: None,
+            sentence_scorer: crate::ordering::SentenceScorerHandle::default(),
+            glide_lm_uncond_cache: HashMap::new(),
             rerank_cache: Vec::new(),
             personal_context: true,
             remember_recent: true,
@@ -578,6 +615,8 @@ impl NineKeySession {
             pinyin,
             single_character_only,
             dictionary: None,
+            glide_bin: None,
+            helpcode_fallback_resources: None,
             prior: None,
             english: None,
             english_pattern: String::new(),
@@ -594,6 +633,13 @@ impl NineKeySession {
             glide_alt_offset: 0,
             glide_alt_base_digits: String::new(),
             glide_alt_spellings: Vec::new(),
+            glide_prefix_alts: Vec::new(),
+            glide_strokes: Vec::new(),
+            glide_calibrator: None,
+            active_glide_stroke: None,
+            auto_glide_split: None,
+            last_committed_glide: None,
+            rejected_glide: glide_adapt::NineKeyRejectedGlide::default(),
             last_learning: None,
         }
     }
@@ -604,6 +650,14 @@ impl NineKeySession {
             self.stroke = None;
         }
         self.stroke_dictionary = path;
+    }
+
+    /// 配置只读资源回退目录：当在线更新目录未附带 `glide-lexicon/msime-glide.bin` 时从包内目录加载。
+    pub fn set_helpcode_fallback_resources(&mut self, path: Option<PathBuf>) {
+        if self.helpcode_fallback_resources != path {
+            self.glide_bin = None;
+        }
+        self.helpcode_fallback_resources = path;
     }
 
     /// 和 26 键共用的 emoji、颜文字混排开关；与英文选项一样只在建会话时设置。
@@ -640,6 +694,7 @@ impl NineKeySession {
         if !association.neural_keyboard {
             self.keyboard = None;
             self.rerank_cache.clear();
+            self.glide_lm_uncond_cache.clear();
         }
         let dictionary_association = self.dictionary_association();
         if let Some(dictionary) = self.dictionary.as_mut() {
@@ -648,6 +703,18 @@ impl NineKeySession {
         }
         if self.active() {
             self.refresh();
+        }
+    }
+
+    /// 接收宿主挂载的共享键盘神经模型打分器，供九键滑行语境消歧与多笔整句重排零额外内存复用。
+    pub fn set_sentence_scorer(
+        &mut self,
+        scorer: Option<std::sync::Arc<dyn crate::ordering::SentenceScorer>>,
+    ) {
+        let next = crate::ordering::SentenceScorerHandle(scorer);
+        if self.sentence_scorer != next {
+            self.sentence_scorer = next;
+            self.glide_lm_uncond_cache.clear();
         }
     }
 
@@ -714,9 +781,17 @@ impl NineKeySession {
         self.refresh();
     }
 
+    /// 清空当前输入尝试中的九键误滑拒绝记忆（切换输入框、移动光标或切换键盘模式时调用，防止跨输入框串扰）。
+    pub fn clear_rejected_glide(&mut self) {
+        self.rejected_glide.clear();
+        self.last_committed_glide = None;
+    }
+
     /// 换一种网格。已打的组码和整句种子都是按原来的网格编的，所以先结束组字，再丢掉种子。
     pub fn set_grid(&mut self, grid: KeyGrid) {
+        self.active_glide_stroke = None;
         self.command(Command::Cancel);
+        self.clear_rejected_glide();
         self.sentence_seeds.clear();
         self.grid = grid;
     }
@@ -757,13 +832,31 @@ impl NineKeySession {
             return KeyResult::handled()
                 .with_diagnostic(Some(diagnostics::NINE_KEY_DIGIT_LIMIT.to_string()));
         }
+        let had_trailing_glide = self.active_glide_stroke.is_some();
+        let prev_auto_split = self.auto_glide_split;
         self.clear_glide_alt_spellings();
+        self.active_glide_stroke = None;
         self.browse_spelling = None;
         let caret = self.caret_position();
         self.unlock_from(caret);
         if caret == self.locked_length() {
             // 插在选了首字母的那一位前面：新数字成了下一个音节的开头，首字母是给原来那一位选的。
             self.initial = None;
+        }
+        if had_trailing_glide
+            && self.grid == KeyGrid::NineKey
+            && !self.english_only
+            && self.pinyin
+            && caret == self.digits.len()
+            && caret > 0
+            && !self.on_lock_boundary(caret)
+            && !self.splits.contains(&caret)
+        {
+            let at = self.splits.partition_point(|&split| split < caret);
+            self.splits.insert(at, caret);
+            self.auto_glide_split = Some(caret);
+        } else if prev_auto_split.is_some_and(|s| s < caret) && caret == self.digits.len() {
+            self.auto_glide_split = prev_auto_split;
         }
         self.digits.insert(caret, char::from(digit));
         // 光标前紧挨着的切分留在新数字前面（`94'|26` 打 5 是 `94'5|26`），光标后的切分随数字后移。
@@ -1070,6 +1163,7 @@ impl NineKeySession {
             && !selected_is_initials
             && selected_pinyin_length == self.digits.len()
             && self.remember_recent
+            && self.active_glide_stroke.is_none()
         {
             if index != 0 && selected_fixed_position == 0 {
                 let ctx = self.ranking_context();
@@ -1112,7 +1206,37 @@ impl NineKeySession {
                 }
             }
         }
+        let confirmed_glide_stroke = self.active_glide_stroke.take();
         self.consume(selected_pinyin_length);
+        if self.learning {
+            if let Some(ref stroke) = confirmed_glide_stroke {
+                if stroke.digits_offset == 0
+                    && !stroke.sample_points.is_empty()
+                    && !selected_canonical_pinyin.is_empty()
+                    && !self.active()
+                {
+                    let cal_path = self.paths.user("nine_key_glide_calibration.json");
+                    let cal = self.glide_calibrator.get_or_insert_with(|| {
+                        glide_adapt::NineKeyGlideCalibrator::load_or_default(&cal_path)
+                    });
+                    if cal.observe_confirmed_stroke(
+                        stroke,
+                        &selected_word,
+                        &selected_canonical_pinyin,
+                    ) && cal.should_flush()
+                    {
+                        cal.save_if_dirty(&cal_path);
+                    }
+                }
+            }
+        }
+        if !self.active() {
+            self.rejected_glide.clear();
+            self.last_committed_glide = confirmed_glide_stroke
+                .map(|_| (selected_word.to_string(), selected_canonical_pinyin.clone()));
+        } else {
+            self.last_committed_glide = None;
+        }
         let mut personal_transitions = Vec::new();
         if self.learning {
             let (learned, stored) =
@@ -1240,6 +1364,11 @@ impl NineKeySession {
 
     /// 撤销最近一次九键选词产生的自动学习（调频权重、第 1 槽最近选择、个人计数）。
     pub fn undo_last_learning(&mut self, expected_word: &str) -> bool {
+        if let Some((word, reading)) = self.last_committed_glide.take() {
+            if expected_word.is_empty() || word == expected_word {
+                self.rejected_glide.record(&word, &reading);
+            }
+        }
         let matches = self.last_learning.as_ref().is_some_and(|record| {
             expected_word.is_empty() || record.committed_word == expected_word
         });
@@ -1336,6 +1465,8 @@ impl NineKeySession {
             }
             index = 0;
         }
+        self.active_glide_stroke = None;
+        self.rejected_glide.clear();
         self.command(Command::Cancel);
         KeyResult::committed(commit).with_diagnostic(diagnostic)
     }
@@ -1347,6 +1478,7 @@ impl NineKeySession {
         if let Some(result) = self.grid_helpcode_command(command) {
             return result;
         }
+        let mut rejected_candidate: Option<(String, String)> = None;
         match command {
             Command::CommitCandidate => return self.select(0),
             Command::CommitRaw => {
@@ -1362,7 +1494,12 @@ impl NineKeySession {
                 self.clear_composition();
                 return KeyResult::committed(raw);
             }
-            Command::Cancel => self.clear_composition(),
+            Command::Cancel => {
+                if let Some(stroke) = self.active_glide_stroke.take() {
+                    rejected_candidate = Some((stroke.top_word, stroke.top_reading));
+                }
+                self.clear_composition();
+            }
             // 光标在末尾时退格撤销最后一步：刚选的首字母、数字全部锁定时的最后一次锁定、末尾的切分，都没有时才删数字。锁定之后还有没锁定的数字时，删的是数字而不是锁定。
             // 光标移进数字中间时退格是在那里改字：先删光标前的切分，再删光标前的数字，光标在开头时什么也不删；不撤销首字母和锁定，那是「撤销最后一步」，而用户把光标移过去是要改那里的数字。
             Command::Backspace => {
@@ -1381,13 +1518,31 @@ impl NineKeySession {
                 } else if let Some(at) = self.splits.iter().position(|&split| split == caret) {
                     self.splits.remove(at);
                 } else if caret > 0 {
+                    let prev_auto_split = self.auto_glide_split;
+                    if self.digits.len() == 1 {
+                        if let Some(stroke) = self.active_glide_stroke.take() {
+                            rejected_candidate = Some((stroke.top_word, stroke.top_reading));
+                        }
+                    }
                     self.remove_digit(caret - 1);
                     self.set_caret(caret - 1);
+                    if at_end && prev_auto_split == Some(caret - 1) {
+                        if let Some(pos) = self.splits.iter().position(|&s| s == caret - 1) {
+                            self.splits.remove(pos);
+                        }
+                    } else if at_end && prev_auto_split.is_some_and(|s| s < caret - 1) {
+                        self.auto_glide_split = prev_auto_split;
+                    }
                 }
             }
             Command::DeleteForward => {
                 let caret = self.caret_position();
                 if caret < self.digits.len() {
+                    if self.digits.len() == 1 {
+                        if let Some(stroke) = self.active_glide_stroke.take() {
+                            rejected_candidate = Some((stroke.top_word, stroke.top_reading));
+                        }
+                    }
                     self.remove_digit(caret);
                     self.set_caret(caret);
                 }
@@ -1408,6 +1563,9 @@ impl NineKeySession {
         }
         if !self.active() {
             // 数字删光了，组字结束：锁定、切分、首字母、光标和正在拼的词都不再有意义。
+            if let Some((word, reading)) = rejected_candidate {
+                self.rejected_glide.record(&word, &reading);
+            }
             self.clear_composition();
         }
         self.refresh();
@@ -1419,6 +1577,9 @@ impl NineKeySession {
         self.glide_alt_offset = 0;
         self.glide_alt_base_digits.clear();
         self.glide_alt_spellings.clear();
+        self.glide_prefix_alts.clear();
+        self.glide_strokes.clear();
+        self.auto_glide_split = None;
     }
 
     /// 结束这次组字：数字连同锁定、撤销记录、切分、首字母、光标和正在拼的词一起清掉。
@@ -1435,12 +1596,16 @@ impl NineKeySession {
         self.initial = None;
         self.caret = None;
         self.clear_glide_alt_spellings();
+        self.active_glide_stroke = None;
         self.reset_phrase();
     }
 
     /// 删掉 `index` 处的数字：盖住它的锁定拼写和其后的锁定一起解除，其后的切分前移一位；前移后重合的、落到锁定范围或开头的切分丢掉。删的是选了首字母的那一位、或者删完没有未锁定的数字时，首字母一起丢掉；删的是它后面的数字时首字母留着，删到比选字母时少的数字后退格不再撤销它（与在末尾退格相同）。
     fn remove_digit(&mut self, index: usize) {
         self.clear_glide_alt_spellings();
+        if let Some(stroke) = self.active_glide_stroke.as_mut() {
+            stroke.sample_points.clear();
+        }
         self.browse_spelling = None;
         let anchor = self.locked_length();
         self.unlock_from(index);
@@ -1635,6 +1800,35 @@ impl NineKeySession {
                 preedit.replace_range(at..=at, initial_text);
             }
         }
+        let (candidate_readings, candidate_spellings) =
+            if self.browse_spelling.is_some() || self.candidates.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let locked_key = self.locked.join("'");
+                let unlocked_digit_count = self.digits.get(locked_length..).map_or(0, str::len);
+                let mut readings = Vec::with_capacity(self.candidates.len());
+                let mut spellings = Vec::with_capacity(self.candidates.len());
+                let mut tail_cache: Vec<Option<Option<String>>> = Vec::new();
+                for (index, item) in self.candidates.iter().enumerate() {
+                    if index == 0 {
+                        readings.push(self.reading.clone());
+                    } else {
+                        let mut row_reading = String::new();
+                        self.write_reading_with_tail(
+                            Some(item),
+                            &mut row_reading,
+                            Some(&mut tail_cache),
+                        );
+                        readings.push(row_reading);
+                    }
+                    let spelling =
+                        Self::preferred_spelling_for(item, &locked_key, unlocked_digit_count)
+                            .unwrap_or_default()
+                            .to_owned();
+                    spellings.push(spelling);
+                }
+                (readings, spellings)
+            };
         SessionSnapshot {
             prediction: false,
             scheme: if matches!(
@@ -1656,6 +1850,8 @@ impl NineKeySession {
                 .grid_helpcode_choices()
                 .unwrap_or_else(|| self.spellings.clone()),
             nine_key_reading: self.reading.clone(),
+            nine_key_candidate_readings: candidate_readings,
+            nine_key_candidate_spellings: candidate_spellings,
             nine_key_single_character: self.single_character,
             nine_key_strokes: self.strokes.clone(),
             grid_helpcode_display: self.grid_helpcode_display(),
@@ -2112,24 +2308,7 @@ impl NineKeySession {
         // One digit is predictive; after that, keep a likely reading visible
         // only once its digits are complete. An unfinished longer syllable
         // must not hide readings already spelled in full.
-        if let Some(front) = candidates.first() {
-            let offset = if locked_key.is_empty() {
-                0
-            } else {
-                locked_key.len() + 1
-            };
-            if let Some(rest) = front.canonical_pinyin.get(offset..) {
-                let preferred = rest.split('\'').next().unwrap_or_default();
-                if unlocked_digit_count < 2 || preferred.len() <= unlocked_digit_count {
-                    if let Some(found) = self.spellings.iter().position(|s| s == preferred) {
-                        self.spellings[..=found].rotate_right(1);
-                    }
-                }
-            }
-        }
-        let mut reading = std::mem::take(&mut self.reading);
-        self.write_reading(candidates.first(), &mut reading);
-        self.reading = reading;
+        self.sync_reading_and_spellings(candidates.first(), &locked_key, unlocked_digit_count);
         if self.mixed_candidates_enabled
             && self.locked.is_empty()
             && self.browse_spelling.is_none()
@@ -2535,7 +2714,69 @@ impl NineKeySession {
         reading
     }
 
+    /// 提取候选在当前未锁定首音节位置上的对应拼音，供刷新、滑行后置重排和快照对齐复用。
+    fn preferred_spelling_for<'a>(
+        front: &'a WordItem,
+        locked_key: &str,
+        unlocked_digit_count: usize,
+    ) -> Option<&'a str> {
+        let offset = if locked_key.is_empty() {
+            0
+        } else {
+            locked_key.len() + 1
+        };
+        let rest = front.canonical_pinyin.get(offset..)?;
+        let preferred = rest.split('\'').next().unwrap_or_default();
+        if !preferred.is_empty() && (unlocked_digit_count < 2 || preferred.len() <= unlocked_digit_count)
+        {
+            Some(preferred)
+        } else {
+            None
+        }
+    }
+
+    /// 把指定首候选对应的未锁定首音节旋到 `self.spellings[0]` 并刷新 `self.reading`。
+    fn sync_reading_and_spellings(
+        &mut self,
+        front: Option<&WordItem>,
+        locked_key: &str,
+        unlocked_digit_count: usize,
+    ) {
+        if let Some(front) = front {
+            if let Some(preferred) =
+                Self::preferred_spelling_for(front, locked_key, unlocked_digit_count)
+            {
+                if let Some(found) = self.spellings.iter().position(|s| s == preferred) {
+                    self.spellings[..=found].rotate_right(1);
+                }
+            }
+        }
+        let mut reading = std::mem::take(&mut self.reading);
+        self.write_reading(front, &mut reading);
+        self.reading = reading;
+    }
+
+    /// 滑行后置候选重排/并入完成后，按当前 `self.candidates[0]` 同步 `self.reading` 与 `self.spellings`。
+    pub(super) fn sync_reading_and_spellings_from_leader(&mut self) {
+        let front = self.candidates.first().cloned();
+        let locked_key = self.locked.join("'");
+        let unlocked_digit_count = self
+            .digits
+            .get(self.locked_length()..)
+            .map_or(0, str::len);
+        self.sync_reading_and_spellings(front.as_ref(), &locked_key, unlocked_digit_count);
+    }
+
     fn write_reading(&self, front: Option<&WordItem>, reading: &mut String) {
+        self.write_reading_with_tail(front, reading, None);
+    }
+
+    fn write_reading_with_tail(
+        &self,
+        front: Option<&WordItem>,
+        reading: &mut String,
+        mut tail_cache: Option<&mut Vec<Option<Option<String>>>>,
+    ) {
         reading.clear();
         let Some(front) = front else {
             return;
@@ -2612,9 +2853,34 @@ impl NineKeySession {
         let mut start = covered.min(self.digits.len());
         if start < self.digits.len() {
             reading.push('\'');
-            if self.write_tail_spelling(start, reading) {
-                return;
-            }
+            let cached_tail = if let Some(cache) = tail_cache.as_deref_mut() {
+                if cache.len() <= start {
+                    cache.resize(self.digits.len() + 1, None);
+                }
+                if let Some(entry) = &cache[start] {
+                    match entry {
+                        Some(tail) => {
+                            reading.push_str(tail);
+                            return;
+                        }
+                        None => false,
+                    }
+                } else {
+                    let before = reading.len();
+                    let ok = self.write_tail_spelling(start, reading);
+                    cache[start] = Some(ok.then(|| reading[before..].to_owned()));
+                    if ok {
+                        return;
+                    }
+                    false
+                }
+            } else {
+                if self.write_tail_spelling(start, reading) {
+                    return;
+                }
+                false
+            };
+            let _ = cached_tail;
             for &split in &self.splits {
                 if split > start && split < self.digits.len() {
                     reading.push_str(&self.digits[start..split]);
@@ -2808,6 +3074,7 @@ impl NineKeySession {
     fn consume(&mut self, count: usize) {
         let count = count.min(self.digits.len());
         self.clear_glide_alt_spellings();
+        self.active_glide_stroke = None;
         self.browse_spelling = None;
         self.digits.drain(..count);
         // 选词学习可能刚改了英文权重。

@@ -186,6 +186,11 @@ impl QuanpinEngine {
             .best_weights_with_context(keys, extra_context)
     }
 
+    /// 批量计算中文候选词在当前上文与个人模型下的对数语境加成（供滑行跨拼音联合重排使用）。
+    pub fn context_log_bonuses(&self, words: &[&str], extra_context: Option<&str>) -> Vec<f32> {
+        self.dictionary.context_log_bonuses(words, extra_context)
+    }
+
     /// 按起手字母借用滑行高频词表缓存（首次按需懒加载）。
     pub fn with_glide_lexicon_for_initials(
         &self,

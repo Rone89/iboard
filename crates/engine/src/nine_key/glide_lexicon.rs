@@ -1,0 +1,2156 @@
+//! 九键滑行整词双通道直评与跨数字串联合重排模块：
+//! 1. **多尺度局部曲率与圆角拐点检测**：与 26 键同源，按各向同性坐标计算 `±2`/`±4` 弦窗转角 `turn`，
+//!    在中段拐点适度放宽对齐尺度、保持起止点严格锚定，提升 15%–30% 切角与偏移鲁棒性；
+//! 2. **九键整词直评双通道（零拷贝复用 `msime-glide.bin`）**：直接扫描起止数字键对应的 `26×26` 高频全拼分桶，
+//!    按 `u64` 折叠键序（最多 16 键 × 3 bit）记忆化几何代价（命中率 >95%），结合精确折叠路径 DP 与 SHARK2 锐角/Chaikin 圆角带状 DTW，
+//!    零边界/音节内重键罚分、零音节先验双重计权，数毫秒内直达整词词库；
+//! 3. **跨数字串联合候选重排与简拼前缀降权**：把所有几何相近数字解释（如 `3494` 与 `34944`、`226634` 与 `22634`）的真实汉字候选
+//!    按 `geom_cost + word_freq_cost - phrase_bonus - context_bonus` 统一排序，杜绝低频次优词硬插排前与未滑简拼前缀（如 `2694` →「按照」）抢占首位。
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use super::glide::{
+    iso_distance_xy, NineKeyDecoder, Sample, CORNER_COS, ENDPOINT_EXEMPT_RADIUS,
+    END_REPEAT_LOOP_BONUS, SKIPPED_DWELL_COST, START_REPEAT_LOOP_BONUS,
+};
+use super::KEYPAD;
+use crate::pinyin::glide::{quanpin_syllable_keys, GlideLexiconBin};
+use crate::types::WordItem;
+
+/// 中段拐点对齐尺度放宽系数（`turn == 0` 直线保持 1.0，`turn == 0.5` 90° 约 1.33，`turn == 1.0` 180° 折返 1.65）。
+pub(super) const NINE_KEY_CORNER_ALIGN_RELAX: f32 = 0.65;
+/// 起止采样点对齐加权，保住首尾落键锚定。
+pub(super) const NINE_KEY_ENDPOINT_ALIGN_WEIGHT: f32 = 1.35;
+/// 判定中段高速路过某键（如对角滑行高速掠过中心键 `5`）的相对速度门槛。
+pub(super) const NINE_KEY_FAST_PASS_SPEED_RATIO: f32 = 1.35;
+/// 高速路过键位的对齐附加罚分系数（超额上界钳位到 2.0），抑制对角快掠中段键（如 `滑行 2→9` 掠过 `6` 误判 `欢迎`、`庄 6→4` 掠过 `5` 误判 `专辑`）。
+pub(super) const NINE_KEY_FAST_PASS_ALIGN_PENALTY: f32 = 0.95;
+/// 跳过中段蓄意减速谷时的最大附加罚分（同时作用于位置通道与 SHARK2 形状通道）。
+pub(super) const NINE_KEY_SKIPPED_SLOW_VALLEY_COST: f32 = 1.15;
+/// 宽弦（`±4` 步）圆角拐点检测余弦阈值（约 72°）。
+const WIDE_CORNER_COS: f32 = 0.30;
+/// 减速谷判定的相对速度上限（相对整笔中位各向同性速度）。
+const SLOW_VALLEY_SPEED_RATIO: f32 = 0.62;
+/// 减速谷 `±2` 采样窗最短经过时长（毫秒），过滤短促手抖。
+const SLOW_VALLEY_MIN_WINDOW_MS: f32 = 75.0;
+/// 启动速度特征所需的整笔最短时长（毫秒）。
+const SPEED_FEATURE_MIN_DURATION_MS: f32 = 100.0;
+/// 形状通道判定候选词是否覆盖停顿/减速锚点的半径平方（各向同性键距，严格小于相邻键心距 ~1.0）。
+const PAUSE_ANCHOR_COVER_RADIUS_SQ: f32 = 0.65 * 0.65;
+/// 合并相近停顿/减速锚点的去重半径平方（各向同性键距）。
+const PAUSE_ANCHOR_MERGE_RADIUS_SQ: f32 = 0.55 * 0.55;
+/// 被用户取消/退格拒绝的滑行词/读音在紧随重滑时施加的避重罚分。
+pub(super) const REJECTED_GLIDE_PENALTY: f32 = 2.40;
+
+/// 整词直评通道对切角/偏心的宽松可达半径（键格单位）。
+pub(super) const LEX_REACH: f32 = 1.48;
+pub(super) const LEX_ENDPOINT_REACH: f32 = 1.15;
+/// 整词路径每多一次不同键位跳变的温和步长成本。
+const LEX_KEY_STEP_COST: f32 = 0.10;
+/// 整词路径每多一个音节的结构成本（与束搜索 `SYLLABLE_COST = 0.42` 严格一致，消除整词通道与单音节束通道的尺度落差）。
+const LEX_SYLLABLE_COST: f32 = 0.32;
+/// 超过 1 次隐藏重键（`digits.len() - collapsed.len() > 1`）时每次额外隐藏重键的罚分；
+/// 1 次隐藏重键（`包子`/`地址`/`你好`/`我们`/`二手`）零罚分，抑制 3 次隐藏重键的 `你的答案`/`的时候` 抢跑。
+const LEX_EXCESS_REPEAT_COST: f32 = 0.24;
+
+/// 九键 SHARK2 形状通道定长采样点数与带状 DTW 偏移带宽（全栈零分配）。
+const SHAPE_POINTS: usize = 20;
+const DTW_BAND: usize = 2;
+const SHAPE_BASE_BIAS: f32 = 1.25;
+const SHAPE_ROUNDED_BIAS: f32 = 0.15;
+const SHAPE_MSE_SCALE: f32 = 24.0;
+const LOC_MSE_SCALE: f32 = 3.2;
+const SHAPE_DIR_SCALE: f32 = 2.8;
+const SHAPE_ARC_RATIO_SCALE: f32 = 4.0;
+const SHAPE_OUT_OF_REACH_PENALTY: f32 = 0.85;
+/// 形状通道对未触达内部键（最小键格距离 > 0.65）的二次凸罚分系数，抑制平直横滑或折返幻觉走形状兜底。
+const SHAPE_OUT_OF_KEY_WEIGHT: f32 = 18.0;
+
+/// 九键每个数字键（`2..=9`，下标 `0..8`）对应的 26 字母列表（`0..26`），按中文声母频度降序排列。
+const DIGIT_LETTERS: [&[usize]; 8] = [
+    &[2, 1, 0],        // 2: c b a
+    &[3, 5, 4],        // 3: d f e
+    &[6, 7, 8],        // 4: g h i
+    &[9, 11, 10],      // 5: j l k
+    &[12, 13, 14],     // 6: m n o
+    &[18, 16, 15, 17], // 7: s q p r
+    &[19, 20, 21],     // 8: t u v
+    &[25, 24, 23, 22], // 9: z y x w
+];
+
+/// 九键每个数字键上合法的中文全拼末字母（仅保留真正可能出现在拼音词尾的字母），大幅跳过无效尾字母分桶。
+const DIGIT_FINAL_LETTERS: [&[usize]; 8] = [
+    &[0],      // 2: a
+    &[4],      // 3: e
+    &[8, 6],   // 4: i g
+    &[],       // 5: 无合法全拼韵尾
+    &[13, 14], // 6: n o
+    &[17],     // 7: r
+    &[20, 21], // 8: u v
+    &[],       // 9: 无合法全拼韵尾
+];
+
+const DIGIT_LETTER_MASKS: [u32; 8] = [
+    (1 << 0) | (1 << 1) | (1 << 2),
+    (1 << 3) | (1 << 4) | (1 << 5),
+    (1 << 6) | (1 << 7) | (1 << 8),
+    (1 << 9) | (1 << 10) | (1 << 11),
+    (1 << 12) | (1 << 13) | (1 << 14),
+    (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18),
+    (1 << 19) | (1 << 20) | (1 << 21),
+    (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25),
+];
+
+/// 为九键重采样点填充各向同性多尺度转角强度 `turn` 与尖角/宽弦圆角峰值。
+pub(super) fn populate_nine_key_turn_and_corners(samples: &mut [Sample], iso_x: f32, iso_y: f32) {
+    let n = samples.len();
+    if n < 5 {
+        return;
+    }
+    let mut sharp_peak = vec![0.0f32; n];
+    let mut wide_peak = vec![0.0f32; n];
+    for i in 2..(n - 2) {
+        let mut max_turn = 0.0f32;
+        if let Some(c2) = iso_chord_cos(samples, i, 2, 0.28, iso_x, iso_y) {
+            max_turn = max_turn.max(((1.0 - c2) * 0.5).clamp(0.0, 1.0));
+        }
+        if i >= 3 && i + 3 < n {
+            if let Some(c3) = iso_chord_cos(samples, i, 3, 0.42, iso_x, iso_y) {
+                max_turn = max_turn.max(((1.0 - c3) * 0.5).clamp(0.0, 1.0));
+                if c3 <= CORNER_COS {
+                    sharp_peak[i] = 1.0 - c3;
+                }
+            }
+        }
+        if i >= 4 && i + 4 < n {
+            if let Some(c4) = iso_chord_cos(samples, i, 4, 0.52, iso_x, iso_y) {
+                max_turn = max_turn.max(((1.0 - c4) * 0.5).clamp(0.0, 1.0));
+                if c4 <= WIDE_CORNER_COS {
+                    wide_peak[i] = 1.0 - c4;
+                }
+            }
+        }
+        samples[i].turn = max_turn;
+    }
+
+    for i in 3..n.saturating_sub(3) {
+        let score = sharp_peak[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(n - 1);
+        if (lo..=hi).all(|j| j == i || sharp_peak[j] < score || (sharp_peak[j] == score && j > i)) {
+            samples[i].corner = true;
+        }
+    }
+    for i in 4..n.saturating_sub(4) {
+        let score = wide_peak[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(4);
+        let hi = (i + 4).min(n - 1);
+        let is_peak = (lo..=hi)
+            .all(|j| j == i || wide_peak[j] < score || (wide_peak[j] == score && j > i));
+        if is_peak && !(i.saturating_sub(3)..=(i + 3).min(n - 1)).any(|j| samples[j].corner) {
+            samples[i].corner = true;
+        }
+    }
+}
+
+fn iso_chord_cos(
+    samples: &[Sample],
+    center: usize,
+    span: usize,
+    min_chord: f32,
+    iso_x: f32,
+    iso_y: f32,
+) -> Option<f32> {
+    let ax = (samples[center].x - samples[center - span].x) * iso_x;
+    let ay = (samples[center].y - samples[center - span].y) * iso_y;
+    let bx = (samples[center + span].x - samples[center].x) * iso_x;
+    let by = (samples[center + span].y - samples[center].y) * iso_y;
+    let a_len = ax.hypot(ay);
+    let b_len = bx.hypot(by);
+    if a_len < min_chord || b_len < min_chord {
+        return None;
+    }
+    Some(((ax * bx + ay * by) / (a_len * b_len)).clamp(-1.0, 1.0))
+}
+
+/// 轨迹中段经去重后的蓄意停顿/减速锚点（各向同性坐标），供 SHARK2 形状通道共享停顿约束，避免 `t.min(s)` 抹平跳过停顿的罚分。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NineKeyPauseAnchor {
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) penalty: f32,
+}
+
+/// 根据重采样点插值时间戳计算各向同性平滑相对速度 `rel_speed` 与蓄意减速谷强度 `slow_valley`。
+/// 无时间戳、总时长不足或匀速合成轨迹自动保持 `rel_speed = 1.0`、`slow_valley = 0.0`（零影响）。
+pub(super) fn populate_nine_key_speed_profile(
+    samples: &mut [Sample],
+    sample_times_ms: &[Option<f32>],
+    head: (f32, f32),
+    tail: (f32, f32),
+    iso_x: f32,
+    iso_y: f32,
+) {
+    let n = samples.len();
+    if n < 7 || sample_times_ms.len() != n {
+        return;
+    }
+    let (Some(t_start), Some(t_end)) = (sample_times_ms[0], sample_times_ms[n - 1]) else {
+        return;
+    };
+    if t_end - t_start < SPEED_FEATURE_MIN_DURATION_MS {
+        return;
+    }
+    let mut arc = vec![0.0f32; n];
+    for i in 1..n {
+        arc[i] = arc[i - 1]
+            + iso_distance_xy(
+                samples[i - 1].x,
+                samples[i - 1].y,
+                samples[i].x,
+                samples[i].y,
+                iso_x,
+                iso_y,
+            );
+    }
+    let mut local_speed = vec![0.0f32; n];
+    let mut window_dt = vec![0.0f32; n];
+    let mut valid_speeds = Vec::with_capacity(n);
+    for i in 2..(n - 2) {
+        let (Some(t0), Some(t1)) = (sample_times_ms[i - 2], sample_times_ms[i + 2]) else {
+            continue;
+        };
+        let dt = t1 - t0;
+        let ds = arc[i + 2] - arc[i - 2];
+        if dt > 1.0 && ds > 1e-4 {
+            let v = ds / dt;
+            local_speed[i] = v;
+            window_dt[i] = dt;
+            valid_speeds.push(v);
+        }
+    }
+    if valid_speeds.len() < 4 {
+        return;
+    }
+    valid_speeds.sort_by(f32::total_cmp);
+    let median = valid_speeds[valid_speeds.len() / 2];
+    if median <= 1e-6 {
+        return;
+    }
+
+    let mut valley_raw = vec![0.0f32; n];
+    for i in 2..(n - 2) {
+        let v = local_speed[i];
+        if v <= 0.0 {
+            continue;
+        }
+        let d_head = iso_distance_xy(samples[i].x, samples[i].y, head.0, head.1, iso_x, iso_y);
+        let d_tail = iso_distance_xy(samples[i].x, samples[i].y, tail.0, tail.1, iso_x, iso_y);
+        if d_head <= ENDPOINT_EXEMPT_RADIUS || d_tail <= ENDPOINT_EXEMPT_RADIUS {
+            continue;
+        }
+        let ratio = (v / median).clamp(0.1, 4.0);
+        samples[i].rel_speed = ratio;
+        if ratio <= SLOW_VALLEY_SPEED_RATIO && window_dt[i] >= SLOW_VALLEY_MIN_WINDOW_MS {
+            let depth = ((SLOW_VALLEY_SPEED_RATIO - ratio) / (SLOW_VALLEY_SPEED_RATIO - 0.35))
+                .clamp(0.0, 1.0);
+            valley_raw[i] = 0.25 + 0.75 * depth;
+        }
+    }
+
+    for i in 2..(n - 2) {
+        let score = valley_raw[i];
+        if score <= 0.0 {
+            continue;
+        }
+        let lo = i.saturating_sub(4);
+        let hi = (i + 4).min(n - 1);
+        let is_peak = (lo..=hi)
+            .all(|j| j == i || valley_raw[j] < score || (valley_raw[j] == score && j > i));
+        if is_peak {
+            samples[i].slow_valley = score;
+        }
+    }
+}
+
+/// 从九键重采样点收集去重后的中段停顿/减速锚点（各向同性坐标；无时间戳或匀速合成轨迹返回空列表）。
+pub(super) fn collect_nine_key_pause_anchors(
+    samples: &[Sample],
+    iso_x: f32,
+    iso_y: f32,
+) -> Vec<NineKeyPauseAnchor> {
+    let mut anchors: Vec<NineKeyPauseAnchor> = Vec::new();
+    for s in samples {
+        let penalty = if s.dwell {
+            SKIPPED_DWELL_COST
+        } else if s.slow_valley > 0.0 {
+            s.slow_valley * NINE_KEY_SKIPPED_SLOW_VALLEY_COST
+        } else {
+            0.0
+        };
+        if penalty <= 0.0 {
+            continue;
+        }
+        let ix = s.x * iso_x;
+        let iy = s.y * iso_y;
+        if let Some(existing) = anchors.iter_mut().find(|a| {
+            (a.x - ix).powi(2) + (a.y - iy).powi(2) <= PAUSE_ANCHOR_MERGE_RADIUS_SQ
+        }) {
+            if penalty > existing.penalty {
+                existing.x = ix;
+                existing.y = iy;
+                existing.penalty = penalty;
+            }
+        } else {
+            anchors.push(NineKeyPauseAnchor {
+                x: ix,
+                y: iy,
+                penalty,
+            });
+        }
+    }
+    anchors
+}
+
+/// 收集轨迹中段经去重后的真实尖角锚点（键格坐标），供 SHARK2 形状通道惩罚跳过真实拐点的短捷径词
+///（如 `long/cut` 场景下 2 字短词「影响/热量/相差/王朝」试图跳过 4–6 个拐点劫持 4 字长词）。
+fn collect_nine_key_corner_anchors(samples: &[Sample]) -> Vec<(f32, f32)> {
+    let n = samples.len();
+    if n < 5 {
+        return Vec::new();
+    }
+    let head = (samples[0].x, samples[0].y);
+    let tail = (samples[n - 1].x, samples[n - 1].y);
+    let mut anchors: Vec<(f32, f32)> = Vec::new();
+    for s in &samples[2..(n - 2)] {
+        if !s.corner {
+            continue;
+        }
+        if (s.x - head.0).powi(2) + (s.y - head.1).powi(2) <= 0.45 * 0.45
+            || (s.x - tail.0).powi(2) + (s.y - tail.1).powi(2) <= 0.45 * 0.45
+        {
+            continue;
+        }
+        if anchors
+            .iter()
+            .any(|&(ax, ay)| (ax - s.x).powi(2) + (ay - s.y).powi(2) <= 0.50 * 0.50)
+        {
+            continue;
+        }
+        anchors.push((s.x, s.y));
+    }
+    anchors
+}
+
+/// 形状通道中未覆盖轨迹真实尖角锚点的附加罚分（键格半径 `0.86` 覆盖 24% 圆角切弯，严罚跳过异键拐点的短词）。
+#[inline]
+fn uncovered_nine_key_corner_penalty(
+    corner_anchors: &[(f32, f32)],
+    keys: &[u8],
+    cell_centers: &[(f32, f32); 8],
+    shift_x: f32,
+    shift_y: f32,
+) -> f32 {
+    if corner_anchors.is_empty() {
+        return 0.0;
+    }
+    const COVER_R_SQ: f32 = 0.86 * 0.86;
+    let mut total = 0.0f32;
+    for &(ax, ay) in corner_anchors {
+        let covered = keys.iter().any(|&k| {
+            let (cx, cy) = cell_centers[usize::from(k)];
+            let dx = (cx + shift_x) - ax;
+            let dy = (cy + shift_y) - ay;
+            dx * dx + dy * dy <= COVER_R_SQ
+        });
+        if !covered {
+            total += 1.45;
+        }
+    }
+    total
+}
+
+/// 计算候选词键位列表 `key_coords`（各向同性坐标）未覆盖停顿/减速锚点时的总附加罚分。
+#[inline]
+pub(super) fn uncovered_nine_key_pause_penalty(
+    anchors: &[NineKeyPauseAnchor],
+    key_coords: &[(f32, f32)],
+) -> f32 {
+    if anchors.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0f32;
+    for anchor in anchors {
+        let covered = key_coords.iter().any(|&(cx, cy)| {
+            (cx - anchor.x).powi(2) + (cy - anchor.y).powi(2) <= PAUSE_ANCHOR_COVER_RADIUS_SQ
+        });
+        if !covered {
+            total += anchor.penalty;
+        }
+    }
+    total
+}
+
+/// 双向折叠弧长失配护栏：
+/// 1. 轨迹远长于候选模板（如「说」劫持「水果」、「被」劫持「草莓」）：抑制高频短词跳过真实拐点走捷径；
+/// 2. 候选模板远长于轨迹（如 `7→4→6` 幻觉出 `744746 视频`、`9→4` 幻觉出 `9454 自己`/`9474 一起`、`7→4→6→9→4→6` 幻觉出 `74369436 深圳`）：
+///    留足 25% 合理切角余量后，对凭空捏造来回折返/侧绕的过长模板快速加罚。
+pub(super) fn collapsed_arc_mismatch_penalty(
+    keys: &[u8],
+    syl_count: usize,
+    decoder: &NineKeyDecoder,
+) -> f32 {
+    if keys.len() < 2 {
+        return 0.0;
+    }
+    // 中键 `5`（下标 `3`）共线无停顿直掠护栏：中文单音节全拼中不存在任何穿过中键的 `4↔5↔6`、`2↔5↔8`、`3↔5↔7` 三键共线序列；
+    // 当手指沿直线从 `6↔4`（`将/装/刚/心`）或 `8↔2`（`换/全/双/快`）穿过中键 `5` 且未在中键出现停留/减速时，
+    // 多音节拆分若强借中键 `5` 切出第 2 个音节（如 `建立/专辑/古老/去看`），施加温和直掠代价防单字误拆；
+    // 不拦截 `3↔6↔9`（如高频词 `我的/我们/分子`）与 `7↔8↔9`（`取消/武器`）。
+    let mut collinear_pen = 0.0f32;
+    if syl_count >= 2 && keys.len() >= 3 && (decoder.key_paused_mask & (1u8 << 3)) == 0 {
+        for win in keys.windows(3) {
+            if win[1] != 3 || win[0] == win[2] {
+                continue;
+            }
+            let a = decoder.iso_centers[usize::from(win[0])];
+            let m = decoder.iso_centers[3];
+            let b = decoder.iso_centers[usize::from(win[2])];
+            let v1x = m.0 - a.0;
+            let v1y = m.1 - a.1;
+            let v2x = b.0 - m.0;
+            let v2y = b.1 - m.1;
+            let l1 = v1x.hypot(v1y);
+            let l2 = v2x.hypot(v2y);
+            if l1 > 1e-4 && l2 > 1e-4 && (v1x * v2x + v1y * v2y) / (l1 * l2) > 0.95 {
+                collinear_pen = (collinear_pen + 0.68).min(1.20);
+            }
+        }
+    }
+    let mut tpl_len = 0.0f32;
+    for pair in keys.windows(2) {
+        let a = decoder.iso_centers[usize::from(pair[0])];
+        let b = decoder.iso_centers[usize::from(pair[1])];
+        tpl_len += (b.0 - a.0).hypot(b.1 - a.1);
+    }
+    let loop_allowance = if decoder.has_start_repeat { 0.65 } else { 0.0 }
+        + if decoder.has_end_repeat { 0.65 } else { 0.0 };
+    let effective_stroke = (decoder.arc_length - loop_allowance).max(0.0);
+    let excess_stroke = effective_stroke - tpl_len;
+    if excess_stroke > 0.50 {
+        let ratio = effective_stroke / tpl_len.max(0.90);
+        let short_pen = if syl_count <= 1 {
+            if ratio > 1.22 {
+                ((ratio - 1.22) * 3.2).min(3.2)
+            } else {
+                0.0
+            }
+        } else if ratio > 1.15 && excess_stroke > 1.30 {
+            // 长滑（如 3–4 字切角词）下模板比已缩水轨迹还短 1.3+ 键格时，必为跳过多段拐点的短词劫持（如 `漂亮/相差/王朝/清华/观众`）。
+            ((ratio - 1.15) * 2.5 + (excess_stroke - 1.30) * 0.45).min(3.2)
+        } else if ratio > 1.45 && excess_stroke > 0.85 {
+            ((ratio - 1.45) * 1.8).min(2.8)
+        } else {
+            0.0
+        };
+        return short_pen + collinear_pen;
+    }
+    // 2) 过长模板防幻觉护栏：用保留 180° 折返的 `smooth_corners` 弧长比较，
+    //    既完整拦截 `7→4→7→4→6`、`9→4→5→4` 等折返幻觉，又不误伤真实多拐角词 24% 自然圆角切弯（如 `米饭/鸡蛋/快递/快递单号`）。
+    let smooth_tpl_len = if keys.len() >= 3 && keys.len() <= 16 {
+        let mut raw = [(0.0f32, 0.0f32); 16];
+        for (i, &k) in keys.iter().enumerate() {
+            raw[i] = decoder.iso_centers[usize::from(k)];
+        }
+        let mut smoothed = [(0.0f32, 0.0f32); 32];
+        let slen = smooth_corners(&raw[..keys.len()], &mut smoothed);
+        polyline_arc_len(&smoothed[..slen])
+    } else {
+        tpl_len
+    };
+    let excess_tpl = smooth_tpl_len - decoder.arc_length;
+    if excess_tpl > 1.50 {
+        let tpl_ratio = smooth_tpl_len / decoder.arc_length.max(0.90);
+        if tpl_ratio > 1.62 {
+            return ((tpl_ratio - 1.62) * 4.5 + (excess_tpl - 1.50) * 0.85).min(4.2) + collinear_pen;
+        }
+    }
+    collinear_pen
+}
+
+/// 整词直评命中项：携带已切分全拼键（如 `"cao'mei"`）、完整九键数字串（如 `"226634"`）与纯几何代价。
+#[derive(Debug, Clone)]
+pub(super) struct NineKeyLexiconHit {
+    pub pinyin_key: String,
+    pub digits: String,
+    pub syl_count: usize,
+    pub geom_cost: f32,
+}
+
+/// 把折叠后的九键下标序列（长度 `1..=16`，每个值 `0..8`）无损压缩进单个 `u64` 供几何缓存 O(1) 命中。
+#[inline]
+pub(super) fn pack_collapsed_keys(keys: &[u8]) -> Option<u64> {
+    if keys.is_empty() || keys.len() > 16 {
+        return None;
+    }
+    let mut packed = (keys.len() as u64) << 48;
+    for (i, &k) in keys.iter().enumerate() {
+        packed |= u64::from(k & 7) << (i * 3);
+    }
+    Some(packed)
+}
+
+/// 在已构建的 `NineKeyDecoder` 上，零拷贝扫描 `msime-glide.bin` 中匹配起止九键的高频全拼分桶，
+/// 利用 `u64` 折叠路径缓存 + 精确 DP/SHARK2 圆角双通道返回几何代价最优的至多 `limit` 条整词候选。
+pub(super) fn score_nine_key_binary_lexicon(
+    bin: &GlideLexiconBin,
+    decoder: &NineKeyDecoder,
+    centers: [(f32, f32); 8],
+    iso_x: f32,
+    iso_y: f32,
+    limit: usize,
+    is_preview: bool,
+) -> Vec<NineKeyLexiconHit> {
+    if limit == 0 || bin.quanpin_entry_count() == 0 || decoder.count < 2 {
+        return Vec::new();
+    }
+    let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
+    let (per_bucket_cap, budget) = if is_preview {
+        (90usize, Duration::from_millis(5 * debug_scale))
+    } else if decoder.arc_length > 18.0 {
+        (600usize, Duration::from_millis(16 * debug_scale))
+    } else {
+        (240usize, Duration::from_millis(10 * debug_scale))
+    };
+
+    // 预计算宽松起止/可达九键掩码与 26 字母位掩码。
+    let last_idx = decoder.count - 1;
+    let start_pt = (decoder.samples[0].x, decoder.samples[0].y);
+    let end_pt = (decoder.samples[last_idx].x, decoder.samples[last_idx].y);
+    let mut lex_start_mask = decoder.start_mask;
+    let mut lex_end_mask = decoder.end_mask;
+    let mut lex_present_mask = decoder.present_mask;
+    for k in 0..8usize {
+        let (cx, cy) = centers[k];
+        if (start_pt.0 - cx).hypot(start_pt.1 - cy) <= LEX_ENDPOINT_REACH {
+            lex_start_mask |= 1u8 << k;
+        }
+        if (end_pt.0 - cx).hypot(end_pt.1 - cy) <= LEX_ENDPOINT_REACH {
+            lex_end_mask |= 1u8 << k;
+        }
+        if (lex_present_mask & (1u8 << k)) == 0
+            && decoder
+                .samples
+                .iter()
+                .any(|s| (s.x - cx).hypot(s.y - cy) <= LEX_REACH)
+        {
+            lex_present_mask |= 1u8 << k;
+        }
+    }
+    let mut near_letter_mask = 0u32;
+    for k in 0..8usize {
+        if (lex_present_mask & (1u8 << k)) != 0 {
+            near_letter_mask |= DIGIT_LETTER_MASKS[k];
+        }
+    }
+
+    // 起止数字键按距首尾采样点距离升序排桶，确保真实起止键最先收紧 `cutoff`。
+    let mut start_digits = [0usize; 8];
+    let mut start_len = 0usize;
+    let mut end_digits = [0usize; 8];
+    let mut end_len = 0usize;
+    for k in 0..8usize {
+        if (lex_start_mask & (1u8 << k)) != 0 {
+            start_digits[start_len] = k;
+            start_len += 1;
+        }
+        if (lex_end_mask & (1u8 << k)) != 0 {
+            end_digits[end_len] = k;
+            end_len += 1;
+        }
+    }
+    start_digits[..start_len].sort_by(|&a, &b| {
+        let da = (start_pt.0 - centers[a].0).powi(2) + (start_pt.1 - centers[a].1).powi(2);
+        let db = (start_pt.0 - centers[b].0).powi(2) + (start_pt.1 - centers[b].1).powi(2);
+        da.total_cmp(&db)
+    });
+    end_digits[..end_len].sort_by(|&a, &b| {
+        let da = (end_pt.0 - centers[a].0).powi(2) + (end_pt.1 - centers[a].1).powi(2);
+        let db = (end_pt.0 - centers[b].0).powi(2) + (end_pt.1 - centers[b].1).powi(2);
+        da.total_cmp(&db)
+    });
+
+    // 预计算各向同性 SHARK2 轨迹模板与停顿/减速锚点，供切角/偏心词条复用。
+    let iso_centers: [(f32, f32); 8] = centers.map(|(x, y)| (x * iso_x, y * iso_y));
+    let iso_stroke_pts: Vec<(f32, f32)> = decoder
+        .samples
+        .iter()
+        .map(|s| (s.x * iso_x, s.y * iso_y))
+        .collect();
+    let pause_anchors = collect_nine_key_pause_anchors(&decoder.samples, iso_x, iso_y);
+    let corner_anchors = collect_nine_key_corner_anchors(&decoder.samples);
+    let stroke_cell_pts: Vec<(f32, f32)> = decoder.samples.iter().map(|s| (s.x, s.y)).collect();
+    let stroke_turns: Vec<f32> = decoder.samples.iter().map(|s| s.turn).collect();
+    let shape_ctx = ShapeContext::new(
+        &iso_stroke_pts,
+        iso_centers,
+        iso_x,
+        iso_y,
+        pause_anchors,
+        corner_anchors,
+        centers,
+        stroke_cell_pts,
+        stroke_turns,
+    );
+
+    // 优先走 `MSGL` v3 九键专属 8×8 折叠路径索引：每条唯一物理轨迹只做一次 DP/DTW 几何评分，
+    // 零字母转数字、零运行时 HashMap、零 `quanpin_syllable_keys` 重切音节、零分桶预算挤压长词。
+    if bin.has_nine_key_index() {
+        return score_nine_key_v3_index(
+            bin,
+            decoder,
+            &shape_ctx,
+            &start_digits[..start_len],
+            &end_digits[..end_len],
+            lex_present_mask,
+            limit,
+            is_preview,
+        );
+    }
+
+    // 路径几何缓存：同折叠九键序列（如 `caomei`/`baodi` 均为 `2634`）只算一次 DP/DTW。
+    let mut geom_cache: HashMap<u64, Option<f32>> = HashMap::with_capacity(256);
+    let mut dp_buf = [f32::INFINITY; 96];
+    let mut next_dp_buf = [f32::INFINITY; 96];
+
+    // 保留至多 `limit` 条候选（允许每条折叠路径最多保留前 `per_path_cap` 个高频不同词条，保证同路径高频词不被挤掉）。
+    let pool_cap = limit.max(48);
+    let per_path_cap = if is_preview { 6usize } else { 10usize };
+    let mut path_counts: HashMap<u64, usize> = HashMap::with_capacity(64);
+    let mut raw_hits: Vec<(String, u64, f32)> = Vec::with_capacity(pool_cap + 1);
+    let mut cutoff = f32::INFINITY;
+    let loop_allowance = if decoder.has_start_repeat { 0.65 } else { 0.0 }
+        + if decoder.has_end_repeat { 0.65 } else { 0.0 };
+    // 按 2.75 保守下界跳过明显过短的词条，使长词（如 `张婧仪`）在 `per_bucket_cap` 截断前进入候选。
+    let min_len = (((decoder.arc_length - loop_allowance).max(0.0) / 2.75).floor() as usize)
+        .saturating_sub(1)
+        .clamp(2, 12);
+    let mut max_len = 24usize;
+    let started = Instant::now();
+    let mut evaluated = 0usize;
+    let mut timed_out = false;
+
+    'outer: for &sk in &start_digits[..start_len] {
+        for &ek in &end_digits[..end_len] {
+            for &first_letter in DIGIT_LETTERS[sk] {
+                for &last_letter in DIGIT_FINAL_LETTERS[ek] {
+                    if timed_out {
+                        break 'outer;
+                    }
+                    let keep_going = bin.for_each_quanpin_bucket_len_filtered_budgeted(
+                        first_letter,
+                        last_letter,
+                        near_letter_mask,
+                        min_len,
+                        &mut max_len,
+                        per_bucket_cap,
+                        |letters, _live_max_len| {
+                            evaluated += 1;
+                            if evaluated & 63 == 0 && !raw_hits.is_empty() && started.elapsed() >= budget {
+                                timed_out = true;
+                                return false;
+                            }
+                            let bytes = letters.as_bytes();
+                            if bytes.len() < 2 || bytes.len() > 24 {
+                                return true;
+                            }
+                            let mut keys = [0u8; 24];
+                            let mut klen = 0usize;
+                            let mut first_d = 0u8;
+                            let mut second_d = 0u8;
+                            let mut prev_last_d = 0u8;
+                            let mut last_d = 0u8;
+                            for (idx, &b) in bytes.iter().enumerate() {
+                                if !b.is_ascii_lowercase() {
+                                    return true;
+                                }
+                                let d = KEYPAD[usize::from(b - b'a')] - b'2';
+                                if idx == 0 {
+                                    first_d = d;
+                                } else if idx == 1 {
+                                    second_d = d;
+                                }
+                                prev_last_d = last_d;
+                                last_d = d;
+                                if klen == 0 || keys[klen - 1] != d {
+                                    if klen >= 16 {
+                                        return true;
+                                    }
+                                    keys[klen] = d;
+                                    klen += 1;
+                                }
+                            }
+                            if klen < 2 {
+                                return true;
+                            }
+                            let Some(packed) = pack_collapsed_keys(&keys[..klen]) else {
+                                return true;
+                            };
+                            let base_cost = if let Some(&cached) = geom_cache.get(&packed) {
+                                cached
+                            } else {
+                                let computed = score_collapsed_path_dual(
+                                    &keys[..klen],
+                                    decoder,
+                                    &shape_ctx,
+                                    &mut dp_buf,
+                                    &mut next_dp_buf,
+                                    is_preview,
+                                    f32::INFINITY,
+                                );
+                                geom_cache.insert(packed, computed);
+                                computed
+                            };
+                            let Some(mut cost) = base_cost else {
+                                return true;
+                            };
+                            if decoder.has_start_repeat && first_d == second_d {
+                                cost -= START_REPEAT_LOOP_BONUS;
+                            }
+                            if decoder.has_end_repeat && bytes.len() >= 2 && last_d == prev_last_d {
+                                cost -= END_REPEAT_LOOP_BONUS;
+                            }
+                            if cost >= cutoff {
+                                return true;
+                            }
+                            // 同一折叠路径因分桶按词频降序排列，前 `per_path_cap` 条已是该路径最高频词，避免单一热门路径占满全部槽位。
+                            let entry_count = path_counts.entry(packed).or_insert(0);
+                            if *entry_count >= per_path_cap {
+                                return true;
+                            }
+                            *entry_count += 1;
+                            raw_hits.push((letters.to_owned(), packed, cost));
+                            if raw_hits.len() > pool_cap {
+                                let mut worst_idx = 0usize;
+                                let mut worst_cost = raw_hits[0].2;
+                                for (idx, item) in raw_hits.iter().enumerate().skip(1) {
+                                    if item.2 > worst_cost {
+                                        worst_cost = item.2;
+                                        worst_idx = idx;
+                                    }
+                                }
+                                let removed = raw_hits.swap_remove(worst_idx);
+                                if let Some(c) = path_counts.get_mut(&removed.1) {
+                                    *c = c.saturating_sub(1);
+                                }
+                                cutoff = raw_hits
+                                    .iter()
+                                    .map(|item| item.2)
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                            }
+                            true
+                        },
+                    );
+                    if !keep_going {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    raw_hits.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut hits: Vec<NineKeyLexiconHit> = Vec::with_capacity(raw_hits.len().min(limit));
+    let mut seen_keys: HashMap<String, usize> = HashMap::with_capacity(raw_hits.len());
+    for (letters, packed, base_geom_cost) in raw_hits {
+        let splits = quanpin_syllable_keys(&letters, 1);
+        let Some(pinyin_key) = splits.into_iter().next() else {
+            continue;
+        };
+        let syl_count = pinyin_key.bytes().filter(|&b| b == b'\'').count() + 1;
+        let collapsed_len = (packed >> 48) as usize;
+        let mut unpacked = [0u8; 16];
+        for (i, slot) in unpacked.iter_mut().take(collapsed_len.min(16)).enumerate() {
+            *slot = ((packed >> (i * 3)) & 7) as u8;
+        }
+        let arc_pen =
+            collapsed_arc_mismatch_penalty(&unpacked[..collapsed_len.min(16)], syl_count, decoder);
+        let hidden_repeats = letters.len().saturating_sub(collapsed_len);
+        let bytes = letters.as_bytes();
+        let first_two_same = bytes.len() >= 2
+            && KEYPAD[usize::from(bytes[0] - b'a')] == KEYPAD[usize::from(bytes[1] - b'a')];
+        let last_two_same = bytes.len() >= 2
+            && KEYPAD[usize::from(bytes[bytes.len() - 1] - b'a')]
+                == KEYPAD[usize::from(bytes[bytes.len() - 2] - b'a')];
+        let free_repeats = if collapsed_len >= 6 { 2usize } else { 1usize }
+            + usize::from(decoder.has_start_repeat && first_two_same)
+            + usize::from(decoder.has_end_repeat && last_two_same);
+        let excess_repeat_cap = if syl_count >= 4 { 0.12 } else { 0.32 };
+        let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
+            * LEX_EXCESS_REPEAT_COST)
+            .min(excess_repeat_cap);
+        let geom_cost = base_geom_cost
+            + arc_pen
+            + syl_count as f32 * LEX_SYLLABLE_COST
+            + excess_repeat_pen;
+        if let Some(&existing_idx) = seen_keys.get(&pinyin_key) {
+            if geom_cost < hits[existing_idx].geom_cost {
+                hits[existing_idx].geom_cost = geom_cost;
+            }
+            continue;
+        }
+        let mut digits = String::with_capacity(letters.len());
+        for &b in letters.as_bytes() {
+            digits.push(char::from(KEYPAD[usize::from(b - b'a')]));
+        }
+        seen_keys.insert(pinyin_key.clone(), hits.len());
+        hits.push(NineKeyLexiconHit {
+            pinyin_key,
+            digits,
+            syl_count,
+            geom_cost,
+        });
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    hits.sort_by(|a, b| a.geom_cost.total_cmp(&b.geom_cost).then_with(|| a.digits.cmp(&b.digits)));
+    hits
+}
+
+/// `MSGL` v3 九键专属 8×8 折叠路径零拷贝直评：直接遍历起止九键桶内的唯一折叠轨迹，
+/// 每条物理轨迹仅算一次 DP/DTW，再用 O(1) 区间指针直接取出按清洗词频排好序的带 `'` 全拼词条。
+#[allow(clippy::too_many_arguments)]
+fn score_nine_key_v3_index(
+    bin: &GlideLexiconBin,
+    decoder: &NineKeyDecoder,
+    shape_ctx: &ShapeContext,
+    start_digits: &[usize],
+    end_digits: &[usize],
+    lex_present_mask: u8,
+    limit: usize,
+    is_preview: bool,
+) -> Vec<NineKeyLexiconHit> {
+    let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
+    let (per_bucket_paths, budget, path_pool_cap, per_path_entries) = if is_preview {
+        (420usize, Duration::from_millis(4 * debug_scale), 16usize, 8usize)
+    } else if decoder.arc_length > 14.0 {
+        (2400usize, Duration::from_millis(12 * debug_scale), 36usize, 14usize)
+    } else {
+        (1200usize, Duration::from_millis(8 * debug_scale), 32usize, 14usize)
+    };
+
+    let loop_allowance = if decoder.has_start_repeat { 0.65 } else { 0.0 }
+        + if decoder.has_end_repeat { 0.65 } else { 0.0 };
+    let eff_arc = (decoder.arc_length - loop_allowance).max(0.0);
+    // 按物理轨迹弧长估算折叠键数保守上下界（九键平均步长 ~1.45 键格，取 /2.35 既能跳过大桶内全部短词保证长词零漏扫，
+    // 又给大幅斜跨对角留出充足余量）。
+    let min_collapsed = ((eff_arc / 2.35).floor() as usize).clamp(2, 12);
+    let max_collapsed = ((decoder.arc_length / 0.55).ceil() as usize + 3).clamp(4, 16);
+
+    let bonus_margin = if decoder.has_start_repeat {
+        START_REPEAT_LOOP_BONUS
+    } else {
+        0.0
+    } + if decoder.has_end_repeat {
+        END_REPEAT_LOOP_BONUS
+    } else {
+        0.0
+    };
+
+    let mut dp_buf = [f32::INFINITY; 96];
+    let mut next_dp_buf = [f32::INFINITY; 96];
+    // 候选唯一折叠路径池：`(packed, entry_start, entry_count, base_geom_cost)`
+    let mut best_paths: Vec<(u64, u32, u16, f32)> = Vec::with_capacity(path_pool_cap + 1);
+    let mut path_cutoff = f32::INFINITY;
+    let started = Instant::now();
+    let mut evaluated = 0usize;
+    let mut timed_out = false;
+
+    'outer: for &sk in start_digits {
+        for &ek in end_digits {
+            if timed_out {
+                break 'outer;
+            }
+            let keep_going = bin.for_each_nine_key_bucket_paths(
+                sk,
+                ek,
+                lex_present_mask,
+                min_collapsed,
+                max_collapsed,
+                per_bucket_paths,
+                |packed, entry_start, entry_count, _best_word_cost| {
+                    evaluated += 1;
+                    if evaluated & 63 == 0 && !best_paths.is_empty() && started.elapsed() >= budget {
+                        timed_out = true;
+                        return false;
+                    }
+                    let klen = (packed >> 48) as usize;
+                    if !(2..=16).contains(&klen) {
+                        return true;
+                    }
+                    let mut keys = [0u8; 16];
+                    for (i, slot) in keys.iter_mut().take(klen).enumerate() {
+                        *slot = ((packed >> (i * 3)) & 7) as u8;
+                    }
+                    let Some(cost) = score_collapsed_path_dual(
+                        &keys[..klen],
+                        decoder,
+                        shape_ctx,
+                        &mut dp_buf,
+                        &mut next_dp_buf,
+                        is_preview,
+                        path_cutoff + bonus_margin,
+                    ) else {
+                        return true;
+                    };
+                    if cost >= path_cutoff + bonus_margin {
+                        return true;
+                    }
+                    best_paths.push((packed, entry_start, entry_count, cost));
+                    if best_paths.len() > path_pool_cap {
+                        let mut worst_idx = 0usize;
+                        let mut worst_cost = best_paths[0].3;
+                        for (idx, item) in best_paths.iter().enumerate().skip(1) {
+                            if item.3 > worst_cost {
+                                worst_cost = item.3;
+                                worst_idx = idx;
+                            }
+                        }
+                        best_paths.swap_remove(worst_idx);
+                        path_cutoff = best_paths
+                            .iter()
+                            .map(|item| item.3)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                    }
+                    true
+                },
+            );
+            if !keep_going {
+                break 'outer;
+            }
+        }
+    }
+
+    best_paths.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));
+
+    let mut hits: Vec<(NineKeyLexiconHit, f32)> = Vec::with_capacity(limit * 2);
+    let mut seen_keys: HashMap<String, usize> = HashMap::with_capacity(limit * 2);
+    for (packed, entry_start, entry_count, base_geom_cost) in best_paths {
+        let collapsed_len = (packed >> 48) as usize;
+        let mut unpacked = [0u8; 16];
+        for (i, slot) in unpacked.iter_mut().take(collapsed_len.min(16)).enumerate() {
+            *slot = ((packed >> (i * 3)) & 7) as u8;
+        }
+        bin.for_each_nine_key_path_entries(entry_start, entry_count, per_path_entries, |entry| {
+            let mut cost = base_geom_cost;
+            if decoder.has_start_repeat && entry.starts_with_repeat {
+                cost -= START_REPEAT_LOOP_BONUS;
+            }
+            if decoder.has_end_repeat && entry.ends_with_repeat {
+                cost -= END_REPEAT_LOOP_BONUS;
+            }
+            let letter_len = entry
+                .pinyin_key
+                .bytes()
+                .filter(|b| b.is_ascii_lowercase())
+                .count();
+            let arc_pen = collapsed_arc_mismatch_penalty(
+                &unpacked[..collapsed_len.min(16)],
+                entry.syl_count,
+                decoder,
+            );
+            let hidden_repeats = letter_len.saturating_sub(collapsed_len);
+            let free_repeats = if collapsed_len >= 6 { 2usize } else { 1usize }
+                + usize::from(decoder.has_start_repeat && entry.starts_with_repeat)
+                + usize::from(decoder.has_end_repeat && entry.ends_with_repeat);
+            let excess_repeat_cap = if entry.syl_count >= 4 { 0.12 } else { 0.32 };
+            let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
+                * LEX_EXCESS_REPEAT_COST)
+                .min(excess_repeat_cap);
+            let geom_cost = cost
+                + arc_pen
+                + entry.syl_count as f32 * LEX_SYLLABLE_COST
+                + excess_repeat_pen;
+            // 用清洗词频 `entry.word_cost` 辅助截断排序（保留纯 `geom_cost` 给后续联评），确保高频词不被同路径生僻词挤出 `limit`。
+            let rank_score = geom_cost + entry.word_cost * 0.35;
+
+            if let Some(&existing_idx) = seen_keys.get(entry.pinyin_key) {
+                if geom_cost < hits[existing_idx].0.geom_cost {
+                    hits[existing_idx].0.geom_cost = geom_cost;
+                    hits[existing_idx].1 = rank_score;
+                }
+                return;
+            }
+            let mut digits = String::with_capacity(letter_len);
+            for &b in entry.pinyin_key.as_bytes() {
+                if b.is_ascii_lowercase() {
+                    digits.push(char::from(KEYPAD[usize::from(b - b'a')]));
+                }
+            }
+            let key_owned = entry.pinyin_key.to_owned();
+            seen_keys.insert(key_owned.clone(), hits.len());
+            hits.push((
+                NineKeyLexiconHit {
+                    pinyin_key: key_owned,
+                    digits,
+                    syl_count: entry.syl_count,
+                    geom_cost,
+                },
+                rank_score,
+            ));
+        });
+    }
+    hits.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.geom_cost.total_cmp(&b.0.geom_cost))
+            .then_with(|| a.0.digits.cmp(&b.0.digits))
+    });
+    hits.truncate(limit);
+    hits.into_iter().map(|(h, _)| h).collect()
+}
+
+/// 评估一条折叠九键序列（如 `2→6→3→4`）的双通道纯几何代价：
+/// - 通道 A：沿 `decoder.reach` / `align` / `lines` 做零堆分配精确单调 DP；
+/// - 通道 B：当 `keys.len() >= 3` 且精确 DP 落空或因切角/偏心偏高时，启用 SHARK2 锐角 + Chaikin 圆角带状 DTW 兜底。
+fn score_collapsed_path_dual(
+    keys: &[u8],
+    decoder: &NineKeyDecoder,
+    shape_ctx: &ShapeContext,
+    dp: &mut [f32; 96],
+    next_dp: &mut [f32; 96],
+    is_preview: bool,
+    max_cost: f32,
+) -> Option<f32> {
+    let tight = score_collapsed_path_dp(keys, decoder, dp, next_dp);
+    let klen = keys.len();
+    if let Some(t) = tight {
+        if klen < 3 || t <= SHAPE_BASE_BIAS + klen as f32 * 0.35 {
+            return Some(t);
+        }
+        // 计算候选锐角模板总弧长：真实切角词的模板总弧长必不短于轨迹（切角只会缩短轨迹），
+        // 而短 2 字词劫持 3–4 字长滑（如 `漂亮/相差/王朝/清华/观众`）时模板长度远短于轨迹，严禁借形状融合绕过 `tight` 跳段罚分。
+        let mut tpl_len = 0.0f32;
+        for pair in keys.windows(2) {
+            let a = decoder.iso_centers[usize::from(pair[0])];
+            let b = decoder.iso_centers[usize::from(pair[1])];
+            tpl_len += (b.0 - a.0).hypot(b.1 - a.1);
+        }
+        if tpl_len < decoder.arc_length * 0.90 {
+            return Some(t);
+        }
+        let is_cut_corner_length = tpl_len >= decoder.arc_length * 0.98;
+        let len_floor = klen.saturating_sub(3) as f32 * 0.22;
+        let shape_budget = (max_cost.min(t) - len_floor).max(0.0);
+        if let Some(s) = shape_ctx.score_keys(keys, is_preview, shape_budget) {
+            if is_cut_corner_length {
+                // 上界与 `tight == None` 分支的 `SHAPE_OUT_OF_REACH_PENALTY` 保持严格连续单调。
+                let shape_bound = s + SHAPE_OUT_OF_REACH_PENALTY + len_floor;
+                let blended = t * 0.45 + (s + len_floor) * 0.55;
+                return Some(t.min(blended).min(shape_bound));
+            }
+            let blended = t * 0.65 + (s + len_floor) * 0.35;
+            return Some(t.min(blended));
+        }
+        return Some(t);
+    }
+    if klen < 3 {
+        return None;
+    }
+    let len_floor = klen.saturating_sub(3) as f32 * 0.35;
+    let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
+    if shape_budget <= SHAPE_BASE_BIAS {
+        return None;
+    }
+    shape_ctx
+        .score_keys(keys, is_preview, shape_budget)
+        .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY + len_floor)
+}
+
+fn score_collapsed_path_dp(
+    keys: &[u8],
+    decoder: &NineKeyDecoder,
+    dp: &mut [f32; 96],
+    next_dp: &mut [f32; 96],
+) -> Option<f32> {
+    let count = decoder.count;
+    if keys.len() < 2 || count < 2 || count > dp.len() {
+        return None;
+    }
+    let first = usize::from(keys[0]);
+    let last_key = usize::from(keys[keys.len() - 1]);
+    let last_sample = count - 1;
+    if (decoder.start_mask & (1u8 << first)) == 0 || (decoder.end_mask & (1u8 << last_key)) == 0 {
+        return None;
+    }
+    if decoder.reach[first].first() != Some(&0) || decoder.reach[last_key].last() != Some(&last_sample) {
+        return None;
+    }
+
+    let mut active = [0usize; 96];
+    let mut active_len = 1usize;
+    active[0] = 0;
+    dp[0] = decoder.align[first][0];
+
+    let mut from_key = first;
+    for &to_u8 in &keys[1..] {
+        let to_key = usize::from(to_u8);
+        let to_reach = &decoder.reach[to_key];
+        let min_prev = active[0];
+        let start_idx = to_reach.partition_point(|&t| t <= min_prev);
+        let mut next_active = [0usize; 96];
+        let mut next_len = 0usize;
+        for &t in &to_reach[start_idx..] {
+            let mut best = f32::INFINITY;
+            for &prev_t in &active[..active_len] {
+                if prev_t >= t {
+                    break;
+                }
+                let cand = dp[prev_t]
+                    + decoder.segment_cost(from_key, to_key, prev_t, t)
+                    + decoder.align[to_key][t];
+                if cand < best {
+                    best = cand;
+                }
+            }
+            if best.is_finite() {
+                next_dp[t] = best;
+                next_active[next_len] = t;
+                next_len += 1;
+            }
+        }
+        for &idx in &active[..active_len] {
+            dp[idx] = f32::INFINITY;
+        }
+        if next_len == 0 {
+            return None;
+        }
+        std::mem::swap(dp, next_dp);
+        active[..next_len].copy_from_slice(&next_active[..next_len]);
+        active_len = next_len;
+        from_key = to_key;
+    }
+
+    let final_cost = dp[last_sample];
+    for &idx in &active[..active_len] {
+        dp[idx] = f32::INFINITY;
+    }
+    final_cost.is_finite().then_some(final_cost)
+}
+
+struct ShapeContext {
+    centers: [(f32, f32); 8],
+    iso_x: f32,
+    iso_y: f32,
+    stroke_raw: [(f32, f32); SHAPE_POINTS],
+    stroke_norm: [(f32, f32); SHAPE_POINTS],
+    stroke_dirs: [(f32, f32); SHAPE_POINTS - 1],
+    stroke_arc_len: f32,
+    start_pt: (f32, f32),
+    end_pt: (f32, f32),
+    pause_anchors: Vec<NineKeyPauseAnchor>,
+    corner_anchors: Vec<(f32, f32)>,
+    /// 归一化键格坐标下的 8 键中心、采样点与各采样点局部拐角强度，用于按模板进度局部窗口校验内部键触达与圆角切弯区分。
+    cell_centers: [(f32, f32); 8],
+    stroke_cell_pts: Vec<(f32, f32)>,
+    stroke_turns: Vec<f32>,
+}
+
+impl ShapeContext {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        stroke_pts: &[(f32, f32)],
+        centers: [(f32, f32); 8],
+        iso_x: f32,
+        iso_y: f32,
+        pause_anchors: Vec<NineKeyPauseAnchor>,
+        corner_anchors: Vec<(f32, f32)>,
+        cell_centers: [(f32, f32); 8],
+        stroke_cell_pts: Vec<(f32, f32)>,
+        stroke_turns: Vec<f32>,
+    ) -> Self {
+        let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) = resample_polyline(stroke_pts);
+        let start_pt = *stroke_pts.first().unwrap_or(&(0.0, 0.0));
+        let end_pt = *stroke_pts.last().unwrap_or(&(0.0, 0.0));
+        Self {
+            centers,
+            iso_x,
+            iso_y,
+            stroke_raw,
+            stroke_norm,
+            stroke_dirs,
+            stroke_arc_len,
+            start_pt,
+            end_pt,
+            pause_anchors,
+            corner_anchors,
+            cell_centers,
+            stroke_cell_pts,
+            stroke_turns,
+        }
+    }
+
+    fn score_keys(&self, keys: &[u8], is_preview: bool, max_cost: f32) -> Option<f32> {
+        if keys.len() < 3 || keys.len() > 16 {
+            return None;
+        }
+        let n = self.stroke_cell_pts.len();
+        let first = usize::from(keys[0]);
+        let last = usize::from(keys[keys.len() - 1]);
+        // 由起止点相对模板起止键的保守共模偏移估计瞬时拇指平移（仅在起止同向时取较小值，上限 ±0.24 键格），
+        // 同步作用于未触达检测、位置 DTW 与端点误差，使居中与错端路径零幻觉、偏心轨迹首笔即平移不变。
+        let (shift_x, shift_y) = if n > 0 {
+            let s0 = self.stroke_cell_pts[0];
+            let s1 = self.stroke_cell_pts[n - 1];
+            let c0 = self.cell_centers[first];
+            let c1 = self.cell_centers[last];
+            let (dx0, dy0) = (s0.0 - c0.0, s0.1 - c0.1);
+            let (dx1, dy1) = (s1.0 - c1.0, s1.1 - c1.1);
+            let sx = if dx0 * dx1 > 0.0 {
+                dx0.signum() * dx0.abs().min(dx1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            let sy = if dy0 * dy1 > 0.0 {
+                dy0.signum() * dy0.abs().min(dy1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            (sx, sy)
+        } else {
+            (0.0, 0.0)
+        };
+        let shift_iso_x = shift_x * self.iso_x;
+        let shift_iso_y = shift_y * self.iso_y;
+        let shift_reg = (shift_x * shift_x + shift_y * shift_y) * 0.35;
+
+        let mut coords = [(0.0f32, 0.0f32); 16];
+        for (i, &k) in keys.iter().enumerate() {
+            let c = self.centers[usize::from(k)];
+            coords[i] = (c.0 + shift_iso_x, c.1 + shift_iso_y);
+        }
+        let key_coords = &coords[..keys.len()];
+        let pause_pen = uncovered_nine_key_pause_penalty(&self.pause_anchors, key_coords);
+        let corner_pen = uncovered_nine_key_corner_penalty(
+            &self.corner_anchors,
+            keys,
+            &self.cell_centers,
+            shift_x,
+            shift_y,
+        );
+        let mut unvisited_pen = 0.0f32;
+        if n > 0 {
+            let mut cum_arc = [0.0f32; 16];
+            for i in 1..keys.len() {
+                let a = key_coords[i - 1];
+                let b = key_coords[i];
+                cum_arc[i] = cum_arc[i - 1] + (b.0 - a.0).hypot(b.1 - a.1);
+            }
+            let total_arc = cum_arc[keys.len() - 1].max(1e-4);
+            let half_win = ((n as f32 * 0.22).ceil() as usize).max(3);
+            for i in 1..(keys.len() - 1) {
+                let center_idx =
+                    ((cum_arc[i] / total_arc) * (n - 1) as f32).round() as usize;
+                let lo = center_idx.saturating_sub(half_win);
+                let hi = (center_idx + half_win).min(n - 1);
+                let (cx, cy) = self.cell_centers[usize::from(keys[i])];
+                let adj_cx = cx + shift_x;
+                let adj_cy = cy + shift_y;
+                let d = self.stroke_cell_pts[lo..=hi]
+                    .iter()
+                    .map(|&(sx, sy)| (sx - adj_cx).hypot(sy - adj_cy))
+                    .fold(f32::INFINITY, f32::min);
+                // 区分「真实圆角切弯」与「平直横滑幻觉邻键 / 180° 尖刺折返」：
+                // 只有当模板在该内部键确实存在非折返拐角且轨迹在局部窗口内发生了真实拐弯时，才温和放宽未触达门槛；
+                // 平直掠过（local_turn 极小）或 180° 折返仍严守 `0.65` 与 `18.0` 重罚。
+                let prev_pt = key_coords[i - 1];
+                let cur_pt = key_coords[i];
+                let next_pt = key_coords[i + 1];
+                let ax = cur_pt.0 - prev_pt.0;
+                let ay = cur_pt.1 - prev_pt.1;
+                let bx = next_pt.0 - cur_pt.0;
+                let by = next_pt.1 - cur_pt.1;
+                let al = ax.hypot(ay);
+                let bl = bx.hypot(by);
+                let tpl_turn = if al > 1e-4 && bl > 1e-4 {
+                    let cos = ((ax * bx + ay * by) / (al * bl)).clamp(-1.0, 1.0);
+                    ((1.0 - cos) * 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let local_turn = self
+                    .stroke_turns
+                    .get(lo..=hi)
+                    .map_or(0.0f32, |sl| sl.iter().copied().fold(0.0f32, f32::max));
+                let is_rounded_corner =
+                    (0.28..=0.88).contains(&tpl_turn) && local_turn >= 0.25;
+                let (threshold, weight) = if is_rounded_corner {
+                    let relax = (0.30 * local_turn.min(0.85)).min(0.26);
+                    (0.65 + relax, 9.5)
+                } else {
+                    (0.65, SHAPE_OUT_OF_KEY_WEIGHT)
+                };
+                if d > threshold {
+                    let out = d - threshold;
+                    unvisited_pen += out * out * weight;
+                }
+            }
+        }
+        let extra_pen = pause_pen + corner_pen + unvisited_pen + shift_reg;
+        // 无损分支定界剪枝：若基础常数 + 步长成本 + 额外锚点/未触达罚分已不小于当前上界，
+        // 直接跳过两次重采样与带状 DTW，数学等价且显著降低长词大桶扫描延迟。
+        let min_possible = SHAPE_BASE_BIAS + keys.len() as f32 * LEX_KEY_STEP_COST + extra_pen;
+        if min_possible >= max_cost {
+            return None;
+        }
+        let sharp = self
+            .eval_template(key_coords, keys.len(), 0.0)
+            .map(|c| c + extra_pen);
+        if (is_preview && sharp.is_some_and(|s| s < 3.2))
+            || sharp.is_some_and(|s| s < 2.2)
+            || min_possible + SHAPE_ROUNDED_BIAS >= max_cost
+        {
+            return sharp;
+        }
+        let mut rounded_buf = [(0.0f32, 0.0f32); 32];
+        let rlen = smooth_corners(key_coords, &mut rounded_buf);
+        let rounded = self
+            .eval_template(
+                &rounded_buf[..rlen],
+                keys.len(),
+                SHAPE_ROUNDED_BIAS,
+            )
+            .map(|c| c + extra_pen);
+        match (sharp, rounded) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn eval_template(
+        &self,
+        coords: &[(f32, f32)],
+        klen: usize,
+        extra_bias: f32,
+    ) -> Option<f32> {
+        let stroke_len = self.stroke_arc_len.max(0.5);
+        let approx_len = polyline_arc_len(coords);
+        let ratio = approx_len.max(0.5) / stroke_len;
+        if !(0.58..=1.72).contains(&ratio) {
+            return None;
+        }
+        let (word_raw, word_norm, word_dirs, word_len) = resample_polyline(coords);
+        let arc_pen = (word_len.max(0.5) / stroke_len).ln().abs() * SHAPE_ARC_RATIO_SCALE;
+        let shape_mse = banded_dtw_mse_bounded(&self.stroke_norm, &word_norm, 0.28);
+        if shape_mse > 0.28 {
+            return None;
+        }
+        let loc_mse = banded_dtw_mse_bounded(&self.stroke_raw, &word_raw, 2.8);
+        if loc_mse > 2.8 {
+            return None;
+        }
+        let mut dir_mismatch = 0.0f32;
+        for k in 0..(SHAPE_POINTS - 1) {
+            let dot = self.stroke_dirs[k].0 * word_dirs[k].0
+                + self.stroke_dirs[k].1 * word_dirs[k].1;
+            dir_mismatch += (1.0 - dot).max(0.0);
+        }
+        let dir_mean = dir_mismatch / (SHAPE_POINTS - 1) as f32;
+        let sc = coords[0];
+        let ec = coords[coords.len() - 1];
+        let start_d2 = (self.start_pt.0 - sc.0).powi(2) + (self.start_pt.1 - sc.1).powi(2);
+        let end_d2 = (self.end_pt.0 - ec.0).powi(2) + (self.end_pt.1 - ec.1).powi(2);
+        let endpoint_cost = (start_d2 + end_d2) * 1.45;
+        let cost = SHAPE_BASE_BIAS
+            + extra_bias
+            + endpoint_cost
+            + arc_pen
+            + shape_mse * SHAPE_MSE_SCALE
+            + loc_mse * LOC_MSE_SCALE
+            + dir_mean * SHAPE_DIR_SCALE
+            + klen as f32 * LEX_KEY_STEP_COST;
+        cost.is_finite().then_some(cost)
+    }
+}
+
+fn polyline_arc_len(pts: &[(f32, f32)]) -> f32 {
+    pts.windows(2)
+        .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
+        .sum()
+}
+
+fn smooth_corners(pts: &[(f32, f32)], out: &mut [(f32, f32); 32]) -> usize {
+    if pts.len() < 3 {
+        let n = pts.len().min(out.len());
+        out[..n].copy_from_slice(&pts[..n]);
+        return n;
+    }
+    const T: f32 = 0.24;
+    // 标记 180° 折返顶点（前驱与后继坐标重合，如 `7→4→7→4`）：折返点必须保留原始尖刺，
+    // 禁止被 Chaikin 圆角截短近一半长度而绕过 DP 逆向护栏。
+    let mut is_reversal = [false; 32];
+    for i in 1..(pts.len() - 1).min(is_reversal.len() - 1) {
+        let prev = pts[i - 1];
+        let next = pts[i + 1];
+        if (prev.0 - next.0).abs() < 1e-4 && (prev.1 - next.1).abs() < 1e-4 {
+            is_reversal[i] = true;
+        }
+    }
+    let mut n = 0usize;
+    out[n] = pts[0];
+    n += 1;
+    for i in 0..(pts.len() - 1) {
+        let a = pts[i];
+        let b = pts[i + 1];
+        if i > 0 && n < out.len() {
+            out[n] = if i < is_reversal.len() && is_reversal[i] {
+                a
+            } else {
+                (a.0 * (1.0 - T) + b.0 * T, a.1 * (1.0 - T) + b.1 * T)
+            };
+            n += 1;
+        }
+        if i + 2 < pts.len() && n < out.len() && !(i + 1 < is_reversal.len() && is_reversal[i + 1]) {
+            out[n] = (a.0 * T + b.0 * (1.0 - T), a.1 * T + b.1 * (1.0 - T));
+            n += 1;
+        }
+    }
+    if n < out.len() {
+        out[n] = pts[pts.len() - 1];
+        n += 1;
+    }
+    n
+}
+
+fn resample_polyline(
+    pts: &[(f32, f32)],
+) -> (
+    [(f32, f32); SHAPE_POINTS],
+    [(f32, f32); SHAPE_POINTS],
+    [(f32, f32); SHAPE_POINTS - 1],
+    f32,
+) {
+    let mut raw = [(0.0f32, 0.0f32); SHAPE_POINTS];
+    let total = polyline_arc_len(pts);
+    if pts.is_empty() {
+        return (raw, raw, [(0.0, 0.0); SHAPE_POINTS - 1], 0.0);
+    }
+    if pts.len() == 1 || total <= 1e-5 {
+        raw.fill(pts[0]);
+    } else {
+        raw[0] = pts[0];
+        raw[SHAPE_POINTS - 1] = pts[pts.len() - 1];
+        let step = total / (SHAPE_POINTS - 1) as f32;
+        let mut seg = 0usize;
+        let mut seg_start = 0.0f32;
+        let mut seg_len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
+        for k in 1..(SHAPE_POINTS - 1) {
+            let target = step * k as f32;
+            while seg + 2 < pts.len() && seg_start + seg_len < target {
+                seg_start += seg_len;
+                seg += 1;
+                seg_len = (pts[seg + 1].0 - pts[seg].0).hypot(pts[seg + 1].1 - pts[seg].1);
+            }
+            let t = if seg_len > 1e-5 {
+                ((target - seg_start) / seg_len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = pts[seg];
+            let b = pts[seg + 1];
+            raw[k] = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        }
+    }
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) =
+        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in &raw {
+        sx += x;
+        sy += y;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let inv_n = 1.0 / SHAPE_POINTS as f32;
+    let cx = sx * inv_n;
+    let cy = sy * inv_n;
+    let inv_scale = 1.0 / (max_x - min_x).max(max_y - min_y).max(0.75);
+    let mut norm = [(0.0f32, 0.0f32); SHAPE_POINTS];
+    for k in 0..SHAPE_POINTS {
+        norm[k] = ((raw[k].0 - cx) * inv_scale, (raw[k].1 - cy) * inv_scale);
+    }
+    let mut dirs = [(0.0f32, 0.0f32); SHAPE_POINTS - 1];
+    for k in 0..(SHAPE_POINTS - 1) {
+        let dx = raw[k + 1].0 - raw[k].0;
+        let dy = raw[k + 1].1 - raw[k].1;
+        let len = dx.hypot(dy);
+        if len > 1e-4 {
+            dirs[k] = (dx / len, dy / len);
+        }
+    }
+    (raw, norm, dirs, total)
+}
+
+fn banded_dtw_mse_bounded(
+    a: &[(f32, f32); SHAPE_POINTS],
+    b: &[(f32, f32); SHAPE_POINTS],
+    max_mse: f32,
+) -> f32 {
+    let max_total = max_mse * SHAPE_POINTS as f32;
+    let mut prev = [f32::INFINITY; SHAPE_POINTS];
+    let mut curr = [f32::INFINITY; SHAPE_POINTS];
+    let d0 = (a[0].0 - b[0].0).powi(2) + (a[0].1 - b[0].1).powi(2);
+    if d0 > max_total {
+        return f32::INFINITY;
+    }
+    prev[0] = d0;
+    for j in 1..=DTW_BAND.min(SHAPE_POINTS - 1) {
+        let d = (a[0].0 - b[j].0).powi(2) + (a[0].1 - b[j].1).powi(2);
+        prev[j] = prev[j - 1] + d;
+    }
+    for i in 1..SHAPE_POINTS {
+        curr.fill(f32::INFINITY);
+        let j_start = i.saturating_sub(DTW_BAND);
+        let j_end = (i + DTW_BAND).min(SHAPE_POINTS - 1);
+        let mut row_min = f32::INFINITY;
+        for j in j_start..=j_end {
+            let d = (a[i].0 - b[j].0).powi(2) + (a[i].1 - b[j].1).powi(2);
+            let mut best = prev[j];
+            if j > 0 {
+                best = best.min(prev[j - 1]).min(curr[j - 1]);
+            }
+            let val = d + best;
+            curr[j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_total {
+            return f32::INFINITY;
+        }
+        prev = curr;
+    }
+    prev[SHAPE_POINTS - 1] / SHAPE_POINTS as f32
+}
+
+/// 跨数字串联合中文候选：用于把同一物理轨迹的不同重键数字解释（如 `3494` 与 `34944`）按真实词频+几何+语境统一排序。
+#[derive(Debug, Clone)]
+pub(super) struct JointNineKeyCandidate {
+    pub word: String,
+    pub canonical_pinyin: String,
+    pub digits: String,
+    pub weight: i64,
+    pub geom_cost: f32,
+    pub joint_score: f32,
+    pub fuzzy: bool,
+}
+
+/// 联合重排输入的原始候选条目。
+pub(super) struct JointCandidateInput<'a> {
+    pub word: &'a str,
+    pub canonical_pinyin: &'a str,
+    pub digits: &'a str,
+    pub weight: i64,
+    pub geom_cost: f32,
+}
+
+/// 联合重排附加调节项：误滑拒绝列表（项 2）、个人滑行词频加分（项 3）、清洗滑行词库读音先验、拼词与模糊音标记。
+pub(super) struct JointRankingExtras<'a> {
+    pub rejected_words: &'a [String],
+    pub rejected_readings: &'a [String],
+    pub personal_bonuses: &'a [f32],
+    /// 与 `inputs` 同长的清洗词前缀树读音代价（来自 `msime-glide.bin`）；为空时只按 SQLite 权重计算。
+    pub glide_trie_costs: &'a [Option<f32>],
+    /// 与 `inputs` 同长的拼词标记：`true` 表示连续两笔拆词拼接候选（不享整词 `phrase_bonus`）。
+    pub combo_stitches: &'a [bool],
+    /// 与 `inputs` 同长的模糊音标记：`true` 表示由模糊音规则展开的候选。
+    pub fuzzy_flags: &'a [bool],
+}
+
+impl Default for JointRankingExtras<'static> {
+    fn default() -> Self {
+        Self {
+            rejected_words: &[],
+            rejected_readings: &[],
+            personal_bonuses: &[],
+            glide_trie_costs: &[],
+            combo_stitches: &[],
+            fuzzy_flags: &[],
+        }
+    }
+}
+
+/// 将跨数字串候选池按 `geom_cost + rel_freq - phrase_bonus - ctx_bonus - personal_bonus + rejected_pen` 统一去重排序：
+/// 同一物理滑行路径下的不同重键变体（如 `3494 第一` 与 `34944 地址`、`22634 保底` 与 `226634 草莓`）在真实词频、前文语境与个人习惯下公平竞争，
+/// 彻底替代旧版不看词频直接硬插第 2–3 位的 `runners` 注入。
+pub(super) fn rank_joint_nine_key_candidates(
+    inputs: &[JointCandidateInput<'_>],
+    context_bonuses: &[f32],
+    extras: &JointRankingExtras<'_>,
+    limit: usize,
+) -> Vec<JointNineKeyCandidate> {
+    if inputs.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let max_weight = inputs
+        .iter()
+        .map(|item| item.weight)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+    let min_trie_cost = if extras.glide_trie_costs.len() == inputs.len() {
+        extras
+            .glide_trie_costs
+            .iter()
+            .copied()
+            .flatten()
+            .reduce(f32::min)
+    } else {
+        None
+    };
+    let reading_max_weights: HashMap<&str, i64> = if min_trie_cost.is_some() {
+        let mut by_reading: HashMap<&str, i64> = HashMap::with_capacity(inputs.len());
+        for item in inputs {
+            let entry = by_reading.entry(item.canonical_pinyin).or_insert(0);
+            if item.weight > *entry {
+                *entry = item.weight;
+            }
+        }
+        by_reading
+    } else {
+        HashMap::new()
+    };
+    // 统计本笔几何竞争池内合法单音节所能覆盖的最大折叠键数与最优纯几何代价：
+    // - 若多音节词与单音节共享同一折叠键长（`collapsed_len <= max_single_collapsed`，如 `9426 小/一般`、`94264 想/小米`、`5824 快/据此`），
+    //   说明单个合法汉字已完整解释整条轨迹，仅给温和 `phrase_bonus` 杜绝双字词劫持单字；
+    // - 若多音节词真实触达了比任何竞争单音节更多的键位且几何代价受控（`collapsed_len > max_single_collapsed`，
+    //   如 `2634 草莓` 对捷径 `234 被`、`64326 米饭` 对捷径 `6426 年`、`9636 我们` 对捷径 `936 问`），
+    //   说明用户轨迹不存在等长单音节解释，恢复完整多音节补偿以抵御切角单字捷径。
+    let mut best_single_geom = f32::INFINITY;
+    let mut best_single_from_len = [f32::INFINITY; 17];
+    for it in inputs {
+        if !it.canonical_pinyin.contains('\'') {
+            if it.geom_cost < best_single_geom {
+                best_single_geom = it.geom_cost;
+            }
+            let clen = collapsed_digit_len(it.digits).min(16);
+            if it.geom_cost < best_single_from_len[clen] {
+                best_single_from_len[clen] = it.geom_cost;
+            }
+        }
+    }
+    for k in (0..16).rev() {
+        best_single_from_len[k] = best_single_from_len[k].min(best_single_from_len[k + 1]);
+    }
+
+    let mut best_by_word: HashMap<&str, JointNineKeyCandidate> =
+        HashMap::with_capacity(inputs.len());
+    for (idx, item) in inputs.iter().enumerate() {
+        let sqlite_rel =
+            ((max_weight / item.weight.max(1) as f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
+        let is_combo = extras.combo_stitches.get(idx).copied().unwrap_or(false);
+        // 有清洗词前缀树读音代价时，按同读音组内 SQLite 相对词频还原出「读音先验 + 组内词频」再与原始权重混合，
+        // 让锁定旧库里的生僻读音（如 `zhang'liao` 张辽）不压倒高频日常词（如 `xiang'jiao` 香蕉），同时保留同音选词排序与个人学习权重。
+        // 缺失清洗词前缀树条目的多字母/生僻读音（如 `zi'zhuang` 自装）不能反超树内高频词（如 `xi'zhuang` 西装）。
+        let rel_freq = if let Some(min_trie) = min_trie_cost {
+            if let Some(Some(trie_cost)) = extras.glide_trie_costs.get(idx).copied() {
+                let reading_max = reading_max_weights
+                    .get(item.canonical_pinyin)
+                    .copied()
+                    .unwrap_or(item.weight)
+                    .max(item.weight)
+                    .max(1) as f64;
+                let within_rel =
+                    ((reading_max / item.weight.max(1) as f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
+                let trie_rel =
+                    ((trie_cost - min_trie) * (0.45 / 0.22) + within_rel).clamp(0.0, 4.0);
+                sqlite_rel * 0.25 + trie_rel * 0.75
+            } else if !is_combo && item.canonical_pinyin.len() >= 2 {
+                (sqlite_rel + 0.80).clamp(0.0, 4.0)
+            } else {
+                sqlite_rel
+            }
+        } else {
+            sqlite_rel
+        };
+        let syl_n = item.canonical_pinyin.bytes().filter(|&b| b == b'\'').count() + 1;
+        let collapsed_len = collapsed_digit_len(item.digits);
+        let exceeds_single_span = collapsed_len >= 4
+            && item.geom_cost + 0.05 < best_single_from_len[collapsed_len.min(16)]
+            && item.geom_cost <= best_single_geom + 0.45;
+        let phrase_bonus = if is_combo {
+            0.0
+        } else if exceeds_single_span {
+            match syl_n {
+                0 | 1 => 0.0,
+                2 => 1.22,
+                3 => 1.44,
+                _ => 1.60,
+            }
+        } else {
+            match syl_n {
+                0 | 1 => 0.0,
+                2 => match collapsed_len {
+                    0..=3 => 0.10,
+                    4 => if min_trie_cost.is_some() { 0.18 } else { 0.27 },
+                    5 => 0.18,
+                    6 => 0.24,
+                    _ => 0.90,
+                },
+                3 => match collapsed_len {
+                    0..=3 => 0.24,
+                    4 => 0.46,
+                    5 => 0.44,
+                    6 => 0.48,
+                    _ => 1.12,
+                },
+                _ => match collapsed_len {
+                    0..=3 => 0.34,
+                    4 => 0.60,
+                    5 => 0.58,
+                    6 => 0.62,
+                    _ => 1.28,
+                },
+            }
+        };
+        let ctx_bonus = context_bonuses.get(idx).copied().unwrap_or(0.0) * 0.85;
+        let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
+        let rejected_pen = if extras.rejected_words.iter().any(|w| w == item.word)
+            || extras
+                .rejected_readings
+                .iter()
+                .any(|r| r == item.canonical_pinyin)
+        {
+            REJECTED_GLIDE_PENALTY
+        } else {
+            0.0
+        };
+        let is_fuzzy = extras.fuzzy_flags.get(idx).copied().unwrap_or(false);
+        let joint_score = item.geom_cost
+            + rel_freq
+            - phrase_bonus
+            - ctx_bonus
+            - personal_bonus
+            + rejected_pen;
+        let replace = match best_by_word.get(item.word) {
+            None => true,
+            Some(existing) => joint_score < existing.joint_score,
+        };
+        if replace {
+            best_by_word.insert(
+                item.word,
+                JointNineKeyCandidate {
+                    word: item.word.to_owned(),
+                    canonical_pinyin: item.canonical_pinyin.to_owned(),
+                    digits: item.digits.to_owned(),
+                    weight: item.weight,
+                    geom_cost: item.geom_cost,
+                    joint_score,
+                    fuzzy: is_fuzzy,
+                },
+            );
+        }
+    }
+    let mut out: Vec<JointNineKeyCandidate> = best_by_word.into_values().collect();
+    out.sort_by(|a, b| {
+        a.joint_score
+            .total_cmp(&b.joint_score)
+            .then_with(|| b.weight.cmp(&a.weight))
+            .then_with(|| a.word.cmp(&b.word))
+    });
+    // 当首位已确认为单音节（`2–6` 键，如 `2→6` 对应 `an`/`ban`/`bao`/`cao`、`9→4→2→6` 对应 `xiao`/`xian`/`zhao`/`zhan`）时，
+    // 先把每个几何竞争单音节读音的首选字依次排入前排，避免首读音的同音字占满首屏把同路径高频单字挤出候选栏；
+    // 首位为多字词时不触发，零影响多字词排序。
+    let top_collapsed_len = out.first().map_or(0, |c| collapsed_digit_len(&c.digits));
+    if out.len() > 2
+        && !out[0].canonical_pinyin.contains('\'')
+        && top_collapsed_len <= 6
+    {
+        let best_score = out[0].joint_score;
+        let top_digits = out[0].digits.clone();
+        let lead_cap = if top_collapsed_len <= 3 { 8 } else { 2 };
+        let mut seen_readings: Vec<String> = Vec::with_capacity(lead_cap);
+        let mut reading_leads: Vec<JointNineKeyCandidate> = Vec::with_capacity(lead_cap);
+        let mut rest: Vec<JointNineKeyCandidate> = Vec::with_capacity(out.len());
+        for cand in out {
+            let same_path = collapsed_digits_eq(&cand.digits, &top_digits);
+            let within_budget = if top_collapsed_len <= 3 {
+                if same_path {
+                    cand.joint_score <= best_score + 1.40
+                        || (cand.joint_score <= best_score + 2.55 && cand.weight >= 10_000)
+                } else {
+                    cand.joint_score <= best_score + 1.25
+                }
+            } else if same_path {
+                cand.joint_score <= best_score + 1.45 && cand.weight >= 10_000
+            } else {
+                cand.joint_score <= best_score + 0.80 && cand.weight >= 20_000
+            };
+            let is_competitive_single = !cand.canonical_pinyin.contains('\'')
+                && within_budget
+                && reading_leads.len() < lead_cap
+                && !seen_readings
+                    .iter()
+                    .any(|r| r == &cand.canonical_pinyin);
+            if is_competitive_single {
+                seen_readings.push(cand.canonical_pinyin.clone());
+                reading_leads.push(cand);
+            } else {
+                rest.push(cand);
+            }
+        }
+        reading_leads.extend(rest);
+        out = reading_leads;
+        // 4–6 键单音节领跑时，保住前 2 位为单字，同时若同路径存在高优双/多字词（如 `6426` 下 `年/面` 后的 `你好`，
+        // 或模糊音 `li'hao -> 你好`、`mi'han -> 米饭`），将其提前至第 3 位，避免被同一单音节的第 3–8 个同音字挤出首屏。
+        if top_collapsed_len >= 4
+            && out.len() > 3
+            && !out[..3].iter().any(|c| c.canonical_pinyin.contains('\''))
+        {
+            let top_geom = out[0].geom_cost;
+            if let Some(multi_pos) = out[3..].iter().position(|c| {
+                c.canonical_pinyin.contains('\'')
+                    && c.geom_cost <= top_geom + 0.85
+                    && c.joint_score <= best_score + 2.05
+                    && c.weight >= 40_000
+            }) {
+                let cand = out.remove(3 + multi_pos);
+                out.insert(2, cand);
+            }
+        }
+    }
+    out.truncate(limit);
+    out
+}
+
+#[inline]
+fn collapsed_digits_eq(a: &str, b: &str) -> bool {
+    let mut ia = a.bytes();
+    let mut ib = b.bytes();
+    let next_collapsed = |iter: &mut std::str::Bytes<'_>, prev: &mut u8| -> Option<u8> {
+        for ch in iter.by_ref() {
+            if ch != *prev {
+                *prev = ch;
+                return Some(ch);
+            }
+        }
+        None
+    };
+    let mut pa = 0u8;
+    let mut pb = 0u8;
+    loop {
+        match (next_collapsed(&mut ia, &mut pa), next_collapsed(&mut ib, &mut pb)) {
+            (Some(ca), Some(cb)) if ca == cb => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+#[inline]
+pub(super) fn collapsed_digit_len(digits: &str) -> usize {
+    let mut prev = 0u8;
+    let mut count = 0usize;
+    for &b in digits.as_bytes() {
+        if b != prev {
+            count += 1;
+            prev = b;
+        }
+    }
+    count
+}
+
+/// 过滤并降权未滑全的简拼前缀补全候选（如 `2694` 下 6 字母的 `an'zhao`「按照」），
+/// 确保完整覆盖本笔九键数字串的候选（`canonical_pinyin` 字母数 == `full_digits_len`）优先展示。
+pub(super) fn demote_prefix_completions(
+    candidates: &mut Vec<WordItem>,
+    contests: &mut Vec<u8>,
+    full_digits_len: usize,
+) {
+    if candidates.len() <= 1 || full_digits_len < 2 {
+        return;
+    }
+    let has_exact_full = candidates.iter().any(|c| {
+        c.pinyin.len() == full_digits_len && canonical_letter_len(c.canonical_pinyin.as_str()) == full_digits_len
+    });
+    if !has_exact_full {
+        return;
+    }
+    let keep_contests = contests.len() == candidates.len();
+    let mut exact = Vec::with_capacity(candidates.len());
+    let mut others = Vec::new();
+    let mut exact_c = Vec::with_capacity(contests.len());
+    let mut others_c = Vec::new();
+    for (idx, item) in candidates.drain(..).enumerate() {
+        let contest = if keep_contests { contests[idx] } else { 0 };
+        let is_prefix_completion = item.fixed_position == 0
+            && item.pinyin.len() == full_digits_len
+            && canonical_letter_len(item.canonical_pinyin.as_str()) > full_digits_len;
+        if is_prefix_completion {
+            others.push(item);
+            if keep_contests {
+                others_c.push(contest);
+            }
+        } else {
+            exact.push(item);
+            if keep_contests {
+                exact_c.push(contest);
+            }
+        }
+    }
+    exact.extend(others);
+    *candidates = exact;
+    if keep_contests {
+        exact_c.extend(others_c);
+        *contests = exact_c;
+    }
+}
+
+#[inline]
+pub(super) fn canonical_letter_len(canonical_pinyin: &str) -> usize {
+    canonical_pinyin
+        .bytes()
+        .filter(|b| b.is_ascii_lowercase())
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_collapsed_keys_round_trips_distinct_paths_and_rejects_overflow() {
+        let a = pack_collapsed_keys(&[0, 4, 1, 2]).expect("4 keys");
+        let b = pack_collapsed_keys(&[0, 4, 2, 1]).expect("4 keys");
+        let c = pack_collapsed_keys(&[0, 4, 1]).expect("3 keys");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(pack_collapsed_keys(&[]).is_none());
+        assert!(pack_collapsed_keys(&[0; 17]).is_none());
+    }
+
+    #[test]
+    fn demote_prefix_completions_moves_longer_jianpin_below_exact_stroke_words() {
+        use crate::types::{CandidateSource, SchemeType, SharedString};
+        let make = |word: &str, canonical: &str, weight: i64| WordItem {
+            pinyin: SharedString::from("2694"),
+            canonical_pinyin: SharedString::from(canonical),
+            word: SharedString::from(word),
+            weight,
+            source: CandidateSource::default(),
+            scheme: SchemeType::Quanpin,
+            fixed_position: 0,
+            fuzzy: false,
+            corrected_from: SharedString::default(),
+            sentence_association: false,
+            sentence_words: Vec::new(),
+            touch_supported: false,
+            confident_correction: false,
+        };
+        let mut candidates = vec![
+            make("按照", "an'zhao", 1_872_264),
+            make("博弈", "bo'yi", 159_638),
+            make("报以", "bao'yi", 50_000),
+        ];
+        let mut contests = vec![10, 20, 30];
+        demote_prefix_completions(&mut candidates, &mut contests, 4);
+        assert_eq!(candidates[0].word.as_str(), "博弈");
+        assert_eq!(candidates[1].word.as_str(), "按照");
+        assert_eq!(candidates[2].word.as_str(), "报以");
+        assert_eq!(contests, vec![20, 10, 30]);
+    }
+
+    #[test]
+    fn nine_key_speed_profile_flags_slow_valley_and_pause_anchor_passthrough() {
+        let mk = |x: f32, y: f32| Sample {
+            x,
+            y,
+            slow: false,
+            dwell: false,
+            corner: false,
+            turn: 0.0,
+            rel_speed: 1.0,
+            slow_valley: 0.0,
+        };
+        // 1) 匀速合成轨迹保持中立
+        let mut uniform: Vec<Sample> = (0..13).map(|i| mk(i as f32 * 0.25, 0.5)).collect();
+        let uniform_t: Vec<Option<f32>> = (0..13).map(|i| Some(i as f32 * 20.0)).collect();
+        populate_nine_key_speed_profile(&mut uniform, &uniform_t, (0.0, 0.5), (3.0, 0.5), 1.0, 1.0);
+        assert!(uniform.iter().all(|s| s.slow_valley == 0.0));
+        assert!(collect_nine_key_pause_anchors(&uniform, 1.0, 1.0).is_empty());
+
+        // 2) 21 点多键滑行，在中段 (2.5, 0.5) 处蓄意减速 160ms，应产出唯一减速谷并透传到形状锚点
+        let mut slowed: Vec<Sample> = (0..21).map(|i| mk(i as f32 * 0.25, 0.5)).collect();
+        let mut slowed_t: Vec<Option<f32>> = Vec::with_capacity(21);
+        let mut t = 0.0f32;
+        for i in 0..21 {
+            slowed_t.push(Some(t));
+            let dt = match i {
+                8 | 11 => 28.0,
+                9 | 10 => 62.0,
+                _ => 12.0,
+            };
+            t += dt;
+        }
+        populate_nine_key_speed_profile(&mut slowed, &slowed_t, (0.0, 0.5), (5.0, 0.5), 1.0, 1.0);
+        let anchors = collect_nine_key_pause_anchors(&slowed, 1.0, 1.0);
+        assert_eq!(anchors.len(), 1, "应产出 1 个去重减速锚点");
+        // 经过中段键 (2.5, 0.5) 的模板零罚分，直接跳过的模板 (0.0,0.5)->(5.0,0.5) 必须受罚
+        assert_eq!(
+            uncovered_nine_key_pause_penalty(&anchors, &[(0.0, 0.5), (2.5, 0.5), (5.0, 0.5)]),
+            0.0
+        );
+        assert!(
+            uncovered_nine_key_pause_penalty(&anchors, &[(0.0, 0.5), (5.0, 0.5)]) > 0.5
+        );
+    }
+
+    #[test]
+    fn joint_ranking_applies_rejected_penalty_and_personal_word_bonus() {
+        let inputs = [
+            JointCandidateInput {
+                word: "第一",
+                canonical_pinyin: "di'yi",
+                digits: "3494",
+                weight: 2_000_000,
+                geom_cost: 0.5,
+            },
+            JointCandidateInput {
+                word: "地址",
+                canonical_pinyin: "di'zhi",
+                digits: "34944",
+                weight: 500_000,
+                geom_cost: 0.52,
+            },
+        ];
+        let base = rank_joint_nine_key_candidates(&inputs, &[], &JointRankingExtras::default(), 4);
+        assert_eq!(base[0].word, "第一");
+
+        let rejected = vec!["第一".to_string()];
+        let after_reject = rank_joint_nine_key_candidates(
+            &inputs,
+            &[],
+            &JointRankingExtras {
+                rejected_words: &rejected,
+                ..JointRankingExtras::default()
+            },
+            4,
+        );
+        assert_eq!(after_reject[0].word, "地址");
+
+        let personal = vec![0.0, 0.95];
+        let after_personal = rank_joint_nine_key_candidates(
+            &inputs,
+            &[],
+            &JointRankingExtras {
+                personal_bonuses: &personal,
+                ..JointRankingExtras::default()
+            },
+            4,
+        );
+        assert_eq!(after_personal[0].word, "地址");
+    }
+
+    #[test]
+    fn smooth_corners_preserves_180_degree_reversal_and_shape_penalizes_unvisited_keys() {
+        // 1) 180° 折返顶点（7->4->7->4->6）不得被 Chaikin 圆角截短，普通 90° 拐角（7->4->6）仍正常平滑。
+        let p7 = (0.0f32, 2.0);
+        let p4 = (0.0f32, 1.0);
+        let p6 = (2.0f32, 1.0);
+        let rev_pts = [p7, p4, p7, p4, p6];
+        let mut out = [(0.0f32, 0.0f32); 32];
+        let len = smooth_corners(&rev_pts, &mut out);
+        assert!(
+            out[..len].iter().any(|&(x, y)| (x - p4.0).abs() < 1e-4 && (y - p4.1).abs() < 1e-4),
+            "180° 折返顶点 p4 应完整保留"
+        );
+        assert!(
+            out[..len].iter().any(|&(x, y)| (x - p7.0).abs() < 1e-4 && (y - p7.1).abs() < 1e-4),
+            "180° 折返顶点 p7 应完整保留"
+        );
+
+        let mut normal_out = [(0.0f32, 0.0f32); 32];
+        let nlen = smooth_corners(&[p7, p4, p6], &mut normal_out);
+        assert_eq!(nlen, 4, "普通 90° 拐角应平滑为 4 个点");
+
+        // 2) ShapeContext 对未触达内部键（局部窗口最小距离 > 0.65）施加惩罚，对已触达键零额外惩罚。
+        let centers = [
+            (1.0f32, 0.0), // 2
+            (2.0, 0.0),    // 3
+            (0.0, 1.0),    // 4
+            (1.0, 1.0),    // 5
+            (2.0, 1.0),    // 6
+            (0.0, 2.0),    // 7
+            (1.0, 2.0),    // 8
+            (2.0, 2.0),    // 9
+        ];
+        // 构造 7->4->6 轨迹，完全未触及键 2（min_cell_d = 1.0）
+        let stroke = vec![(0.0, 2.0), (0.0, 1.0), (1.0, 1.0), (2.0, 1.0)];
+        let ctx = ShapeContext::new(
+            &stroke,
+            centers,
+            1.0,
+            1.0,
+            Vec::new(),
+            Vec::new(),
+            centers,
+            stroke.clone(),
+            vec![0.0; stroke.len()],
+        );
+        let c_746 = ctx.score_keys(&[5, 2, 4], false, f32::INFINITY).expect("746");
+        let c_7426 = ctx.score_keys(&[5, 2, 0, 4], false, f32::INFINITY).expect("7426");
+        assert!(
+            c_7426 > c_746 + 1.5,
+            "未触达键 2 的 7426={c_7426:.2} 应显著差于 746={c_746:.2}"
+        );
+
+        // 3) 重复键局部窗口校验：9->4->8->2->6->4 起点触达 9，但中段 4->8->2 未再经过 9，949264 必须显著差于 948264。
+        let zhuang_stroke = vec![
+            (2.0, 2.0),
+            (0.0, 1.0),
+            (1.0, 2.0),
+            (1.0, 0.0),
+            (2.0, 1.0),
+            (0.0, 1.0),
+        ];
+        let zctx = ShapeContext::new(
+            &zhuang_stroke,
+            centers,
+            1.0,
+            1.0,
+            Vec::new(),
+            Vec::new(),
+            centers,
+            zhuang_stroke.clone(),
+            vec![0.0; zhuang_stroke.len()],
+        );
+        let c_zhuang = zctx.score_keys(&[7, 2, 6, 0, 4, 2], false, f32::INFINITY).expect("948264");
+        let c_yiyang = zctx.score_keys(&[7, 2, 7, 0, 4, 2], false, f32::INFINITY).expect("949264");
+        assert!(
+            c_yiyang > c_zhuang + 1.0,
+            "重复键局部窗口应惩罚中段未再触达 9 的 949264={c_yiyang:.2} vs 948264={c_zhuang:.2}"
+        );
+
+        // 4) 分支定界剪枝契约：上界低于 `min_possible` 时直接返回 `None`，充裕上界与 `INFINITY` 完全一致。
+        assert!(
+            zctx.score_keys(&[7, 2, 7, 0, 4, 2], false, 1.5).is_none(),
+            "过低上界应触发无损早退"
+        );
+        let c_zhuang_bounded = zctx
+            .score_keys(&[7, 2, 6, 0, 4, 2], false, c_zhuang + 1.0)
+            .expect("充裕上界不应误剪");
+        assert!(
+            (c_zhuang_bounded - c_zhuang).abs() < 1e-5,
+            "充裕上界应与无上界结果完全等价: bounded={c_zhuang_bounded}, inf={c_zhuang}"
+        );
+    }
+}

@@ -10,7 +10,11 @@ pub(crate) fn merge_decoded(
     rescoring_context: &str,
     decoded: DecodedSentences,
 ) -> Option<TypoSentence> {
-    let DecodedSentences { mut paths, typo } = decoded;
+    let DecodedSentences {
+        mut paths,
+        typo,
+        extra_typos: _,
+    } = decoded;
     if paths.is_empty() {
         return None;
     }

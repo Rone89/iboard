@@ -233,6 +233,17 @@ pub trait InputEngine {
         self.bilingual_glide(keyboard, points)
     }
 
+    /// 带外部读音与真实分数的中英混合滑行；默认适配器转交 `bilingual_glide_with_readings`。
+    fn bilingual_glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        _reading_scores: &[f32],
+    ) -> Result<EngineResult, RuntimeError> {
+        self.bilingual_glide_with_readings(keyboard, points, readings)
+    }
+
     /// 只读实时滑行预览：不修改会话状态，返回当前轨迹最可能的读音与前排候选。
     fn preview_glide(
         &mut self,
@@ -241,6 +252,32 @@ pub trait InputEngine {
         _readings: &[String],
     ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
         Ok(None)
+    }
+
+    /// 带外部候选真实分数的只读实时滑行预览；默认适配器转交 `preview_glide`。
+    fn preview_glide_with_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        _reading_scores: &[f32],
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        self.preview_glide(keyboard, points, readings)
+    }
+
+    /// 只读纯英文 26 键滑行解码；未实现的适配器返回 `None`。
+    fn english_glide(
+        &mut self,
+        _keyboard: &GlideKeyboard,
+        _points: &[GlidePoint],
+        _preview: bool,
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// 导出当前姿态（竖屏或横屏）26 键滑行校准偏移（归一化键宽/键高单位）；默认适配器返回 `None`。
+    fn glide_calibration_offsets(&self, _landscape: bool) -> Option<[(f32, f32); 26]> {
+        None
     }
 
     /// 滑行的一笔；没有滑行输入的引擎不处理。
@@ -266,6 +303,17 @@ pub trait InputEngine {
     ) -> Result<EngineResult, RuntimeError> {
         self.glide(keyboard, points)
     }
+
+    /// 带外部读音与真实分数的滑行一笔；默认适配器转交 `glide_with_readings`。
+    fn glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        _reading_scores: &[f32],
+    ) -> Result<EngineResult, RuntimeError> {
+        self.glide_with_readings(keyboard, points, readings)
+    }
     fn snapshot(&self) -> Result<EngineSnapshot, RuntimeError>;
     /// 后续按键能继续当前五笔混输拼音时保留组字；没有混输的引擎沿用顶字。
     fn wubi_pinyin_continues(&self, _value: u8, _shift: bool) -> bool {
@@ -286,46 +334,7 @@ pub trait InputEngine {
     fn character(&mut self, value: u8, shift: bool) -> Result<EngineResult, RuntimeError>;
     fn command(&mut self, command: Command) -> Result<EngineResult, RuntimeError>;
     fn segment_command(&mut self, command: SegmentCommand) -> Result<EngineResult, RuntimeError> {
-        let snapshot = self.snapshot()?;
-        let has_segment_boundaries = !snapshot.segment_raw_boundaries.is_empty();
-        let fallback = match command {
-            SegmentCommand::Backspace => Command::Backspace,
-            SegmentCommand::MoveLeft => Command::MoveLeft,
-            SegmentCommand::MoveRight => Command::MoveRight,
-        };
-        let caret = snapshot.caret_position as u64;
-        let steps = match command {
-            SegmentCommand::Backspace | SegmentCommand::MoveLeft => snapshot
-                .segment_raw_boundaries
-                .iter()
-                .rev()
-                .find(|&&boundary| boundary < caret)
-                .map_or(1, |&boundary| (caret - boundary) as usize),
-            SegmentCommand::MoveRight => snapshot
-                .segment_raw_boundaries
-                .iter()
-                .find(|&&boundary| boundary > caret)
-                .map_or(1, |&boundary| (boundary - caret) as usize),
-        };
-        let mut result = EngineResult {
-            handled: false,
-            has_commit: false,
-            commit: String::new(),
-            diagnostic: String::new(),
-        };
-        for _ in 0..steps {
-            result = self.command(fallback)?;
-        }
-        if matches!(command, SegmentCommand::Backspace) && has_segment_boundaries {
-            let after = self.snapshot()?;
-            if needs_dangling_segment_delimiter_backspace(&after.editing_text, after.caret_position)
-            {
-                // The boundary is owned by Engine; remove only the separator
-                // left adjacent to the new caret through Engine's command path.
-                result = self.command(Command::Backspace)?;
-            }
-        }
-        Ok(result)
+        default_segment_command(self, command)
     }
     fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError>;
     /// 整句改字的左移，进入改字时从引擎的第 `index` 个候选开始。没有整句改字的引擎当作普通的改字命令。
@@ -370,6 +379,52 @@ pub enum SegmentCommand {
     Backspace,
     MoveLeft,
     MoveRight,
+}
+
+/// 按音节边界步进的通用段级编辑默认实现，供 `InputEngine::segment_command` 与回退路径共用。
+fn default_segment_command<E: InputEngine + ?Sized>(
+    engine: &mut E,
+    command: SegmentCommand,
+) -> Result<EngineResult, RuntimeError> {
+    let snapshot = engine.snapshot()?;
+    let has_segment_boundaries = !snapshot.segment_raw_boundaries.is_empty();
+    let fallback = match command {
+        SegmentCommand::Backspace => Command::Backspace,
+        SegmentCommand::MoveLeft => Command::MoveLeft,
+        SegmentCommand::MoveRight => Command::MoveRight,
+    };
+    let caret = snapshot.caret_position as u64;
+    let steps = match command {
+        SegmentCommand::Backspace | SegmentCommand::MoveLeft => snapshot
+            .segment_raw_boundaries
+            .iter()
+            .rev()
+            .find(|&&boundary| boundary < caret)
+            .map_or(1, |&boundary| (caret - boundary) as usize),
+        SegmentCommand::MoveRight => snapshot
+            .segment_raw_boundaries
+            .iter()
+            .find(|&&boundary| boundary > caret)
+            .map_or(1, |&boundary| (boundary - caret) as usize),
+    };
+    let mut result = EngineResult {
+        handled: false,
+        has_commit: false,
+        commit: String::new(),
+        diagnostic: String::new(),
+    };
+    for _ in 0..steps {
+        result = engine.command(fallback)?;
+    }
+    if matches!(command, SegmentCommand::Backspace) && has_segment_boundaries {
+        let after = engine.snapshot()?;
+        if needs_dangling_segment_delimiter_backspace(&after.editing_text, after.caret_position) {
+            // The boundary is owned by Engine; remove only the separator
+            // left adjacent to the new caret through Engine's command path.
+            result = engine.command(Command::Backspace)?;
+        }
+    }
+    Ok(result)
 }
 
 impl InputEngine for Session {
@@ -543,6 +598,27 @@ impl InputEngine for Session {
             .map_err(|e| RuntimeError::Engine(e.to_string()))
     }
 
+    fn preview_glide_with_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        Session::preview_glide_with_scores(self, keyboard, points, readings, reading_scores)
+            .map_err(|e| RuntimeError::Engine(e.to_string()))
+    }
+
+    fn english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        preview: bool,
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        Session::english_glide(self, keyboard, points, preview)
+            .map_err(|e| RuntimeError::Engine(e.to_string()))
+    }
+
     fn glide(
         &mut self,
         keyboard: &GlideKeyboard,
@@ -558,6 +634,17 @@ impl InputEngine for Session {
         readings: &[String],
     ) -> Result<EngineResult, RuntimeError> {
         Session::glide_with_readings(self, keyboard, points, readings)
+            .map_err(|e| RuntimeError::Engine(e.to_string()))
+    }
+
+    fn glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<EngineResult, RuntimeError> {
+        Session::glide_with_readings_and_scores(self, keyboard, points, readings, reading_scores)
             .map_err(|e| RuntimeError::Engine(e.to_string()))
     }
 
@@ -579,8 +666,28 @@ impl InputEngine for Session {
         Session::bilingual_glide_with_readings(self, keyboard, points, readings)
             .map_err(|e| RuntimeError::Engine(e.to_string()))
     }
+
+    fn bilingual_glide_with_readings_and_scores(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+    ) -> Result<EngineResult, RuntimeError> {
+        Session::bilingual_glide_with_readings_and_scores(
+            self,
+            keyboard,
+            points,
+            readings,
+            reading_scores,
+        )
+        .map_err(|e| RuntimeError::Engine(e.to_string()))
+    }
     fn requires_candidate_selection(&self) -> bool {
         Session::requires_candidate_selection(self)
+    }
+    fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
+        Session::glide_calibration_offsets(self, landscape)
     }
     fn punctuation(&mut self, value: u8) -> Result<EngineResult, RuntimeError> {
         Session::punctuation(self, value).map_err(|error| RuntimeError::Engine(error.to_string()))
@@ -606,6 +713,16 @@ impl InputEngine for Session {
     }
     fn command(&mut self, command: Command) -> Result<EngineResult, RuntimeError> {
         Session::command(self, command).map_err(|error| RuntimeError::Engine(error.to_string()))
+    }
+    fn segment_command(&mut self, command: SegmentCommand) -> Result<EngineResult, RuntimeError> {
+        if matches!(command, SegmentCommand::Backspace) {
+            if let Some(result) = Session::pop_last_glide_stroke(self)
+                .map_err(|error| RuntimeError::Engine(error.to_string()))?
+            {
+                return Ok(result);
+            }
+        }
+        default_segment_command(self, command)
     }
     fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
         Session::select(self, index).map_err(|error| RuntimeError::Engine(error.to_string()))

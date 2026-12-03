@@ -210,3 +210,51 @@ fn a_manual_pin_stays_first_when_the_keystroke_model_prefers_another_word() {
     };
     assert_eq!(leader_after(&fix), "能");
 }
+
+/// 当逐键重排模型把九键非首位的另一读音候选（如同数字串下的「香蕉」）提升至首位时，
+/// 视图的 `nine_key_reading` 与 `nine_key_spellings[0]` 必须跟随新首候选同步切换，不能残留旧首候选读音。
+#[test]
+fn nine_key_presentation_reorder_syncs_reading_and_spellings_to_new_leader() {
+    type Engine = msime_engine::host::Session;
+    let setup = |with_model: bool| {
+        let directory = tempfile::tempdir().unwrap();
+        let options = real_engine_options(directory.path());
+        let database = std::path::Path::new(&options.dictionaries).join("msime-pinyin.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+                 INSERT INTO tbl_2_z VALUES('zhang''liao','zl','张辽',1000);\
+                 CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+                 INSERT INTO tbl_2_x VALUES('xiang''jiao','xj','香蕉',950);",
+            )
+            .unwrap();
+        let mut runtime = Runtime::new(Engine::new(&options).unwrap(), 5).unwrap();
+        if with_model {
+            runtime.set_reranker(Some(Reranker::new(std::sync::Arc::new(favouring_model(
+                &['张', '辽', '香', '蕉'],
+                &['香', '蕉'],
+            )))));
+        }
+        runtime.set_key_grid(Some(KeyGrid::NineKey)).unwrap();
+        runtime.focus(true).unwrap();
+        type_characters(&mut runtime, "942645426");
+        runtime.view()
+    };
+
+    let without_model = setup(false);
+    assert_eq!(without_model.candidates[0].text, "张辽");
+    assert_eq!(without_model.nine_key_reading, "zhang'liao");
+    assert_eq!(
+        without_model.nine_key_spellings.first().map(String::as_str),
+        Some("zhang")
+    );
+
+    let reordered = setup(true);
+    assert_eq!(reordered.candidates[0].text, "香蕉");
+    assert_eq!(reordered.nine_key_reading, "xiang'jiao");
+    assert_eq!(
+        reordered.nine_key_spellings.first().map(String::as_str),
+        Some("xiang")
+    );
+}

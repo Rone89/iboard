@@ -242,3 +242,96 @@ fn an_unknown_character_pays_for_standing_in_for_a_whole_class() {
     assert_eq!(mixed.len(), 1);
     assert!(mixed[0].is_finite());
 }
+
+/// 九键滑行 PMI 打分会在已有非空上文 KV-cache 期间查询空上文无条件先验：
+/// 空上文查询必须走临时 `[BOS]` 路径、与冷启动结果一致，且不得驱逐已预热的非空上文缓存。
+#[test]
+fn empty_context_scoring_preserves_warm_context_kv_cache() {
+    let mut scorer = scorer();
+    let cases = cases();
+    let (context, keystrokes) = cases
+        .iter()
+        .find(|(ctx, ks)| !ctx.is_empty() && ks.len() >= 2)
+        .expect("golden fixture 需包含至少一条带非空上文的多键样本");
+    let k0 = &keystrokes[0];
+    let k1 = &keystrokes[1];
+    let uncond_words = texts(k0);
+    let cold_uncond = self::scorer().log_probabilities("", &uncond_words);
+
+    // 预热非空上文并跑完第一键，此时内部 KV-cache 持有 `context` 的前缀状态。
+    scorer.prime_context(context);
+    assert_within(
+        &scorer.log_probabilities(context, &texts(k0)),
+        &k0.scores,
+        TOLERANCE,
+        "warm context first keystroke",
+    );
+
+    // 插入一次空上文打分（模拟九键滑行 PMI 的无条件基线查询）。
+    let mid_uncond = scorer.log_probabilities("", &uncond_words);
+    assert_within(&mid_uncond, &cold_uncond, TOLERANCE, "ephemeral empty context");
+
+    // 紧接着续跑同一非空上文的第二键：若缓存未被驱逐，分数应按 TOLERANCE（而非 REBATCHED）严格吻合。
+    assert_within(
+        &scorer.log_probabilities(context, &texts(k1)),
+        &k1.scores,
+        TOLERANCE,
+        "warm context second keystroke after empty-context query",
+    );
+}
+
+/// `SharedOnnxScorer` 的空上文查询应使用独立持久缓存 `uncond_by_text`，既不清空当前上文的 `by_text`，也能跨上文切换复用结果。
+#[test]
+fn shared_scorer_isolates_empty_context_memo_from_active_context() {
+    use msime_onnx_rerank::SharedOnnxScorer;
+    use std::sync::{Arc, Mutex};
+
+    let shared = SharedOnnxScorer::new(Arc::new(Mutex::new(scorer())));
+    let sentence = shared
+        .sentence_scorer()
+        .expect("SharedOnnxScorer 应暴露共享 SentenceScorer 视图");
+    let cases = cases();
+    let (context_a, ks_a) = cases
+        .iter()
+        .find(|(ctx, ks)| !ctx.is_empty() && ks.len() >= 2)
+        .unwrap();
+    let (context_b, ks_b) = cases
+        .iter()
+        .find(|(ctx, ks)| !ctx.is_empty() && ctx != context_a && !ks.is_empty())
+        .unwrap();
+
+    let cold_uncond = scorer().log_probabilities("", &texts(&ks_a[0]));
+    assert_within(
+        &sentence.log_probabilities(context_a, &texts(&ks_a[0])),
+        &ks_a[0].scores,
+        TOLERANCE,
+        "shared context_a keystroke 0",
+    );
+    assert_within(
+        &sentence.log_probabilities("", &texts(&ks_a[0])),
+        &cold_uncond,
+        TOLERANCE,
+        "shared empty context under context_a",
+    );
+    // 同上文继续打分与重复查询都应保持精确一致。
+    assert_within(
+        &sentence.log_probabilities(context_a, &texts(&ks_a[0])),
+        &ks_a[0].scores,
+        TOLERANCE,
+        "shared context_a cached repeat",
+    );
+    assert_within(
+        &sentence.log_probabilities(context_a, &texts(&ks_a[1])),
+        &ks_a[1].scores,
+        TOLERANCE,
+        "shared context_a keystroke 1",
+    );
+    // 切换上文后，空上文无条件先验仍直接命中持久缓存。
+    let _ = sentence.log_probabilities(context_b, &texts(&ks_b[0]));
+    assert_within(
+        &sentence.log_probabilities("", &texts(&ks_a[0])),
+        &cold_uncond,
+        TOLERANCE,
+        "shared empty context persisted across context switch",
+    );
+}
