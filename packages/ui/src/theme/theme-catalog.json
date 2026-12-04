@@ -13,7 +13,9 @@
     "candidate": null,
     "id": "native",
     "keyboard": null,
-    "platforms": ["ios"],
+    "platforms": [
+      "ios"
+    ],
     "preview": null,
     "title": "原生"
   },
@@ -49,7 +51,7 @@
       "panel": "#2A2B27",
       "text": "#FFFFFF"
     },
-    "title": "水杉"
+    "title": "松青"
   },
   {
     "appearance": "light",

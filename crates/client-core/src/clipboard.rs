@@ -174,7 +174,7 @@ impl ClipboardHistoryStore {
     /// 导出供阅读的全文快照；不改历史顺序、原文或换行，也不更新存储。
     pub fn export_text(&self) -> String {
         use std::fmt::Write;
-        let mut text = format!("水杉剪贴板历史，共 {} 条\n", self.entries.len());
+        let mut text = format!("iBoard 剪贴板历史，共 {} 条\n", self.entries.len());
         for (index, entry) in self.entries.iter().enumerate() {
             let pinned = if entry.pinned { " · 已置顶" } else { "" };
             let _ = writeln!(text, "\n========== {}{} ==========", index + 1, pinned);
@@ -1268,7 +1268,7 @@ mod export_tests {
         assert!(text.find(&long).unwrap() < text.find("合成新记录").unwrap());
         assert_eq!(fs::read(&path).unwrap(), before);
         store.clear().unwrap();
-        assert_eq!(store.export_text(), "水杉剪贴板历史，共 0 条\n");
+        assert_eq!(store.export_text(), "iBoard 剪贴板历史，共 0 条\n");
         assert!(!path.exists());
     }
 }

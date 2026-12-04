@@ -19,7 +19,7 @@ pub fn present_name(value: &str, id: &str) -> NamePresentation {
     let normalized = msime_client_base::text::trim_ui_whitespace(value);
     let preferred = if normalized.is_empty() {
         let short_id: String = id.chars().take(6).collect();
-        format!("水杉小鹿·{}", short_id.to_ascii_uppercase())
+        format!("iBoard·{}", short_id.to_ascii_uppercase())
     } else {
         normalized.to_owned()
     };

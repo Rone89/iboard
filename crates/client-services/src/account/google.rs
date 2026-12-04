@@ -251,7 +251,7 @@ impl CallbackPage {
     /// `return_link` 已经过 [`valid_return_link`]，可以原样写进 `href`。
     fn render(&self, return_link: Option<&str>) -> String {
         let back = return_link.map_or(String::new(), |link| {
-            format!("<a class=\"return\" href=\"{link}\">回到水杉输入法</a>")
+            format!("<a class=\"return\" href=\"{link}\">回到 iBoard</a>")
         });
         CALLBACK_TEMPLATE
             .replace("{{tone}}", self.tone)
@@ -318,7 +318,7 @@ fn callback_response(outcome: &GoogleCallback, return_link: Option<&str>) -> Str
                 tone: "success",
                 icon: CHECK_ICON,
                 title: "已收到 Google 授权",
-                message: "请回到水杉输入法，登录会在那里完成。",
+                message: "请回到 iBoard，登录会在那里完成。",
             },
         ),
         GoogleCallback::Failed(AccountError::Cancelled) => (
@@ -327,7 +327,7 @@ fn callback_response(outcome: &GoogleCallback, return_link: Option<&str>) -> Str
                 tone: "neutral",
                 icon: DASH_ICON,
                 title: "已取消 Google 登录",
-                message: "请回到水杉输入法，需要时可以重新登录。",
+                message: "请回到 iBoard，需要时可以重新登录。",
             },
         ),
         GoogleCallback::Failed(_) => (
@@ -336,7 +336,7 @@ fn callback_response(outcome: &GoogleCallback, return_link: Option<&str>) -> Str
                 tone: "warning",
                 icon: ALERT_ICON,
                 title: "Google 登录未完成",
-                message: "请回到水杉输入法重试。",
+                message: "请回到 iBoard 重试。",
             },
         ),
         GoogleCallback::Ignored => (

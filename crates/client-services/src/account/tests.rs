@@ -2173,7 +2173,7 @@ fn google_sign_in_waits_for_the_matching_loopback_redirect() {
                 assert!(page.starts_with("HTTP/1.1 200 OK\r\n"));
                 assert!(page.contains("Content-Type: text/html; charset=utf-8"));
                 assert!(page.contains("已收到 Google 授权"));
-                assert!(page.contains("请回到水杉输入法"));
+                assert!(page.contains("请回到 iBoard"));
                 assert!(!page.contains("{{"), "every template placeholder is filled");
                 // The page is self-contained: no script runs and nothing is fetched.
                 assert!(page.contains("Content-Security-Policy: default-src 'none';"));
@@ -2893,7 +2893,7 @@ fn google_loopback_reply_answers_the_browser_with_the_same_page_as_the_desktop_l
     assert!(!code.response.contains("class=\"return\""));
 }
 
-// 手机上浏览器占满屏幕：宿主给了能拉回应用的链接时，回跳页多一个「回到水杉输入法」按钮；链接不合格时不画按钮，回跳照常完成。
+// 手机上浏览器占满屏幕：宿主给了能拉回应用的链接时，回跳页多一个「回到 iBoard」按钮；链接不合格时不画按钮，回跳照常完成。
 #[test]
 fn google_loopback_reply_offers_a_way_back_to_the_app_when_the_host_has_one() {
     let state = GOOGLE_FIXTURE_STATE;
@@ -2902,13 +2902,13 @@ fn google_loopback_reply_offers_a_way_back_to_the_app_when_the_host_has_one() {
     assert_eq!(reply.outcome, GoogleCallback::Code("4/0Afixture".into()));
     assert!(reply
         .response
-        .contains("<a class=\"return\" href=\"msime://auth/google\">回到水杉输入法</a>"));
+        .contains("<a class=\"return\" href=\"msime://auth/google\">回到 iBoard</a>"));
     let (head_part, body) = reply.response.split_once("\r\n\r\n").unwrap();
     assert!(head_part.contains(&format!("Content-Length: {}\r\n", body.len())));
 
     let denied = format!("GET /callback?state={state}&error=access_denied HTTP/1.1\r\n\r\n");
     let reply = google_loopback_reply(Some(&denied), state, Some("msime://auth/google"));
-    assert!(reply.response.contains("回到水杉输入法"));
+    assert!(reply.response.contains("回到 iBoard"));
 
     // 一个不是回跳的请求回 404，不给按钮。
     let stray = google_loopback_reply(

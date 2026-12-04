@@ -7,7 +7,7 @@
 use super::season::Season;
 use serde::{Deserialize, Serialize};
 
-/// 偏好里保存的应用主题 ID。`siji`（水杉四季）按月份取当季配色，其余四个固定一季。
+/// 偏好里保存的应用主题 ID。`siji`（四季）按月份取当季配色，其余四个固定一季。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppTheme {
@@ -46,10 +46,10 @@ impl AppTheme {
 
     pub fn title(self) -> &'static str {
         match self {
-            AppTheme::Siji => "水杉四季",
+            AppTheme::Siji => "四季",
             AppTheme::Chunya => "春芽",
             AppTheme::Xiayin => "夏荫",
-            AppTheme::Qiushan => "秋杉",
+            AppTheme::Qiushan => "秋叶",
             AppTheme::Dongxue => "冬雪",
         }
     }

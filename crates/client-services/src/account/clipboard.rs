@@ -95,7 +95,7 @@ fn platform_name() -> &'static str {
     } else if cfg!(target_os = "linux") {
         "Linux"
     } else {
-        "水杉输入法"
+        "iBoard"
     }
 }
 

@@ -43,7 +43,7 @@ fn account_name_falls_back_to_the_existing_generated_name() {
         let name = present_name(draft, "abcdef12-3456");
         assert!(!name.valid);
         assert_eq!(name.normalized, "");
-        assert_eq!(name.preferred, "水杉小鹿·ABCDEF");
+        assert_eq!(name.preferred, "iBoard·ABCDEF");
     }
-    assert_eq!(present_name("", "ab").preferred, "水杉小鹿·AB");
+    assert_eq!(present_name("", "ab").preferred, "iBoard·AB");
 }

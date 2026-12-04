@@ -24585,7 +24585,7 @@ fn account_name_export_returns_the_shared_presentation_without_a_session() {
     );
     let request = br#"{"name":"  ","id":"abcdef12"}"#;
     let result = read(unsafe { msime_client_account_name(request.as_ptr(), request.len()) });
-    assert_eq!(result["value"]["preferred"], "水杉小鹿·ABCDEF");
+    assert_eq!(result["value"]["preferred"], "iBoard·ABCDEF");
     assert_eq!(result["value"]["valid"], false);
 }
 

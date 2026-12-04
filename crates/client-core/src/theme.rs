@@ -77,7 +77,7 @@ impl GlobalTheme {
         match self {
             GlobalTheme::System => "跟随系统",
             GlobalTheme::Native => "原生",
-            GlobalTheme::Shuishan => "水杉",
+            GlobalTheme::Shuishan => "松青",
             GlobalTheme::Light => "浅色",
             GlobalTheme::Paper => "纸白",
             GlobalTheme::Night => "夜青",

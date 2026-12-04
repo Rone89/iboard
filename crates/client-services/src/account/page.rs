@@ -234,10 +234,10 @@ mod tests {
     fn user_response_includes_the_shared_preferred_name_without_changing_the_draft() {
         for (name, id, expected) in [
             ("\u{feff} 合成昵称 \u{3000}", "synthetic-user", "合成昵称"),
-            ("", "abc123-rest", "水杉小鹿·ABC123"),
-            ("\u{feff}\u{a0}\u{3000}", "abc123-rest", "水杉小鹿·ABC123"),
-            ("", "ab😀cde-tail", "水杉小鹿·AB😀CDE"),
-            ("", "abßcde-tail", "水杉小鹿·ABßCDE"),
+            ("", "abc123-rest", "iBoard·ABC123"),
+            ("\u{feff}\u{a0}\u{3000}", "abc123-rest", "iBoard·ABC123"),
+            ("", "ab😀cde-tail", "iBoard·AB😀CDE"),
+            ("", "abßcde-tail", "iBoard·ABßCDE"),
         ] {
             let mut account = user();
             account.id = id.into();

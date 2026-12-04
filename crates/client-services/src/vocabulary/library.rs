@@ -207,7 +207,7 @@ fn export_personal_text(book: &Wordbook) -> String {
         }
     }
     let mut out = String::with_capacity(32 + book.entries.len() * 32);
-    out.push_str("# 水杉输入法生词本：词,读音,释义\n");
+    out.push_str("# iBoard 生词本：词,读音,释义\n");
     for entry in &book.entries {
         field(&entry.word, &mut out);
         out.push(',');
