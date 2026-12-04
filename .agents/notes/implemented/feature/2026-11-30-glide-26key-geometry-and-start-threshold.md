@@ -43,5 +43,5 @@ Status: implemented
   - iOS 起滑策略完成无侵入 A/B 抽象。
 - **代价与后续关注**：
   - `GlideKeyboard` 本地提交 `14cd7f3` 需随上游分支推送后供 CI/协作者复现 `stage-glide-engine.sh`；
-  - iOS `.smoothDecay` 曲线后续需在真机连打与快滑场景下做 A/B 手感评估。
+  - iOS `.smoothDecay` 曲线已在获得授权后于 [26 键与九键滑行引擎对标并超越 Gboard 的系统升级与消融边界](./2026-12-05-glide-gboard-surpass-engine-upgrade.md) 中正式在 `KeyboardViewController` 启用，原「默认保持 `.discrete`」的暂缓边界被该篇部分取代。
 - **验证**：由 `crates/engine/src/pinyin/glide/geometry.rs` 单元测试、`cargo test -p msime-engine --lib glide`、`cargo test -p msime-host-api --lib glide`、[GlideEngineTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideEngineTests.swift)、[GlideTypingTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideTypingTests.swift)、`GlideKeyboard` `load_pinyin_trie_only_matches_compiled_decode_bit_for_bit` 与 `pnpm run verify-notes` 覆盖验证。
