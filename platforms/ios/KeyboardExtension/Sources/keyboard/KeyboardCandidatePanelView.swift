@@ -508,7 +508,7 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     let nativeStyle = palette?.usesKeyboardStyle ?? true
     let customSelectionTint = nativeStyle ? CandidateSelectionPreference.current.resolvedCustomColor : nil
     let selectedAccent = (selected ? customSelectionTint : nil) ?? palette?.accent ?? skin.accent
-    configuration.baseForegroundColor = selected || marks.contains(where: \.pinned) || confidentCorrection
+    configuration.baseForegroundColor = selected || confidentCorrection
       ? (selected ? palette?.selectedText : nil) ?? selectedAccent : palette?.text ?? skin.keyForeground
     let aiPlaceholder = aiPlaceholders.contains(index)
     if aiPlaceholder { configuration.baseForegroundColor = secondary }

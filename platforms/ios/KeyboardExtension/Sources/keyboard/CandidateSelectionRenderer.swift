@@ -18,20 +18,21 @@ enum CandidateSelectionRenderer {
   ///
   /// 与 Y 键盘规则对齐：
   /// - 仅在「文字颜色」模式下给首位候选文字着色；
-  /// - 「下划线 / 圆角底色 / 描边」模式下首位候选保持常规候选字色（`skin.keyForeground`）；
-  /// - 固定词（`pinned`）、双拼纠错首选（`confidentCorrection`）与显式覆盖的 `candidatePalette?.selectedText` 保持既有优先级。
+  /// - 「下划线 / 圆角底色 / 描边」模式下首位候选保持常规候选字色（`skin.keyForeground`），次位及后续候选同样保持常规字色（不再因固定排位或九键最近记忆 `pinned` 染成蓝色）；
+  /// - 双拼/触点纠错首选（`confidentCorrection`）与显式覆盖的 `candidatePalette?.selectedText` 保持既有优先级。
   static func foregroundColor(
     config: CandidateSelectionConfiguration,
     skin: KeyboardTheme,
     palette: CandidatePalette?,
     primarySelected: Bool,
-    pinned: Bool,
+    pinned: Bool = false,
     confidentCorrection: Bool
   ) -> UIColor {
+    _ = pinned
     let accent = palette?.accent ?? (primarySelected ? skin.candidateAccent : skin.accent)
     let onSelectedFill = palette != nil && primarySelected
     if let palette, !palette.usesKeyboardStyle {
-      if pinned || confidentCorrection {
+      if confidentCorrection {
         return (onSelectedFill ? palette.selectedText : nil) ?? accent
       }
       return (primarySelected ? palette.selectedText : nil) ?? palette.text
@@ -41,7 +42,7 @@ enum CandidateSelectionRenderer {
       if let selectedOverride = palette?.selectedText {
         return selectedOverride
       }
-      if pinned || confidentCorrection {
+      if confidentCorrection {
         return accent
       }
       if config.style == .text {
@@ -50,7 +51,7 @@ enum CandidateSelectionRenderer {
       return palette?.text ?? skin.keyForeground
     }
 
-    if pinned || confidentCorrection {
+    if confidentCorrection {
       return accent
     }
     return palette?.text ?? skin.keyForeground

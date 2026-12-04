@@ -157,6 +157,57 @@ enum NineKeySpellingCyclePolicy {
     }
     return cyclable[0]
   }
+
+  private static let singleVowelSyllables: Set<String> = ["a", "o", "e"]
+
+  /// 判断单段 `preedit` 分片是否已是用户选定锁定的完整拼音音节（排除含未锁定数字段及单键声母首字母限定）。
+  private static func isLockedSyllableSegment(
+    _ segment: Substring,
+    editingText: String,
+    lastChosenIsLetter: Bool
+  ) -> Bool {
+    guard !segment.isEmpty else { return false }
+    let allLowercaseASCII = segment.utf8.allSatisfy { (97...122).contains($0) }
+    guard allLowercaseASCII else { return false }
+    if segment.utf8.count >= 2 {
+      return true
+    }
+    if editingText.count == 1 && lastChosenIsLetter {
+      return false
+    }
+    return singleVowelSyllables.contains(String(segment))
+  }
+
+  /// 当前九键组字是否仍有尚未锁定为完整拼音音节的按键段（用于决定顶栏候选拼音行是否继续展示待选音节）。
+  static func hasPendingSpellingSelection(
+    preedit: String,
+    editingText: String = "",
+    lastChosenIsLetter: Bool = false
+  ) -> Bool {
+    let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
+    guard !parts.isEmpty else { return false }
+    return parts.contains { part in
+      !isLockedSyllableSegment(part, editingText: editingText, lastChosenIsLetter: lastChosenIsLetter)
+    }
+  }
+
+  /// 提取九键组字中「已明确选定」的前缀文本（含已选前段汉字 `phrasePrefix` 与已点选锁定的拼音音节，供写入宿主输入框 `markedText`）；
+  /// 尚未选定拼音的原始按键段不写入输入框。
+  static func lockedInlineMarkedText(
+    phrasePrefix: String,
+    preedit: String,
+    editingText: String = "",
+    lastChosenIsLetter: Bool = false
+  ) -> String {
+    var lockedSyllables: [String] = []
+    for part in preedit.split(separator: "'", omittingEmptySubsequences: true) {
+      guard isLockedSyllableSegment(part, editingText: editingText, lastChosenIsLetter: lastChosenIsLetter) else {
+        break
+      }
+      lockedSyllables.append(String(part))
+    }
+    return phrasePrefix + lockedSyllables.joined(separator: "'")
+  }
 }
 
 /// 九键顶栏横向「选拼音」条（同时用于 iOS 原生九键组字态候选词上方常驻行，以及展开候选面板时的顶部选拼音行）。

@@ -426,7 +426,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let nComposingHeight = try XCTUnwrap(nController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
     XCTAssertEqual(nComposingHeight, nIdleHeight, accuracy: 0.5, "iOS 原生九键输入拼音后总高应保持不变")
 
-    XCTAssertEqual(nController.inlineMarkedText, "", "九键未确认拼音不应写入宿主输入框")
+    XCTAssertEqual(nController.inlineMarkedText, "", "九键未选定候选拼音前不应写入宿主输入框")
     let nTopBar = try XCTUnwrap(descendants(nController.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
     })
@@ -434,12 +434,63 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let nPrefixLabel = try XCTUnwrap(descendants(nTopBar).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
     } as? UILabel)
-    XCTAssertFalse((nPrefixLabel.text ?? "").isEmpty, "九键顶部拼音行左侧应展示未确认拼音前缀")
+    XCTAssertTrue(nPrefixLabel.isHidden, "九键顶部拼音行不画左侧未确认拼音前缀，仅展示待选音节")
     let nPill = try XCTUnwrap(descendants(nController.view).first {
       $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden
     })
     XCTAssertEqual(nPill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
     XCTAssertEqual(nPill.frame.height, qPill.frame.height, accuracy: 0.5, "九键与 26 键候选选中胶囊高度必须完全一致")
+
+    // 4. 九键多音节 746946（pinyin）：未选时输入框为空；点选 pin 后 pin 进入输入框且顶栏切换为 yin | xin…；再点选 yin 后 pin'yin 进入输入框且顶栏隐藏已选拼音。
+    let clearButton = try XCTUnwrap(descendants(nController.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyMiddle"
+    } as? UIButton)
+    clearButton.sendActions(for: .primaryActionTriggered)
+    for digit in ["7", "4", "6", "9", "4", "6"] {
+      let key = try XCTUnwrap(descendants(nController.view).first {
+        $0.accessibilityIdentifier == "iosNativeNineKey\(digit)"
+      } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+    }
+    nController.view.layoutIfNeeded()
+    XCTAssertEqual(nController.inlineMarkedText, "", "刚按完 746946 尚未点选拼音时输入框应保持为空")
+    XCTAssertFalse(nTopBar.isHidden)
+    let pinButton = try XCTUnwrap(descendants(nTopBar).compactMap { $0 as? UIButton }.first {
+      !$0.isHidden && $0.configuration?.title == "pin"
+    })
+    pinButton.sendActions(for: .primaryActionTriggered)
+    nController.view.layoutIfNeeded()
+    XCTAssertEqual(nController.inlineMarkedText, "pin", "点选 pin 后已选拼音 pin 应立即进入宿主输入框预编辑")
+    XCTAssertFalse(nTopBar.isHidden, "仍有第二段 946 待选时顶栏应继续展示下一段候选拼音")
+    let remainingTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
+    XCTAssertTrue(remainingTitles.contains("yin"), "选完 pin 后顶栏应切换为第二段候选拼音（含 yin）：\(remainingTitles)")
+    XCTAssertFalse(remainingTitles.contains("pin"), "已进入输入框的 pin 不应再留在顶栏候选拼音中")
+
+    let yinButton = try XCTUnwrap(descendants(nTopBar).compactMap { $0 as? UIButton }.first {
+      !$0.isHidden && $0.configuration?.title == "yin"
+    })
+    yinButton.sendActions(for: .primaryActionTriggered)
+    nController.view.layoutIfNeeded()
+    XCTAssertEqual(nController.inlineMarkedText, "pin'yin", "继续点选 yin 后输入框预编辑应更新为 pin'yin")
+    XCTAssertTrue(nTopBar.isHidden, "全部音节均已选入输入框后顶栏不再重复显示已选候选拼音")
+    XCTAssertEqual(nTopBar.bounds.height, 28.0, accuracy: 0.5, "隐藏已选拼音内容时仍保留 28pt 顶栏占位，按键零跳动")
+
+    // 5. 固定排位 / 九键最近记忆词（pinned = true）无论在首位还是次位均保持常规字色，不染成刺眼蓝字。
+    let skin = KeyboardTheme.current
+    XCTAssertEqual(
+      CandidateSelectionRenderer.foregroundColor(
+        config: .default, skin: skin, palette: nil, primarySelected: false, pinned: true, confidentCorrection: false
+      ).resolvedColor(with: nController.traitCollection),
+      skin.keyForeground.resolvedColor(with: nController.traitCollection),
+      "次位及后续固定/记忆候选词应保持常规字色，不染蓝"
+    )
+    XCTAssertEqual(
+      CandidateSelectionRenderer.foregroundColor(
+        config: .default, skin: skin, palette: nil, primarySelected: true, pinned: true, confidentCorrection: false
+      ).resolvedColor(with: nController.traitCollection),
+      skin.keyForeground.resolvedColor(with: nController.traitCollection),
+      "圆角底色模式下首位固定/记忆候选词同样保持常规字色"
+    )
     nController.viewDidDisappear(false)
   }
 

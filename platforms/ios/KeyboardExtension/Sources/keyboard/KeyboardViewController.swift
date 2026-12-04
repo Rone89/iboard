@@ -7939,10 +7939,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
   }
 
-  /// iOS 原生九键组字态在上方候选拼音行里展示横向候选拼音（类似系统原生十键 `j | k | l`）；
-  /// 展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容，避免与展开态顶栏拼音条重复。
+  /// iOS 原生九键组字态在上方候选拼音行里展示横向待选候选拼音（类似系统原生十键 `j | k | l`）；
+  /// 当全部音节均已点选锁定进宿主输入框（且未处于底部「选拼音」原地循环浏览态）、展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容，确保已选拼音只在输入框显示而不在候选栏重复出现。
   private var showsNativeNineKeyTopSpellingBar: Bool {
-    usesNativeNineKeyTopSpellingRow
+    let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+    let hasPendingSpelling = NineKeySpellingCyclePolicy.hasPendingSpellingSelection(
+      preedit: currentNineKeyPreedit,
+      editingText: currentNineKeyEditingText,
+      lastChosenIsLetter: lastChosenIsLetter
+    )
+    return usesNativeNineKeyTopSpellingRow
       && stripShowsCandidates
       && hasComposition
       && isChineseMode
@@ -7953,10 +7959,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       && visibleDiagnostic == nil
       && nineKeyQuickSymbols.isEmpty
       && !currentNineKeySpellings.isEmpty
+      && (hasPendingSpelling || lastChosenNineKeySpelling?.isBrowsing == true)
   }
 
   /// 26 键中文输入（含滑行实时预览）及 iOS 原生九键滑行实时预览态：
-  /// 在候选词上方动态展开 `28pt` 拼音预览行展示当前未确认拼音；标准九键已有左侧竖排拼音栏，不额外展开顶部拼音行。
+  /// 在候选词上方动态展开 `28pt` 拼音预览行展示当前未确认拼音；九键常规打字使用待选拼音条与已选输入框预编辑，不走纯文本预览行。
   private var showsTopBarPinyinPreview: Bool {
     guard !separateReadingRow,
           stripShowsCandidates,
@@ -7972,7 +7979,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return (usesNativeNineKeyTopSpellingRow || (isChineseMode && !isInLocalMode && !inputScheme.isJapanese))
         && !(activeGlideLivePreview?.reading.isEmpty ?? true)
     }
-    return hasComposition && suppressesInlineComposition && !topBarComposingReading.isEmpty
+    return hasComposition && !inputScheme.isMandarinNineKey && suppressesInlineComposition && !topBarComposingReading.isEmpty
   }
 
   /// 当前方案与按键样式是否在顶栏常驻预留 28pt 拼音行空间（按方案与样式判断，空闲、组字、中英文与 123 切换全程高度恒定、按键不跳动）：
@@ -9226,7 +9233,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeNineKeyTopSpellingBar.update(
         items: displayedItems,
         selectedIndex: selectedSpellingIndex,
-        readingPrefix: suppressesInlineComposition ? topBarComposingReading : nil,
+        readingPrefix: nil,
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
@@ -9534,11 +9541,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let title = isInLocalMode && visiblePreedit == localModeTrigger
       ? (modeName ?? visiblePreedit)
       : (idle ? (isChineseMode ? "iBoard" : "英文输入") : visiblePreedit)
-    // 未确认拼音已改在候选词上方独立拼音行或宿主输入框中展示，候选栏左侧不再重复占位，也不在左上角保留编辑笔图标。
-    // 日语读音、就地组字以及无顶部拼音行的标准九键（已关闭输入框内 `markedText`）照常在候选栏左侧显示；14/18 键在单独的 `separateReadingRow` 上展示读音。
+    // 未确认拼音已改在候选词上方独立拼音行或宿主输入框中展示，候选栏左侧不再重复占位，也不在左上角保留编辑笔图标；14/18 键在单独的 `separateReadingRow` 上展示读音。
     let showsTopPinyinRow = showsNativeNineKeyTopSpellingRow
-    let showsInlineCandidateReading = suppressesInlineComposition && !showsTopPinyinRow && !separateReadingRow
-    let style: CandidatePreeditStyle = (separateReadingRow || showsInlineCandidateReading) ? .pinyin : .empty
+      || (usesNativeNineKeyTopSpellingRow && hasComposition && isChineseMode && !isInLocalMode)
+    let style: CandidatePreeditStyle = separateReadingRow ? .pinyin : .empty
     let drawnTitle = showsTopPinyinRow
       ? ""
       : (idle || title != visiblePreedit || !inputScheme.hasSpellingCaret
@@ -11853,14 +11859,29 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let spellingCaret = inputScheme.hasSpellingCaret && !wubiGrid
     visibleCaretSpelling = spellingCaret ? snapshot.editingTextWithCaret : nil
     let japaneseReading = inputScheme.isJapanese && !snapshot.reading.isEmpty ? snapshot.reading : nil
-    // 26 键、九键及 14/18 键的中文输入不在宿主输入框内写入未确认拼音（`markedText`），统一改在候选词上方独立拼音行展示；
+    // 26 键与 14/18 键中文输入不在宿主输入框内写入未确认拼音（`markedText`）；
+    // 九键中文仅把用户已明确选定锁定的前段汉字/拼音（如 `746946` 选 `pin` 后的 `pin`）写入 `markedText`，未选定的按键不在输入框显示；
     // 英文模式、本地输入模式、日语与就地组字（韩语/注音/越南语）仍按原规则写入 `markedText`。
-    showInlineComposition(hasComposition && !suppressesInlineComposition
-      ? InlineCompositionPolicy.markedText(
+    let inlineCompositionText: String
+    if !hasComposition {
+      inlineCompositionText = ""
+    } else if isChineseMode && !isInLocalMode && inputScheme.isMandarinNineKey {
+      let lastIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+      inlineCompositionText = NineKeySpellingCyclePolicy.lockedInlineMarkedText(
+        phrasePrefix: snapshot.phrasePrefix,
+        preedit: snapshot.preedit,
+        editingText: snapshot.editingText,
+        lastChosenIsLetter: lastIsLetter
+      )
+    } else if !suppressesInlineComposition {
+      inlineCompositionText = InlineCompositionPolicy.markedText(
         inPlace: isChineseMode && inputScheme.composesInPlace, style: .pinyin,
         drawsKeysAsGlyphs: isChineseMode && inputScheme.drawsKeysAsGlyphs, phrasePrefix: snapshot.phrasePrefix, preedit: shownPreedit,
         editingText: snapshot.editingText, japaneseReading: japaneseReading)
-      : "")
+    } else {
+      inlineCompositionText = ""
+    }
+    showInlineComposition(inlineCompositionText)
     visibleInputGeneration = snapshot.generation
     var visibleIndices = CandidateMarker.visibleIndices(sources: snapshot.candidateSources)
     visibleCandidateIdentities = visibleIndices.map {
