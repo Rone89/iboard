@@ -1,14 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// 候选栏设置页中的「首位候选标识」参数控件组，与 Y 键盘的样式及细项范围对齐。
+/// 候选栏设置页中的「首位候选标识」参数控件组，与 Y 键盘 Build 25 的五种样式、隔断与工具栏同步逐项对齐。
 ///
+/// 顶部提供六款一键可视化风格卡片供快速切换，下方保留完整精细参数；
 /// 所有修改直接落盘到 App Group（`CandidateSelectionPreference`），并经由绑定的 `config` 实时驱动同页预览条。
 struct CandidateSelectionSettingsSection: View {
   @Binding var config: CandidateSelectionConfiguration
   /// 当前候选栏高度（随「候选栏大小」百分比变化），用于确定「标识高度」滑块上限与默认值。
   let estimatedBarHeight: CGFloat
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.displayScale) private var displayScale
 
   private var maximumMarkerHeight: Double {
     Double(CandidateSelectionConfiguration.maximumMarkerHeight(barHeight: estimatedBarHeight))
@@ -22,12 +24,15 @@ struct CandidateSelectionSettingsSection: View {
     switch config.style {
     case .capsule, .outline:
       return Double(CandidateSelectionConfiguration.defaultCornerRadius)
-    case .text, .underline:
+    case .text, .underline, .rope:
       return 0
     }
   }
 
   var body: some View {
+    presetGrid
+    DesignDivider()
+
     DesignSelectRow(
       title: "首位候选标识",
       info: "设置候选栏首选词的高亮方式。仅「文字颜色」模式为首词文字着色，其余模式保留常规字色。",
@@ -143,6 +148,41 @@ struct CandidateSelectionSettingsSection: View {
       )
     }
 
+    DesignDivider()
+    DesignSelectRow(
+      title: "候选词隔断",
+      info: CandidateDividerStyle.infoText,
+      options: CandidateDividerStyle.allCases.map {
+        DesignOption(title: $0.title, value: $0, identifier: "candidateDividerStyle-\($0.rawValue)")
+      },
+      selection: dividerStyleBinding,
+      sheetTitle: "候选词隔断",
+      identifier: "candidateDividerStyle"
+    )
+
+    if config.style.showsMarker {
+      DesignDivider()
+      DesignSelectRow(
+        title: "译文与首选标识",
+        info: "「底色里面」：首选标识包住候选词与译文；「底色外面」：标识仅包住候选词，译文显示在外侧。",
+        options: [
+          DesignOption(title: "底色里面", value: true, identifier: "candidateGlossInsideMarker-inside"),
+          DesignOption(title: "底色外面", value: false, identifier: "candidateGlossInsideMarker-outside"),
+        ],
+        selection: glossInsideMarkerBinding,
+        sheetTitle: "译文与首选标识",
+        identifier: "candidateGlossInsideMarker"
+      )
+    }
+
+    DesignDivider()
+    DesignToggleRow(
+      title: "工具栏选中同步",
+      info: "选中的工具图标沿用首位候选标识样式：圆角底色与描边在图标后方，下划线与绞绳在图标下方，文字颜色将图标着为标识色。",
+      isOn: syncToolbarSelectionBinding
+    )
+    .accessibilityIdentifier("candidateSyncToolbarSelection")
+
     if config != .default {
       DesignDivider()
       DesignInlineButtonRow(
@@ -154,6 +194,140 @@ struct CandidateSelectionSettingsSection: View {
         update { $0 = .default }
       }
     }
+  }
+
+  /// 一键可视化风格卡片网格：覆盖六款常用选中效果，点击后立即切换并保留自定义标识色与隔断偏好。
+  private var presetGrid: some View {
+    let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+    return VStack(alignment: .leading, spacing: 10) {
+      DesignInfoTitle(
+        title: "精选选中风格",
+        info: "点选卡片快速切换候选栏首选效果，九键顶部已选拼音气泡也会同步生效；下方可继续微调圆角、粗细、隔断等细节。"
+      )
+      LazyVGrid(columns: columns, spacing: 8) {
+        ForEach(CandidateSelectionPreset.allCases) { preset in
+          presetCard(for: preset)
+        }
+      }
+    }
+    .padding(.vertical, 12)
+    .padding(.horizontal, 20)
+  }
+
+  private func presetCard(for preset: CandidateSelectionPreset) -> some View {
+    let selected = preset.matches(config)
+    let tint = previewAccentColor
+    let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+    let tintUIColor = (config.resolvedCustomColor ?? UIColor(MetasequoiaTheme.accent)).resolvedColor(with: traits)
+    let keyFill = Color(uiColor: colorScheme == .dark ? UIColor(white: 1.0, alpha: 0.24) : .white)
+
+    return Button {
+      update { preset.apply(to: &$0) }
+    } label: {
+      VStack(spacing: 6) {
+        ZStack {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(MetasequoiaTheme.segBg)
+          presetSample(preset: preset, tint: tint, tintUIColor: tintUIColor, keyFill: keyFill)
+        }
+        .frame(height: 38)
+
+        Text(preset.title)
+          .font(.system(size: 12, weight: selected ? .semibold : .regular))
+          .foregroundStyle(selected ? MetasequoiaTheme.accent : MetasequoiaTheme.ink)
+          .lineLimit(1)
+          .minimumScaleFactor(0.85)
+      }
+      .padding(6)
+      .frame(maxWidth: .infinity)
+      .background(
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+          .fill(selected ? MetasequoiaTheme.accent.opacity(0.08) : Color.clear)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
+          .strokeBorder(
+            selected ? MetasequoiaTheme.accent : Color.primary.opacity(0.10),
+            lineWidth: selected ? 1.5 : 0.5
+          )
+      )
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("candidateSelectionPreset-\(preset.rawValue)")
+    .accessibilityAddTraits(selected ? [.isSelected] : [])
+  }
+
+  @ViewBuilder
+  private func presetSample(
+    preset: CandidateSelectionPreset,
+    tint: Color,
+    tintUIColor: UIColor,
+    keyFill: Color
+  ) -> some View {
+    let label = Text("你好")
+      .font(.system(size: 14, weight: .semibold))
+      .foregroundStyle(preset == .textTint ? tint : .primary)
+      .lineLimit(1)
+
+    switch preset {
+    case .keyCapsule:
+      label
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(keyFill)
+            .shadow(color: .black.opacity(0.10), radius: 1.5, x: 0, y: 1)
+        )
+    case .tintCapsule:
+      label
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(tint.opacity(CandidateSelectionConfiguration.capsuleTintAlpha))
+        )
+    case .ropeUnderline:
+      VStack(spacing: 3) {
+        label
+        if let rope = CandidateRopeRenderer.image(
+          size: CGSize(width: 28, height: 4.5),
+          color: tintUIColor,
+          scale: max(displayScale, 2.0)
+        ) {
+          Image(uiImage: rope)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: 28, height: 4.5)
+        } else {
+          Capsule().fill(tint).frame(width: 28, height: 3)
+        }
+      }
+    case .underline:
+      VStack(spacing: 4) {
+        label
+        Capsule(style: .continuous)
+          .fill(tint)
+          .frame(width: 26, height: 2.5)
+      }
+    case .outline:
+      label
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .strokeBorder(tint, lineWidth: 1.5)
+        )
+    case .textTint:
+      label
+    }
+  }
+
+  private var previewAccentColor: Color {
+    if let custom = config.resolvedCustomColor {
+      return Color(uiColor: custom)
+    }
+    return MetasequoiaTheme.accent
   }
 
   private var selectionColorRow: some View {
@@ -187,11 +361,32 @@ struct CandidateSelectionSettingsSection: View {
       set: { next in
         update { draft in
           draft.style = next
-          if next == .underline && draft.lineWidth < 1.0 {
+          if next.isLineStyle && draft.lineWidth < 1.0 {
             draft.lineWidth = 1.0
           }
         }
       }
+    )
+  }
+
+  private var dividerStyleBinding: Binding<CandidateDividerStyle> {
+    Binding(
+      get: { config.dividerStyle },
+      set: { next in update { $0.dividerStyle = next } }
+    )
+  }
+
+  private var glossInsideMarkerBinding: Binding<Bool> {
+    Binding(
+      get: { config.glossInsideMarker },
+      set: { next in update { $0.glossInsideMarker = next } }
+    )
+  }
+
+  private var syncToolbarSelectionBinding: Binding<Bool> {
+    Binding(
+      get: { config.syncToolbarSelection },
+      set: { next in update { $0.syncToolbarSelection = next } }
     )
   }
 

@@ -131,12 +131,13 @@ final class CandidateStripVerticalSwipeRecognizer: UIGestureRecognizer {
   }
 }
 
-/// 候选按钮的内容宽度独立求解，横向栈只排列不带文字的容器。
+/// 候选按钮的内容宽度独立求解，横向栈只排列不带文字的容器；相邻候选隔断作为轻量覆盖层独立托管，不改变 `arrangedSubviews` 索引。
 @MainActor
 final class CandidateStripRow {
   let stack = UIStackView()
   private(set) var buttons: [KeyboardKeyButton] = []
   private var trailingConstraints: [NSLayoutConstraint] = []
+  private(set) var dividerViews: [UIView] = []
 
   /// 画布的装饰留白让位于实际文字行高，避免手算字体回退和多行排版。
   var naturalContentHeight: CGFloat {
@@ -167,5 +168,91 @@ final class CandidateStripRow {
     trailingConstraints[index].isActive = !hidden
     buttons[index].isHidden = hidden
     container.isHidden = hidden
+  }
+
+  /// 按当前「候选词隔断」设置同步相邻可见候选词之间的竖线或圆点，并自动避让紧邻首选胶囊/描边外框的位置。
+  func syncDividers(
+    in scrollView: UIScrollView,
+    style: CandidateDividerStyle,
+    selectedIndex: Int?,
+    pillFrame: CGRect?,
+    hidesAdjacentToSelection: Bool,
+    color: UIColor,
+    opticalOffset: CGFloat
+  ) {
+    guard style != .none, !scrollView.isHidden else {
+      for divider in dividerViews where !divider.isHidden {
+        divider.isHidden = true
+      }
+      return
+    }
+    var visible: [(index: Int, frame: CGRect)] = []
+    visible.reserveCapacity(buttons.count)
+    for (index, button) in buttons.enumerated() where !button.isHidden {
+      let frame = button.convert(button.bounds, to: scrollView)
+      if frame.width > 1, frame.height > 1 {
+        visible.append((index, frame))
+      }
+    }
+    let pairCount = max(0, visible.count - 1)
+    while dividerViews.count < pairCount {
+      let view = UIView()
+      view.isUserInteractionEnabled = false
+      view.accessibilityElementsHidden = true
+      view.accessibilityIdentifier = "candidateDivider-\(dividerViews.count)"
+      view.isHidden = true
+      scrollView.insertSubview(view, belowSubview: stack)
+      dividerViews.append(view)
+    }
+
+    let scale = scrollView.traitCollection.displayScale > 0
+      ? scrollView.traitCollection.displayScale
+      : max(UIScreen.main.scale, 2.0)
+    let lineWidth = 1.0 / scale
+    let dividerColor = color.withAlphaComponent(style == .dot ? 0.34 : 0.22)
+
+    for pairIndex in 0..<dividerViews.count {
+      let view = dividerViews[pairIndex]
+      guard pairIndex < pairCount else {
+        if !view.isHidden { view.isHidden = true }
+        continue
+      }
+      let left = visible[pairIndex]
+      let right = visible[pairIndex + 1]
+      let midX = (left.frame.maxX + right.frame.minX) * 0.5
+      let adjacentSelected = hidesAdjacentToSelection && (
+        selectedIndex == left.index
+          || selectedIndex == right.index
+          || (pillFrame.map { midX >= $0.minX - 1.5 && midX <= $0.maxX + 1.5 } ?? false)
+      )
+      if adjacentSelected {
+        if !view.isHidden { view.isHidden = true }
+        continue
+      }
+      let centerY = (left.frame.midY + right.frame.midY) * 0.5 + opticalOffset
+      let size: CGSize
+      let cornerRadius: CGFloat
+      switch style {
+      case .none:
+        size = .zero
+        cornerRadius = 0
+      case .line:
+        let height = min(max(min(left.frame.height, right.frame.height) * 0.42, 10.0), 16.0)
+        size = CGSize(width: lineWidth, height: height)
+        cornerRadius = lineWidth * 0.5
+      case .dot:
+        size = CGSize(width: 3.0, height: 3.0)
+        cornerRadius = 1.5
+      }
+      view.frame = CGRect(
+        x: midX - size.width * 0.5,
+        y: centerY - size.height * 0.5,
+        width: size.width,
+        height: size.height
+      )
+      view.backgroundColor = dividerColor
+      view.layer.cornerRadius = cornerRadius
+      if view.isHidden { view.isHidden = false }
+    }
   }
 }

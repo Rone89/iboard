@@ -760,6 +760,317 @@ final class CandidateSelectionEffectTests: XCTestCase {
     )
   }
 
+  /// 验证 Y 键盘 Build 25「绞绳下划线」：
+  /// 1) 几何高度遵循 `max(lineWidth * 2, 3.0)`；
+  /// 2) `CandidateRopeRenderer` 输出非透明像素位图；
+  /// 3) `CandidateSelectionPillView`、`NineKeyStripSpellingBar` 与 `KeyboardViewController` 均正确挂载绞绳图层并在切换样式时清理 `layer.contents`。
+  func testRopeStyleRendererGeometryPillAndNineKeySpellingSync() throws {
+    let cell = CGRect(x: 10, y: 0, width: 80, height: 44)
+    var ropeConfig = CandidateSelectionConfiguration.default
+    ropeConfig.style = .rope
+    ropeConfig.markerWidth = .text
+    ropeConfig.horizontalInset = 8
+    ropeConfig.lineWidth = 1.0
+    ropeConfig.underlineLength = 0.72
+    ropeConfig.colorHex = "#FF6A00"
+
+    let thinRope = try XCTUnwrap(ropeConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(thinRope.height, 3.0, accuracy: 0.01, "1pt 绞绳高度应遵循 max(lineWidth * 2, 3.0) = 3.0pt")
+
+    ropeConfig.lineWidth = 2.0
+    let standardRope = try XCTUnwrap(ropeConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(standardRope.height, 4.0, accuracy: 0.01, "2pt 绞绳高度应为 4.0pt")
+
+    ropeConfig.lineWidth = 3.5
+    let thickRope = try XCTUnwrap(ropeConfig.markerFrame(cellFrame: cell, textWidth: 36, barHeight: 44))
+    XCTAssertEqual(thickRope.height, 7.0, accuracy: 0.01, "3.5pt 绞绳高度应为 7.0pt")
+
+    // 程序化绞绳位图应包含可见像素，不能是空白图。
+    let ropeImage = try XCTUnwrap(
+      CandidateRopeRenderer.image(size: CGSize(width: 40, height: 4.0), color: .systemOrange, scale: 3.0)
+    )
+    XCTAssertEqual(ropeImage.size.width, 40, accuracy: 0.5)
+    XCTAssertEqual(ropeImage.size.height, 4, accuracy: 0.5)
+    let cgImage = try XCTUnwrap(ropeImage.cgImage)
+    XCTAssertGreaterThan(cgImage.width, 0)
+    XCTAssertGreaterThan(cgImage.height, 0)
+    var pixelBuffer = [UInt8](repeating: 0, count: cgImage.width * cgImage.height * 4)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(CGContext(
+      data: &pixelBuffer,
+      width: cgImage.width,
+      height: cgImage.height,
+      bitsPerComponent: 8,
+      bytesPerRow: cgImage.width * 4,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height))
+    let opaquePixels = stride(from: 3, to: pixelBuffer.count, by: 4).filter { pixelBuffer[$0] > 40 }.count
+    XCTAssertGreaterThan(opaquePixels, 20, "绞绳下划线位图应绘制出可见双股正弦像素")
+
+    // CandidateSelectionPillView 挂载与清理验证。
+    let skin = KeyboardTheme.current
+    ropeConfig.lineWidth = 2.0
+    let pill = CandidateSelectionPillView()
+    pill.frame = CGRect(x: 0, y: 0, width: 44, height: 4)
+    let ropeStyle = CandidateSelectionRenderer.pillStyle(config: ropeConfig, converting: false, skin: skin, fontSize: 17)
+    pill.apply(ropeStyle, traits: pill.traitCollection)
+    pill.layoutIfNeeded()
+    XCTAssertEqual(pill.backgroundColor, .clear)
+    XCTAssertNotNil(pill.layer.contents, "绞绳模式下 CandidateSelectionPillView 应挂载程序化绞绳位图")
+
+    let capsuleStyle = CandidateSelectionRenderer.pillStyle(config: .default, converting: false, skin: skin, fontSize: 17)
+    pill.apply(capsuleStyle, traits: pill.traitCollection)
+    pill.layoutIfNeeded()
+    XCTAssertNil(pill.layer.contents, "切回圆角底色后应清理绞绳位图缓存")
+
+    // NineKeyStripSpellingBar 顶部已选拼音与右侧候选拼音同步呈现绞绳下划线。
+    let bar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "iosNativeNineKeyTopSpellingBar",
+      itemIdentifierPrefix: "nativeNineKeySpelling_",
+      showsSeparators: true
+    )
+    bar.frame = CGRect(x: 0, y: 0, width: 420, height: 26)
+    let items = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "yin", raw: "yin", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "xin", raw: "xin", engineIndex: 1),
+    ]
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: ropeConfig)
+    bar.layoutIfNeeded()
+    let prefixUnderline = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixUnderline"
+    })
+    let selectionCapsule = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_selectionCapsule"
+    })
+    XCTAssertFalse(prefixUnderline.isHidden)
+    XCTAssertEqual(prefixUnderline.backgroundColor, UIColor.clear)
+    XCTAssertNotNil(prefixUnderline.layer.contents, "九键顶部已选拼音气泡在绞绳模式下应渲染绞绳下划线")
+    XCTAssertFalse(selectionCapsule.isHidden)
+    XCTAssertEqual(selectionCapsule.backgroundColor, UIColor.clear)
+    XCTAssertNotNil(selectionCapsule.layer.contents, "九键右侧选中拼音在绞绳模式下应渲染绞绳下划线")
+
+    // 键盘端到端渲染验证。
+    enableAllInputSchemes()
+    InputSchemePreference.scheme = .quanpin
+    CandidateSelectionPreference.current = ropeConfig
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    let keyN = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 N" } as? UIButton)
+    keyN.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    let pillInRope = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill"
+    })
+    XCTAssertFalse(pillInRope.isHidden)
+    XCTAssertEqual(pillInRope.frame.height, 4.0, accuracy: 0.1)
+    XCTAssertNotNil(pillInRope.layer.contents)
+    controller.viewWillDisappear(false)
+  }
+
+  /// 验证六款可视化风格预设、候选词隔断（含胶囊/描边自动避让）、译文内外置与新增偏好字段存取。
+  func testPresetsDividersGlossPositionAndPreferenceRoundTrip() throws {
+    let suiteName = "CandidateSelectionSuiteTests.\(UUID().uuidString)"
+    let store = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { store.removePersistentDomain(forName: suiteName) }
+
+    // 1. 预设卡片应用后匹配自身，同时保留自定义标识色、隔断、译文位置与工具栏同步偏好。
+    var config = CandidateSelectionConfiguration.default
+    config.colorHex = "#00A86B"
+    config.dividerStyle = .dot
+    config.glossInsideMarker = false
+    config.syncToolbarSelection = true
+    for preset in CandidateSelectionPreset.allCases {
+      preset.apply(to: &config)
+      XCTAssertTrue(preset.matches(config), "预设 \(preset.rawValue) 应用后应匹配自身")
+      XCTAssertEqual(config.colorHex, "#00A86B")
+      XCTAssertEqual(config.dividerStyle, .dot)
+      XCTAssertFalse(config.glossInsideMarker)
+      XCTAssertTrue(config.syncToolbarSelection)
+    }
+
+    // 2. 新增偏好字段完整落盘、非法值回落与重置。
+    var persisted = CandidateSelectionConfiguration.default
+    persisted.style = .rope
+    persisted.dividerStyle = .line
+    persisted.glossInsideMarker = false
+    persisted.syncToolbarSelection = true
+    CandidateSelectionPreference.save(persisted, to: store)
+    XCTAssertEqual(CandidateSelectionPreference.load(from: store), persisted)
+
+    store.set("unknown_divider", forKey: CandidateSelectionPreference.dividerStyleKey)
+    XCTAssertEqual(CandidateSelectionPreference.load(from: store).dividerStyle, .none)
+
+    CandidateSelectionPreference.reset(in: store)
+    let resetConfig = CandidateSelectionPreference.load(from: store)
+    XCTAssertEqual(resetConfig.style, .capsule)
+    XCTAssertEqual(resetConfig.dividerStyle, .none)
+    XCTAssertTrue(resetConfig.glossInsideMarker)
+    XCTAssertFalse(resetConfig.syncToolbarSelection)
+
+    // 3. 译文与首选标识：「底色外面」在多行释义下应仅包住顶部主词行，高度明显低于「底色里面」。
+    let glossCell = CGRect(x: 0, y: 0, width: 90, height: 64)
+    var insideConfig = CandidateSelectionConfiguration.default
+    insideConfig.style = .capsule
+    insideConfig.glossInsideMarker = true
+    var outsideConfig = insideConfig
+    outsideConfig.glossInsideMarker = false
+    let insideRect = try XCTUnwrap(insideConfig.markerFrame(cellFrame: glossCell, textWidth: 40, barHeight: 64, glossLines: 1))
+    let outsideRect = try XCTUnwrap(outsideConfig.markerFrame(cellFrame: glossCell, textWidth: 40, barHeight: 64, glossLines: 1))
+    XCTAssertLessThan(outsideRect.height, insideRect.height - 6.0, "「底色外面」应让出底部译文行空间")
+    XCTAssertLessThan(outsideRect.maxY, insideRect.maxY - 6.0, "「底色外面」标识应停留在主词区域，不覆盖下方译文")
+
+    // 4. 候选词隔断：`CandidateStripRow.syncDividers` 正确渲染竖线与圆点，并仅在胶囊/描边模式下避让首选相邻处。
+    let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+    let strip = CandidateStripRow()
+    strip.stack.axis = .horizontal
+    strip.stack.spacing = 12
+    strip.stack.frame = CGRect(x: 0, y: 0, width: 224, height: 44)
+    scrollView.addSubview(strip.stack)
+    for idx in 0..<3 {
+      let button = KeyboardKeyButton(type: .system)
+      button.widthAnchor.constraint(equalToConstant: 64).isActive = true
+      button.heightAnchor.constraint(equalToConstant: 44).isActive = true
+      button.accessibilityIdentifier = "candidate-\(idx + 1)"
+      strip.add(button)
+    }
+    strip.stack.layoutIfNeeded()
+    scrollView.layoutIfNeeded()
+
+    let pillFrame = CGRect(x: 2, y: 7.5, width: 60, height: 29)
+    // 胶囊模式 + 竖线隔断：索引 0-1 之间自动避让隐藏，索引 1-2 之间显示竖线。
+    strip.syncDividers(
+      in: scrollView,
+      style: .line,
+      selectedIndex: 0,
+      pillFrame: pillFrame,
+      hidesAdjacentToSelection: true,
+      color: .label,
+      opticalOffset: 0
+    )
+    XCTAssertEqual(strip.dividerViews.count, 2)
+    XCTAssertTrue(strip.dividerViews[0].isHidden, "胶囊模式应避让紧邻首选词的隔断线")
+    XCTAssertFalse(strip.dividerViews[1].isHidden, "非首选相邻候选词之间应显示竖线隔断")
+    XCTAssertGreaterThan(strip.dividerViews[1].frame.height, 9.0)
+
+    // 绞绳下划线模式 + 圆点隔断：不避让首选相邻处，两处圆点均显示 3×3pt。
+    strip.syncDividers(
+      in: scrollView,
+      style: .dot,
+      selectedIndex: 0,
+      pillFrame: nil,
+      hidesAdjacentToSelection: false,
+      color: .label,
+      opticalOffset: 0
+    )
+    XCTAssertFalse(strip.dividerViews[0].isHidden)
+    XCTAssertFalse(strip.dividerViews[1].isHidden)
+    XCTAssertEqual(strip.dividerViews[0].frame.width, 3.0, accuracy: 0.01)
+    XCTAssertEqual(strip.dividerViews[0].frame.height, 3.0, accuracy: 0.01)
+
+    // 切回「无」时全部隐藏。
+    strip.syncDividers(
+      in: scrollView,
+      style: .none,
+      selectedIndex: 0,
+      pillFrame: nil,
+      hidesAdjacentToSelection: false,
+      color: .label,
+      opticalOffset: 0
+    )
+    XCTAssertTrue(strip.dividerViews.allSatisfy(\.isHidden))
+  }
+
+  /// 验证「工具栏选中同步」在关闭时完全保持默认行为，开启后在五种样式下同步渲染激活态。
+  func testToolbarSelectionSyncAcrossAllFiveStylesPreservesDefaultBehavior() throws {
+    let skin = KeyboardTheme.current
+    let button = KeyboardToolbarButton(icon: .toolbarEmoji, accessibilityLabel: "表情")
+    button.frame = CGRect(x: 0, y: 0, width: 42, height: 42)
+    button.isActive = true
+
+    // 1. 默认关闭同步时，底板与线型指示器保持既有原生行为。
+    button.apply(skin: skin, selectionConfig: .default)
+    button.layoutIfNeeded()
+    XCTAssertTrue(button.activeLineIndicator.isHidden)
+    XCTAssertEqual(
+      button.tintColor.resolvedColor(with: button.traitCollection),
+      skin.accent.resolvedColor(with: button.traitCollection)
+    )
+
+    // 2. 开启同步：柔色胶囊。
+    let customHex = "#007AFF"
+    let customColor = try XCTUnwrap(ThemeColor.parse(customHex))
+    var syncConfig = CandidateSelectionConfiguration.default
+    syncConfig.syncToolbarSelection = true
+    syncConfig.colorHex = customHex
+    syncConfig.style = .capsule
+    syncConfig.capsuleColorMode = .tint
+    syncConfig.cornerRadius = 10
+    button.apply(skin: skin, selectionConfig: syncConfig)
+    button.layoutIfNeeded()
+    XCTAssertTrue(button.activeLineIndicator.isHidden)
+    XCTAssertEqual(button.activePadCornerRadius, 10, accuracy: 0.1)
+    XCTAssertEqual(
+      button.activePadBackgroundColor?.resolvedColor(with: button.traitCollection),
+      customColor.withAlphaComponent(CandidateSelectionConfiguration.capsuleTintAlpha).resolvedColor(with: button.traitCollection)
+    )
+
+    // 3. 描边样式。
+    syncConfig.style = .outline
+    syncConfig.lineWidth = 2.0
+    button.apply(skin: skin, selectionConfig: syncConfig)
+    button.layoutIfNeeded()
+    XCTAssertTrue(button.activeLineIndicator.isHidden)
+    XCTAssertEqual(button.activePadBorderWidth, 2.0, accuracy: 0.01)
+    XCTAssertEqual(button.activePadBackgroundColor, .clear)
+
+    // 4. 下划线样式。
+    syncConfig.style = .underline
+    syncConfig.lineWidth = 2.5
+    button.apply(skin: skin, selectionConfig: syncConfig)
+    button.layoutIfNeeded()
+    XCTAssertFalse(button.activeLineIndicator.isHidden)
+    XCTAssertNil(button.activeLineIndicator.layer.contents)
+    XCTAssertEqual(
+      button.activeLineIndicator.backgroundColor?.resolvedColor(with: button.traitCollection),
+      customColor.resolvedColor(with: button.traitCollection)
+    )
+
+    // 5. 绞绳下划线样式。
+    syncConfig.style = .rope
+    syncConfig.lineWidth = 2.0
+    button.apply(skin: skin, selectionConfig: syncConfig)
+    button.layoutIfNeeded()
+    XCTAssertFalse(button.activeLineIndicator.isHidden)
+    XCTAssertEqual(button.activeLineIndicator.backgroundColor, .clear)
+    XCTAssertNotNil(button.activeLineIndicator.layer.contents, "工具栏激活态在绞绳模式下应渲染绞绳下划线位图")
+
+    // 6. 文字颜色样式：隐藏底板与下划线，直接用标识色着色图标。
+    syncConfig.style = .text
+    button.apply(skin: skin, selectionConfig: syncConfig)
+    button.layoutIfNeeded()
+    XCTAssertTrue(button.activeLineIndicator.isHidden)
+    XCTAssertEqual(button.activePadBackgroundColor, .clear)
+    XCTAssertEqual(
+      button.tintColor.resolvedColor(with: button.traitCollection),
+      customColor.resolvedColor(with: button.traitCollection)
+    )
+
+    // 7. 左上角功能入口按钮（KeyboardBrandMarkButton）同样兼容五种同步样式渲染。
+    let brand = KeyboardBrandMarkButton(frame: CGRect(x: 0, y: 0, width: 42, height: 42))
+    brand.isActive = true
+    for style in CandidateSelectionStyle.allCases {
+      syncConfig.style = style
+      brand.apply(skin: skin, selectionConfig: syncConfig)
+      brand.layoutIfNeeded()
+      XCTAssertNotNil(brand.image(for: .normal), "功能入口按钮在 \(style.rawValue) 同步模式下应正常绘制")
+    }
+  }
+
   private func descendants(_ view: UIView) -> [UIView] {
     [view] + view.subviews.flatMap { descendants($0) }
   }

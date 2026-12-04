@@ -1408,6 +1408,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if latestSelectionConfig != candidateSelectionConfig {
       candidateSelectionConfig = latestSelectionConfig
       candidateButtonStyleRevision &+= 1
+      updateShortcutButtons()
     }
     #if GLIDE_ENGINE_LINKED
     if (!glideTypingEnabled || GlideEnginePreference.choice != .glidebeam) && GlideBeamEngine.shared.isReady {
@@ -4542,9 +4543,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     syncTopBarCompactChrome()
     for button in [emojiShortcut, phrasesShortcut, clipboardShortcut, skinShortcut, schemeButton, dismissShortcut] {
-      button.apply(skin: skin)
+      button.apply(skin: skin, selectionConfig: candidateSelectionConfig)
     }
-    moreShortcut.apply(skin: skin)
+    moreShortcut.apply(skin: skin, selectionConfig: candidateSelectionConfig)
     moreShortcut.accessibilityLabel = "功能"
     quickPasteShortcut.apply(skin: skin)
     undoDeleteShortcut.apply(skin: skin)
@@ -12464,6 +12465,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     } else {
       candidateSelectionPill.isHidden = true
     }
+    syncCandidateDividers(pillFrame: targetPillFrame)
     candidateTransitionAnimator.animateIfNeeded(
       words: page,
       buttons: candidateStrip.buttons,
@@ -13148,6 +13150,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func syncCandidateSelectionPillGeometry(allowWhileMorphing: Bool) {
     guard let targetFrame = resolvedSelectionPillTargetFrame() else {
       candidateSelectionPill.isHidden = true
+      syncCandidateDividers(pillFrame: nil)
       return
     }
     if !allowWhileMorphing && candidateTransitionAnimator.isMorphingSelectionPill(candidateSelectionPill, toward: targetFrame) {
@@ -13160,6 +13163,29 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         candidateSelectionPill.layoutIfNeeded()
       }
     }
+    syncCandidateDividers(pillFrame: targetFrame)
+  }
+
+  /// 将相邻候选词之间的隔断（无 / 竖线 / 圆点）同步到当前可见词块位置。
+  private func syncCandidateDividers(pillFrame: CGRect?) {
+    let usesKeyboardStyle = candidatePalette?.usesKeyboardStyle ?? true
+    let dividerStyle: CandidateDividerStyle = (usesKeyboardStyle && stripShowsCandidates && !candidateScrollView.isHidden)
+      ? candidateSelectionConfig.dividerStyle
+      : .none
+    let hidesAdjacent = candidateSelectionConfig.style == .capsule || candidateSelectionConfig.style == .outline
+    let dividerColor = candidatePalette?.text ?? KeyboardTheme.current.keyForeground
+    let opticalOffset: CGFloat = (usesCompactSingleLineTopBar && glossLineCount == 0)
+      ? LokeyLayoutMetrics.compactTopBarOpticalOffset
+      : 0
+    candidateStrip.syncDividers(
+      in: candidateScrollView,
+      style: dividerStyle,
+      selectedIndex: activeCandidateSelectionIndex,
+      pillFrame: pillFrame,
+      hidesAdjacentToSelection: hidesAdjacent,
+      color: dividerColor,
+      opticalOffset: opticalOffset
+    )
   }
 
   private func updateCandidateButton(

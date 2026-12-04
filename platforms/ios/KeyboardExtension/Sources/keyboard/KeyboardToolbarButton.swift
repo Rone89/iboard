@@ -21,8 +21,11 @@ final class KeyboardToolbarButton: UIButton {
 
   let icon: KeyboardIcon
   private let pad = UIView()
+  /// 工具栏激活态开启「跟随首位候选标识」且为下划线/绞绳样式时，在图标下方绘制对应线条指示器。
+  private let lineIndicator = UIView()
   private var renderedSize = CGSize.zero
   private var skin = KeyboardTheme.current
+  private var selectionConfig: CandidateSelectionConfiguration = .default
   /// 图标缩放基准行高（默认 42pt；iOS 26 顶栏压缩至 31pt 时设为 31pt，保持工具栏图标全尺寸不缩水）。
   var contentScaleBaseline: CGFloat = KeyboardViewController.topRowMinimumHeight {
     didSet {
@@ -42,6 +45,8 @@ final class KeyboardToolbarButton: UIButton {
 
   var activePadCornerRadius: CGFloat { pad.layer.cornerRadius }
   var activePadBorderWidth: CGFloat { pad.layer.borderWidth }
+  var activePadBackgroundColor: UIColor? { pad.backgroundColor }
+  var activeLineIndicator: UIView { lineIndicator }
 
   /// 对应面板打开时显示底板和强调色。
   var isActive = false {
@@ -60,11 +65,17 @@ final class KeyboardToolbarButton: UIButton {
     pad.layer.cornerRadius = Self.padRadius
     pad.layer.cornerCurve = .continuous
     addSubview(pad)
+    lineIndicator.isUserInteractionEnabled = false
+    lineIndicator.isHidden = true
+    lineIndicator.accessibilityElementsHidden = true
+    lineIndicator.layer.cornerCurve = .continuous
+    addSubview(lineIndicator)
     self.accessibilityLabel = accessibilityLabel
     accessibilityTraits = .button
     registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (button: KeyboardToolbarButton, _: UITraitCollection) in
       button.tintColor = button.iconColor
       button.updateActiveBorder()
+      button.updateLineIndicatorAppearance()
     }
     renderIcon(size: CGSize(width: Self.padSide, height: Self.padSide))
     apply(skin: skin)
@@ -72,8 +83,11 @@ final class KeyboardToolbarButton: UIButton {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func apply(skin: KeyboardTheme) {
+  func apply(skin: KeyboardTheme, selectionConfig: CandidateSelectionConfiguration? = nil) {
     self.skin = skin
+    if let selectionConfig {
+      self.selectionConfig = selectionConfig
+    }
     updateActive(animated: false)
     setNeedsLayout()
   }
@@ -113,7 +127,30 @@ final class KeyboardToolbarButton: UIButton {
     pad.bounds = CGRect(x: 0, y: 0, width: side, height: side)
     let centerY = max(side / 2, min(bounds.height - side / 2, bounds.midY + verticalOpticalOffset))
     pad.center = CGPoint(x: bounds.midX, y: centerY)
-    pad.layer.cornerRadius = usesGlassPill ? side / 2 : min(Self.padRadius * scale, side / 2)
+    if selectionConfig.syncToolbarSelection && selectionConfig.style.showsCornerRadius {
+      let nominal = selectionConfig.nominalCornerRadius(skinDefault: CandidateSelectionConfiguration.defaultCornerRadius)
+      pad.layer.cornerRadius = min(nominal, side / 2)
+    } else {
+      pad.layer.cornerRadius = usesGlassPill ? side / 2 : min(Self.padRadius * scale, side / 2)
+    }
+    if pad.layer.shadowOpacity > 0, pad.bounds.width > 1, pad.bounds.height > 1 {
+      pad.layer.shadowPath = UIBezierPath(roundedRect: pad.bounds, cornerRadius: pad.layer.cornerRadius).cgPath
+    } else {
+      pad.layer.shadowPath = nil
+    }
+    if selectionConfig.syncToolbarSelection && selectionConfig.style.isLineStyle {
+      let rawH = selectionConfig.resolvedLineMarkerHeight(for: selectionConfig.style)
+      let barH = selectionConfig.style == .rope ? min(rawH, 6.0) : min(rawH, 4.0)
+      let barW = max(min(side * selectionConfig.clampedUnderlineLength * 0.72, max(bounds.width - 6, barH)), barH)
+      let barY = min(max(bounds.height - barH - 1.0, 0), pad.frame.maxY - barH)
+      lineIndicator.frame = CGRect(
+        x: bounds.midX - barW * 0.5,
+        y: barY,
+        width: barW,
+        height: barH
+      )
+      updateLineIndicatorAppearance()
+    }
   }
 
   /// UIKit 的跨进程键盘命中使用按钮的原生内容；仅挂 CAShapeLayer 的空按钮在真机上收不到触摸。
@@ -149,7 +186,13 @@ final class KeyboardToolbarButton: UIButton {
   }
 
   private var iconColor: UIColor {
-    isActive ? skin.accent : skin.secondary
+    guard isActive else { return skin.secondary }
+    if selectionConfig.syncToolbarSelection {
+      return selectionConfig.style == .text
+        ? CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
+        : skin.keyForeground
+    }
+    return skin.accent
   }
 
   /// 绘制与工具栏其他 26pt 描边图标同风格（同线宽、同圆角、模板着色）的圆角方框文字图标，供中英文切换（`中`/`A`）等文字开关使用。
@@ -185,14 +228,96 @@ final class KeyboardToolbarButton: UIButton {
   }
 
   private func updateActiveBorder() {
+    if selectionConfig.syncToolbarSelection {
+      guard isActive else {
+        pad.layer.borderWidth = 0
+        pad.layer.borderColor = nil
+        pad.layer.shadowOpacity = 0
+        pad.layer.shadowColor = nil
+        pad.layer.shadowPath = nil
+        return
+      }
+      let pillStyle = CandidateSelectionRenderer.pillStyle(
+        config: selectionConfig,
+        converting: false,
+        skin: skin,
+        fontSize: 16
+      )
+      pad.layer.borderWidth = pillStyle.borderWidth
+      pad.layer.borderColor = pillStyle.borderColor?.resolvedColor(with: traitCollection).cgColor
+      if let shadowColor = pillStyle.shadowColor {
+        let resolved = shadowColor.resolvedColor(with: traitCollection)
+        pad.layer.shadowColor = resolved.withAlphaComponent(1).cgColor
+        pad.layer.shadowOpacity = Float(resolved.cgColor.alpha)
+        pad.layer.shadowRadius = pillStyle.shadowRadius
+        pad.layer.shadowOffset = pillStyle.shadowOffset
+        if pad.bounds.width > 1, pad.bounds.height > 1 {
+          pad.layer.shadowPath = UIBezierPath(roundedRect: pad.bounds, cornerRadius: pad.layer.cornerRadius).cgPath
+        }
+      } else {
+        pad.layer.shadowColor = nil
+        pad.layer.shadowOpacity = 0
+        pad.layer.shadowRadius = 0
+        pad.layer.shadowOffset = .zero
+        pad.layer.shadowPath = nil
+      }
+      return
+    }
     let usesGlassBorder = isActive && skin.isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard
     pad.layer.borderWidth = usesGlassBorder ? 0.5 : 0
     pad.layer.borderColor = usesGlassBorder ? skin.calloutBorder.resolvedColor(with: traitCollection).cgColor : nil
+    pad.layer.shadowOpacity = 0
+    pad.layer.shadowColor = nil
+    pad.layer.shadowPath = nil
+  }
+
+  private func updateLineIndicatorAppearance() {
+    let showLine = isActive && selectionConfig.syncToolbarSelection && selectionConfig.style.isLineStyle
+    lineIndicator.isHidden = !showLine
+    guard showLine else {
+      lineIndicator.layer.contents = nil
+      return
+    }
+    let tint = CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
+    if selectionConfig.style == .rope {
+      let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : UIScreen.main.scale
+      lineIndicator.backgroundColor = .clear
+      lineIndicator.layer.cornerRadius = 0
+      let image = CandidateRopeRenderer.image(
+        size: lineIndicator.bounds.size,
+        color: tint.resolvedColor(with: traitCollection),
+        scale: scale
+      )
+      lineIndicator.layer.contents = image?.cgImage
+      lineIndicator.layer.contentsScale = scale
+      lineIndicator.layer.contentsGravity = .resize
+    } else {
+      lineIndicator.layer.contents = nil
+      lineIndicator.backgroundColor = tint
+      lineIndicator.layer.cornerRadius = lineIndicator.bounds.height * 0.5
+    }
   }
 
   private func updateActive(animated: Bool) {
-    let background = isActive ? skin.toolbarActiveBackground : .clear
+    let background: UIColor
+    if isActive && selectionConfig.syncToolbarSelection {
+      switch selectionConfig.style {
+      case .capsule:
+        background = CandidateSelectionRenderer.pillStyle(
+          config: selectionConfig,
+          converting: false,
+          skin: skin,
+          fontSize: 16
+        ).backgroundColor ?? .clear
+      case .outline, .underline, .rope, .text:
+        background = .clear
+      }
+    } else {
+      background = isActive ? skin.toolbarActiveBackground : .clear
+    }
     updateActiveBorder()
+    updateLineIndicatorAppearance()
+    setNeedsLayout()
     guard animated else {
       pad.backgroundColor = background
       tintColor = iconColor

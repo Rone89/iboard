@@ -13,7 +13,9 @@ final class KeyboardBrandMarkButton: UIButton {
   private var renderedDark: Bool?
   private var renderedActive: Bool?
   private var renderedSkinID: String?
+  private var renderedSelectionConfig: CandidateSelectionConfiguration?
   private var skin = KeyboardTheme.current
+  private var selectionConfig: CandidateSelectionConfiguration = .default
   var contentScaleBaseline: CGFloat = KeyboardViewController.topRowMinimumHeight {
     didSet {
       guard abs(contentScaleBaseline - oldValue) > 0.01 else { return }
@@ -49,9 +51,12 @@ final class KeyboardBrandMarkButton: UIButton {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  /// 换皮肤或明暗变化时同步重绘 `command` 图标与激活态底托。
-  func apply(skin: KeyboardTheme) {
+  /// 换皮肤、明暗变化或候选选中样式变更时同步重绘 `command` 图标与激活态底托。
+  func apply(skin: KeyboardTheme, selectionConfig: CandidateSelectionConfiguration? = nil) {
     self.skin = skin
+    if let selectionConfig {
+      self.selectionConfig = selectionConfig
+    }
     renderIfNeeded(force: true)
   }
 
@@ -82,16 +87,31 @@ final class KeyboardBrandMarkButton: UIButton {
     let size = bounds.width > 0 && bounds.height > 0 ? bounds.size : CGSize(width: Self.discSide, height: Self.discSide)
     let isDark = traitCollection.userInterfaceStyle == .dark
     guard force || renderedSize != size || renderedDark != isDark
-            || renderedActive != isActive || renderedSkinID != skin.id else { return }
+            || renderedActive != isActive || renderedSkinID != skin.id
+            || renderedSelectionConfig != selectionConfig else { return }
     renderMark(size: size, isDark: isDark)
   }
 
   /// 图像覆盖整个按钮，SF Symbol `command` 居中绘制，透明部分保留整格点击范围。
   private func renderMark(size: CGSize, isDark: Bool) {
-    let foreground = (isActive ? skin.accent : skin.secondary).resolvedColor(with: traitCollection)
+    let syncSelection = selectionConfig.syncToolbarSelection
+    let selectionTint = CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
+      .resolvedColor(with: traitCollection)
+    let foreground: UIColor
+    if isActive {
+      if syncSelection {
+        foreground = (selectionConfig.style == .text ? selectionTint : skin.keyForeground)
+          .resolvedColor(with: traitCollection)
+      } else {
+        foreground = skin.accent.resolvedColor(with: traitCollection)
+      }
+    } else {
+      foreground = skin.secondary.resolvedColor(with: traitCollection)
+    }
     let activePadFill = skin.toolbarActiveBackground.resolvedColor(with: traitCollection)
     let activePadBorder = skin.calloutBorder.resolvedColor(with: traitCollection)
     let usesGlassPill = skin.isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard
+    let displayScale = traitCollection.displayScale > 0 ? traitCollection.displayScale : max(UIScreen.main.scale, 2.0)
 
     func glyph(scale: CGFloat) -> UIImage {
       let rowScale = KeyboardToolbarButton.contentScale(rowHeight: size.height, baseline: contentScaleBaseline)
@@ -111,14 +131,55 @@ final class KeyboardBrandMarkButton: UIButton {
             width: padSide,
             height: padSide
           )
-          let radius = usesGlassPill ? padSide / 2 : min(KeyboardToolbarButton.padRadius * rowScale, padSide / 2)
-          let padPath = UIBezierPath(roundedRect: padRect, cornerRadius: radius)
-          activePadFill.setFill()
-          padPath.fill()
-          if usesGlassPill {
-            activePadBorder.setStroke()
-            padPath.lineWidth = 0.5
-            padPath.stroke()
+          if syncSelection {
+            switch selectionConfig.style {
+            case .text:
+              break
+            case .capsule:
+              let nominal = selectionConfig.nominalCornerRadius(skinDefault: CandidateSelectionConfiguration.defaultCornerRadius)
+              let radius = min(nominal, padSide / 2)
+              let padPath = UIBezierPath(roundedRect: padRect, cornerRadius: radius)
+              let fill: UIColor = selectionConfig.capsuleColorMode == .key
+                ? CandidateSelectionRenderer.capsuleKeyBackground(for: skin).resolvedColor(with: traitCollection)
+                : selectionTint.withAlphaComponent(CandidateSelectionConfiguration.capsuleTintAlpha)
+              fill.setFill()
+              padPath.fill()
+            case .outline:
+              let nominal = selectionConfig.nominalCornerRadius(skinDefault: CandidateSelectionConfiguration.defaultCornerRadius)
+              let radius = min(nominal, padSide / 2)
+              let lineWidth = selectionConfig.clampedLineWidth(for: .outline)
+              if lineWidth > 0 {
+                let insetRect = padRect.insetBy(dx: lineWidth * 0.5, dy: lineWidth * 0.5)
+                let padPath = UIBezierPath(roundedRect: insetRect, cornerRadius: max(0, radius - lineWidth * 0.5))
+                selectionTint.setStroke()
+                padPath.lineWidth = lineWidth
+                padPath.stroke()
+              }
+            case .underline, .rope:
+              let rawH = selectionConfig.resolvedLineMarkerHeight(for: selectionConfig.style)
+              let barH = selectionConfig.style == .rope ? min(rawH, 6.0) : min(rawH, 4.0)
+              let barW = max(min(padSide * selectionConfig.clampedUnderlineLength * 0.72, max(size.width - 6, barH)), barH)
+              let barY = min(max(size.height - barH - 1.0, 0), padRect.maxY - barH)
+              let barRect = CGRect(x: (size.width - barW) * 0.5, y: barY, width: barW, height: barH)
+              if selectionConfig.style == .rope,
+                 let rope = CandidateRopeRenderer.image(size: barRect.size, color: selectionTint, scale: displayScale) {
+                rope.draw(in: barRect)
+              } else {
+                let linePath = UIBezierPath(roundedRect: barRect, cornerRadius: barH * 0.5)
+                selectionTint.setFill()
+                linePath.fill()
+              }
+            }
+          } else {
+            let radius = usesGlassPill ? padSide / 2 : min(KeyboardToolbarButton.padRadius * rowScale, padSide / 2)
+            let padPath = UIBezierPath(roundedRect: padRect, cornerRadius: radius)
+            activePadFill.setFill()
+            padPath.fill()
+            if usesGlassPill {
+              activePadBorder.setStroke()
+              padPath.lineWidth = 0.5
+              padPath.stroke()
+            }
           }
         }
         if let symbol {
@@ -142,6 +203,7 @@ final class KeyboardBrandMarkButton: UIButton {
     renderedDark = isDark
     renderedActive = isActive
     renderedSkinID = skin.id
+    renderedSelectionConfig = selectionConfig
     let normal = glyph(scale: 1)
     setImage(normal, for: .normal)
     setImage(normal, for: .disabled)

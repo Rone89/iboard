@@ -117,7 +117,7 @@ enum CandidateSelectionRenderer {
     case .text:
       return .hidden
     case .underline:
-      let barHeight = max(config.clampedLineWidth(for: .underline), 1.0)
+      let barHeight = config.resolvedLineMarkerHeight(for: .underline)
       return CandidateSelectionPillView.Style(
         backgroundColor: tint,
         cornerRadius: barHeight * 0.5,
@@ -126,6 +126,18 @@ enum CandidateSelectionRenderer {
         barColor: nil,
         barLayout: nil,
         barFontSize: fontSize
+      )
+    case .rope:
+      let ropeHeight = config.resolvedLineMarkerHeight(for: .rope)
+      return CandidateSelectionPillView.Style(
+        backgroundColor: .clear,
+        cornerRadius: ropeHeight * 0.5,
+        borderWidth: 0,
+        borderColor: nil,
+        barColor: nil,
+        barLayout: nil,
+        barFontSize: fontSize,
+        ropeColor: tint
       )
     case .capsule:
       switch config.capsuleColorMode {

@@ -328,6 +328,7 @@ final class NineKeyStripSpellingBar: UIView {
     let underlineColor: UIColor?
     let underlineHeight: CGFloat
     let underlineLengthRatio: CGFloat
+    let isRopeUnderline: Bool
     let foregroundColor: UIColor
 
     var usesUnderlineMarker: Bool {
@@ -500,13 +501,32 @@ final class NineKeyStripSpellingBar: UIView {
     syncLockedBubbleGeometry()
     if let selected = appliedSelectedIndex, buttons.indices.contains(selected), !buttons[selected].isHidden {
       if style.usesUnderlineMarker {
-        selectionCapsuleView.backgroundColor = style.underlineColor
+        applyLineMarkerAppearance(to: selectionCapsuleView, style: style, size: selectionCapsuleView.bounds.size)
       } else {
         applyShadow(from: style, to: buttons[selected], cornerRadius: resolvedCornerRadius(style.cornerRadius, for: buttons[selected].bounds.size))
       }
     }
     if !selectionCapsuleView.isHidden, !style.usesUnderlineMarker {
       applyBubbleLayerStyle(style, to: selectionCapsuleView)
+    }
+  }
+
+  /// 为下划线或绞绳下划线视图应用对应填充/CoreGraphics 绞绳图像。
+  private func applyLineMarkerAppearance(to view: UIView, style: SelectedVisualStyle, size: CGSize) {
+    guard let underlineColor = style.underlineColor else { return }
+    if style.isRopeUnderline {
+      let scale = traitCollection.displayScale > 0 ? traitCollection.displayScale : UIScreen.main.scale
+      let resolved = underlineColor.resolvedColor(with: traitCollection)
+      view.backgroundColor = .clear
+      view.layer.cornerRadius = 0
+      let image = CandidateRopeRenderer.image(size: size, color: resolved, scale: scale)
+      view.layer.contents = image?.cgImage
+      view.layer.contentsScale = scale
+      view.layer.contentsGravity = .resize
+    } else {
+      view.layer.contents = nil
+      view.backgroundColor = underlineColor
+      view.layer.cornerRadius = style.underlineHeight * 0.5
     }
   }
 
@@ -556,20 +576,20 @@ final class NineKeyStripSpellingBar: UIView {
       lockedPrefixBubbleView.layer.cornerRadius = resolvedRadius
     }
     applyShadow(from: style, to: lockedPrefixBubbleView, cornerRadius: resolvedRadius)
-    if let underlineColor = style.underlineColor, bounds.width > 1, bounds.height > 1 {
+    if style.underlineColor != nil, bounds.width > 1, bounds.height > 1 {
       let barHeight = style.underlineHeight
       let textWidth = readingPrefixLabel.bounds.width > 1 ? readingPrefixLabel.bounds.width : max(bounds.width - 20, 8)
       let barWidth = min(max(textWidth * style.underlineLengthRatio, barHeight), max(bounds.width - 4, barHeight))
-      lockedPrefixUnderlineView.backgroundColor = underlineColor
-      lockedPrefixUnderlineView.layer.cornerRadius = barHeight * 0.5
       lockedPrefixUnderlineView.frame = CGRect(
         x: (bounds.width - barWidth) * 0.5,
         y: max(0, bounds.height - barHeight),
         width: barWidth,
         height: barHeight
       )
+      applyLineMarkerAppearance(to: lockedPrefixUnderlineView, style: style, size: lockedPrefixUnderlineView.bounds.size)
       if lockedPrefixUnderlineView.isHidden { lockedPrefixUnderlineView.isHidden = false }
     } else if !lockedPrefixUnderlineView.isHidden {
+      lockedPrefixUnderlineView.layer.contents = nil
       lockedPrefixUnderlineView.isHidden = true
     }
   }
@@ -586,7 +606,7 @@ final class NineKeyStripSpellingBar: UIView {
         let target = underlineFrame(for: button, style: style)
         if target.width > 0.5, target.height > 0.5 {
           selectionCapsuleView.frame = target
-          selectionCapsuleView.layer.cornerRadius = style.underlineHeight * 0.5
+          applyLineMarkerAppearance(to: selectionCapsuleView, style: style, size: target.size)
           selectionCapsuleView.isHidden = false
         }
       }
@@ -630,6 +650,7 @@ final class NineKeyStripSpellingBar: UIView {
         underlineColor: nil,
         underlineHeight: 0,
         underlineLengthRatio: 0,
+        isRopeUnderline: false,
         foregroundColor: palette.selectedText ?? palette.accent
       )
     }
@@ -648,9 +669,12 @@ final class NineKeyStripSpellingBar: UIView {
       pinned: false,
       confidentCorrection: false
     )
-    if selectionConfig.style == .underline {
-      let barHeight = max(selectionConfig.clampedLineWidth(for: .underline), 1.0)
-      let barColor = pillStyle.backgroundColor ?? CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
+    if selectionConfig.style.isLineStyle {
+      let isRope = selectionConfig.style == .rope
+      let rawHeight = selectionConfig.resolvedLineMarkerHeight(for: selectionConfig.style)
+      let barHeight = isRope ? min(rawHeight, showsSeparators ? 5.0 : 6.0) : rawHeight
+      let barColor = (isRope ? pillStyle.ropeColor : pillStyle.backgroundColor)
+        ?? CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
       return SelectedVisualStyle(
         fill: .clear,
         cornerRadius: 0,
@@ -662,6 +686,7 @@ final class NineKeyStripSpellingBar: UIView {
         underlineColor: barColor,
         underlineHeight: barHeight,
         underlineLengthRatio: selectionConfig.clampedUnderlineLength,
+        isRopeUnderline: isRope,
         foregroundColor: foreground
       )
     }
@@ -677,6 +702,7 @@ final class NineKeyStripSpellingBar: UIView {
       underlineColor: nil,
       underlineHeight: 0,
       underlineLengthRatio: 0,
+      isRopeUnderline: false,
       foregroundColor: foreground
     )
   }
@@ -729,6 +755,7 @@ final class NineKeyStripSpellingBar: UIView {
   private func cancelSelectionCapsuleAnimation() {
     capsuleAnimationGeneration &+= 1
     selectionCapsuleView.layer.removeAllAnimations()
+    selectionCapsuleView.layer.contents = nil
     selectionCapsuleView.alpha = 1
     selectionCapsuleView.transform = .identity
     selectionCapsuleView.isHidden = true
@@ -1034,6 +1061,7 @@ final class NineKeyStripSpellingBar: UIView {
 
     let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: targetFrame.size)
     UIView.performWithoutAnimation {
+      selectionCapsuleView.layer.contents = nil
       selectionCapsuleView.backgroundColor = style.fill
       selectionCapsuleView.layer.cornerRadius = resolvedRadius
       selectionCapsuleView.layer.borderWidth = style.borderWidth
@@ -1111,17 +1139,16 @@ final class NineKeyStripSpellingBar: UIView {
 
     let targetFrame = underlineFrame(for: buttons[validSelected], style: style)
     guard targetFrame.width > 0.5, targetFrame.height > 0.5 else {
+      selectionCapsuleView.layer.contents = nil
       selectionCapsuleView.isHidden = true
       return
     }
-    let radius = style.underlineHeight * 0.5
     if canAnimate, let previousFrame {
       UIView.performWithoutAnimation {
-        selectionCapsuleView.backgroundColor = style.underlineColor
-        selectionCapsuleView.layer.cornerRadius = radius
         selectionCapsuleView.transform = .identity
         selectionCapsuleView.alpha = 1
         selectionCapsuleView.frame = previousFrame
+        applyLineMarkerAppearance(to: selectionCapsuleView, style: style, size: targetFrame.size)
         selectionCapsuleView.isHidden = false
       }
       UIView.animate(
@@ -1136,15 +1163,15 @@ final class NineKeyStripSpellingBar: UIView {
         completion: { [weak self] _ in
           guard let self, self.capsuleAnimationGeneration == generation else { return }
           self.selectionCapsuleView.frame = targetFrame
+          self.applyLineMarkerAppearance(to: self.selectionCapsuleView, style: style, size: targetFrame.size)
         }
       )
     } else {
       UIView.performWithoutAnimation {
-        selectionCapsuleView.backgroundColor = style.underlineColor
-        selectionCapsuleView.layer.cornerRadius = radius
         selectionCapsuleView.transform = .identity
         selectionCapsuleView.alpha = 1
         selectionCapsuleView.frame = targetFrame
+        applyLineMarkerAppearance(to: selectionCapsuleView, style: style, size: targetFrame.size)
         selectionCapsuleView.isHidden = false
       }
     }

@@ -19,6 +19,7 @@ final class CandidateSelectionPillView: UIView {
     let shadowColor: UIColor?
     let shadowRadius: CGFloat
     let shadowOffset: CGSize
+    let ropeColor: UIColor?
 
     init(
       backgroundColor: UIColor?,
@@ -30,7 +31,8 @@ final class CandidateSelectionPillView: UIView {
       barFontSize: CGFloat,
       shadowColor: UIColor? = nil,
       shadowRadius: CGFloat = 0,
-      shadowOffset: CGSize = .zero
+      shadowOffset: CGSize = .zero,
+      ropeColor: UIColor? = nil
     ) {
       self.backgroundColor = backgroundColor
       self.cornerRadius = cornerRadius
@@ -42,6 +44,7 @@ final class CandidateSelectionPillView: UIView {
       self.shadowColor = shadowColor
       self.shadowRadius = shadowRadius
       self.shadowOffset = shadowOffset
+      self.ropeColor = ropeColor
     }
 
     static let hidden = Style(
@@ -55,8 +58,17 @@ final class CandidateSelectionPillView: UIView {
     )
   }
 
+  private struct RopeRenderKey: Equatable {
+    let width: Int
+    let height: Int
+    let scale: CGFloat
+    let color: UIColor
+  }
+
   private(set) var appliedStyle: Style = .hidden
   private var barView: CandidateSelectionBarView?
+  private var lastRopeRenderKey: RopeRenderKey?
+  private var lastTraits: UITraitCollection = .current
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -77,7 +89,8 @@ final class CandidateSelectionPillView: UIView {
       || appliedStyle.barLayout != style.barLayout
       || abs(appliedStyle.barFontSize - style.barFontSize) > 0.01
     appliedStyle = style
-    backgroundColor = style.backgroundColor
+    lastTraits = traits
+    backgroundColor = style.ropeColor != nil ? .clear : style.backgroundColor
     updateResolvedCornerRadius()
     layer.borderWidth = style.borderWidth
     layer.borderColor = style.borderColor?.resolvedColor(with: traits).cgColor
@@ -94,6 +107,7 @@ final class CandidateSelectionPillView: UIView {
       layer.shadowRadius = 0
       layer.shadowOffset = .zero
     }
+    updateRopeContents(traits: traits)
     if barChanged {
       barView?.removeFromSuperview()
       if let barColor = style.barColor {
@@ -111,10 +125,36 @@ final class CandidateSelectionPillView: UIView {
   override func layoutSubviews() {
     super.layoutSubviews()
     updateResolvedCornerRadius()
+    updateRopeContents(traits: traitCollection)
     if let barView, barView.frame != bounds {
       barView.frame = bounds
       barView.setNeedsDisplay()
     }
+  }
+
+  private func updateRopeContents(traits: UITraitCollection) {
+    guard let ropeColor = appliedStyle.ropeColor else {
+      if lastRopeRenderKey != nil || layer.contents != nil {
+        layer.contents = nil
+        lastRopeRenderKey = nil
+      }
+      return
+    }
+    guard bounds.width > 0.5, bounds.height > 0.5 else { return }
+    let scale = traits.displayScale > 0 ? traits.displayScale : (lastTraits.displayScale > 0 ? lastTraits.displayScale : UIScreen.main.scale)
+    let resolvedColor = ropeColor.resolvedColor(with: traits)
+    let key = RopeRenderKey(
+      width: Int((bounds.width * 2).rounded()),
+      height: Int((bounds.height * 2).rounded()),
+      scale: scale,
+      color: resolvedColor
+    )
+    guard lastRopeRenderKey != key || layer.contents == nil else { return }
+    lastRopeRenderKey = key
+    let image = CandidateRopeRenderer.image(size: bounds.size, color: resolvedColor, scale: scale)
+    layer.contents = image?.cgImage
+    layer.contentsScale = scale
+    layer.contentsGravity = .resize
   }
 
   /// 将圆角夹紧到当前最短边的一半，使大圆角配置自动收缩为标准全胶囊并在形变动画期间保持平滑。

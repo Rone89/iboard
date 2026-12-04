@@ -2,12 +2,14 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-/// 首位候选词的标识样式，与 Y 键盘「首位候选标识」四种样式对齐。
+/// 首位候选词的标识样式，与 Y 键盘 Build 25「首位候选标识」五种样式逐项对齐。
 enum CandidateSelectionStyle: String, CaseIterable, Hashable, Sendable {
   /// 仅用标识颜色突出首位候选文字，不绘制底层标识图形。
   case text
   /// 在首位候选文字下方绘制圆头下划线。
   case underline
+  /// 在首位候选文字下方绘制双股正弦交织立体高光绞绳（与 Y 键盘 Build 25 `rope` 同源）。
+  case rope
   /// 在首位候选文字下方绘制圆角底色胶囊（按键颜色或 22% 标识色）。
   case capsule
   /// 在首位候选文字周围绘制圆角描边框。
@@ -17,6 +19,7 @@ enum CandidateSelectionStyle: String, CaseIterable, Hashable, Sendable {
     switch self {
     case .text: return "文字颜色"
     case .underline: return "下划线"
+    case .rope: return "绞绳下划线"
     case .capsule: return "圆角底色"
     case .outline: return "描边"
     }
@@ -25,6 +28,11 @@ enum CandidateSelectionStyle: String, CaseIterable, Hashable, Sendable {
   /// 是否需要在底层绘制独立的标识图形视图。
   var showsMarker: Bool {
     self != .text
+  }
+
+  /// 是否属于底边线型标识（普通下划线或绞绳下划线）。
+  var isLineStyle: Bool {
+    self == .underline || self == .rope
   }
 
   /// 是否显示「标识圆角」滑块。
@@ -37,14 +45,14 @@ enum CandidateSelectionStyle: String, CaseIterable, Hashable, Sendable {
     self == .capsule || self == .outline
   }
 
-  /// 是否显示线宽滑块（下划线粗细 / 标识描边宽）。
+  /// 是否显示线宽滑块（下划线粗细 / 绞绳粗细 / 标识描边宽）。
   var showsLineWidth: Bool {
-    self == .underline || self == .outline
+    self == .underline || self == .rope || self == .outline
   }
 
   /// 是否显示「下划线长度」滑块。
   var showsUnderlineLength: Bool {
-    self == .underline
+    self == .underline || self == .rope
   }
 
   /// 是否显示「圆角底色的颜色」选项。
@@ -53,11 +61,107 @@ enum CandidateSelectionStyle: String, CaseIterable, Hashable, Sendable {
   }
 
   var lineWidthTitle: String {
-    self == .underline ? "下划线粗细" : "标识描边宽"
+    switch self {
+    case .underline: return "下划线粗细"
+    case .rope: return "绞绳粗细"
+    case .outline, .text, .capsule: return "标识描边宽"
+    }
   }
 
   var lineWidthRange: ClosedRange<Double> {
-    self == .underline ? 1.0...8.0 : 0.0...8.0
+    isLineStyle ? 1.0...8.0 : 0.0...8.0
+  }
+}
+
+/// 候选栏相邻候选词之间的隔断样式，与 Y 键盘 Build 25 `CandidateDivider` 对齐。
+enum CandidateDividerStyle: String, CaseIterable, Hashable, Sendable {
+  /// 不绘制隔断。
+  case none
+  /// 在候选词之间绘制细竖线。
+  case line
+  /// 在候选词之间绘制小圆点。
+  case dot
+
+  var title: String {
+    switch self {
+    case .none: return "无"
+    case .line: return "竖线"
+    case .dot: return "圆点"
+    }
+  }
+
+  static let infoText = "在候选栏相邻候选词之间绘制竖线或圆点隔断，靠近首选胶囊或描边时自动避让。"
+}
+
+/// 面向设置页的一键可视化风格预设：保留用户自定义颜色与隔断等偏好，仅切换核心选中风格与对应经典比例。
+enum CandidateSelectionPreset: String, CaseIterable, Identifiable, Sendable {
+  case keyCapsule
+  case tintCapsule
+  case ropeUnderline
+  case underline
+  case outline
+  case textTint
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .keyCapsule: return "按键胶囊"
+    case .tintCapsule: return "柔色胶囊"
+    case .ropeUnderline: return "绞绳下划线"
+    case .underline: return "经典下划线"
+    case .outline: return "精致描边"
+    case .textTint: return "纯文字高亮"
+    }
+  }
+
+  func matches(_ config: CandidateSelectionConfiguration) -> Bool {
+    switch self {
+    case .keyCapsule:
+      return config.style == .capsule && config.capsuleColorMode == .key
+    case .tintCapsule:
+      return config.style == .capsule && config.capsuleColorMode == .tint
+    case .ropeUnderline:
+      return config.style == .rope
+    case .underline:
+      return config.style == .underline
+    case .outline:
+      return config.style == .outline
+    case .textTint:
+      return config.style == .text
+    }
+  }
+
+  func apply(to config: inout CandidateSelectionConfiguration) {
+    switch self {
+    case .keyCapsule:
+      config.style = .capsule
+      config.capsuleColorMode = .key
+      config.cornerRadius = nil
+      config.markerWidth = .cell
+    case .tintCapsule:
+      config.style = .capsule
+      config.capsuleColorMode = .tint
+      config.cornerRadius = 10.0
+      config.markerWidth = .cell
+    case .ropeUnderline:
+      config.style = .rope
+      config.lineWidth = 2.0
+      config.underlineLength = 0.72
+      config.markerWidth = .text
+    case .underline:
+      config.style = .underline
+      config.lineWidth = 2.5
+      config.underlineLength = 0.68
+      config.markerWidth = .text
+    case .outline:
+      config.style = .outline
+      config.lineWidth = 1.5
+      config.cornerRadius = CandidateSelectionConfiguration.defaultCornerRadius
+      config.markerWidth = .cell
+    case .textTint:
+      config.style = .text
+    }
   }
 }
 
@@ -95,6 +199,67 @@ enum CandidateCapsuleColorMode: String, CaseIterable, Hashable, Sendable {
   static let infoText = "按键颜色使用当前皮肤的键帽底色；标识颜色使用 22% 透明度的标识色填充。"
 }
 
+/// 1:1 复刻 Y 键盘 Build 25（`sub_100c0f544` → `sub_100c0a5b8`）绞绳下划线渲染器，供键盘扩展与设置页预览共用。
+enum CandidateRopeRenderer {
+  /// 绘制双股相位差 π 交织正弦绳，每条主色描边（0.95 / 0.62 透明度）上方偏移 `-0.2 × 线宽` 叠加 0.32 白色立体高光脊线。
+  static func image(size: CGSize, color: UIColor, scale: CGFloat) -> UIImage? {
+    guard size.width > 0.5, size.height > 0.5 else { return nil }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = max(scale, 1.0)
+    format.opaque = false
+    let renderer = UIGraphicsImageRenderer(size: size, format: format)
+    return renderer.image { context in
+      let ctx = context.cgContext
+      ctx.setLineCap(.round)
+      ctx.setLineJoin(.round)
+      let width = size.width
+      let height = size.height
+      let strandWidth = max(height * 0.32, 0.8)
+      let amplitude = max((height - strandWidth) * 0.42, 0.4)
+      let wavelength = max(height * 2.4, 5.0)
+      let startX = strandWidth * 0.5
+      let endX = width - startX
+      let midY = height * 0.5
+      let highlightOffsetY = -0.2 * strandWidth
+      let highlightWidth = max(strandWidth * 0.24, 0.35)
+      let step: CGFloat = 0.35
+      let passes: [(phase: CGFloat, alpha: CGFloat)] = [
+        (0.0, 0.95),
+        (.pi, 0.62),
+      ]
+      for pass in passes {
+        let path = CGMutablePath()
+        if startX <= endX {
+          var x = startX
+          var isFirst = true
+          while x <= endX {
+            let y = midY + sin((2.0 * .pi * x) / wavelength + pass.phase) * amplitude
+            if isFirst {
+              path.move(to: CGPoint(x: x, y: y))
+              isFirst = false
+            } else {
+              path.addLine(to: CGPoint(x: x, y: y))
+            }
+            x += step
+          }
+        }
+        ctx.addPath(path)
+        ctx.setStrokeColor(color.withAlphaComponent(pass.alpha).cgColor)
+        ctx.setLineWidth(strandWidth)
+        ctx.strokePath()
+
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: highlightOffsetY)
+        ctx.addPath(path)
+        ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.32).cgColor)
+        ctx.setLineWidth(highlightWidth)
+        ctx.strokePath()
+        ctx.restoreGState()
+      }
+    }
+  }
+}
+
 /// 首位候选标识的完整参数集合与纯几何计算引擎，供键盘扩展、设置页与实时预览共用。
 struct CandidateSelectionConfiguration: Equatable, Sendable {
   static let defaultStyle: CandidateSelectionStyle = .capsule
@@ -105,6 +270,9 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
   static let defaultVerticalInset: CGFloat = 4.0
   static let defaultLineWidth: CGFloat = 1.5
   static let defaultUnderlineLength: CGFloat = 1.0
+  static let defaultDividerStyle: CandidateDividerStyle = .none
+  static let defaultGlossInsideMarker: Bool = true
+  static let defaultSyncToolbarSelection: Bool = false
   static let capsuleTintAlpha: CGFloat = 0.22
 
   static let cornerRadiusRange: ClosedRange<CGFloat> = 0.0...40.0
@@ -130,6 +298,12 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
   var markerHeight: CGFloat? = nil
   var lineWidth: CGFloat = Self.defaultLineWidth
   var underlineLength: CGFloat = Self.defaultUnderlineLength
+  /// 相邻候选词之间的隔断样式（无 / 竖线 / 圆点）。
+  var dividerStyle: CandidateDividerStyle = Self.defaultDividerStyle
+  /// 带释义/译文的多行候选下，首选标识是否一并包住译文（`true`：底色里面；`false`：底色外面，仅包住主词）。
+  var glossInsideMarker: Bool = Self.defaultGlossInsideMarker
+  /// 工具栏激活图标是否跟随首位候选标识样式（底色/描边在图标后方，下划线/绞绳在图标下方，文字颜色着图标色）。
+  var syncToolbarSelection: Bool = Self.defaultSyncToolbarSelection
 
   /// 当前模式下标识颜色是否直接参与候选条着色（圆角底色使用按键颜色时不依赖标识颜色）。
   var usesSelectionColor: Bool {
@@ -159,14 +333,21 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
     return min(max(raw, Self.minimumMarkerHeight), maxHeight)
   }
 
-  /// 按当前样式夹紧线宽（下划线最小 `1pt`，描边允许 `0pt`）。
+  /// 按当前样式夹紧线宽（下划线与绞绳最小 `1pt`，描边允许 `0pt`）。
   func clampedLineWidth(for style: CandidateSelectionStyle? = nil) -> CGFloat {
     let target = style ?? self.style
-    let range = target == .underline ? Self.underlineLineWidthRange : Self.outlineLineWidthRange
+    let range = target.isLineStyle ? Self.underlineLineWidthRange : Self.outlineLineWidthRange
     return Self.clamp(lineWidth, to: range)
   }
 
-  /// 夹紧到 `0.2...1.0` 的下划线长度比例。
+  /// 计算底边线型标识（普通下划线 / 绞绳下划线）的物理绘制高度（与 Y 键盘 `sub_100bfd028` 一致）。
+  func resolvedLineMarkerHeight(for style: CandidateSelectionStyle? = nil) -> CGFloat {
+    let target = style ?? self.style
+    let width = clampedLineWidth(for: target)
+    return target == .rope ? max(width * 2.0, 3.0) : max(width, 1.0)
+  }
+
+  /// 夹紧到 `0.2...1.0` 的下划线/绞绳长度比例。
   var clampedUnderlineLength: CGFloat {
     Self.clamp(underlineLength, to: Self.underlineLengthRange)
   }
@@ -176,8 +357,8 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
     switch style {
     case .text:
       return 0
-    case .underline:
-      return max(clampedLineWidth(for: .underline), 1.0) * 0.5
+    case .underline, .rope:
+      return resolvedLineMarkerHeight(for: style) * 0.5
     case .capsule:
       return Self.clamp(cornerRadius ?? skinDefault, to: Self.cornerRadiusRange)
     case .outline:
@@ -188,7 +369,7 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
   /// 结合实际图形尺寸夹紧后的圆角半径，保证大圆角（最高 `40pt`）自动收缩为标准全胶囊。
   func resolvedCornerRadius(for size: CGSize, skinDefault: CGFloat) -> CGFloat {
     let nominal = nominalCornerRadius(skinDefault: skinDefault)
-    if style == .underline {
+    if style.isLineStyle {
       return size.height > 0 ? size.height * 0.5 : nominal
     }
     let maxRadius = min(size.width, size.height) * 0.5
@@ -197,10 +378,10 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
 
   /// 计算首位候选标识在候选滚动容器中的精确几何矩形；「文字颜色」模式无底层图形，返回 `nil`。
   ///
-  /// 公式逐项对齐 Y 键盘 `0x1004d23f8` 与 `0x1004d1868`：
-  /// - 水平：`cell` 两侧各精修内缩 `2pt`（与 Y 键盘 `minX + 2`、`width - 4` 一致，单字比例更挺拔），`text` 为 `min(textWidth + 2 * horizontalInset, cellFrame.width)` 并水平居中；
-  /// - 垂直：先按基准栏高扣减 `2 * verticalInset` 得到目标盒高，再按 `cellFrame.height - 4` 做最终安全夹紧（避免 iOS 26/27 紧凑顶栏发生双重扣减把标识压扁），垂直居中并叠加紧凑顶栏光学偏移；
-  /// - 下划线：`barH = max(lineWidth, 1)`，`barW = max(baseRect.width * underlineLength, barH)`，位于 `minY + (cellH + effectiveH) * 0.5 - 2`。
+  /// 公式逐项对齐 Y 键盘 Build 25（`sub_100bfd028` 与 `0x1004d23f8`）：
+  /// - 水平：`cell` 两侧各精修内缩 `2pt`，`text` 为 `min(textWidth + 2 * horizontalInset, cellFrame.width)` 并水平居中；
+  /// - 垂直：单行先按基准栏高扣减 `2 * verticalInset` 再夹紧至 `cellFrame.height - 4`；多行带释义按 `glossInsideMarker` 决定包住整块或仅包住顶部主词行；
+  /// - 下划线：`barH = max(lineWidth, 1)`，绞绳下划线：`barH = max(lineWidth * 2, 3)`，`barW = max(baseWidth * underlineLength, barH)`。
   func markerFrame(
     cellFrame: CGRect,
     textWidth: CGFloat,
@@ -234,12 +415,22 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
     let effectiveHeight: CGFloat = glossLines > 0
       ? maxAvailableHeight
       : min(targetMarkerHeight, maxAvailableHeight)
+    // 带释义且选用「底色外面」时，把标识限定在顶部主词区域，让下方释义行留在标识外侧。
+    let glossOutsidePrimaryHeight: CGFloat = {
+      let reservedGlossHeight = CGFloat(max(glossLines, 1)) * 13.0 + 4.0
+      return min(max(cellFrame.height - reservedGlossHeight, 22.0), maxAvailableHeight)
+    }()
 
-    if style == .underline {
-      let barH = max(clampedLineWidth(for: .underline), 1.0)
+    if style.isLineStyle {
+      let barH = resolvedLineMarkerHeight(for: style)
       let barW = min(max(baseWidth * clampedUnderlineLength, barH), cellFrame.width)
       let barX = baseX + (baseWidth - barW) * 0.5
-      let rawBarY = cellFrame.minY + (cellFrame.height + effectiveHeight) * 0.5 - 2.0 + (glossLines > 0 ? 0 : opticalOffset)
+      let rawBarY: CGFloat
+      if glossLines > 0 && !glossInsideMarker {
+        rawBarY = cellFrame.minY + glossOutsidePrimaryHeight - barH * 0.5
+      } else {
+        rawBarY = cellFrame.minY + (cellFrame.height + effectiveHeight) * 0.5 - 2.0 + (glossLines > 0 ? 0 : opticalOffset)
+      }
       let barY = min(max(rawBarY, cellFrame.minY), max(cellFrame.minY, cellFrame.maxY - barH))
       return CGRect(x: barX, y: barY, width: barW, height: barH)
     }
@@ -247,10 +438,17 @@ struct CandidateSelectionConfiguration: Equatable, Sendable {
     let boxHeight: CGFloat
     let boxY: CGFloat
     if glossLines > 0 {
-      // 多行带释义候选块优先完整包裹主词与释义行，垂直内距限制在安全范围内避免裁切文字。
-      let appliedInset = min(safeVerticalInset, max((cellFrame.height - 24.0) * 0.5, 0.0))
-      boxHeight = max(cellFrame.height - 2.0 * appliedInset, 2.0)
-      boxY = cellFrame.minY + (cellFrame.height - boxHeight) * 0.5
+      if glossInsideMarker {
+        // 「底色里面」：完整包裹主词与释义行，垂直内距限制在安全范围内避免裁切文字。
+        let appliedInset = min(safeVerticalInset, max((cellFrame.height - 24.0) * 0.5, 0.0))
+        boxHeight = max(cellFrame.height - 2.0 * appliedInset, 2.0)
+        boxY = cellFrame.minY + (cellFrame.height - boxHeight) * 0.5
+      } else {
+        // 「底色外面」：仅包裹顶部主词行，下方译文/释义留在选中框外侧。
+        let appliedInset = min(safeVerticalInset * 0.5, 2.0)
+        boxHeight = max(glossOutsidePrimaryHeight - appliedInset, 20.0)
+        boxY = cellFrame.minY + max(1.0, appliedInset)
+      }
     } else {
       let desiredBoxHeight = max(targetMarkerHeight - 2.0 * safeVerticalInset, 2.0)
       boxHeight = min(desiredBoxHeight, maxAvailableHeight)
@@ -282,6 +480,9 @@ enum CandidateSelectionPreference {
   static let markerHeightKey = "msime.ios.candidateSelection.markerHeight"
   static let lineWidthKey = "msime.ios.candidateSelection.lineWidth"
   static let underlineLengthKey = "msime.ios.candidateSelection.underlineLength"
+  static let dividerStyleKey = "msime.ios.candidateSelection.dividerStyle"
+  static let glossInsideMarkerKey = "msime.ios.candidateSelection.glossInsideMarker"
+  static let syncToolbarSelectionKey = "msime.ios.candidateSelection.syncToolbarSelection"
 
   /// 「重置本机设置」时一并清理的全部偏好键。
   static let allLocalKeys: [String] = [
@@ -295,6 +496,9 @@ enum CandidateSelectionPreference {
     markerHeightKey,
     lineWidthKey,
     underlineLengthKey,
+    dividerStyleKey,
+    glossInsideMarkerKey,
+    syncToolbarSelectionKey,
   ]
 
   static var defaults: UserDefaults {
@@ -327,6 +531,13 @@ enum CandidateSelectionPreference {
     return parsed
   }
 
+  static func parseDividerStyle(_ raw: String?) -> CandidateDividerStyle {
+    guard let raw, let parsed = CandidateDividerStyle(rawValue: raw) else {
+      return CandidateSelectionConfiguration.defaultDividerStyle
+    }
+    return parsed
+  }
+
   static func sanitizeColorHex(_ raw: String?) -> String? {
     guard let raw, !raw.isEmpty, let color = ThemeColor.parse(raw) else { return nil }
     return ThemeColor.hex(color)
@@ -354,6 +565,11 @@ enum CandidateSelectionPreference {
     let underlineLength = optionalCGFloat(forKey: underlineLengthKey, in: store)
       .map { CandidateSelectionConfiguration.clamp($0, to: CandidateSelectionConfiguration.underlineLengthRange) }
       ?? CandidateSelectionConfiguration.defaultUnderlineLength
+    let dividerStyle = parseDividerStyle(store.string(forKey: dividerStyleKey))
+    let glossInsideMarker = store.object(forKey: glossInsideMarkerKey) as? Bool
+      ?? CandidateSelectionConfiguration.defaultGlossInsideMarker
+    let syncToolbarSelection = store.object(forKey: syncToolbarSelectionKey) as? Bool
+      ?? CandidateSelectionConfiguration.defaultSyncToolbarSelection
 
     return CandidateSelectionConfiguration(
       style: style,
@@ -365,7 +581,10 @@ enum CandidateSelectionPreference {
       verticalInset: verticalInset,
       markerHeight: markerHeight,
       lineWidth: lineWidth,
-      underlineLength: underlineLength
+      underlineLength: underlineLength,
+      dividerStyle: dividerStyle,
+      glossInsideMarker: glossInsideMarker,
+      syncToolbarSelection: syncToolbarSelection
     )
   }
 
@@ -392,6 +611,9 @@ enum CandidateSelectionPreference {
     }
     store.set(Double(CandidateSelectionConfiguration.clamp(config.lineWidth, to: CandidateSelectionConfiguration.outlineLineWidthRange)), forKey: lineWidthKey)
     store.set(Double(CandidateSelectionConfiguration.clamp(config.underlineLength, to: CandidateSelectionConfiguration.underlineLengthRange)), forKey: underlineLengthKey)
+    store.set(config.dividerStyle.rawValue, forKey: dividerStyleKey)
+    store.set(config.glossInsideMarker, forKey: glossInsideMarkerKey)
+    store.set(config.syncToolbarSelection, forKey: syncToolbarSelectionKey)
   }
 
   static func reset(in store: UserDefaults = defaults) {

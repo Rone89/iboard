@@ -494,6 +494,8 @@ private struct CandidateTransitionPreviewRow: View {
   let style: CandidateTransitionStyle
   let selectionConfig: CandidateSelectionConfiguration
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.displayScale) private var displayScale
   @State private var batchIndex = 0
   @State private var revealed = true
   @State private var replayGeneration = 0
@@ -639,6 +641,13 @@ private struct CandidateTransitionPreviewRow: View {
                 )
                 .offset(x: revealed ? 0 : startOffsetX(index: index), y: revealed ? 0 : startOffsetY)
                 .animation(springAnimation(index: index), value: revealed)
+                .overlay(alignment: .trailing) {
+                  if shouldShowPreviewDivider(after: index) {
+                    previewDividerView
+                      .offset(x: 6)
+                      .allowsHitTesting(false)
+                  }
+                }
             }
           }
         }
@@ -668,6 +677,30 @@ private struct CandidateTransitionPreviewRow: View {
     }
   }
 
+  private func shouldShowPreviewDivider(after index: Int) -> Bool {
+    guard selectionConfig.dividerStyle != .none, index + 1 < words.count else { return false }
+    if index == 0 && (selectionConfig.style == .capsule || selectionConfig.style == .outline) {
+      return false
+    }
+    return true
+  }
+
+  @ViewBuilder
+  private var previewDividerView: some View {
+    switch selectionConfig.dividerStyle {
+    case .none:
+      EmptyView()
+    case .line:
+      Capsule(style: .continuous)
+        .fill(Color.primary.opacity(0.22))
+        .frame(width: 1.0 / max(displayScale, 2.0), height: 14)
+    case .dot:
+      Circle()
+        .fill(Color.primary.opacity(0.34))
+        .frame(width: 3, height: 3)
+    }
+  }
+
   private func wordForeground(isFirst: Bool) -> Color {
     guard isFirst else { return .primary }
     return selectionConfig.style == .text ? previewTintColor : .primary
@@ -687,6 +720,20 @@ private struct CandidateTransitionPreviewRow: View {
       shape
         .fill(previewTintColor)
         .frame(width: rect.width, height: rect.height)
+    case .rope:
+      let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+      let ropeColor = (selectionConfig.resolvedCustomColor ?? UIColor(MetasequoiaTheme.accent))
+        .resolvedColor(with: traits)
+      if let image = CandidateRopeRenderer.image(size: rect.size, color: ropeColor, scale: max(displayScale, 2.0)) {
+        Image(uiImage: image)
+          .resizable()
+          .interpolation(.high)
+          .frame(width: rect.width, height: rect.height)
+      } else {
+        shape
+          .fill(previewTintColor)
+          .frame(width: rect.width, height: rect.height)
+      }
     case .capsule:
       let fill: Color = selectionConfig.capsuleColorMode == .key
         ? Color(uiColor: UIColor { traits in
