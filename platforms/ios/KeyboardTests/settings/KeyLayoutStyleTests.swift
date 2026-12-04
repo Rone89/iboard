@@ -2651,12 +2651,12 @@ final class KeyLayoutStyleTests: XCTestCase {
     spelling.sendActions(for: .primaryActionTriggered)
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
 
-    // 空闲态隐藏上方候选拼音条内容但常驻预留 28pt 拼音行高度（总裸高保持 289pt，组字前后高度和按键完全不跳动）；
+    // 空闲态隐藏上方候选拼音条内容但常驻预留 26pt 拼音行 + 6pt 独立行距（总裸高保持 293pt，组字前后高度和按键完全不跳动）；
     // 按下 6（MNO）进入组字态：1 键切分词、右中切重输、候选词上方展示横向候选拼音条（下方九宫格键高保持 49pt 不变），点按底部「选拼音」原地循环切换拼音，不展开面板
     let idleHeight = height(of: controller)
     let nativeTopSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     XCTAssertFalse(shown(nativeTopSpellingBar), "空闲态不应展示上方候选拼音条内容")
-    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "空闲态应常驻预留 28pt 顶部拼音行高度使总高恒定不跳动")
+    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "空闲态应常驻预留 26pt 顶部拼音行高度使总高恒定不跳动")
     let key6 = try button("iosNativeNineKey6", in: controller)
     key6.sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
@@ -2680,10 +2680,11 @@ final class KeyLayoutStyleTests: XCTestCase {
     let candidateScroll = try XCTUnwrap(descendants(controller.view).first {
       $0 is CandidateScrollView && !$0.isDescendant(of: nativeTopSpellingBar) && shown($0)
     })
-    XCTAssertLessThanOrEqual(
-      frame(nativeTopSpellingBar).maxY,
-      frame(candidateScroll).minY + 1.0,
-      "候选拼音条必须位于候选词条正上方")
+    XCTAssertEqual(
+      frame(candidateScroll).minY - frame(nativeTopSpellingBar).maxY,
+      KeyboardViewController.nativeNineKeyTopSpellingRowGap,
+      accuracy: 0.5,
+      "候选拼音条与候选词条之间应保留 6pt 独立行距")
     let collapsedSpellings = descendants(nativeTopSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
     XCTAssertEqual(
       collapsedSpellings.compactMap { $0.configuration?.title },
@@ -2760,7 +2761,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     middle.sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertFalse(shown(nativeTopSpellingBar), "清空组字后上方候选拼音条内容隐藏")
-    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "清空组字后顶部候选拼音行应继续保留 28pt 占位不跳动")
+    XCTAssertEqual(frame(nativeTopSpellingBar).height, KeyboardViewController.nativeNineKeyTopSpellingRowHeight, accuracy: 0.5, "清空组字后顶部候选拼音行应继续保留 26pt 占位不跳动")
     XCTAssertEqual(height(of: controller), idleHeight, accuracy: 0.5, "清空组字后键盘总高度全程保持一致")
     XCTAssertEqual(key1.configuration?.title, ",。?!")
     XCTAssertNil(middle.configuration?.title)

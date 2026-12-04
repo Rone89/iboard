@@ -337,8 +337,8 @@ final class CandidateSelectionEffectTests: XCTestCase {
 
   /// 验证三项回归目标：
   /// 1) 26 键（Lokey）与 iOS 原生九键在 440pt 宽、6pt 宿主顶距下的默认常态裸高均为 289pt；
-  /// 2) 26 键与 iOS 原生九键输入未确认拼音时不写入宿主输入框（`inlineMarkedText == ""`），改为在候选词上方 28pt 拼音行展示并在上屏后折叠归零；
-  /// 3) 九键与 26 键的候选选中胶囊高度（约 29pt）与圆角（9pt）完全一致。
+  /// 2) 26 键与 iOS 原生九键输入未确认拼音时不写入宿主输入框（`inlineMarkedText == ""`），改为在候选词上方 26pt 拼音行 + 6pt 独立行距展示并在上屏后保持占位；
+  /// 3) 九键与 26 键的候选选中胶囊高度（约 29pt）与圆角（8pt）完全一致，且已选候选拼音气泡与候选词选中气泡 100% 同源。
   func testNineKeyAndTwentySixKeyUnifySelectionPillHeightDefaultBareHeightAndTopPinyinBar() throws {
     let savedStyle = TouchKeyLayoutStyle.mirrored
     let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
@@ -357,13 +357,13 @@ final class CandidateSelectionEffectTests: XCTestCase {
     }
     TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: .lokey, nineKey: .iosNative)
 
-    // 1. 26 键（全拼）：常态与组字高度恒定 290.5pt（含 28pt 常驻拼音行）、键帽保持原始 45pt
+    // 1. 26 键（全拼）：常态与组字高度恒定 294.5pt（含 26pt 常驻拼音行 + 6pt 行距）、键帽保持原始 45pt
     InputSchemePreference.scheme = .quanpin
     let qController = KeyboardViewController()
     qController.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
     qController.loadViewIfNeeded()
     let qIdleHeight = try XCTUnwrap(qController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
-    XCTAssertEqual(qIdleHeight, 290.5, accuracy: 0.5, "26 键常态裸高（含 28pt 常驻拼音行）应为 290.5pt")
+    XCTAssertEqual(qIdleHeight, 294.5, accuracy: 0.5, "26 键常态裸高（含 26pt 拼音行 + 6pt 行距）应为 294.5pt")
     qController.view.frame = CGRect(x: 0, y: 0, width: 440, height: qIdleHeight)
     qController.viewWillAppear(false)
     qController.view.layoutIfNeeded()
@@ -382,7 +382,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
     })
     XCTAssertFalse(qTopBar.isHidden, "26 键输入拼音时应在候选上方展示拼音行")
-    XCTAssertEqual(qTopBar.bounds.height, 28.0, accuracy: 0.5)
+    XCTAssertEqual(qTopBar.bounds.height, 26.0, accuracy: 0.5)
     let qPreviewLabel = try XCTUnwrap(descendants(qTopBar).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
     } as? UILabel)
@@ -392,17 +392,17 @@ final class CandidateSelectionEffectTests: XCTestCase {
     })
     XCTAssertEqual(qPill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
 
-    // 点选首个候选后，顶部拼音行内容隐藏但占位保持 28pt，高度不跳动
+    // 点选首个候选后，顶部拼音行内容隐藏但占位保持 26pt + 6pt，高度不跳动
     let qFirstCandidate = try XCTUnwrap(descendants(qController.view).first {
       $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden
     } as? UIButton)
     qFirstCandidate.sendActions(for: .primaryActionTriggered)
     qController.view.layoutIfNeeded()
     XCTAssertTrue(qTopBar.isHidden)
-    XCTAssertEqual(qTopBar.bounds.height, 28.0, accuracy: 0.5)
+    XCTAssertEqual(qTopBar.bounds.height, 26.0, accuracy: 0.5)
     qController.viewDidDisappear(false)
 
-    // 2. iOS 原生九键：常态与组字高度恒定 289pt（含 28pt 常驻拼音行）、键帽保持原始 49pt
+    // 2. iOS 原生九键：常态与组字高度恒定 293pt（含 26pt 拼音行 + 6pt 行距）、键帽保持原始 49pt
     _ = InputSchemePreference.update { selection in
       selection.enabled = ChineseInputScheme.allCases
       selection.scheme = .nineKey
@@ -412,7 +412,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     nController.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
     nController.loadViewIfNeeded()
     let nIdleHeight = try XCTUnwrap(nController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
-    XCTAssertEqual(nIdleHeight, 289.0, accuracy: 0.5, "iOS 原生九键常态裸高（含 28pt 常驻拼音行）应为 289pt")
+    XCTAssertEqual(nIdleHeight, 293.0, accuracy: 0.5, "iOS 原生九键常态裸高（含 26pt 拼音行 + 6pt 行距）应为 293pt")
     nController.view.frame = CGRect(x: 0, y: 0, width: 440, height: nIdleHeight)
     nController.viewWillAppear(false)
     nController.view.layoutIfNeeded()
@@ -430,7 +430,28 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let nTopBar = try XCTUnwrap(descendants(nController.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
     })
+    let nTopDivider = try XCTUnwrap(descendants(nController.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingDivider"
+    })
     XCTAssertFalse(nTopBar.isHidden)
+    let nCandidateScroll = try XCTUnwrap(descendants(nController.view).first {
+      $0 is CandidateScrollView && !$0.isDescendant(of: nTopBar) && !$0.isHidden
+    })
+    let nTopBarFrame = nTopBar.convert(nTopBar.bounds, to: nController.view)
+    let nDividerFrame = nTopDivider.convert(nTopDivider.bounds, to: nController.view)
+    let nCandidateScrollFrame = nCandidateScroll.convert(nCandidateScroll.bounds, to: nController.view)
+    XCTAssertEqual(
+      nCandidateScrollFrame.minY - nTopBarFrame.maxY,
+      KeyboardViewController.nativeNineKeyTopSpellingRowGap,
+      accuracy: 0.5,
+      "候选拼音行与候选词行之间应保留 6pt 独立行距"
+    )
+    XCTAssertEqual(
+      nDividerFrame.midY,
+      nTopBarFrame.maxY + KeyboardViewController.nativeNineKeyTopSpellingRowGap * 0.5,
+      accuracy: 0.5,
+      "行间细分割线应居中绘制在 6pt 行距中线上"
+    )
     let nPrefixLabel = try XCTUnwrap(descendants(nTopBar).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
     } as? UILabel)
@@ -470,6 +491,17 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertFalse(nTopBar.isHidden)
     XCTAssertFalse(nLockedBubble.isHidden, "点选 pin 后最左侧应展示已选拼音气泡")
     XCTAssertNotEqual(nLockedBubble.backgroundColor, .clear, "最左侧已选拼音应带选中气泡底色")
+    XCTAssertEqual(nLockedBubble.bounds.height, 22.0, accuracy: 0.5, "已选拼音气泡高度应为 22pt")
+    let nLockedBubbleFrame = nLockedBubble.convert(nLockedBubble.bounds, to: nController.view)
+    let nPillFrameNow = nPill.convert(nPill.bounds, to: nController.view)
+    XCTAssertGreaterThanOrEqual(
+      nPillFrameNow.minY - nLockedBubbleFrame.maxY,
+      10.0,
+      "已选拼音气泡底边到候选词选中胶囊顶边之间净间距应明显舒展（≥10pt）"
+    )
+    XCTAssertEqual(nLockedBubble.layer.cornerRadius, nPill.layer.cornerRadius, accuracy: 0.1, "默认模式下已选拼音气泡圆角应与候选词选中气泡一致")
+    XCTAssertEqual(nLockedBubble.layer.borderWidth, nPill.layer.borderWidth, accuracy: 0.01, "默认模式下已选拼音气泡描边应与候选词选中气泡一致")
+    XCTAssertEqual(nLockedBubble.layer.shadowRadius, nPill.layer.shadowRadius, accuracy: 0.01, "默认模式下已选拼音气泡投影半径应与候选词选中气泡一致")
     XCTAssertEqual(nPrefixLabel.text, "pin")
     let remainingTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
     XCTAssertTrue(remainingTitles.contains("yin"), "选完 pin 后顶栏右侧应继续展示 946 的候选拼音（含 yin）：\(remainingTitles)")
@@ -487,7 +519,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertEqual(nPrefixLabel.text, "pinyin", "yin 应合并进入最左侧同一个选中气泡，连写为 pinyin")
     let afterAllSelectedTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
     XCTAssertEqual(afterAllSelectedTitles, [], "全部音节均已选入左侧气泡后右侧不再重复展示待选拼音")
-    XCTAssertEqual(nTopBar.bounds.height, 28.0, accuracy: 0.5, "顶栏全程保持 28pt 高度，按键零跳动")
+    XCTAssertEqual(nTopBar.bounds.height, 26.0, accuracy: 0.5, "顶栏拼音行全程保持 26pt 高度，按键零跳动")
 
     // 5. 固定排位 / 九键最近记忆词（pinned = true）无论在首位还是次位均保持常规字色，不染成刺眼蓝字。
     let skin = KeyboardTheme.current
@@ -551,7 +583,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let pillFrameBefore = pillBefore.convert(pillBefore.bounds, to: controller.view)
     let topSpellingHeightBefore = topSpellingBar.bounds.height
     XCTAssertFalse(topSpellingBar.isHidden)
-    XCTAssertEqual(topSpellingHeightBefore, 28.0, accuracy: 0.5)
+    XCTAssertEqual(topSpellingHeightBefore, 26.0, accuracy: 0.5)
 
     let expandButton = try XCTUnwrap(descendants(controller.view).first {
       $0.accessibilityIdentifier == "expandCandidates"
@@ -606,6 +638,126 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertEqual(pillFrameAfter.minY, pillFrameBefore.minY, accuracy: 0.5)
 
     controller.viewDidDisappear(false)
+  }
+
+  /// 验证顶部候选拼音气泡与右侧选中拼音在「圆角底色·按键/标识色、描边、下划线、文字颜色」全部五种样式下，
+  /// 与 `CandidateSelectionRenderer` 输出 100% 同源。
+  func testNineKeyTopSpellingBubbleMatchesCandidateSelectionRendererAcrossAllStyles() throws {
+    let bar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "iosNativeNineKeyTopSpellingBar",
+      itemIdentifierPrefix: "nativeNineKeySpelling_",
+      showsSeparators: true
+    )
+    bar.frame = CGRect(x: 0, y: 0, width: 420, height: 26)
+    let items = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "yin", raw: "yin", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "xin", raw: "xin", engineIndex: 1),
+    ]
+    let skin = KeyboardTheme.current
+    let bubble = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
+    let prefixLabel = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
+    } as? UILabel)
+    let prefixUnderline = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixUnderline"
+    })
+    let selectionCapsule = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_selectionCapsule"
+    })
+
+    // 1. 默认：圆角底色 · 按键颜色
+    let keyConfig = CandidateSelectionConfiguration.default
+    let keyPill = CandidateSelectionRenderer.pillStyle(config: keyConfig, converting: false, skin: skin, fontSize: 15)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: keyConfig)
+    bar.layoutIfNeeded()
+    XCTAssertEqual(bubble.bounds.height, 22.0, accuracy: 0.5)
+    XCTAssertEqual(
+      bubble.backgroundColor?.resolvedColor(with: bar.traitCollection),
+      keyPill.backgroundColor?.resolvedColor(with: bar.traitCollection)
+    )
+    XCTAssertEqual(bubble.layer.cornerRadius, keyPill.cornerRadius, accuracy: 0.1)
+    XCTAssertEqual(bubble.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertEqual(bubble.layer.shadowRadius, keyPill.shadowRadius, accuracy: 0.01)
+    XCTAssertEqual(bubble.layer.shadowOffset, keyPill.shadowOffset)
+    XCTAssertTrue(prefixUnderline.isHidden)
+
+    // 2. 圆角底色 · 标识颜色 + 自定义主色 + 大圆角自动夹紧为全胶囊（22 / 2 = 11pt）
+    var tintConfig = CandidateSelectionConfiguration.default
+    tintConfig.style = .capsule
+    tintConfig.capsuleColorMode = .tint
+    tintConfig.colorHex = "#FF5500"
+    tintConfig.cornerRadius = 40
+    let tintPill = CandidateSelectionRenderer.pillStyle(config: tintConfig, converting: false, skin: skin, fontSize: 15)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: tintConfig)
+    bar.layoutIfNeeded()
+    XCTAssertEqual(
+      bubble.backgroundColor?.resolvedColor(with: bar.traitCollection),
+      tintPill.backgroundColor?.resolvedColor(with: bar.traitCollection)
+    )
+    XCTAssertEqual(bubble.layer.cornerRadius, 11.0, accuracy: 0.1, "大圆角配置应自动夹紧为半高全胶囊")
+    XCTAssertEqual(bubble.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertEqual(bubble.layer.shadowOpacity, 0, accuracy: 0.001)
+    XCTAssertTrue(prefixUnderline.isHidden)
+
+    // 3. 描边模式
+    var outlineConfig = CandidateSelectionConfiguration.default
+    outlineConfig.style = .outline
+    outlineConfig.colorHex = "#34C759"
+    outlineConfig.lineWidth = 2.0
+    outlineConfig.cornerRadius = 8.0
+    let outlinePill = CandidateSelectionRenderer.pillStyle(config: outlineConfig, converting: false, skin: skin, fontSize: 15)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: outlineConfig)
+    bar.layoutIfNeeded()
+    XCTAssertEqual(bubble.backgroundColor, .clear)
+    XCTAssertEqual(bubble.layer.borderWidth, 2.0, accuracy: 0.01)
+    XCTAssertEqual(bubble.layer.borderColor, outlinePill.borderColor?.resolvedColor(with: bar.traitCollection).cgColor)
+    XCTAssertEqual(bubble.layer.shadowOpacity, 0, accuracy: 0.001)
+    XCTAssertTrue(prefixUnderline.isHidden)
+
+    // 4. 下划线模式
+    var underlineConfig = CandidateSelectionConfiguration.default
+    underlineConfig.style = .underline
+    underlineConfig.colorHex = "#AF52DE"
+    underlineConfig.lineWidth = 2.5
+    underlineConfig.underlineLength = 0.7
+    let underlineTint = CandidateSelectionRenderer.tintColor(config: underlineConfig, skin: skin)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: underlineConfig)
+    bar.layoutIfNeeded()
+    XCTAssertEqual(bubble.backgroundColor, .clear)
+    XCTAssertEqual(bubble.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertFalse(prefixUnderline.isHidden, "下划线模式下已选拼音气泡应展示圆头下划线")
+    XCTAssertEqual(prefixUnderline.frame.height, 2.5, accuracy: 0.1)
+    XCTAssertEqual(
+      prefixUnderline.backgroundColor?.resolvedColor(with: bar.traitCollection),
+      underlineTint.resolvedColor(with: bar.traitCollection)
+    )
+    XCTAssertFalse(selectionCapsule.isHidden, "下划线模式下右侧选中拼音应展示底部下划线")
+    XCTAssertEqual(selectionCapsule.frame.height, 2.5, accuracy: 0.1)
+
+    // 5. 文字颜色模式
+    var textConfig = CandidateSelectionConfiguration.default
+    textConfig.style = .text
+    textConfig.colorHex = "#FF2D55"
+    let textTint = CandidateSelectionRenderer.tintColor(config: textConfig, skin: skin)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: "pin", skin: skin, palette: nil, canvasLoaded: false, selectionConfig: textConfig)
+    bar.layoutIfNeeded()
+    XCTAssertEqual(bubble.backgroundColor, .clear)
+    XCTAssertEqual(bubble.layer.borderWidth, 0, accuracy: 0.01)
+    XCTAssertTrue(prefixUnderline.isHidden)
+    XCTAssertTrue(selectionCapsule.isHidden)
+    XCTAssertEqual(
+      prefixLabel.textColor?.resolvedColor(with: bar.traitCollection),
+      textTint.resolvedColor(with: bar.traitCollection)
+    )
+    let selectedSpellingButton = try XCTUnwrap(descendants(bar).compactMap { $0 as? UIButton }.first {
+      !$0.isHidden && $0.isSelected
+    })
+    XCTAssertEqual(
+      selectedSpellingButton.configuration?.baseForegroundColor?.resolvedColor(with: bar.traitCollection),
+      textTint.resolvedColor(with: bar.traitCollection)
+    )
   }
 
   private func descendants(_ view: UIView) -> [UIView] {

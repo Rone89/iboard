@@ -446,22 +446,22 @@ final class KeyboardTopBandTests: XCTestCase {
       return h
     }
 
-    // 26 键 Lokey 全拼：0 pt = 296.5，6 pt = 290.5，17 pt = 279.5（差值精确 17.0 pt）
+    // 26 键 Lokey 全拼：0 pt = 300.5，6 pt = 294.5，17 pt = 283.5（含 26pt 拼音行 + 6pt 行距，差值精确 17.0 pt）
     let q0 = try heightFor(scheme: .quanpin, style: TouchKeyLayoutStyle(twentySixKey: .lokey), pad: 0)
     let q6 = try heightFor(scheme: .quanpin, style: TouchKeyLayoutStyle(twentySixKey: .lokey), pad: 6)
     let q17 = try heightFor(scheme: .quanpin, style: TouchKeyLayoutStyle(twentySixKey: .lokey), pad: 17)
-    XCTAssertEqual(q0, 296.5, accuracy: 0.01)
-    XCTAssertEqual(q6, 290.5, accuracy: 0.01)
-    XCTAssertEqual(q17, 279.5, accuracy: 0.01)
+    XCTAssertEqual(q0, 300.5, accuracy: 0.01)
+    XCTAssertEqual(q6, 294.5, accuracy: 0.01)
+    XCTAssertEqual(q17, 283.5, accuracy: 0.01)
     XCTAssertEqual(q0 - q17, 17.0, accuracy: 0.01)
 
-    // iOS 原生九键：0 pt = 297.0，6 pt = 289.0，17 pt = 280.0（差值精确 17.0 pt）
+    // iOS 原生九键：0 pt = 301.0，6 pt = 293.0，17 pt = 284.0（含 26pt 拼音行 + 6pt 行距，差值精确 17.0 pt）
     let n0 = try heightFor(scheme: .nineKey, style: TouchKeyLayoutStyle(nineKey: .iosNative), pad: 0)
     let n6 = try heightFor(scheme: .nineKey, style: TouchKeyLayoutStyle(nineKey: .iosNative), pad: 6)
     let n17 = try heightFor(scheme: .nineKey, style: TouchKeyLayoutStyle(nineKey: .iosNative), pad: 17)
-    XCTAssertEqual(n0, 297.0, accuracy: 0.01)
-    XCTAssertEqual(n6, 289.0, accuracy: 0.01)
-    XCTAssertEqual(n17, 280.0, accuracy: 0.01)
+    XCTAssertEqual(n0, 301.0, accuracy: 0.01)
+    XCTAssertEqual(n6, 293.0, accuracy: 0.01)
+    XCTAssertEqual(n17, 284.0, accuracy: 0.01)
     XCTAssertEqual(n0 - n17, 17.0, accuracy: 0.01)
   }
 

@@ -136,9 +136,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     accessibilityIdentifier: "iosNativeNineKeyTopSpellingBar",
     itemIdentifierPrefix: "nativeNineKeySpelling_",
     showsSeparators: true)
-  /// 原生九键上方候选拼音条与下方候选词条之间的细分隔线。
+  /// 原生九键上方候选拼音条与下方候选词条之间的细分隔线（居中置于两行 6pt 行距中线）。
   private let nativeNineKeyTopSpellingDivider = UIView()
   private var nativeNineKeyTopSpellingHeightConstraint: NSLayoutConstraint?
+  private var nativeNineKeyTopSpellingContentGapConstraint: NSLayoutConstraint?
+  private var nativeNineKeyTopSpellingCompositionGapConstraint: NSLayoutConstraint?
+  private var nativeNineKeyTopSpellingDividerCenterConstraint: NSLayoutConstraint?
   private let diagnosticLabel = UILabel()
   private let expandCandidatesButton = UIButton()
   /// 上屏后联想时展开箭头左边的关闭键 ×（#10078 在 Android 定下的三种样式之一），显示与否看 `NextWordPredictionButtons`；点它送取消，不往文档写任何字符。
@@ -897,10 +900,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   static let topRowMinimumHeight: CGFloat = 42
   /// 全拼 14 键在候选上方单独一行的读音行，以 12pt 显示拼写。
   static let readingRowHeight: CGFloat = 14
-  /// iOS 原生九键组字态/滑行预览态在候选词上方动态展开的横向候选拼音行基准高度（空闲、联想与展开面板时折叠为 `0pt`，消除顶部死区）。
-  static let nativeNineKeyTopSpellingRowHeight: CGFloat = 28
+  /// 候选词上方独立横向候选拼音行基准高度（`26pt`，搭配下方 `6pt` 独立行距共预留 `32pt`）。
+  static let nativeNineKeyTopSpellingRowHeight: CGFloat = 26
+  /// 顶部候选拼音行与下方候选词行之间的独立行距（`6pt`，细分割线居中绘制在中线上）。
+  static let nativeNineKeyTopSpellingRowGap: CGFloat = 6
   static func nativeNineKeyTopSpellingRowHeight(barScale: CGFloat = 1) -> CGFloat {
     round(nativeNineKeyTopSpellingRowHeight * barScale)
+  }
+  static func nativeNineKeyTopSpellingRowGap(barScale: CGFloat = 1) -> CGFloat {
+    round(nativeNineKeyTopSpellingRowGap * barScale)
+  }
+  /// 顶部候选拼音带总预留高度（拼音行 + 行距，默认 `32pt`），用于顶栏与键盘总高预算。
+  static func nativeNineKeyTopSpellingReservedHeight(barScale: CGFloat = 1) -> CGFloat {
+    nativeNineKeyTopSpellingRowHeight(barScale: barScale)
+      + nativeNineKeyTopSpellingRowGap(barScale: barScale)
   }
   /// 读音行上的拼写（dc.html：12px、kb.sub、letter-spacing .02em）。
   static let preeditFontSize: CGFloat = 12
@@ -4167,6 +4180,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     nativeNineKeyTopSpellingDivider.isHidden = true
     nativeNineKeyTopSpellingDivider.isUserInteractionEnabled = false
     nativeNineKeyTopSpellingDivider.accessibilityElementsHidden = true
+    nativeNineKeyTopSpellingDivider.accessibilityIdentifier = "iosNativeNineKeyTopSpellingDivider"
     nativeNineKeyTopSpellingDivider.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(nativeNineKeyTopSpellingDivider)
 
@@ -4224,8 +4238,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let initialTopSpellingHeight: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
       ? currentNativeTopSpellingRowHeight
       : 0
+    let initialTopSpellingGap: CGFloat = currentNativeTopSpellingRowGap
     let topSpellingHeight = nativeNineKeyTopSpellingBar.heightAnchor.constraint(equalToConstant: initialTopSpellingHeight)
     nativeNineKeyTopSpellingHeightConstraint = topSpellingHeight
+    let topSpellingContentGap = content.topAnchor.constraint(
+      equalTo: nativeNineKeyTopSpellingBar.bottomAnchor,
+      constant: initialTopSpellingGap)
+    nativeNineKeyTopSpellingContentGapConstraint = topSpellingContentGap
+    let topSpellingCompositionGap = compositionRow.topAnchor.constraint(
+      equalTo: nativeNineKeyTopSpellingBar.bottomAnchor,
+      constant: initialTopSpellingGap)
+    nativeNineKeyTopSpellingCompositionGapConstraint = topSpellingCompositionGap
+    let topSpellingDividerCenter = nativeNineKeyTopSpellingDivider.centerYAnchor.constraint(
+      equalTo: nativeNineKeyTopSpellingBar.bottomAnchor,
+      constant: initialTopSpellingGap * 0.5)
+    nativeNineKeyTopSpellingDividerCenterConstraint = topSpellingDividerCenter
     let compositionHeight = compositionRow.heightAnchor.constraint(
       equalToConstant: Self.readingRowHeight(preeditScale: preeditFontScale, barScale: candidateBarScale))
     readingRowHeightConstraint = compositionHeight
@@ -4249,7 +4276,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       preeditButton.trailingAnchor.constraint(equalTo: compositionRow.trailingAnchor),
       compositionRow.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, multiplier: Self.inlineReadingMaximumShare),
       content.leadingAnchor.constraint(equalTo: compositionRow.trailingAnchor),
-      content.topAnchor.constraint(equalTo: nativeNineKeyTopSpellingBar.bottomAnchor),
+      topSpellingContentGap,
     ]
     inlineReadingCollapse = compositionRow.widthAnchor.constraint(equalToConstant: 0)
     // 设计稿里这一行两端各有 2pt 内边距（dc.html `padding: 0 2px`），工具栏和候选列都一样。
@@ -4259,12 +4286,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeNineKeyTopSpellingBar.topAnchor.constraint(equalTo: container.candidateContentGuide.topAnchor),
       nativeNineKeyTopSpellingBar.leadingAnchor.constraint(equalTo: container.candidateContentGuide.leadingAnchor, constant: 2),
       nativeNineKeyTopSpellingBar.trailingAnchor.constraint(equalTo: container.candidateContentGuide.trailingAnchor, constant: -2),
-      nativeNineKeyTopSpellingDivider.topAnchor.constraint(equalTo: nativeNineKeyTopSpellingBar.bottomAnchor),
+      topSpellingDividerCenter,
       nativeNineKeyTopSpellingDivider.leadingAnchor.constraint(equalTo: container.candidateContentGuide.leadingAnchor, constant: 8),
       nativeNineKeyTopSpellingDivider.trailingAnchor.constraint(equalTo: container.candidateContentGuide.trailingAnchor, constant: -8),
       nativeNineKeyTopSpellingDivider.heightAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0)),
       compositionRow.leadingAnchor.constraint(equalTo: container.candidateContentGuide.leadingAnchor, constant: 2),
-      compositionRow.topAnchor.constraint(equalTo: nativeNineKeyTopSpellingBar.bottomAnchor),
+      topSpellingCompositionGap,
       preeditButton.leadingAnchor.constraint(equalTo: compositionRow.leadingAnchor),
       preeditButton.centerYAnchor.constraint(equalTo: compositionRow.centerYAnchor),
       content.trailingAnchor.constraint(equalTo: container.candidateContentGuide.trailingAnchor, constant: -2),
@@ -5671,11 +5698,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     )
   }
 
-  /// 当前候选词块有效最小高度：跟随顶栏压缩夹紧至扣除顶部拼音行预留高度后的候选区可用高度，避免 31pt 候选行下与底边约束冲突。
+  /// 当前候选词块有效最小高度：跟随顶栏压缩夹紧至扣除顶部拼音行与行距预留高度后的候选区可用高度，避免 31pt 候选行下与底边约束冲突。
   private var effectiveCandidateChipMinimumHeight: CGFloat {
     let scaled = Self.candidateChipMinimumSize.height * candidateBarScale
     let nativeTop = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
-      ? currentNativeTopSpellingRowHeight
+      ? (currentNativeTopSpellingRowHeight + currentNativeTopSpellingRowGap)
       : 0
     let available = max(0, shownTopRowHeight - nativeTop)
     return available > 0 ? min(scaled, available) : scaled
@@ -7989,9 +8016,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return hasComposition && !inputScheme.isMandarinNineKey && suppressesInlineComposition && !topBarComposingReading.isEmpty
   }
 
-  /// 当前方案与按键样式是否在顶栏常驻预留 28pt 拼音行空间（按方案与样式判断，空闲、组字、中英文与 123 切换全程高度恒定、按键不跳动）：
-  /// - iOS 原生九键（总裸高 289pt，键高保持 49pt）；
-  /// - 26 键中文方案（全拼、双拼、五笔、粤拼等，总裸高 290.5pt，键高保持 45pt）；
+  /// 当前方案与按键样式是否在顶栏常驻预留顶部拼音带空间（`26pt` 拼音行 + `6pt` 行距 = `32pt`，按方案与样式判断，空闲、组字、中英文与 123 切换全程高度恒定、按键不跳动）：
+  /// - iOS 原生九键（总裸高 `293pt`，键高保持 `49pt`）；
+  /// - 26 键中文方案（全拼、双拼、五笔、粤拼等，总裸高 `294.5pt`，键高保持 `45pt`）；
   /// - 排除已有独立读音行的 14/18 键、已有左侧拼音栏的标准九键、以及就地组字/日语/笔画/手写/藏文方案。
   private var reservesTopPinyinRow: Bool {
     if usesNativeNineKeyTopSpellingRow { return true }
@@ -8007,7 +8034,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return true
   }
 
-  /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲、联想与展开面板时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 28pt 高度使按键零跳动）。
+  /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲、联想与展开面板时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 `26pt + 6pt` 占位使按键零跳动）。
   private var showsNativeNineKeyTopSpellingRow: Bool {
     showsNativeNineKeyTopSpellingBar || showsTopBarPinyinPreview
   }
@@ -8016,11 +8043,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     Self.topRowHeight(
       glossLines: glossLineCount, candidateScale: candidateFontScale, preeditScale: preeditFontScale,
       separateReadingRow: separateReadingRow, barScale: candidateBarScale)
-    + (reservesTopPinyinRow ? Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale) : 0)
+    + (reservesTopPinyinRow ? Self.nativeNineKeyTopSpellingReservedHeight(barScale: candidateBarScale) : 0)
   }
 
   /// 计算指定 `hostTopPadding` 下实际生效的顶部拼音行高度（pt）：
-  /// 当 17 pt 顶部带超出候选栏保底（31 pt）的扣减余量时，由常驻拼音行分摊剩余扣减，确保 0 pt 与 17 pt 下总高恒定。
+  /// 当 17 pt 顶部带超出候选栏保底（31 pt）的扣减余量时，由常驻拼音行分摊剩余扣减，确保 0 pt 与 17 pt 下总高恒定且独立 `6pt` 行距不缩水。
   private func effectiveNativeTopSpellingRowHeight(forHostTopPadding hostTopPadding: CGFloat) -> CGFloat {
     guard reservesTopPinyinRow else { return 0 }
     let raw = Self.nativeNineKeyTopSpellingRowHeight(barScale: candidateBarScale)
@@ -8049,17 +8076,46 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     effectiveNativeTopSpellingRowHeight(forHostTopPadding: measuredHostTopPadding)
   }
 
-  /// 同步顶栏总高度与常驻拼音行高度约束。
+  /// 顶部候选拼音行与下方候选词行之间当前生效的独立行距（仅预留顶部拼音带且未展开九键顶栏面板时生效）。
+  private var currentNativeTopSpellingRowGap: CGFloat {
+    (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
+      ? Self.nativeNineKeyTopSpellingRowGap(barScale: candidateBarScale)
+      : 0
+  }
+
+  /// 同步顶部拼音行高度、行距及细分割线中线约束，返回是否有任意约束发生变化。
+  @discardableResult
+  private func syncNativeTopSpellingBandConstraints() -> Bool {
+    let activeBand = reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings
+    let targetSpelling: CGFloat = activeBand ? currentNativeTopSpellingRowHeight : 0
+    let targetGap: CGFloat = activeBand ? currentNativeTopSpellingRowGap : 0
+    let targetDividerCenter: CGFloat = targetGap * 0.5
+    var changed = false
+    if let spellingHeight = nativeNineKeyTopSpellingHeightConstraint, abs(spellingHeight.constant - targetSpelling) > 0.01 {
+      spellingHeight.constant = targetSpelling
+      changed = true
+    }
+    if let contentGap = nativeNineKeyTopSpellingContentGapConstraint, abs(contentGap.constant - targetGap) > 0.01 {
+      contentGap.constant = targetGap
+      changed = true
+    }
+    if let compositionGap = nativeNineKeyTopSpellingCompositionGapConstraint, abs(compositionGap.constant - targetGap) > 0.01 {
+      compositionGap.constant = targetGap
+      changed = true
+    }
+    if let dividerCenter = nativeNineKeyTopSpellingDividerCenterConstraint, abs(dividerCenter.constant - targetDividerCenter) > 0.01 {
+      dividerCenter.constant = targetDividerCenter
+      changed = true
+    }
+    return changed
+  }
+
+  /// 同步顶栏总高度与常驻拼音带高度/行距约束。
   private func syncTopRowAndSpellingHeights() {
     if let topHeight = topRowHeightConstraint, abs(topHeight.constant - shownTopRowHeight) > 0.01 {
       topHeight.constant = shownTopRowHeight
     }
-    let targetSpelling: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
-      ? currentNativeTopSpellingRowHeight
-      : 0
-    if let spellingHeight = nativeNineKeyTopSpellingHeightConstraint, abs(spellingHeight.constant - targetSpelling) > 0.01 {
-      spellingHeight.constant = targetSpelling
-    }
+    syncNativeTopSpellingBandConstraints()
   }
 
   /// 实际画出的顶栏高度：iOS 26/27 竖屏下对 26 键与 9 键等所有模式统一扣减宿主顶部圆角留白（保底 31pt）并保留释义/缩放增量，
@@ -9237,9 +9293,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     let showTopBarPinyinPreview = showsTopBarPinyinPreview
     let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
-    let targetNativeTopHeight: CGFloat = (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
-      ? currentNativeTopSpellingRowHeight
-      : 0
     if showTopBarPinyinPreview {
       nativeNineKeyTopSpellingBar.showPreviewReading(
         topBarComposingReading,
@@ -9256,7 +9309,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         readingPrefix: bubblePrefixArg,
         skin: skin,
         palette: candidatePalette,
-        canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
+        canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
+        selectionConfig: candidateSelectionConfig)
       let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
       nativeNineKeyTopSpellingDivider.backgroundColor = usesDesktopPalette
         ? (candidatePalette?.border ?? skin.hairline)
@@ -9270,10 +9324,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if nativeNineKeyTopSpellingDivider.isHidden == showNativeTopBar {
       nativeNineKeyTopSpellingDivider.isHidden = !showNativeTopBar
     }
-    let topSpellingHeightChanged = nativeNineKeyTopSpellingHeightConstraint?.constant != targetNativeTopHeight
-    if topSpellingHeightChanged {
-      nativeNineKeyTopSpellingHeightConstraint?.constant = targetNativeTopHeight
-    }
+    let topSpellingHeightChanged = syncNativeTopSpellingBandConstraints()
     let targetTopRowHeight = shownTopRowHeight
     let topRowHeightChanged = topRowHeightConstraint?.constant != targetTopRowHeight || topSpellingHeightChanged
     if topRowHeightChanged {
@@ -9290,7 +9341,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         readingPrefix: bubblePrefixArg,
         skin: skin,
         palette: candidatePalette,
-        canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
+        canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
+        selectionConfig: candidateSelectionConfig)
     }
     if nineKeyStripSpellingBar.isHidden == showPanelSpellings {
       nineKeyStripSpellingBar.isHidden = !showPanelSpellings

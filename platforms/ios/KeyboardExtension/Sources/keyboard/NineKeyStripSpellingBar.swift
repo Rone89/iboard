@@ -317,11 +317,35 @@ final class NineKeyStripSpellingBar: UIView {
   let scrollView = CandidateScrollView()
   var onSelect: ((Int) -> Void)?
 
+  private struct SelectedVisualStyle {
+    let fill: UIColor
+    let cornerRadius: CGFloat
+    let borderWidth: CGFloat
+    let borderColor: UIColor?
+    let shadowColor: UIColor?
+    let shadowRadius: CGFloat
+    let shadowOffset: CGSize
+    let underlineColor: UIColor?
+    let underlineHeight: CGFloat
+    let underlineLengthRatio: CGFloat
+    let foregroundColor: UIColor
+
+    var usesUnderlineMarker: Bool {
+      underlineColor != nil
+    }
+
+    /// 是否有外框/底色容器（圆角底色、描边或桌面主题底框），用于决定是否隐藏相邻竖线与触发胶囊形变。
+    var showsContainerBox: Bool {
+      !usesUnderlineMarker && (fill.cgColor.alpha > 0.001 || borderWidth > 0.01)
+    }
+  }
+
   private let itemIdentifierPrefix: String
   private let showsSeparators: Bool
   private let stack = UIStackView()
   private let selectionCapsuleView = UIView()
   private let lockedPrefixBubbleView = UIView()
+  private let lockedPrefixUnderlineView = UIView()
   private let readingPrefixLabel = UILabel()
   private let readingPrefixDivider = UIView()
   private let previewLabel = UILabel()
@@ -329,7 +353,7 @@ final class NineKeyStripSpellingBar: UIView {
   private var separators: [UIView] = []
   private var appliedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = []
   private var appliedReadingPrefix: String?
-  private var appliedBubbleCornerRadius: CGFloat = 11
+  private var appliedSelectedStyle: SelectedVisualStyle?
   private(set) var appliedSelectedIndex: Int?
   private var capsuleAnimationGeneration: UInt64 = 0
   private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
@@ -347,7 +371,8 @@ final class NineKeyStripSpellingBar: UIView {
     super.init(frame: .zero)
     self.accessibilityIdentifier = accessibilityIdentifier
     backgroundColor = .clear
-    clipsToBounds = showsSeparators
+    // 不裁切自身边界，避免「圆角底色 · 按键颜色」的轻投影在 26pt/22pt 紧凑拼音行下被底边削平；水平滚动仍由 scrollView 自身裁切。
+    clipsToBounds = false
     setContentHuggingPriority(.init(1), for: .horizontal)
     setContentCompressionResistancePriority(.init(1), for: .horizontal)
 
@@ -378,13 +403,21 @@ final class NineKeyStripSpellingBar: UIView {
     lockedPrefixBubbleView.isUserInteractionEnabled = false
     lockedPrefixBubbleView.accessibilityIdentifier = "\(accessibilityIdentifier)_lockedPrefixBubble"
     lockedPrefixBubbleView.layer.cornerCurve = .continuous
+    lockedPrefixBubbleView.clipsToBounds = false
     lockedPrefixBubbleView.setContentHuggingPriority(.required, for: .horizontal)
     lockedPrefixBubbleView.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     lockedPrefixBubbleView.translatesAutoresizingMaskIntoConstraints = false
     addSubview(lockedPrefixBubbleView)
 
+    lockedPrefixUnderlineView.isHidden = true
+    lockedPrefixUnderlineView.isUserInteractionEnabled = false
+    lockedPrefixUnderlineView.isAccessibilityElement = false
+    lockedPrefixUnderlineView.accessibilityIdentifier = "\(accessibilityIdentifier)_lockedPrefixUnderline"
+    lockedPrefixUnderlineView.layer.cornerCurve = .continuous
+    lockedPrefixBubbleView.addSubview(lockedPrefixUnderlineView)
+
     readingPrefixLabel.isHidden = true
-    readingPrefixLabel.font = .systemFont(ofSize: showsSeparators ? 15.5 : 16, weight: .semibold)
+    readingPrefixLabel.font = .systemFont(ofSize: showsSeparators ? 15 : 16, weight: .semibold)
     readingPrefixLabel.lineBreakMode = .byTruncatingHead
     readingPrefixLabel.isUserInteractionEnabled = false
     readingPrefixLabel.accessibilityIdentifier = "\(accessibilityIdentifier)_readingPrefix"
@@ -413,7 +446,7 @@ final class NineKeyStripSpellingBar: UIView {
     scrollLeadingAfterPrefixConstraint = leadingAfterPrefix
 
     let dividerWidth = readingPrefixDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0))
-    let dividerHeight = readingPrefixDivider.heightAnchor.constraint(equalToConstant: 14)
+    let dividerHeight = readingPrefixDivider.heightAnchor.constraint(equalToConstant: showsSeparators ? 13 : 14)
     dividerHeight.priority = .defaultHigh
     let prefixMaxWidthWithItems = lockedPrefixBubbleView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
     prefixMaxWidthWithItems.priority = .defaultHigh
@@ -421,7 +454,7 @@ final class NineKeyStripSpellingBar: UIView {
     prefixMaxWidthFull.priority = .defaultHigh
     prefixMaxWidthWithItemsConstraint = prefixMaxWidthWithItems
     prefixMaxWidthFullConstraint = prefixMaxWidthFull
-    let bubbleHeight = lockedPrefixBubbleView.heightAnchor.constraint(equalToConstant: showsSeparators ? 24 : 28)
+    let bubbleHeight = lockedPrefixBubbleView.heightAnchor.constraint(equalToConstant: showsSeparators ? 22 : 28)
     bubbleHeight.priority = .defaultHigh
 
     let stackHeight = stack.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
@@ -435,8 +468,8 @@ final class NineKeyStripSpellingBar: UIView {
       lockedPrefixBubbleView.centerYAnchor.constraint(equalTo: centerYAnchor),
       bubbleHeight,
       prefixMaxWidthWithItems,
-      readingPrefixLabel.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.leadingAnchor, constant: showsSeparators ? 11 : 10),
-      readingPrefixLabel.trailingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: -(showsSeparators ? 11 : 10)),
+      readingPrefixLabel.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.leadingAnchor, constant: 10),
+      readingPrefixLabel.trailingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: -10),
       readingPrefixLabel.centerYAnchor.constraint(equalTo: lockedPrefixBubbleView.centerYAnchor),
       readingPrefixDivider.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: 6),
       readingPrefixDivider.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -455,12 +488,197 @@ final class NineKeyStripSpellingBar: UIView {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    if !lockedPrefixBubbleView.isHidden {
-      let maxRadius = min(lockedPrefixBubbleView.bounds.width, lockedPrefixBubbleView.bounds.height) * 0.5
-      if maxRadius > 0 {
-        lockedPrefixBubbleView.layer.cornerRadius = min(appliedBubbleCornerRadius, maxRadius)
+    syncLockedBubbleGeometry()
+    syncSelectedButtonShadowAndUnderline()
+  }
+
+  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    super.traitCollectionDidChange(previousTraitCollection)
+    guard traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection),
+          let style = appliedSelectedStyle else { return }
+    applyBubbleLayerStyle(style, to: lockedPrefixBubbleView)
+    syncLockedBubbleGeometry()
+    if let selected = appliedSelectedIndex, buttons.indices.contains(selected), !buttons[selected].isHidden {
+      if style.usesUnderlineMarker {
+        selectionCapsuleView.backgroundColor = style.underlineColor
+      } else {
+        applyShadow(from: style, to: buttons[selected], cornerRadius: resolvedCornerRadius(style.cornerRadius, for: buttons[selected].bounds.size))
       }
     }
+    if !selectionCapsuleView.isHidden, !style.usesUnderlineMarker {
+      applyBubbleLayerStyle(style, to: selectionCapsuleView)
+    }
+  }
+
+  private func resolvedCornerRadius(_ nominal: CGFloat, for size: CGSize) -> CGFloat {
+    let maxRadius = min(size.width, size.height) * 0.5
+    return maxRadius > 0 ? min(nominal, maxRadius) : nominal
+  }
+
+  /// 按 `CandidateSelectionPillView` 同源规则将阴影、边框与圆角写入指定容器层。
+  private func applyShadow(from style: SelectedVisualStyle, to view: UIView, cornerRadius: CGFloat) {
+    if let shadowColor = style.shadowColor {
+      let resolved = shadowColor.resolvedColor(with: traitCollection)
+      let alpha = Float(resolved.cgColor.alpha)
+      view.layer.shadowColor = resolved.withAlphaComponent(1).cgColor
+      view.layer.shadowOpacity = alpha
+      view.layer.shadowRadius = style.shadowRadius
+      view.layer.shadowOffset = style.shadowOffset
+      if view.bounds.width > 1, view.bounds.height > 1 {
+        view.layer.shadowPath = UIBezierPath(roundedRect: view.bounds, cornerRadius: cornerRadius).cgPath
+      } else {
+        view.layer.shadowPath = nil
+      }
+    } else {
+      view.layer.shadowColor = nil
+      view.layer.shadowOpacity = 0
+      view.layer.shadowRadius = 0
+      view.layer.shadowOffset = .zero
+      view.layer.shadowPath = nil
+    }
+  }
+
+  private func applyBubbleLayerStyle(_ style: SelectedVisualStyle, to view: UIView) {
+    let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: view.bounds.size)
+    view.backgroundColor = style.fill
+    view.layer.cornerRadius = resolvedRadius
+    view.layer.borderWidth = style.borderWidth
+    view.layer.borderColor = style.borderColor?.resolvedColor(with: traitCollection).cgColor
+    applyShadow(from: style, to: view, cornerRadius: resolvedRadius)
+  }
+
+  /// 更新最左侧已选拼音气泡的夹紧圆角、投影路径以及下划线几何。
+  private func syncLockedBubbleGeometry() {
+    guard !lockedPrefixBubbleView.isHidden, let style = appliedSelectedStyle else { return }
+    let bounds = lockedPrefixBubbleView.bounds
+    let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: bounds.size)
+    if !style.usesUnderlineMarker {
+      lockedPrefixBubbleView.layer.cornerRadius = resolvedRadius
+    }
+    applyShadow(from: style, to: lockedPrefixBubbleView, cornerRadius: resolvedRadius)
+    if let underlineColor = style.underlineColor, bounds.width > 1, bounds.height > 1 {
+      let barHeight = style.underlineHeight
+      let textWidth = readingPrefixLabel.bounds.width > 1 ? readingPrefixLabel.bounds.width : max(bounds.width - 20, 8)
+      let barWidth = min(max(textWidth * style.underlineLengthRatio, barHeight), max(bounds.width - 4, barHeight))
+      lockedPrefixUnderlineView.backgroundColor = underlineColor
+      lockedPrefixUnderlineView.layer.cornerRadius = barHeight * 0.5
+      lockedPrefixUnderlineView.frame = CGRect(
+        x: (bounds.width - barWidth) * 0.5,
+        y: max(0, bounds.height - barHeight),
+        width: barWidth,
+        height: barHeight
+      )
+      if lockedPrefixUnderlineView.isHidden { lockedPrefixUnderlineView.isHidden = false }
+    } else if !lockedPrefixUnderlineView.isHidden {
+      lockedPrefixUnderlineView.isHidden = true
+    }
+  }
+
+  /// 在静态落稳态下同步右侧已选拼音按钮的阴影路径或下划线矩形。
+  private func syncSelectedButtonShadowAndUnderline() {
+    guard let style = appliedSelectedStyle else { return }
+    guard let selected = appliedSelectedIndex,
+          buttons.indices.contains(selected),
+          !buttons[selected].isHidden else { return }
+    let button = buttons[selected]
+    if style.usesUnderlineMarker {
+      if selectionCapsuleView.layer.animationKeys()?.isEmpty ?? true {
+        let target = underlineFrame(for: button, style: style)
+        if target.width > 0.5, target.height > 0.5 {
+          selectionCapsuleView.frame = target
+          selectionCapsuleView.layer.cornerRadius = style.underlineHeight * 0.5
+          selectionCapsuleView.isHidden = false
+        }
+      }
+    } else if selectionCapsuleView.isHidden {
+      let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: button.bounds.size)
+      applyShadow(from: style, to: button, cornerRadius: resolvedRadius)
+    }
+  }
+
+  private func underlineFrame(for button: UIButton, style: SelectedVisualStyle) -> CGRect {
+    let rawFrame = button.convert(button.bounds, to: scrollView)
+    guard rawFrame.width > 1, rawFrame.height > 1 else { return .zero }
+    let barHeight = style.underlineHeight
+    let baseWidth = max(rawFrame.width - 8, barHeight)
+    let barWidth = min(max(baseWidth * style.underlineLengthRatio, barHeight), rawFrame.width)
+    return CGRect(
+      x: rawFrame.midX - barWidth * 0.5,
+      y: max(rawFrame.minY, rawFrame.maxY - barHeight),
+      width: barWidth,
+      height: barHeight
+    )
+  }
+
+  /// 将「候选词选中样式」映射为顶栏已选拼音的 100% 同源视觉参数（键盘配色直连 `CandidateSelectionRenderer`）。
+  private func resolvedSelectedStyle(
+    selectionConfig: CandidateSelectionConfiguration,
+    skin: KeyboardTheme,
+    palette: CandidatePalette?,
+    fontSize: CGFloat
+  ) -> SelectedVisualStyle {
+    let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
+    if usesDesktopPalette, let palette {
+      return SelectedVisualStyle(
+        fill: palette.selected,
+        cornerRadius: palette.layout?.itemRadius ?? 9,
+        borderWidth: palette.layout?.borderWidth ?? 1,
+        borderColor: palette.border,
+        shadowColor: nil,
+        shadowRadius: 0,
+        shadowOffset: .zero,
+        underlineColor: nil,
+        underlineHeight: 0,
+        underlineLengthRatio: 0,
+        foregroundColor: palette.selectedText ?? palette.accent
+      )
+    }
+
+    let pillStyle = CandidateSelectionRenderer.pillStyle(
+      config: selectionConfig,
+      converting: false,
+      skin: skin,
+      fontSize: fontSize
+    )
+    let foreground = CandidateSelectionRenderer.foregroundColor(
+      config: selectionConfig,
+      skin: skin,
+      palette: palette,
+      primarySelected: true,
+      pinned: false,
+      confidentCorrection: false
+    )
+    if selectionConfig.style == .underline {
+      let barHeight = max(selectionConfig.clampedLineWidth(for: .underline), 1.0)
+      let barColor = pillStyle.backgroundColor ?? CandidateSelectionRenderer.tintColor(config: selectionConfig, skin: skin)
+      return SelectedVisualStyle(
+        fill: .clear,
+        cornerRadius: 0,
+        borderWidth: 0,
+        borderColor: nil,
+        shadowColor: nil,
+        shadowRadius: 0,
+        shadowOffset: .zero,
+        underlineColor: barColor,
+        underlineHeight: barHeight,
+        underlineLengthRatio: selectionConfig.clampedUnderlineLength,
+        foregroundColor: foreground
+      )
+    }
+
+    return SelectedVisualStyle(
+      fill: pillStyle.backgroundColor ?? .clear,
+      cornerRadius: pillStyle.cornerRadius,
+      borderWidth: pillStyle.borderWidth,
+      borderColor: pillStyle.borderColor,
+      shadowColor: pillStyle.shadowColor,
+      shadowRadius: pillStyle.shadowRadius,
+      shadowOffset: pillStyle.shadowOffset,
+      underlineColor: nil,
+      underlineHeight: 0,
+      underlineLengthRatio: 0,
+      foregroundColor: foreground
+    )
   }
 
   @available(*, unavailable)
@@ -516,14 +734,17 @@ final class NineKeyStripSpellingBar: UIView {
     selectionCapsuleView.isHidden = true
   }
 
-  /// 更新横向拼音按钮列表并同步当前皮肤/候选配色：仅 `selectedIndex` 显示胶囊容器，其余项仅展示文字；切换时胶囊平滑弹簧跟随并自动滚入视口。
+  /// 更新横向拼音按钮列表并同步当前皮肤/候选配色与候选词选中样式：
+  /// - 左侧已选拼音合并气泡与右侧选中项 100% 同源复用 `CandidateSelectionRenderer`（支持圆角底色·按键/标识色、描边、下划线、文字颜色及桌面主题）；
+  /// - 切换选中项时浮层胶囊或下划线平滑弹簧跟随并自动滚入视口。
   func update(
     items: [NineKeySpellingCyclePolicy.DisplayedItem],
     selectedIndex: Int? = nil,
     readingPrefix: String? = nil,
     skin: KeyboardTheme,
     palette: CandidatePalette?,
-    canvasLoaded: Bool
+    canvasLoaded: Bool,
+    selectionConfig: CandidateSelectionConfiguration = .default
   ) {
     if !previewLabel.isHidden { previewLabel.isHidden = true }
     if scrollView.isHidden { scrollView.isHidden = false }
@@ -534,42 +755,31 @@ final class NineKeyStripSpellingBar: UIView {
     let normalizedPrefix = (readingPrefix?.isEmpty == false) ? readingPrefix : nil
     let previousPrefix = appliedReadingPrefix
     appliedReadingPrefix = normalizedPrefix
-    let selectedFill: UIColor
-    let selectedRadius: CGFloat
-    let selectedStrokeWidth: CGFloat
-    let selectedStrokeColor: UIColor?
-    if usesDesktopPalette, let palette {
-      selectedFill = palette.selected
-      selectedRadius = palette.layout?.itemRadius ?? 9
-      selectedStrokeWidth = palette.layout?.borderWidth ?? 1
-      selectedStrokeColor = palette.border
-    } else {
-      selectedFill = skin.keyBackground
-      selectedRadius = showsSeparators ? (skin.isNative ? 11 : 8) : (skin.isNative ? 14 : 9)
-      selectedStrokeWidth = skin.isNative ? 0.5 : 0
-      selectedStrokeColor = skin.isNative ? skin.calloutBorder : nil
-    }
-    appliedBubbleCornerRadius = selectedRadius
 
-    let fontSize: CGFloat = showsSeparators ? 15.5 : 16
+    let fontSize: CGFloat = showsSeparators ? 15 : 16
+    let style = resolvedSelectedStyle(
+      selectionConfig: selectionConfig,
+      skin: skin,
+      palette: palette,
+      fontSize: fontSize
+    )
+    appliedSelectedStyle = style
+
     let regularFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
     let selectedFont = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
     let insets = showsSeparators
-      ? NSDirectionalEdgeInsets(top: 2, leading: 13, bottom: 2, trailing: 13)
+      ? NSDirectionalEdgeInsets(top: 1, leading: 12, bottom: 1, trailing: 12)
       : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
 
     if let normalizedPrefix {
       readingPrefixLabel.text = normalizedPrefix
       readingPrefixLabel.font = selectedFont
-      readingPrefixLabel.textColor = usesDesktopPalette
-        ? (palette?.selectedText ?? palette?.accent ?? skin.keyForeground)
-        : skin.keyForeground
-      lockedPrefixBubbleView.backgroundColor = selectedFill
-      lockedPrefixBubbleView.layer.cornerRadius = selectedRadius
-      lockedPrefixBubbleView.layer.borderWidth = selectedStrokeWidth
-      lockedPrefixBubbleView.layer.borderColor = selectedStrokeColor?.resolvedColor(with: traitCollection).cgColor
+      readingPrefixLabel.textColor = style.foregroundColor
+      applyBubbleLayerStyle(style, to: lockedPrefixBubbleView)
       readingPrefixDivider.backgroundColor = separatorColor
       setReadingPrefixVisible(true, hasItems: !items.isEmpty)
+      lockedPrefixBubbleView.layoutIfNeeded()
+      syncLockedBubbleGeometry()
       if window != nil, !UIAccessibility.isReduceMotionEnabled, previousPrefix != normalizedPrefix {
         if previousPrefix == nil {
           lockedPrefixBubbleView.alpha = 0
@@ -605,6 +815,7 @@ final class NineKeyStripSpellingBar: UIView {
       lockedPrefixBubbleView.layer.removeAllAnimations()
       lockedPrefixBubbleView.alpha = 1
       lockedPrefixBubbleView.transform = .identity
+      lockedPrefixUnderlineView.isHidden = true
       readingPrefixLabel.text = nil
       setReadingPrefixVisible(false, hasItems: !items.isEmpty)
     }
@@ -620,6 +831,10 @@ final class NineKeyStripSpellingBar: UIView {
       guard let prev = previousSelected,
             buttons.indices.contains(prev),
             !buttons[prev].isHidden else { return nil }
+      if style.usesUnderlineMarker {
+        let frame = underlineFrame(for: buttons[prev], style: style)
+        return (frame.width > 1 && frame.height > 0.5) ? frame : nil
+      }
       let frame = buttons[prev].convert(buttons[prev].bounds, to: scrollView)
       return (frame.width > 1 && frame.height > 1) ? frame : nil
     }()
@@ -641,6 +856,7 @@ final class NineKeyStripSpellingBar: UIView {
       && !UIAccessibility.isReduceMotionEnabled
       && selectionChanged
       && (!listChanged || previousCapsuleFrame != nil)
+      && (style.showsContainerBox || style.usesUnderlineMarker)
 
     UIView.performWithoutAnimation {
       for (index, button) in buttons.enumerated() {
@@ -663,18 +879,21 @@ final class NineKeyStripSpellingBar: UIView {
         }
         config.background.customView = nil
         if isSelected {
-          // 浮层胶囊在途动画期间将按钮自身底色压至近透明（仍非 `.clear` 以兼容选中态语义检查），落稳后恢复原底色。
-          config.background.backgroundColor = canAnimateCapsule
-            ? selectedFill.withAlphaComponent(0.001)
-            : selectedFill
-          config.background.cornerRadius = selectedRadius
-          config.background.strokeWidth = canAnimateCapsule ? 0 : selectedStrokeWidth
-          config.background.strokeColor = canAnimateCapsule ? nil : selectedStrokeColor
-          if usesDesktopPalette, let palette {
-            config.baseForegroundColor = palette.selectedText ?? palette.accent
+          if style.showsContainerBox {
+            // 浮层胶囊在途动画期间将按钮自身底色压至近透明（有底色时仍非 `.clear` 以兼容选中态语义检查），落稳后恢复原底色。
+            config.background.backgroundColor = canAnimateCapsule
+              ? (style.fill.cgColor.alpha > 0 ? style.fill.withAlphaComponent(0.001) : .clear)
+              : style.fill
+            config.background.cornerRadius = style.cornerRadius
+            config.background.strokeWidth = canAnimateCapsule ? 0 : style.borderWidth
+            config.background.strokeColor = canAnimateCapsule ? nil : style.borderColor
           } else {
-            config.baseForegroundColor = skin.keyForeground
+            config.background.backgroundColor = .clear
+            config.background.cornerRadius = 0
+            config.background.strokeWidth = 0
+            config.background.strokeColor = nil
           }
+          config.baseForegroundColor = style.foregroundColor
         } else {
           config.background.backgroundColor = .clear
           config.background.cornerRadius = 0
@@ -684,7 +903,11 @@ final class NineKeyStripSpellingBar: UIView {
         }
         button.configuration = config
         button.isSelected = isSelected
+        button.layer.shadowColor = nil
         button.layer.shadowOpacity = 0
+        button.layer.shadowRadius = 0
+        button.layer.shadowOffset = .zero
+        button.layer.shadowPath = nil
         button.tag = item.engineIndex
         button.accessibilityLabel = KeyboardNineKeyPanelColumns.spellingAccessibilityLabel(item.raw)
         button.accessibilityIdentifier = "\(itemIdentifierPrefix)\(item.title)"
@@ -697,7 +920,8 @@ final class NineKeyStripSpellingBar: UIView {
           if visible {
             separator.backgroundColor = separatorColor
             if !canAnimateCapsule {
-              let adjacentToSelected = validSelected.map { $0 == sepIndex || $0 == sepIndex + 1 } ?? false
+              let adjacentToSelected = style.showsContainerBox
+                && (validSelected.map { $0 == sepIndex || $0 == sepIndex + 1 } ?? false)
               separator.alpha = adjacentToSelected ? 0 : 1
             }
           }
@@ -705,16 +929,22 @@ final class NineKeyStripSpellingBar: UIView {
       }
       stack.layoutIfNeeded()
       scrollView.layoutIfNeeded()
+      if let validSelected,
+         buttons.indices.contains(validSelected),
+         !buttons[validSelected].isHidden,
+         style.showsContainerBox,
+         !canAnimateCapsule {
+        let selectedButton = buttons[validSelected]
+        let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: selectedButton.bounds.size)
+        applyShadow(from: style, to: selectedButton, cornerRadius: resolvedRadius)
+      }
     }
 
     animateSelectionCapsuleIfNeeded(
       canAnimate: canAnimateCapsule,
       validSelected: validSelected,
       previousFrame: previousCapsuleFrame,
-      fill: selectedFill,
-      cornerRadius: selectedRadius,
-      strokeWidth: selectedStrokeWidth,
-      strokeColor: selectedStrokeColor
+      style: style
     )
 
     if listChanged, scrollView.contentOffset != .zero {
@@ -732,17 +962,23 @@ final class NineKeyStripSpellingBar: UIView {
     }
   }
 
-  /// 驱动顶栏选拼音高亮胶囊在选中项变化时的弹簧平移与显隐动画（对齐 Y 键盘 `SyllableBarView` 浮层胶囊）。
+  /// 驱动顶栏选拼音高亮胶囊（或下划线）在选中项变化时的弹簧平移与显隐动画（对齐 Y 键盘 `SyllableBarView` 浮层胶囊）。
   private func animateSelectionCapsuleIfNeeded(
     canAnimate: Bool,
     validSelected: Int?,
     previousFrame: CGRect?,
-    fill: UIColor,
-    cornerRadius: CGFloat,
-    strokeWidth: CGFloat,
-    strokeColor: UIColor?
+    style: SelectedVisualStyle
   ) {
-    guard canAnimate else {
+    if style.usesUnderlineMarker {
+      applyUnderlineMarker(
+        canAnimate: canAnimate,
+        validSelected: validSelected,
+        previousFrame: previousFrame,
+        style: style
+      )
+      return
+    }
+    guard canAnimate, style.showsContainerBox else {
       cancelSelectionCapsuleAnimation()
       return
     }
@@ -790,24 +1026,18 @@ final class NineKeyStripSpellingBar: UIView {
     let targetButton = buttons[validSelected]
     let targetFrame = targetButton.convert(targetButton.bounds, to: scrollView)
     guard targetFrame.width > 1, targetFrame.height > 1 else {
-      restoreStaticSelectedBackground(
-        on: targetButton,
-        fill: fill,
-        cornerRadius: cornerRadius,
-        strokeWidth: strokeWidth,
-        strokeColor: strokeColor
-      )
+      restoreStaticSelectedBackground(on: targetButton, style: style)
       cancelSelectionCapsuleAnimation()
       applySeparatorAlphas()
       return
     }
 
-    let resolvedCornerRadius = min(cornerRadius, min(targetFrame.width, targetFrame.height) * 0.5)
+    let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: targetFrame.size)
     UIView.performWithoutAnimation {
-      selectionCapsuleView.backgroundColor = fill
-      selectionCapsuleView.layer.cornerRadius = resolvedCornerRadius
-      selectionCapsuleView.layer.borderWidth = strokeWidth
-      selectionCapsuleView.layer.borderColor = strokeColor?.resolvedColor(with: traitCollection).cgColor
+      selectionCapsuleView.backgroundColor = style.fill
+      selectionCapsuleView.layer.cornerRadius = resolvedRadius
+      selectionCapsuleView.layer.borderWidth = style.borderWidth
+      selectionCapsuleView.layer.borderColor = style.borderColor?.resolvedColor(with: traitCollection).cgColor
       if let previousFrame {
         selectionCapsuleView.transform = .identity
         selectionCapsuleView.alpha = 1
@@ -820,6 +1050,7 @@ final class NineKeyStripSpellingBar: UIView {
         selectionCapsuleView.alpha = 0
         selectionCapsuleView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
       }
+      applyShadow(from: style, to: selectionCapsuleView, cornerRadius: resolvedRadius)
       selectionCapsuleView.isHidden = false
     }
 
@@ -836,41 +1067,103 @@ final class NineKeyStripSpellingBar: UIView {
         self.selectionCapsuleView.transform = .identity
         if previousFrame != nil {
           self.selectionCapsuleView.frame = targetFrame
-          self.selectionCapsuleView.layer.cornerRadius = resolvedCornerRadius
+          self.selectionCapsuleView.layer.cornerRadius = resolvedRadius
+          self.applyShadow(from: style, to: self.selectionCapsuleView, cornerRadius: resolvedRadius)
         }
         applySeparatorAlphas()
       },
       completion: { [weak self, weak targetButton] _ in
         guard let self, self.capsuleAnimationGeneration == generation else { return }
         if let targetButton, self.appliedSelectedIndex == validSelected {
-          self.restoreStaticSelectedBackground(
-            on: targetButton,
-            fill: fill,
-            cornerRadius: cornerRadius,
-            strokeWidth: strokeWidth,
-            strokeColor: strokeColor
-          )
+          self.restoreStaticSelectedBackground(on: targetButton, style: style)
         }
         self.selectionCapsuleView.isHidden = true
       }
     )
   }
 
+  /// 「下划线」选中样式下复用 `selectionCapsuleView` 在右侧已选拼音下方常驻绘制圆头下划线并支持弹簧平移。
+  private func applyUnderlineMarker(
+    canAnimate: Bool,
+    validSelected: Int?,
+    previousFrame: CGRect?,
+    style: SelectedVisualStyle
+  ) {
+    capsuleAnimationGeneration &+= 1
+    let generation = capsuleAnimationGeneration
+    selectionCapsuleView.layer.removeAllAnimations()
+    selectionCapsuleView.layer.borderWidth = 0
+    selectionCapsuleView.layer.borderColor = nil
+    selectionCapsuleView.layer.shadowColor = nil
+    selectionCapsuleView.layer.shadowOpacity = 0
+    selectionCapsuleView.layer.shadowRadius = 0
+    selectionCapsuleView.layer.shadowOffset = .zero
+    selectionCapsuleView.layer.shadowPath = nil
+
+    guard let validSelected,
+          buttons.indices.contains(validSelected),
+          !buttons[validSelected].isHidden else {
+      selectionCapsuleView.isHidden = true
+      selectionCapsuleView.alpha = 1
+      selectionCapsuleView.transform = .identity
+      return
+    }
+
+    let targetFrame = underlineFrame(for: buttons[validSelected], style: style)
+    guard targetFrame.width > 0.5, targetFrame.height > 0.5 else {
+      selectionCapsuleView.isHidden = true
+      return
+    }
+    let radius = style.underlineHeight * 0.5
+    if canAnimate, let previousFrame {
+      UIView.performWithoutAnimation {
+        selectionCapsuleView.backgroundColor = style.underlineColor
+        selectionCapsuleView.layer.cornerRadius = radius
+        selectionCapsuleView.transform = .identity
+        selectionCapsuleView.alpha = 1
+        selectionCapsuleView.frame = previousFrame
+        selectionCapsuleView.isHidden = false
+      }
+      UIView.animate(
+        withDuration: 0.24,
+        delay: 0,
+        usingSpringWithDamping: 0.86,
+        initialSpringVelocity: 0,
+        options: [.beginFromCurrentState, .allowUserInteraction],
+        animations: {
+          self.selectionCapsuleView.frame = targetFrame
+        },
+        completion: { [weak self] _ in
+          guard let self, self.capsuleAnimationGeneration == generation else { return }
+          self.selectionCapsuleView.frame = targetFrame
+        }
+      )
+    } else {
+      UIView.performWithoutAnimation {
+        selectionCapsuleView.backgroundColor = style.underlineColor
+        selectionCapsuleView.layer.cornerRadius = radius
+        selectionCapsuleView.transform = .identity
+        selectionCapsuleView.alpha = 1
+        selectionCapsuleView.frame = targetFrame
+        selectionCapsuleView.isHidden = false
+      }
+    }
+  }
+
   private func restoreStaticSelectedBackground(
     on button: UIButton,
-    fill: UIColor,
-    cornerRadius: CGFloat,
-    strokeWidth: CGFloat,
-    strokeColor: UIColor?
+    style: SelectedVisualStyle
   ) {
     UIView.performWithoutAnimation {
       guard var config = button.configuration else { return }
-      config.background.backgroundColor = fill
-      config.background.cornerRadius = cornerRadius
-      config.background.strokeWidth = strokeWidth
-      config.background.strokeColor = strokeColor
+      config.background.backgroundColor = style.fill
+      config.background.cornerRadius = style.cornerRadius
+      config.background.strokeWidth = style.borderWidth
+      config.background.strokeColor = style.borderColor
       button.configuration = config
       button.layoutIfNeeded()
+      let resolvedRadius = resolvedCornerRadius(style.cornerRadius, for: button.bounds.size)
+      applyShadow(from: style, to: button, cornerRadius: resolvedRadius)
     }
   }
 
@@ -880,7 +1173,7 @@ final class NineKeyStripSpellingBar: UIView {
     view.accessibilityElementsHidden = true
     view.translatesAutoresizingMaskIntoConstraints = false
     let width = view.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0))
-    let height = view.heightAnchor.constraint(equalToConstant: 15)
+    let height = view.heightAnchor.constraint(equalToConstant: 13)
     height.priority = .defaultHigh
     NSLayoutConstraint.activate([width, height])
     return view
@@ -898,7 +1191,7 @@ final class NineKeyStripSpellingBar: UIView {
     button.setContentCompressionResistancePriority(.required, for: .horizontal)
     let minWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: showsSeparators ? 38 : 36)
     minWidth.priority = .init(999)
-    let minHeight = button.heightAnchor.constraint(greaterThanOrEqualToConstant: showsSeparators ? 26 : 32)
+    let minHeight = button.heightAnchor.constraint(greaterThanOrEqualToConstant: showsSeparators ? 22 : 32)
     minHeight.priority = showsSeparators ? .defaultHigh : .init(999)
     NSLayoutConstraint.activate([minWidth, minHeight])
     return button

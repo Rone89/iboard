@@ -168,7 +168,7 @@ final class LokeyLayoutTests: XCTestCase {
     let frameQ = keyQ.convert(keyQ.bounds, to: controller.view)
     let frameA = keyA.convert(keyA.bounds, to: controller.view)
 
-    XCTAssertEqual(settledHeight, 274.0, accuracy: 0.5, "Pro Max 6pt 顶距 + 28pt 常驻拼音行 + 5.5pt 自定义行距的总高应为 274pt")
+    XCTAssertEqual(settledHeight, 278.0, accuracy: 0.5, "Pro Max 6pt 顶距 + 32pt 顶部拼音带（26+6）+ 5.5pt 自定义行距的总高应为 278pt")
     XCTAssertEqual(frameQ.height, 45.0, accuracy: 0.5, "调小行距后 26 键键帽高度必须恒定保持 45pt，不得倒灌膨胀到 49pt")
     XCTAssertEqual(frameA.height, 45.0, accuracy: 0.5)
     XCTAssertEqual(frameA.minY - frameQ.maxY, 5.5, accuracy: 0.5, "相邻排实际间距应保持用户的 5.5pt 设置")
@@ -342,7 +342,7 @@ final class LokeyLayoutTests: XCTestCase {
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
     let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
-      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight())
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -476,7 +476,7 @@ final class LokeyLayoutTests: XCTestCase {
 
       let controller = KeyboardViewController()
       let height = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
-        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
+        + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight()
       let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: height))
       window.overrideUserInterfaceStyle = .light
       window.rootViewController = controller
@@ -580,7 +580,7 @@ final class LokeyLayoutTests: XCTestCase {
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
     let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
-      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight())
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -620,7 +620,7 @@ final class LokeyLayoutTests: XCTestCase {
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
     let expectedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
-      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingRowHeight)
+      ?? (LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight())
     controller.view.frame = CGRect(x: 0, y: 0, width: 430, height: expectedHeight)
     controller.viewWillAppear(false)
     controller.view.layoutIfNeeded()
@@ -882,7 +882,7 @@ final class LokeyLayoutTests: XCTestCase {
       let controller = KeyboardViewController()
       controller.loadViewIfNeeded()
       let defaultHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
-        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
+        + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight()
       controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: defaultHeight)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
@@ -890,13 +890,13 @@ final class LokeyLayoutTests: XCTestCase {
       let strip = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "candidateStrip" })
       let keyQ = try XCTUnwrap(descendants.first { ($0 as? UIButton)?.configuration?.title?.lowercased() == "q" } as? UIButton)
       let brand = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "moreShortcut" } as? KeyboardBrandMarkButton)
-      XCTAssertEqual(strip.bounds.height, 72.0, accuracy: 0.5, "非扩展 0pt 顶距下 26 键顶栏（含 28pt 常驻拼音行）应为 72pt")
+      XCTAssertEqual(strip.bounds.height, 76.0, accuracy: 0.5, "非扩展 0pt 顶距下 26 键顶栏（含 26pt 拼音行 + 6pt 行距）应为 76pt")
       XCTAssertEqual(keyQ.bounds.height, 45.0, accuracy: 0.5, "默认 26 键键帽高度应保持 45pt")
       XCTAssertEqual(brand.verticalOpticalOffset, 0.0, accuracy: 0.01)
       controller.viewDidDisappear(false)
     }
 
-    // 4) iOS 26/27 扩展默认补扣（6pt）下：26 键与原生九键顶栏均常驻预留 28pt 拼音行（总高恒定 290.5pt / 289pt，打字前后零跳动，按键保持 45pt / 49pt）。
+    // 4) iOS 26/27 扩展默认补扣（6pt）下：26 键与原生九键顶栏均常驻预留 26pt 拼音行 + 6pt 行距（总高恒定 294.5pt / 293pt，打字前后零跳动，按键保持 45pt / 49pt）。
     do {
       selectScheme(.quanpin)
       let controller = KeyboardViewController()
@@ -904,7 +904,7 @@ final class LokeyLayoutTests: XCTestCase {
       controller.loadViewIfNeeded()
       let compactHeight = LokeyGridMetrics.forProfile(.maxPortrait).baseTotalHeight
         - LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
-        + KeyboardViewController.nativeNineKeyTopSpellingRowHeight
+        + KeyboardViewController.nativeNineKeyTopSpellingReservedHeight()
       controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: compactHeight)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
@@ -918,7 +918,7 @@ final class LokeyLayoutTests: XCTestCase {
 
       let stripFrame = strip.convert(strip.bounds, to: controller.view)
       XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5)
-      XCTAssertEqual(stripFrame.height, 66.0, accuracy: 0.5, "iOS 26/27 默认 6pt 补扣下 26 键顶栏（含 28pt 常驻拼音行）应为 66pt")
+      XCTAssertEqual(stripFrame.height, 70.0, accuracy: 0.5, "iOS 26/27 默认 6pt 补扣下 26 键顶栏（含 26pt 拼音行 + 6pt 行距）应为 70pt")
       XCTAssertEqual(keyQ.bounds.height, 45.0, accuracy: 0.5, "26 键键帽高度应恒定保持 45pt")
       XCTAssertEqual(emoji.verticalOpticalOffset, 0.0, accuracy: 0.01)
       XCTAssertEqual(brand.verticalOpticalOffset, 0.0, accuracy: 0.01)
@@ -929,11 +929,11 @@ final class LokeyLayoutTests: XCTestCase {
       let updatedDescendants = allSubviews(in: controller.view)
       let topSpellingBar = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
       XCTAssertFalse(topSpellingBar.isHidden, "26 键组字时候选上方应展示独立拼音行")
-      XCTAssertEqual(topSpellingBar.convert(topSpellingBar.bounds, to: controller.view).height, 28.0, accuracy: 0.5)
+      XCTAssertEqual(topSpellingBar.convert(topSpellingBar.bounds, to: controller.view).height, 26.0, accuracy: 0.5)
       let firstChip = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden } as? UIButton)
       let selectionPill = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "candidateSelectionPill" && !$0.isHidden })
       let chipFrame = firstChip.convert(firstChip.bounds, to: controller.view)
-      XCTAssertEqual(chipFrame.minY, 28.0, accuracy: 0.5, "候选词块顶部应紧贴 28pt 拼音行下方")
+      XCTAssertEqual(chipFrame.minY, 32.0, accuracy: 0.5, "候选词块顶部应位于 26pt 拼音行 + 6pt 行距下方（32pt）")
       XCTAssertEqual(chipFrame.height, 38.0, accuracy: 0.5, "候选词块高度应撑满整个 38pt 候选行")
       XCTAssertEqual(firstChip.configuration?.contentInsets, KeyboardViewController.candidateChipInsets)
       XCTAssertEqual(selectionPill.frame.height, 29.0, accuracy: 1.0, "选中胶囊高度应保持 29pt")
@@ -950,7 +950,7 @@ final class LokeyLayoutTests: XCTestCase {
       let controller = KeyboardViewController()
       controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
       controller.loadViewIfNeeded()
-      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: 289.0)
+      controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: 293.0)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
       let descendants = allSubviews(in: controller.view)
@@ -958,13 +958,13 @@ final class LokeyLayoutTests: XCTestCase {
       let topSpellingBar = try XCTUnwrap(descendants.first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
       let stripFrame = strip.convert(strip.bounds, to: controller.view)
       XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5, "原生九键顶部贴紧 y=0，不再叠加 2pt 内边距")
-      XCTAssertEqual(stripFrame.height, 64.0, accuracy: 0.5, "原生九键常驻预留 28pt 拼音行后顶栏应为 64pt（36+28）")
+      XCTAssertEqual(stripFrame.height, 68.0, accuracy: 0.5, "原生九键常驻预留 26pt 拼音行 + 6pt 行距后顶栏应为 68pt（36+32）")
       XCTAssertTrue(topSpellingBar.isHidden, "空闲态隐藏拼音行内容")
-      XCTAssertEqual(topSpellingBar.bounds.height, 28.0, accuracy: 0.5, "空闲态仍保留 28pt 占位使键高不变且零跳动")
+      XCTAssertEqual(topSpellingBar.bounds.height, 26.0, accuracy: 0.5, "空闲态仍保留 26pt 占位使键高不变且零跳动")
       controller.viewDidDisappear(false)
     }
 
-    // 5) 当宿主明确上报 17pt 顶距时，26 键与 9 键顶栏候选区压至 31pt（26 键与原生九键含分摊扣减后 24pt 拼音行即 55pt），且 26 键键帽仍保持 45pt 不被压扁
+    // 5) 当宿主明确上报 17pt 顶距时，26 键与 9 键顶栏候选区压至 31pt（26 键与原生九键含分摊扣减后 22pt 拼音行 + 6pt 行距即 59pt），且 26 键键帽仍保持 45pt 不被压扁
     TouchKeyLayoutStyle.mirrored = savedStyle
     for scheme in [ChineseInputScheme.quanpin, .nineKey] {
       selectScheme(scheme)
@@ -972,7 +972,7 @@ final class LokeyLayoutTests: XCTestCase {
       controller.overrideHostTopPaddingForTesting = 17.0
       controller.loadViewIfNeeded()
       let requestedHeight = controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant
-        ?? (scheme == .quanpin ? 279.5 : 268.5)
+        ?? (scheme == .quanpin ? 283.5 : 268.5)
       controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: requestedHeight)
       controller.viewWillAppear(false)
       controller.view.layoutIfNeeded()
@@ -984,7 +984,7 @@ final class LokeyLayoutTests: XCTestCase {
 
       let stripFrame = strip.convert(strip.bounds, to: controller.view)
       XCTAssertEqual(stripFrame.minY, 0.0, accuracy: 0.5, "\(scheme) 顶部应贴紧 y=0，不再叠加 2pt 内边距")
-      let expectedStripHeight: CGFloat = (scheme == .quanpin || savedStyle.nineKey == .iosNative) ? 55.0 : 31.0
+      let expectedStripHeight: CGFloat = (scheme == .quanpin || savedStyle.nineKey == .iosNative) ? 59.0 : 31.0
       XCTAssertEqual(stripFrame.height, expectedStripHeight, accuracy: 0.5, "\(scheme) 17pt 宿主顶距下顶栏高度不符")
       if expectedStripHeight == 31.0 {
         XCTAssertEqual(emoji.contentScaleBaseline, 31.0, accuracy: 0.01)
