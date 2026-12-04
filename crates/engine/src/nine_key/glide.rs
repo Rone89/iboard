@@ -1003,6 +1003,7 @@ impl NineKeyDecoder {
             let to_reach = &self.reach[to_key];
             let reach_start = to_reach.partition_point(|&t| t <= min_prev);
             for &t in &to_reach[reach_start..] {
+                let align_t = self.align[to_key][t];
                 let mut best = f32::INFINITY;
                 for &prev_t in &scratch.active {
                     if prev_t >= t {
@@ -1012,9 +1013,11 @@ impl NineKeyDecoder {
                     if !prev_cost.is_finite() {
                         continue;
                     }
-                    let cand = prev_cost
-                        + self.segment_cost(from_key, to_key, prev_t, t)
-                        + self.align[to_key][t];
+                    let base = prev_cost + align_t;
+                    if base >= best {
+                        continue;
+                    }
+                    let cand = base + self.segment_cost(from_key, to_key, prev_t, t);
                     if cand < best {
                         best = cand;
                     }
@@ -1354,6 +1357,10 @@ fn decode_nine_key_hypotheses(
     prune_beam(&mut beam, decoder.count, effective_config);
 
     let mut state_groups: HashMap<(usize, usize), Vec<BeamState>> = HashMap::with_capacity(64);
+    let mut best_completed_geom = completed
+        .iter()
+        .map(|h| h.geom_cost)
+        .fold(f32::INFINITY, f32::min);
     for _step in 1..MAX_SYLLABLES {
         if beam.is_empty() {
             break;
@@ -1362,13 +1369,32 @@ fn decode_nine_key_hypotheses(
         // 按 `(last_key, sample_at)` 分组：`match_syllable` 仅依赖 `(syl_id, last_key, sample_at)`，
         // 同组内多条不同历史前缀共享一次 DP 结果，数学完全等价、长轨迹计算量直降 8–12×。
         state_groups.clear();
+        let group_ceiling = if completed.len() >= 12 {
+            best_completed_geom + 9.0
+        } else {
+            f32::INFINITY
+        };
         for &state in &beam {
-            state_groups
-                .entry((state.last_key, state.sample_at))
-                .or_default()
-                .push(state);
+            if state.cost <= group_ceiling {
+                state_groups
+                    .entry((state.last_key, state.sample_at))
+                    .or_default()
+                    .push(state);
+            }
         }
         for (&(last_key, sample_at), states) in &state_groups {
+            let live_ceiling = if completed.len() >= 12 {
+                best_completed_geom + 9.0
+            } else {
+                f32::INFINITY
+            };
+            let min_group_cost = states
+                .iter()
+                .map(|s| s.cost)
+                .fold(f32::INFINITY, f32::min);
+            if min_group_cost > live_ceiling {
+                continue;
+            }
             let future_mask = decoder.future_mask[sample_at];
             for next_first in 0..8 {
                 let same_key = next_first == last_key;
@@ -1401,7 +1427,17 @@ fn decode_nine_key_hypotheses(
                     if match_count == 0 {
                         continue;
                     }
+                    let min_delta = matches[..match_count]
+                        .iter()
+                        .map(|&(_, d)| d)
+                        .fold(f32::INFINITY, f32::min);
+                    if min_group_cost + min_delta > live_ceiling {
+                        continue;
+                    }
                     for &state in states {
+                        if state.cost + min_delta > live_ceiling {
+                            continue;
+                        }
                         // 在束搜索剪枝阶段前移 `421×421` 音节 Bigram 转移先验（仅作用于 `prior`，不污染纯几何代价 `cost`），
                         // 尽早压低不合汉语声韵组合的碎音节假路径，为真实多音节词腾出束宽。
                         let bigram_prior = if has_syl_bigram {
@@ -1431,6 +1467,9 @@ fn decode_nine_key_hypotheses(
                         };
                         for &(end_at, delta) in &matches[..match_count] {
                             let total_cost = state.cost + delta;
+                            if total_cost > live_ceiling {
+                                continue;
+                            }
                             let total_prior = state.prior + syl.prior_penalty + bigram_prior;
                             let extended =
                                 state.extended(syl_id, end_key, end_at, total_cost, total_prior);
@@ -1463,10 +1502,14 @@ fn decode_nine_key_hypotheses(
                                     ids.len(),
                                     &decoder,
                                 );
+                                let final_geom = total_cost + arc_pen;
+                                if final_geom < best_completed_geom {
+                                    best_completed_geom = final_geom;
+                                }
                                 completed.push(NineKeyHypothesis {
                                     digits,
                                     syllable_ids: ids.to_vec(),
-                                    geom_cost: total_cost + arc_pen,
+                                    geom_cost: final_geom,
                                     prior: total_prior,
                                 });
                             } else if end_at > sample_at {

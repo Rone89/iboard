@@ -588,27 +588,7 @@ pub(super) fn score_nine_key_binary_lexicon(
     });
 
     // 预计算各向同性 SHARK2 轨迹模板与停顿/减速锚点，供切角/偏心词条复用。
-    let iso_centers: [(f32, f32); 8] = centers.map(|(x, y)| (x * iso_x, y * iso_y));
-    let iso_stroke_pts: Vec<(f32, f32)> = decoder
-        .samples
-        .iter()
-        .map(|s| (s.x * iso_x, s.y * iso_y))
-        .collect();
-    let pause_anchors = collect_nine_key_pause_anchors(&decoder.samples, iso_x, iso_y);
-    let corner_anchors = collect_nine_key_corner_anchors(&decoder.samples);
-    let stroke_cell_pts: Vec<(f32, f32)> = decoder.samples.iter().map(|s| (s.x, s.y)).collect();
-    let stroke_turns: Vec<f32> = decoder.samples.iter().map(|s| s.turn).collect();
-    let shape_ctx = ShapeContext::new(
-        &iso_stroke_pts,
-        iso_centers,
-        iso_x,
-        iso_y,
-        pause_anchors,
-        corner_anchors,
-        centers,
-        stroke_cell_pts,
-        stroke_turns,
-    );
+    let shape_ctx = ShapeContext::from_decoder(decoder, centers, iso_x, iso_y);
 
     // 优先走 `MSGL` v3 九键专属 8×8 折叠路径索引：每条唯一物理轨迹只做一次 DP/DTW 几何评分，
     // 零字母转数字、零运行时 HashMap、零 `quanpin_syllable_keys` 重切音节、零分桶预算挤压长词。
@@ -867,6 +847,25 @@ fn score_nine_key_v3_index(
 
     let mut dp_buf = [f32::INFINITY; 96];
     let mut next_dp_buf = [f32::INFINITY; 96];
+    // 按起止端点联合距离升序排列 `(sk, ek)` 分桶对，确保最优真实起止桶最先收紧 `path_cutoff`，最大化无损剪枝率。
+    let mut bucket_pairs: Vec<(usize, usize, f32)> =
+        Vec::with_capacity(start_digits.len() * end_digits.len());
+    let start_pt = (decoder.samples[0].x, decoder.samples[0].y);
+    let end_pt = (
+        decoder.samples[decoder.count - 1].x,
+        decoder.samples[decoder.count - 1].y,
+    );
+    for &sk in start_digits {
+        let cs = shape_ctx.cell_centers[sk];
+        let ds = (start_pt.0 - cs.0).powi(2) + (start_pt.1 - cs.1).powi(2);
+        for &ek in end_digits {
+            let ce = shape_ctx.cell_centers[ek];
+            let de = (end_pt.0 - ce.0).powi(2) + (end_pt.1 - ce.1).powi(2);
+            bucket_pairs.push((sk, ek, ds + de));
+        }
+    }
+    bucket_pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
     // 候选唯一折叠路径池：`(packed, entry_start, entry_count, base_geom_cost)`
     let mut best_paths: Vec<(u64, u32, u16, f32)> = Vec::with_capacity(path_pool_cap + 1);
     let mut path_cutoff = f32::INFINITY;
@@ -874,68 +873,66 @@ fn score_nine_key_v3_index(
     let mut evaluated = 0usize;
     let mut timed_out = false;
 
-    'outer: for &sk in start_digits {
-        for &ek in end_digits {
-            if timed_out {
-                break 'outer;
-            }
-            let keep_going = bin.for_each_nine_key_bucket_paths(
-                sk,
-                ek,
-                lex_present_mask,
-                min_collapsed,
-                max_collapsed,
-                per_bucket_paths,
-                |packed, entry_start, entry_count, _best_word_cost| {
-                    evaluated += 1;
-                    if evaluated & 63 == 0 && !best_paths.is_empty() && started.elapsed() >= budget {
-                        timed_out = true;
-                        return false;
-                    }
-                    let klen = (packed >> 48) as usize;
-                    if !(2..=16).contains(&klen) {
-                        return true;
-                    }
-                    let mut keys = [0u8; 16];
-                    for (i, slot) in keys.iter_mut().take(klen).enumerate() {
-                        *slot = ((packed >> (i * 3)) & 7) as u8;
-                    }
-                    let Some(cost) = score_collapsed_path_dual(
-                        &keys[..klen],
-                        decoder,
-                        shape_ctx,
-                        &mut dp_buf,
-                        &mut next_dp_buf,
-                        is_preview,
-                        path_cutoff + bonus_margin,
-                    ) else {
-                        return true;
-                    };
-                    if cost >= path_cutoff + bonus_margin {
-                        return true;
-                    }
-                    best_paths.push((packed, entry_start, entry_count, cost));
-                    if best_paths.len() > path_pool_cap {
-                        let mut worst_idx = 0usize;
-                        let mut worst_cost = best_paths[0].3;
-                        for (idx, item) in best_paths.iter().enumerate().skip(1) {
-                            if item.3 > worst_cost {
-                                worst_cost = item.3;
-                                worst_idx = idx;
-                            }
+    for &(sk, ek, _) in &bucket_pairs {
+        if timed_out {
+            break;
+        }
+        let keep_going = bin.for_each_nine_key_bucket_paths(
+            sk,
+            ek,
+            lex_present_mask,
+            min_collapsed,
+            max_collapsed,
+            per_bucket_paths,
+            |packed, entry_start, entry_count, _best_word_cost| {
+                evaluated += 1;
+                if evaluated & 63 == 0 && !best_paths.is_empty() && started.elapsed() >= budget {
+                    timed_out = true;
+                    return false;
+                }
+                let klen = (packed >> 48) as usize;
+                if !(2..=16).contains(&klen) {
+                    return true;
+                }
+                let mut keys = [0u8; 16];
+                for (i, slot) in keys.iter_mut().take(klen).enumerate() {
+                    *slot = ((packed >> (i * 3)) & 7) as u8;
+                }
+                let Some(cost) = score_collapsed_path_dual(
+                    &keys[..klen],
+                    decoder,
+                    shape_ctx,
+                    &mut dp_buf,
+                    &mut next_dp_buf,
+                    is_preview,
+                    path_cutoff + bonus_margin,
+                ) else {
+                    return true;
+                };
+                if cost >= path_cutoff + bonus_margin {
+                    return true;
+                }
+                best_paths.push((packed, entry_start, entry_count, cost));
+                if best_paths.len() > path_pool_cap {
+                    let mut worst_idx = 0usize;
+                    let mut worst_cost = best_paths[0].3;
+                    for (idx, item) in best_paths.iter().enumerate().skip(1) {
+                        if item.3 > worst_cost {
+                            worst_cost = item.3;
+                            worst_idx = idx;
                         }
-                        best_paths.swap_remove(worst_idx);
-                        path_cutoff = best_paths
-                            .iter()
-                            .map(|item| item.3)
-                            .fold(f32::NEG_INFINITY, f32::max);
                     }
-                    true
-                },
-            );
-            if !keep_going {
-                break 'outer;
-            }
+                    best_paths.swap_remove(worst_idx);
+                    path_cutoff = best_paths
+                        .iter()
+                        .map(|item| item.3)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                }
+                true
+            },
+        );
+        if !keep_going {
+            break;
         }
     }
 
@@ -1017,10 +1014,17 @@ fn score_nine_key_v3_index(
     hits.into_iter().map(|(h, _)| h).collect()
 }
 
+/// 折叠路径精确 DP 评估结果：区分「精确落点代价」「超过上界无损早退」与「几何不可达」。
+enum DpOutcome {
+    Exact(f32),
+    Pruned,
+    Unreachable,
+}
+
 /// 评估一条折叠九键序列（如 `2→6→3→4`）的双通道纯几何代价：
-/// - 通道 A：沿 `decoder.reach` / `align` / `lines` 做零堆分配精确单调 DP；
+/// - 通道 A：沿 `decoder.reach` / `align` / `lines` 做零堆分配精确单调 DP（支持数学无损早退）；
 /// - 通道 B：当 `keys.len() >= 3` 且精确 DP 落空或因切角/偏心偏高时，启用 SHARK2 锐角 + Chaikin 圆角带状 DTW 兜底。
-fn score_collapsed_path_dual(
+pub(super) fn score_collapsed_path_dual(
     keys: &[u8],
     decoder: &NineKeyDecoder,
     shape_ctx: &ShapeContext,
@@ -1029,123 +1033,200 @@ fn score_collapsed_path_dual(
     is_preview: bool,
     max_cost: f32,
 ) -> Option<f32> {
-    let tight = score_collapsed_path_dp(keys, decoder, dp, next_dp);
     let klen = keys.len();
-    if let Some(t) = tight {
-        if klen < 3 || t <= SHAPE_BASE_BIAS + klen as f32 * 0.35 {
-            return Some(t);
-        }
-        // 计算候选锐角模板总弧长：真实切角词的模板总弧长必不短于轨迹（切角只会缩短轨迹），
-        // 而短 2 字词劫持 3–4 字长滑（如 `漂亮/相差/王朝/清华/观众`）时模板长度远短于轨迹，严禁借形状融合绕过 `tight` 跳段罚分。
-        let mut tpl_len = 0.0f32;
+    let tpl_len = if klen >= 3 {
+        let mut sum = 0.0f32;
         for pair in keys.windows(2) {
             let a = decoder.iso_centers[usize::from(pair[0])];
             let b = decoder.iso_centers[usize::from(pair[1])];
-            tpl_len += (b.0 - a.0).hypot(b.1 - a.1);
+            sum += (b.0 - a.0).hypot(b.1 - a.1);
         }
-        if tpl_len < decoder.arc_length * 0.90 {
-            return Some(t);
-        }
-        let is_cut_corner_length = tpl_len >= decoder.arc_length * 0.98;
-        let len_floor = klen.saturating_sub(3) as f32 * 0.22;
-        let shape_budget = (max_cost.min(t) - len_floor).max(0.0);
-        if let Some(s) = shape_ctx.score_keys(keys, is_preview, shape_budget) {
-            if is_cut_corner_length {
-                // 上界与 `tight == None` 分支的 `SHAPE_OUT_OF_REACH_PENALTY` 保持严格连续单调。
-                let shape_bound = s + SHAPE_OUT_OF_REACH_PENALTY + len_floor;
-                let blended = t * 0.45 + (s + len_floor) * 0.55;
-                return Some(t.min(blended).min(shape_bound));
+        sum
+    } else {
+        0.0
+    };
+    let is_short_shortcut = klen >= 3 && tpl_len < decoder.arc_length * 0.90;
+    let is_cut_corner_length = klen >= 3 && tpl_len >= decoder.arc_length * 0.98;
+    // 无损 DP 上界：当 `t >= dp_bound` 时，无论直接取 `t` 还是与 `shape` 线性融合都不可能低于 `max_cost`。
+    let dp_bound = if !max_cost.is_finite() {
+        f32::INFINITY
+    } else if klen < 3 || is_short_shortcut {
+        max_cost
+    } else if is_cut_corner_length {
+        max_cost / 0.45
+    } else {
+        max_cost / 0.65
+    };
+
+    match score_collapsed_path_dp_bounded(keys, decoder, dp, next_dp, dp_bound) {
+        DpOutcome::Exact(t) => {
+            if klen < 3 || t <= SHAPE_BASE_BIAS + klen as f32 * 0.35 || is_short_shortcut {
+                return Some(t);
             }
-            let blended = t * 0.65 + (s + len_floor) * 0.35;
-            return Some(t.min(blended));
+            let len_floor = klen.saturating_sub(3) as f32 * 0.22;
+            let shape_budget = (max_cost.min(t) - len_floor).max(0.0);
+            if let Some(s) = shape_ctx.score_keys(keys, is_preview, shape_budget) {
+                if is_cut_corner_length {
+                    // 上界与 `Unreachable` 分支的 `SHAPE_OUT_OF_REACH_PENALTY` 保持严格连续单调。
+                    let shape_bound = s + SHAPE_OUT_OF_REACH_PENALTY + len_floor;
+                    let blended = t * 0.45 + (s + len_floor) * 0.55;
+                    return Some(t.min(blended).min(shape_bound));
+                }
+                let blended = t * 0.65 + (s + len_floor) * 0.35;
+                return Some(t.min(blended));
+            }
+            Some(t)
         }
-        return Some(t);
+        DpOutcome::Pruned => {
+            // 非切角长度且 DP 已超过 `dp_bound`：通道 A 与融合通道均必大于 `max_cost`，直接无损早退；
+            // 仅真实切角长度（`tpl_len >= 0.98 * arc_length`）仍可能通过 `shape_bound` 低于 `max_cost`。
+            if !is_cut_corner_length {
+                return None;
+            }
+            let len_floor = klen.saturating_sub(3) as f32 * 0.22;
+            let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
+            if shape_budget <= SHAPE_BASE_BIAS {
+                return None;
+            }
+            shape_ctx
+                .score_keys(keys, is_preview, shape_budget)
+                .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY + len_floor)
+        }
+        DpOutcome::Unreachable => {
+            if klen < 3 {
+                return None;
+            }
+            let len_floor = klen.saturating_sub(3) as f32 * 0.35;
+            let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
+            if shape_budget <= SHAPE_BASE_BIAS {
+                return None;
+            }
+            shape_ctx
+                .score_keys(keys, is_preview, shape_budget)
+                .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY + len_floor)
+        }
     }
-    if klen < 3 {
-        return None;
-    }
-    let len_floor = klen.saturating_sub(3) as f32 * 0.35;
-    let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
-    if shape_budget <= SHAPE_BASE_BIAS {
-        return None;
-    }
-    shape_ctx
-        .score_keys(keys, is_preview, shape_budget)
-        .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY + len_floor)
 }
 
-fn score_collapsed_path_dp(
+fn score_collapsed_path_dp_bounded(
     keys: &[u8],
     decoder: &NineKeyDecoder,
     dp: &mut [f32; 96],
     next_dp: &mut [f32; 96],
-) -> Option<f32> {
+    max_dp_cost: f32,
+) -> DpOutcome {
     let count = decoder.count;
     if keys.len() < 2 || count < 2 || count > dp.len() {
-        return None;
+        return DpOutcome::Unreachable;
     }
     let first = usize::from(keys[0]);
     let last_key = usize::from(keys[keys.len() - 1]);
     let last_sample = count - 1;
     if (decoder.start_mask & (1u8 << first)) == 0 || (decoder.end_mask & (1u8 << last_key)) == 0 {
-        return None;
+        return DpOutcome::Unreachable;
     }
     if decoder.reach[first].first() != Some(&0) || decoder.reach[last_key].last() != Some(&last_sample) {
-        return None;
+        return DpOutcome::Unreachable;
+    }
+    let start_align = decoder.align[first][0];
+    let end_align = decoder.align[last_key][last_sample];
+    if start_align + end_align >= max_dp_cost {
+        return DpOutcome::Pruned;
     }
 
     let mut active = [0usize; 96];
     let mut active_len = 1usize;
     active[0] = 0;
-    dp[0] = decoder.align[first][0];
+    dp[0] = start_align;
 
     let mut from_key = first;
-    for &to_u8 in &keys[1..] {
+    for (step_idx, &to_u8) in keys[1..].iter().enumerate() {
         let to_key = usize::from(to_u8);
         let to_reach = &decoder.reach[to_key];
         let min_prev = active[0];
         let start_idx = to_reach.partition_point(|&t| t <= min_prev);
+        let is_last_step = step_idx + 2 == keys.len();
+        let step_bound = if is_last_step {
+            max_dp_cost
+        } else {
+            max_dp_cost - end_align
+        };
         let mut next_active = [0usize; 96];
         let mut next_len = 0usize;
+        let mut step_min = f32::INFINITY;
         for &t in &to_reach[start_idx..] {
+            if is_last_step && t != last_sample {
+                continue;
+            }
+            let align_t = decoder.align[to_key][t];
+            if align_t >= step_bound {
+                continue;
+            }
             let mut best = f32::INFINITY;
             for &prev_t in &active[..active_len] {
                 if prev_t >= t {
                     break;
                 }
-                let cand = dp[prev_t]
-                    + decoder.segment_cost(from_key, to_key, prev_t, t)
-                    + decoder.align[to_key][t];
+                let base = dp[prev_t] + align_t;
+                if base >= best || base >= step_bound {
+                    continue;
+                }
+                let cand = base + decoder.segment_cost(from_key, to_key, prev_t, t);
                 if cand < best {
                     best = cand;
                 }
             }
-            if best.is_finite() {
+            if best < step_bound {
                 next_dp[t] = best;
                 next_active[next_len] = t;
                 next_len += 1;
+                if best < step_min {
+                    step_min = best;
+                }
             }
         }
         for &idx in &active[..active_len] {
             dp[idx] = f32::INFINITY;
         }
         if next_len == 0 {
-            return None;
+            // 若 `to_reach` 在 `min_prev` 之后本就无点可达则属几何不可达，否则是因为超出 `step_bound` 无损早退。
+            let has_any_target = if is_last_step {
+                min_prev < last_sample
+            } else {
+                start_idx < to_reach.len()
+            };
+            return if has_any_target && max_dp_cost.is_finite() {
+                DpOutcome::Pruned
+            } else {
+                DpOutcome::Unreachable
+            };
         }
         std::mem::swap(dp, next_dp);
         active[..next_len].copy_from_slice(&next_active[..next_len]);
         active_len = next_len;
         from_key = to_key;
+        if step_min >= step_bound {
+            for &idx in &active[..active_len] {
+                dp[idx] = f32::INFINITY;
+            }
+            return DpOutcome::Pruned;
+        }
     }
 
     let final_cost = dp[last_sample];
     for &idx in &active[..active_len] {
         dp[idx] = f32::INFINITY;
     }
-    final_cost.is_finite().then_some(final_cost)
+    if final_cost.is_finite() {
+        DpOutcome::Exact(final_cost)
+    } else if max_dp_cost.is_finite() {
+        DpOutcome::Pruned
+    } else {
+        DpOutcome::Unreachable
+    }
 }
 
-struct ShapeContext {
+pub(super) struct ShapeContext {
     centers: [(f32, f32); 8],
     iso_x: f32,
     iso_y: f32,
@@ -1164,6 +1245,35 @@ struct ShapeContext {
 }
 
 impl ShapeContext {
+    pub(super) fn from_decoder(
+        decoder: &NineKeyDecoder,
+        centers: [(f32, f32); 8],
+        iso_x: f32,
+        iso_y: f32,
+    ) -> Self {
+        let iso_centers: [(f32, f32); 8] = centers.map(|(x, y)| (x * iso_x, y * iso_y));
+        let iso_stroke_pts: Vec<(f32, f32)> = decoder
+            .samples
+            .iter()
+            .map(|s| (s.x * iso_x, s.y * iso_y))
+            .collect();
+        let pause_anchors = collect_nine_key_pause_anchors(&decoder.samples, iso_x, iso_y);
+        let corner_anchors = collect_nine_key_corner_anchors(&decoder.samples);
+        let stroke_cell_pts: Vec<(f32, f32)> = decoder.samples.iter().map(|s| (s.x, s.y)).collect();
+        let stroke_turns: Vec<f32> = decoder.samples.iter().map(|s| s.turn).collect();
+        Self::new(
+            &iso_stroke_pts,
+            iso_centers,
+            iso_x,
+            iso_y,
+            pause_anchors,
+            corner_anchors,
+            centers,
+            stroke_cell_pts,
+            stroke_turns,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         stroke_pts: &[(f32, f32)],
@@ -1310,12 +1420,14 @@ impl ShapeContext {
         if min_possible >= max_cost {
             return None;
         }
+        let max_eval_cost = max_cost - extra_pen;
         let sharp = self
-            .eval_template(key_coords, keys.len(), 0.0)
+            .eval_template(key_coords, keys.len(), 0.0, max_eval_cost)
             .map(|c| c + extra_pen);
+        let best_after_sharp = sharp.map_or(max_cost, |s| s.min(max_cost));
         if (is_preview && sharp.is_some_and(|s| s < 3.2))
             || sharp.is_some_and(|s| s < 2.2)
-            || min_possible + SHAPE_ROUNDED_BIAS >= max_cost
+            || min_possible + SHAPE_ROUNDED_BIAS >= best_after_sharp
         {
             return sharp;
         }
@@ -1326,6 +1438,7 @@ impl ShapeContext {
                 &rounded_buf[..rlen],
                 keys.len(),
                 SHAPE_ROUNDED_BIAS,
+                best_after_sharp - extra_pen,
             )
             .map(|c| c + extra_pen);
         match (sharp, rounded) {
@@ -1341,6 +1454,7 @@ impl ShapeContext {
         coords: &[(f32, f32)],
         klen: usize,
         extra_bias: f32,
+        max_eval_cost: f32,
     ) -> Option<f32> {
         let stroke_len = self.stroke_arc_len.max(0.5);
         let approx_len = polyline_arc_len(coords);
@@ -1348,14 +1462,36 @@ impl ShapeContext {
         if !(0.58..=1.72).contains(&ratio) {
             return None;
         }
-        let (word_raw, word_norm, word_dirs, word_len) = resample_polyline(coords);
-        let arc_pen = (word_len.max(0.5) / stroke_len).ln().abs() * SHAPE_ARC_RATIO_SCALE;
-        let shape_mse = banded_dtw_mse_bounded(&self.stroke_norm, &word_norm, 0.28);
-        if shape_mse > 0.28 {
+        let sc = coords[0];
+        let ec = coords[coords.len() - 1];
+        let start_d2 = (self.start_pt.0 - sc.0).powi(2) + (self.start_pt.1 - sc.1).powi(2);
+        let end_d2 = (self.end_pt.0 - ec.0).powi(2) + (self.end_pt.1 - ec.1).powi(2);
+        let endpoint_cost = (start_d2 + end_d2) * 1.45;
+        let arc_pen = ratio.ln().abs() * SHAPE_ARC_RATIO_SCALE;
+        let base_cost = SHAPE_BASE_BIAS
+            + extra_bias
+            + endpoint_cost
+            + arc_pen
+            + klen as f32 * LEX_KEY_STEP_COST;
+        if base_cost >= max_eval_cost {
             return None;
         }
-        let loc_mse = banded_dtw_mse_bounded(&self.stroke_raw, &word_raw, 2.8);
-        if loc_mse > 2.8 {
+        let (word_raw, word_norm, word_dirs, _word_len) = resample_polyline(coords);
+        let max_shape_mse = ((max_eval_cost - base_cost) / SHAPE_MSE_SCALE).min(0.28);
+        if max_shape_mse < 0.0 {
+            return None;
+        }
+        let shape_mse = banded_dtw_mse_bounded(&self.stroke_norm, &word_norm, max_shape_mse);
+        if shape_mse > max_shape_mse {
+            return None;
+        }
+        let after_shape = base_cost + shape_mse * SHAPE_MSE_SCALE;
+        let max_loc_mse = ((max_eval_cost - after_shape) / LOC_MSE_SCALE).min(2.8);
+        if max_loc_mse < 0.0 {
+            return None;
+        }
+        let loc_mse = banded_dtw_mse_bounded(&self.stroke_raw, &word_raw, max_loc_mse);
+        if loc_mse > max_loc_mse {
             return None;
         }
         let mut dir_mismatch = 0.0f32;
@@ -1365,20 +1501,8 @@ impl ShapeContext {
             dir_mismatch += (1.0 - dot).max(0.0);
         }
         let dir_mean = dir_mismatch / (SHAPE_POINTS - 1) as f32;
-        let sc = coords[0];
-        let ec = coords[coords.len() - 1];
-        let start_d2 = (self.start_pt.0 - sc.0).powi(2) + (self.start_pt.1 - sc.1).powi(2);
-        let end_d2 = (self.end_pt.0 - ec.0).powi(2) + (self.end_pt.1 - ec.1).powi(2);
-        let endpoint_cost = (start_d2 + end_d2) * 1.45;
-        let cost = SHAPE_BASE_BIAS
-            + extra_bias
-            + endpoint_cost
-            + arc_pen
-            + shape_mse * SHAPE_MSE_SCALE
-            + loc_mse * LOC_MSE_SCALE
-            + dir_mean * SHAPE_DIR_SCALE
-            + klen as f32 * LEX_KEY_STEP_COST;
-        cost.is_finite().then_some(cost)
+        let cost = after_shape + loc_mse * LOC_MSE_SCALE + dir_mean * SHAPE_DIR_SCALE;
+        (cost.is_finite() && cost < max_eval_cost).then_some(cost)
     }
 }
 
