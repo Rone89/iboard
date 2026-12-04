@@ -2573,6 +2573,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       guard let self, self.lastLetterTapTime > 0 else { return nil }
       return max(0, ProcessInfo.processInfo.systemUptime - self.lastLetterTapTime)
     }
+    // 启用 Gboard 风格平滑余弦衰减起滑曲线：消除 240ms 连打窗口边界阶跃，兼顾点按后防滚指与常态快滑跟手。
+    glideGesture.startThresholdCurve = .smoothDecay
     glideGesture.shouldAbortBeforeStarting = { [weak self] downKey in
       guard let self else { return false }
       if self.nineKeyHoldCallout != nil { return true }

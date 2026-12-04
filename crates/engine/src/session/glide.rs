@@ -1802,7 +1802,13 @@ impl InputSession {
             if let Some(trial) = self.extract_pure_quanpin_lattice_segments(Some(&curr_alts)) {
                 let lattice_res = self.run_quanpin_multi_stroke_lattice(&trial, PREVIEW_LIMIT, false);
                 if let Some(best_path) = lattice_res.first() {
-                    let reading = best_path.row.canonical_pinyin.to_string();
+                    // 26 键连续滑行实时预览读音返回当前这一笔的解码读音（保持与单笔预览契约一致），
+                    // 候选词列表则直接展示多笔词网格回溯拼接后的整句/跨笔整词结果。
+                    let reading = best_path
+                        .stroke_spellings
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| best_path.row.canonical_pinyin.to_string());
                     let words: Vec<String> = lattice_res
                         .into_iter()
                         .map(|item| item.row.word.to_string())

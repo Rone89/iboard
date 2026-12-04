@@ -978,4 +978,45 @@ final class GlideTypingTests: XCTestCase {
     ]
     XCTAssertEqual(tracker.detectAnchor(samples: nineKeyDwell, frames: frames), key5)
   }
+
+  func testSmoothDecayFastSwipeBlendAndTwentySixKeyMultiStrokePopUndo() throws {
+    let frames = Self.frames
+    let g = GlideTyping.letters.firstIndex(of: "g")!
+    let h = GlideTyping.letters.firstIndex(of: "h")!
+    let fastTarget = CGPoint(x: frames[h].minX + 5, y: frames[h].midY)
+    let fastDown = CGPoint(x: fastTarget.x - 19, y: frames[g].midY) // 0.633 倍键宽，介于快滑 0.56 与常态 0.72 之间
+
+    // 点按后 280ms（decay ≈ 0.095 < 0.25）：慢速滚滑仍拦截，主动快滑平滑切入起滑。
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: fastDown, current: fastTarget, frames: frames,
+      velocity: 140, timeSinceLastTap: 0.28, elapsedSinceDown: 0.03, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: fastDown, current: fastTarget, frames: frames,
+      velocity: 460, timeSinceLastTap: 0.28, elapsedSinceDown: 0.03, thresholdCurve: .smoothDecay
+    ))
+
+    // 通过真实 FFI 桥接验证 26 键两笔连续滑行与按笔撤回（pop_last_glide_stroke）。
+    let state = FileManager.default.temporaryDirectory
+      .appendingPathComponent("msime-glide-26-multi-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    _ = bridge.switch(toShuangpin: false)
+
+    let req1 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: Self.stroke("ni")))
+    let s1 = bridge.glide(req1)
+    XCTAssertTrue(s1.isHandled)
+    let firstEdit = s1.editingText
+    XCTAssertFalse(firstEdit.isEmpty)
+
+    let req2 = try XCTUnwrap(GlideTyping.request(frames: frames, samples: Self.stroke("hao")))
+    let s2 = bridge.glide(req2)
+    XCTAssertTrue(s2.isHandled)
+    XCTAssertTrue(s2.editingText.count > firstEdit.count)
+
+    let popped = bridge.segmentBackspace()
+    XCTAssertTrue(popped.isHandled)
+    XCTAssertEqual(popped.editingText, firstEdit)
+    _ = bridge.cancel()
+  }
 }
