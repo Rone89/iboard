@@ -769,6 +769,11 @@ impl Session {
         Ok(self.inner.pop_last_glide_stroke().map(result_for))
     }
 
+    /// 九键智能音节/候选退格，见 [`crate::Session::nine_key_segment_backspace`]。
+    pub fn nine_key_segment_backspace(&mut self) -> Result<Option<EngineResult>> {
+        Ok(self.inner.nine_key_segment_backspace().map(result_for))
+    }
+
     /// 滑行的一笔，见 [`crate::Session::glide`]。
     pub fn glide(
         &mut self,

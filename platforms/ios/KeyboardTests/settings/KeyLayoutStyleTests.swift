@@ -2896,12 +2896,14 @@ final class KeyLayoutStyleTests: XCTestCase {
 
     let initialButtons = visibleSpellingButtons()
     let initialRawTitles = initialButtons.compactMap { $0.configuration?.title }
-    XCTAssertTrue(initialRawTitles.contains("M") && initialRawTitles.contains("6"), "\(initialRawTitles)")
+    XCTAssertFalse(initialRawTitles.isEmpty)
+    XCTAssertTrue(initialRawTitles.allSatisfy(NineKeySpellingCyclePolicy.isSyllable), "\(initialRawTitles)")
+    XCTAssertFalse(initialRawTitles.contains("M") || initialRawTitles.contains("6"), "\(initialRawTitles)")
     let cyclableTitles = NineKeySpellingCyclePolicy.cyclableIndices(in: initialRawTitles).map { initialRawTitles[$0] }
     XCTAssertEqual(cyclableTitles, initialRawTitles)
     assertNoSelectedContainer(initialButtons)
 
-    // 连续按完一整圈再多按 1 下验证回绕（第 1 下命中第 0 项 ni，第 N 下命中 6，第 N+1 下回绕到 ni）：
+    // 连续按完一整圈再多按 1 下验证回绕（第 1 下命中第 0 项 ni，最后一项后回绕到 ni）：
     for step in 0...cyclableTitles.count {
       cycleButton.sendActions(for: .primaryActionTriggered)
       controller.view.layoutIfNeeded()
@@ -2912,17 +2914,6 @@ final class KeyLayoutStyleTests: XCTestCase {
         "多音节下按「选拼音」循环不得提前跳段或缩表")
       let expectedTitle = cyclableTitles[step % cyclableTitles.count]
       assertOnlySelectedHasContainer(currentButtons, expectedTitle: expectedTitle)
-      if expectedTitle == "6" {
-        let panel = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
-        let collection = try XCTUnwrap(descendants(panel).compactMap { $0 as? UICollectionView }.first)
-        collection.layoutIfNeeded()
-        XCTAssertEqual(collection.numberOfItems(inSection: 0), 1, "浏览到数字 6 时候选网格应只展示 6")
-        let cell = try XCTUnwrap(collection.cellForItem(at: IndexPath(item: 0, section: 0)))
-        let firstPanelCandidate = descendants(cell).compactMap { $0 as? UIButton }.first
-        let title = firstPanelCandidate?.configuration?.attributedTitle.map { String($0.characters) }
-          ?? firstPanelCandidate?.configuration?.title
-        XCTAssertEqual(title, "6", "浏览到数字 6 时候选首位应展示 6 而非误上屏")
-      }
     }
 
     // 浏览后再直接点顶栏中的具体拼音，正式锁定并推进到下一段拼音，且新段未选前不高亮容器。
@@ -3373,6 +3364,118 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertTrue(descendants(controller.view).contains {
       ($0 as? UIButton)?.configuration?.title == "q" && shown($0)
     })
+  }
+
+  /// 验证 iOS 原生九键：
+  /// 1) 多键可组合音节（如 `96`）顶栏只展示 `you/zou/yong/zong`，不展示 `W/X/Y/Z/9`；
+  /// 2) 纯声母多键（如 `99`）展示 `w/x/y/z` 并提供中文简拼与单字候选，逐位点选 `w`、`x` 进入输入框并支持退格取消重选；
+  /// 3) `746946` 已确认候选拼音（`pin'yin`）按删除键仅取消 `yin` 供重选 `946`，未确认候选拼音时按音节整段回删。
+  func testIOSNativeNineKeyMultiKeyFilteringDoubleNineAndBackspaceRules() throws {
+    let document = SidebarDocument()
+    try attach(document)
+    select(.nineKey)
+    XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
+    let controller = keyboard()
+    defer { controller.viewDidDisappear(false) }
+
+    let topSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
+    let deleteBtn = try button("iosNativeNineKeyDelete", in: controller)
+
+    func visibleTopSpellings() -> [UIButton] {
+      guard shown(topSpellingBar) else { return [] }
+      return descendants(topSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    }
+    func visibleStripCandidates() -> [String] {
+      descendants(controller.view)
+        .compactMap { $0 as? UIButton }
+        .filter { ($0.accessibilityIdentifier ?? "").hasPrefix("candidate-") && shown($0) }
+        .compactMap { $0.configuration?.attributedTitle.map { String($0.characters) } ?? $0.configuration?.title }
+    }
+
+    // 1. 按 `96`：只显示可组合拼音音节，不显示 W/X/Y/Z/9
+    for digit in ["9", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    let spellings96 = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(spellings96.contains("you") && spellings96.contains("zou"), "\(spellings96)")
+    XCTAssertFalse(
+      spellings96.contains(where: { ["W", "X", "Y", "Z", "9", "w", "x", "y", "z"].contains($0) }),
+      "96 顶栏只应展示可组合拼音音节：\(spellings96)")
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleTopSpellings(), [], "未确认 96 按一次退格应按音节整段清空")
+
+    // 2. 按 `99`：顶栏提供 `w/x/y/z`，候选栏展示中文候选词，点选 `w` -> `x` 依次进输入框，退格取消 `x`
+    for digit in ["9", "9"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleTopSpellings().compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
+    XCTAssertFalse(visibleStripCandidates().isEmpty, "99 必须展示中文候选词")
+
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "w" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "w")
+    let secondNineButtons = visibleTopSpellings()
+    XCTAssertEqual(secondNineButtons.compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
+    XCTAssertTrue(secondNineButtons.allSatisfy { !$0.isSelected }, "第二个 9 待选前不应误高亮")
+    XCTAssertFalse(visibleStripCandidates().isEmpty)
+
+    try XCTUnwrap(secondNineButtons.first { $0.configuration?.title == "x" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "w'x")
+    XCTAssertFalse(shown(topSpellingBar), "两段简拼均锁进输入框后顶栏隐藏")
+    XCTAssertTrue(visibleStripCandidates().contains("微信"), "\(visibleStripCandidates())")
+
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "w")
+    XCTAssertEqual(visibleTopSpellings().compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
+
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "")
+
+    // 3. `746946` 退格双行为：未确认按音节删；选完 `pin` + `yin` 后按退格先取消 `yin` 供重选 `946`
+    for digit in ["7", "4", "6", "9", "4", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("pin"), "未确认 746946 退一次应删掉 946 保留 746")
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(shown(topSpellingBar), "第二次退格应删掉剩余未确认音节 746")
+
+    for digit in ["7", "4", "6", "9", "4", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "pin" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "pin")
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "pin'yin")
+    XCTAssertFalse(shown(topSpellingBar))
+
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "pin", "选完 pin'yin 后按一次退格应取消 yin，输入框退回 pin")
+    let reopened946 = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(reopened946.contains("yin") && reopened946.contains("xin"), "应重新展开 946 的候选拼音供重选：\(reopened946)")
+
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "pin", "未重选 946 继续按退格应按音节删掉未确认的 946")
+    XCTAssertFalse(shown(topSpellingBar))
+
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.marked, "", "再次退格取消 pin 的锁定回到 746 待选态")
+    XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("pin"))
   }
 
   private func attach(_ controller: KeyboardViewController, _ name: String) {

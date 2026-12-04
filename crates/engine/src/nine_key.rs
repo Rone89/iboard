@@ -9,6 +9,7 @@ mod glide_lexicon;
 mod glide_lm;
 mod glide_prune;
 mod grid_helpcode;
+mod syllable_edit;
 
 pub(crate) use glide::is_nine_key_geometry;
 
@@ -996,19 +997,23 @@ impl NineKeySession {
                 return KeyResult::committed(char::from(digit).to_string());
             }
             Choice::Letter(letter) => {
-                let previous_initial = self.initial;
-                self.initial = Some(Initial {
-                    letter,
-                    typed: self.digits.len(),
-                    splits: self.splits.len(),
-                });
-                if browse {
-                    let choices =
-                        preserved_choices.unwrap_or_else(|| std::mem::take(&mut self.spellings));
-                    self.browse_spelling = Some(BrowseSpelling::Letter {
-                        choices,
-                        previous_initial,
+                let choices =
+                    preserved_choices.unwrap_or_else(|| std::mem::take(&mut self.spellings));
+                if self.should_lock_single_consonant(browse, &choices) {
+                    self.lock_single_consonant(letter, choices);
+                } else {
+                    let previous_initial = self.initial;
+                    self.initial = Some(Initial {
+                        letter,
+                        typed: self.digits.len(),
+                        splits: self.splits.len(),
                     });
+                    if browse {
+                        self.browse_spelling = Some(BrowseSpelling::Letter {
+                            choices,
+                            previous_initial,
+                        });
+                    }
                 }
             }
             Choice::Syllable => {
@@ -1920,6 +1925,7 @@ impl NineKeySession {
         let starts_right =
             |piece: &str| initial.is_none_or(|letter| piece.as_bytes().first() == Some(&letter));
         let dictionary_options = self.dictionary_options();
+        let mut has_combinable_syllables = false;
         let mut alternatives = std::mem::take(&mut self.path_buffer);
         let alternatives = if remaining.is_empty() {
             self.spellings.clear();
@@ -1938,6 +1944,7 @@ impl NineKeySession {
                 &mut self.spellings,
                 &mut self.spelling_match_indices,
             );
+            has_combinable_syllables = !self.spellings.is_empty();
             self.spellings.retain(|syllable| starts_right(syllable));
             // 本段正好是最近一笔滑行落入的未锁定数字串时，把同路径因重键折叠而落选的合法拼音（如 `2→4` 的 `cai`/`bai`/`chi`）一并放进「选拼音」栏。
             if !self.glide_alt_spellings.is_empty()
@@ -1979,6 +1986,15 @@ impl NineKeySession {
                     .filter(|spelling| grid.syllable_code_len(spelling) <= remaining.len())
                     .map(|spelling| vec![spelling.clone()]),
             );
+            syllable_edit::append_single_initial_fallback_paths(
+                grid,
+                &self.locked,
+                remaining,
+                splits,
+                has_combinable_syllables,
+                initial,
+                &mut alternatives,
+            );
             // 若剩余数字无法拼出任何合法音节前缀（如 `64426` 切到单字母 `o` 后剩余 `4426`），回退查询已锁定的音节前缀，保证候选不闪空。
             if alternatives.is_empty() && !self.locked.is_empty() {
                 alternatives.push(Vec::new());
@@ -1988,6 +2004,10 @@ impl NineKeySession {
 
         let mut locked_key = String::new();
         append_path_key(&mut locked_key, "", &self.locked);
+        let has_locked_consonant = self
+            .locked
+            .iter()
+            .any(|seg| syllable_edit::is_locked_single_consonant(seg));
         // 按切分查出的词库行的 `pinyin` 换成它覆盖的那段数字：同样长度的行共用一份，一次刷新上千行只按不同的覆盖长度各申请一次。简拼行和九键双拼的整词行另在下面就地改写自己独占的缓冲区，本来就不申请。
         let mut covered_digits = CoveredDigits::new(&self.digits);
         let mut dictionary = self
@@ -2039,7 +2059,12 @@ impl NineKeySession {
                     return false;
                 }
                 let matched = if fuzzy { pinyin } else { canonical };
-                if !agrees_with_locked(matched, &locked_key) {
+                let locked_ok = if has_locked_consonant {
+                    syllable_edit::agrees_with_locked_segments(matched, &self.locked)
+                } else {
+                    agrees_with_locked(matched, &locked_key)
+                };
+                if !locked_ok {
                     return false;
                 }
                 if let Some(letter) = initial {
@@ -2054,8 +2079,13 @@ impl NineKeySession {
                 }
                 if cached && filter_dominated {
                     if let Some(best) = leading_rank(&leading, &candidates, word) {
-                        let Some(covered) = grid.matching_code_prefix_len(matched, &self.digits)
-                        else {
+                        let Some(covered) = syllable_edit::covered_prefix_len(
+                            grid,
+                            matched,
+                            &self.digits,
+                            path,
+                            &self.locked,
+                        ) else {
                             return false;
                         };
                         // 只查已接纳的前页结果；本页内的同词仍由 `push_ranked` 处理。
@@ -2085,7 +2115,13 @@ impl NineKeySession {
                     canonical.as_str()
                 };
                 // 组码覆盖只算一次；九键双拼的既有实现会申请临时编码。
-                let Some(covered) = grid.matching_code_prefix_len(matched, &self.digits) else {
+                let Some(covered) = syllable_edit::covered_prefix_len(
+                    grid,
+                    matched,
+                    &self.digits,
+                    path,
+                    &self.locked,
+                ) else {
                     continue;
                 };
                 // 词库行与缓存共享，整段换新比在共享的那份上清空再写少一次复制。
@@ -2133,10 +2169,15 @@ impl NineKeySession {
             }
         }
         let mut boost = None;
-        if let Some(codes) = initials
-            .then(|| initials_codes(grid, remaining, INITIALS_CODE_LIMIT))
-            .flatten()
-        {
+        if let Some(codes) = syllable_edit::constrained_initials_codes(
+            grid,
+            &self.locked,
+            remaining,
+            splits,
+            has_combinable_syllables,
+            initial,
+            INITIALS_CODE_LIMIT,
+        ) {
             // 用户用过的词（个人上下文模型里有计数，26 键选的也算）不能被按权重的截断截掉（#6185）：模型有记录时多扫一些行，用过的先留下。学习或个人上下文关掉时不读个人数据，与 26 键的 `personal_context_applies` 相同。
             let personal =
                 self.learning && self.personal_context && !dictionary.personal_model().is_empty();
@@ -2149,13 +2190,20 @@ impl NineKeySession {
             };
             let mut rows = if personal {
                 dictionary.query_jianpin_codes_per_table(&codes, INITIALS_SCAN_LIMIT)
-            } else if shuangpin.is_some() {
+            } else if shuangpin.is_some() || !self.locked.is_empty() {
                 dictionary.query_jianpin_codes(&codes, INITIALS_SCAN_LIMIT)
             } else {
                 dictionary.query_jianpin_codes(&codes, INITIALS_ROW_LIMIT)
             };
             if let Some(table) = shuangpin {
                 rows.retain(|row| table.spells_initials(&row.canonical_pinyin, remaining));
+                if !personal {
+                    rows.truncate(INITIALS_ROW_LIMIT);
+                }
+            } else if !self.locked.is_empty() {
+                rows.retain(|row| {
+                    syllable_edit::agrees_with_locked_segments(&row.canonical_pinyin, &self.locked)
+                });
                 if !personal {
                     rows.truncate(INITIALS_ROW_LIMIT);
                 }

@@ -40,8 +40,9 @@ enum NineKeySpellingCyclePolicy {
   }
 
   /// 为 iOS 原生九键顶栏投影要展示的候选拼音列表：
-  /// - 单键态（未锁定数字只有 1 位）与系统原生九键一致，仅展示当前键可作拼音起头的单字母（小写，如 `5`→`j | k | l`、`6`→`m | n | o`、`8`→`t`），不塞入 2+ 字母的未键入预测补全音节；
-  /// - 2 键及以上保持引擎完整候选列表。
+  /// - 单键态（未锁定数字只有 1 位）与系统原生九键一致，仅展示当前键可作拼音起头的单字母（小写，如 `5`→`j | k | l`、`6`→`m | n | o`、`8`→`t`）；
+  /// - 多键态若能组合成合法拼音音节（如 `96`→`you | zou | yong | zong`），仅展示可组合的拼音音节，不再展示末尾的 `W/X/Y/Z/9`；
+  /// - 多键纯声母无组合音节态（如 `99`）回退展示当前首键小写声母 `w | x | y | z`。
   static func nativeDisplayedItems(
     from spellings: [String],
     preedit: String,
@@ -62,6 +63,20 @@ enum NineKeySpellingCyclePolicy {
       if !letters.isEmpty {
         return letters
       }
+    }
+    let syllables = spellings.enumerated().compactMap { index, raw -> DisplayedItem? in
+      guard isSyllable(raw) else { return nil }
+      return DisplayedItem(title: raw, raw: raw, engineIndex: index)
+    }
+    if !syllables.isEmpty {
+      return syllables
+    }
+    let letters = spellings.enumerated().compactMap { index, raw -> DisplayedItem? in
+      guard isLetter(raw) else { return nil }
+      return DisplayedItem(title: raw.lowercased(), raw: raw, engineIndex: index)
+    }
+    if !letters.isEmpty {
+      return letters
     }
     return spellings.enumerated().map { index, raw in
       DisplayedItem(title: raw, raw: raw, engineIndex: index)
@@ -160,48 +175,70 @@ enum NineKeySpellingCyclePolicy {
 
   private static let singleVowelSyllables: Set<String> = ["a", "o", "e"]
 
-  /// 判断单段 `preedit` 分片是否已是用户选定锁定的完整拼音音节（排除含未锁定数字段及单键声母首字母限定）。
+  /// 判断单段 `preedit` 分片是否已是用户选定锁定的拼音分片（含完整音节及多键简拼锁定的单声母，排除未锁定数字段、单键首字母限定与原地浏览中的临时段）。
   private static func isLockedSyllableSegment(
     _ segment: Substring,
+    isLastSegment: Bool,
     editingText: String,
-    lastChosenIsLetter: Bool
+    lastChosenIsLetter: Bool,
+    isBrowsing: Bool
   ) -> Bool {
     guard !segment.isEmpty else { return false }
     let allLowercaseASCII = segment.utf8.allSatisfy { (97...122).contains($0) }
     guard allLowercaseASCII else { return false }
     if segment.utf8.count >= 2 {
-      return true
+      return !(isBrowsing && isLastSegment)
     }
     if editingText.count == 1 && lastChosenIsLetter {
       return false
     }
-    return singleVowelSyllables.contains(String(segment))
+    if isBrowsing && isLastSegment && lastChosenIsLetter {
+      return false
+    }
+    return singleVowelSyllables.contains(String(segment)) || editingText.count >= 2
   }
 
-  /// 当前九键组字是否仍有尚未锁定为完整拼音音节的按键段（用于决定顶栏候选拼音行是否继续展示待选音节）。
+  /// 当前九键组字是否仍有尚未锁定为候选拼音的按键段（用于决定顶栏候选拼音行是否继续展示待选音节）。
   static func hasPendingSpellingSelection(
     preedit: String,
     editingText: String = "",
-    lastChosenIsLetter: Bool = false
+    lastChosenIsLetter: Bool = false,
+    isBrowsing: Bool = false
   ) -> Bool {
     let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
     guard !parts.isEmpty else { return false }
-    return parts.contains { part in
-      !isLockedSyllableSegment(part, editingText: editingText, lastChosenIsLetter: lastChosenIsLetter)
+    let lastIndex = parts.count - 1
+    return parts.enumerated().contains { index, part in
+      !isLockedSyllableSegment(
+        part,
+        isLastSegment: index == lastIndex,
+        editingText: editingText,
+        lastChosenIsLetter: lastChosenIsLetter,
+        isBrowsing: isBrowsing
+      )
     }
   }
 
-  /// 提取九键组字中「已明确选定」的前缀文本（含已选前段汉字 `phrasePrefix` 与已点选锁定的拼音音节，供写入宿主输入框 `markedText`）；
+  /// 提取九键组字中「已明确选定」的前缀文本（含已选前段汉字 `phrasePrefix` 与已点选锁定的拼音段，供写入宿主输入框 `markedText`）；
   /// 尚未选定拼音的原始按键段不写入输入框。
   static func lockedInlineMarkedText(
     phrasePrefix: String,
     preedit: String,
     editingText: String = "",
-    lastChosenIsLetter: Bool = false
+    lastChosenIsLetter: Bool = false,
+    isBrowsing: Bool = false
   ) -> String {
+    let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
+    let lastIndex = parts.count - 1
     var lockedSyllables: [String] = []
-    for part in preedit.split(separator: "'", omittingEmptySubsequences: true) {
-      guard isLockedSyllableSegment(part, editingText: editingText, lastChosenIsLetter: lastChosenIsLetter) else {
+    for (index, part) in parts.enumerated() {
+      guard isLockedSyllableSegment(
+        part,
+        isLastSegment: index == lastIndex,
+        editingText: editingText,
+        lastChosenIsLetter: lastChosenIsLetter,
+        isBrowsing: isBrowsing
+      ) else {
         break
       }
       lockedSyllables.append(String(part))

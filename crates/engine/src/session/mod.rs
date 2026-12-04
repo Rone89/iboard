@@ -224,6 +224,9 @@ impl Session {
     ///（供 `SegmentCommand::Backspace` 优先调用）；不命中时返回 `None` 交由常规音节/逐字退格处理。
     pub fn pop_last_glide_stroke(&mut self) -> Option<KeyResult> {
         let result = if self.nine_key.active() {
+            if self.nine_key.has_spelling_undo_at_end() {
+                return None;
+            }
             self.nine_key.pop_last_glide_stroke()?
         } else {
             self.input.pop_last_glide_stroke()?
@@ -232,6 +235,21 @@ impl Session {
         self.prediction.clear();
         self.input.pending_touch = None;
         Some(result)
+    }
+
+    /// 九键组字下的音节/候选智能退格（供 `SegmentCommand::Backspace` 调用）：
+    /// 末尾存在已确认候选拼音/浏览态/首字母限定时单步撤销确认保留数字供重选；否则按笔或按未确认音节删除。
+    pub fn nine_key_segment_backspace(&mut self) -> Option<KeyResult> {
+        if !self.nine_key.active() {
+            return None;
+        }
+        if !self.nine_key.has_spelling_undo_at_end() {
+            if let Some(result) = self.nine_key.pop_last_glide_stroke() {
+                return Some(self.after_nine_key(result));
+            }
+        }
+        let result = self.nine_key.backspace_syllable_or_undo();
+        Some(self.after_nine_key(result))
     }
 
     /// 只读实时滑行预览：不改动正在进行的组字、预测或学习状态，返回当前轨迹最可能的读音与顶栏候选。

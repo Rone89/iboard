@@ -7943,10 +7943,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 当全部音节均已点选锁定进宿主输入框（且未处于底部「选拼音」原地循环浏览态）、展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容，确保已选拼音只在输入框显示而不在候选栏重复出现。
   private var showsNativeNineKeyTopSpellingBar: Bool {
     let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+    let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
     let hasPendingSpelling = NineKeySpellingCyclePolicy.hasPendingSpellingSelection(
       preedit: currentNineKeyPreedit,
       editingText: currentNineKeyEditingText,
-      lastChosenIsLetter: lastChosenIsLetter
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
     )
     return usesNativeNineKeyTopSpellingRow
       && stripShowsCandidates
@@ -10795,7 +10797,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
       }
     }
-    let snapshot = usesSyllableBackspace
+    // 九键组字智能回删（iOS 原生九键常驻生效，标准九键跟随「按音节回删」开关）：
+    // 已确认候选拼音时仅取消最后一次候选拼音保留对应按键供重选；未确认候选拼音时按音节整段删除。
+    let usesNineKeySyllableBackspace = hasComposition
+      && isChineseMode
+      && !isInLocalMode
+      && inputScheme == .nineKey
+      && (usesNativeNineKeyTopSpellingRow
+        || GlideCompositionOriginTracker.shouldUseSyllableBackspace(
+          enabled: TouchBackspaceSyllablePreference.isEnabled,
+          glideOnly: TouchBackspaceSyllablePreference.glideOnly,
+          editsBySyllable: true,
+          glideAtCaret: false))
+    let snapshot = (usesSyllableBackspace || usesNineKeySyllableBackspace)
       ? session.segmentBackspace()
       : session.handleBackspace()
     if !snapshot.isHandled {
@@ -11867,11 +11881,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       inlineCompositionText = ""
     } else if isChineseMode && !isInLocalMode && inputScheme.isMandarinNineKey {
       let lastIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+      let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
       inlineCompositionText = NineKeySpellingCyclePolicy.lockedInlineMarkedText(
         phrasePrefix: snapshot.phrasePrefix,
         preedit: snapshot.preedit,
         editingText: snapshot.editingText,
-        lastChosenIsLetter: lastIsLetter
+        lastChosenIsLetter: lastIsLetter,
+        isBrowsing: isBrowsing
       )
     } else if !suppressesInlineComposition {
       inlineCompositionText = InlineCompositionPolicy.markedText(
@@ -12003,9 +12019,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         NineKeyGlideTraceRecorder.shared.recordOutcome(
           strokeId: strokeId, action: "spelling", index: idx, spelling: chosen, preedit: snapshot.preedit)
       }
+      let hasUnlockedDigits = snapshot.preedit.utf8.contains { (48...57).contains($0) }
+      let firstDigitPartStartsWithChosen: Bool = {
+        guard let chosen else { return false }
+        let lowered = chosen.lowercased()
+        if snapshot.editingText.count == 1 && snapshot.preedit == lowered { return true }
+        let firstDigitPart = snapshot.preedit
+          .split(separator: "'")
+          .first { $0.utf8.contains { (48...57).contains($0) } }
+        return firstDigitPart?.hasPrefix(lowered) == true
+      }()
       if let chosen,
          snapshot.nineKeySpellings == previousSpellings
-           || (NineKeySpellingCyclePolicy.isLetter(chosen) && snapshot.nineKeySpellings.contains(chosen)) {
+           || (NineKeySpellingCyclePolicy.isLetter(chosen)
+             && snapshot.nineKeySpellings.contains(chosen)
+             && (!hasUnlockedDigits || firstDigitPartStartsWithChosen)) {
         lastChosenNineKeySpelling = (chosen, snapshot.nineKeySpellings, snapshot.preedit, false, wasSingleDigit)
       } else {
         lastChosenNineKeySpelling = nil

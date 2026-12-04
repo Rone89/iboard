@@ -716,6 +716,11 @@ impl InputEngine for Session {
     }
     fn segment_command(&mut self, command: SegmentCommand) -> Result<EngineResult, RuntimeError> {
         if matches!(command, SegmentCommand::Backspace) {
+            if let Some(result) = Session::nine_key_segment_backspace(self)
+                .map_err(|error| RuntimeError::Engine(error.to_string()))?
+            {
+                return Ok(result);
+            }
             if let Some(result) = Session::pop_last_glide_stroke(self)
                 .map_err(|error| RuntimeError::Engine(error.to_string()))?
             {
