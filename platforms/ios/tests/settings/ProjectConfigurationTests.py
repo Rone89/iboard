@@ -298,7 +298,7 @@ class ProjectConfigurationTests(unittest.TestCase):
         notices = about[about.index("private static let all = ["):]
         first = re.search(r"LicenseNotice\(file: \"([^\"]+)\"", notices)
         self.assertEqual(first.group(1), "LICENSE")
-        self.assertIn('LicenseNotice(file: "LICENSE", title: "iBoard", detail: "基于水杉输入法（msime）与拼音词库 · GPL-3.0", fileExtension: "")', about)
+        self.assertIn('LicenseNotice(file: "LICENSE", title: "iBoard", detail: "基于开源输入法 msime 与拼音词库 · GPL-3.0", fileExtension: "")', about)
         # 键盘扩展不带第二份：它没有许可页，和 App 一起安装。
         self.assertEqual(source_path_blocks(targets["MSIMEKeyboardExtension"], path), [])
 
@@ -484,15 +484,14 @@ class ProjectConfigurationTests(unittest.TestCase):
     def test_about_and_download_links_use_the_shared_client_repository(self):
         source = (IOS_ROOT / "App/Sources/settings/AboutAndDownloadViews.swift").read_text()
         feedback = (IOS_ROOT / "App/Sources/settings/HelpAndFeedbackViews.swift").read_text()
-        self.assertEqual(source.count('"msime"'), 1)
+        self.assertNotIn("DesktopDownloadView", source)
         self.assertNotIn("MSIME-Apple", source)
         self.assertNotIn("MSIME-Windows", source)
         self.assertNotIn("MSIME-Linux", source)
-        self.assertEqual(
-            source.count("https://github.com/metasequoiaime/msime")
-            + feedback.count("https://github.com/metasequoiaime/msime"),
-            2,
-        )
+        self.assertNotIn("https://github.com/metasequoiaime/msime", source)
+        self.assertNotIn("https://github.com/metasequoiaime/msime", feedback)
+        self.assertEqual(source.count("https://github.com/Rone89/iboard"), 1)
+        self.assertEqual(feedback.count("https://github.com/Rone89/iboard"), 1)
         project = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
         self.assertIn("path = HelpAndFeedbackViews.swift", project)
         self.assertEqual(project.count("HelpAndFeedbackViews.swift in Sources"), 2)
@@ -555,7 +554,11 @@ class ProjectConfigurationTests(unittest.TestCase):
         project = (IOS_ROOT / "project.yml").read_text()
         blocks = dict(target_blocks(project))
         # 当前 iBoard 精简构建不内嵌 SherpaOnnxC.xcframework，且 LocalSpeechRecognizer.swift 经 #if canImport(SherpaOnnxC) 安全降级。
-        self.assertEqual([name for name, body in blocks.items() if "SherpaOnnxC" in body], [])
+        non_comment = {
+            name: "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
+            for name, body in blocks.items()
+        }
+        self.assertEqual([name for name, body in non_comment.items() if "SherpaOnnxC" in body], [])
         app = blocks["MSIMEApp"]
         self.assertIn("INFOPLIST_KEY_NSSpeechRecognitionUsageDescription:", app)
         importers = sorted(path.name for path in (IOS_ROOT / "App").rglob("*.swift") if "import SherpaOnnxC" in path.read_text())

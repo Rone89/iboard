@@ -48,13 +48,6 @@ struct HelpView: View {
         HelpItem(term: "更新后行为变了", detail: "在 App Store 确认已是最新版本，词库随版本更新。")
       }
       .designRow()
-      Section("更多") {
-        Link(destination: URL(string: "https://msime.app/docs/")!) {
-          SettingsRowLabel(title: "完整文档", detail: "msime.app，在浏览器里打开",
-                           symbol: "book.fill")
-        }
-      }
-      .designRow()
     }
     .designPage()
     .navigationTitle("使用帮助")
@@ -68,7 +61,6 @@ struct FeedbackView: View {
     case bug = "问题", suggestion = "建议", dictionary = "词库纠错"
   }
 
-  static let qqGroup = "829919142"
   private static let maximumDetail = 500
 
   @State private var kind = Kind.bug
@@ -113,20 +105,6 @@ struct FeedbackView: View {
           }
           .buttonStyle(PressFillButtonStyle())
           .accessibilityIdentifier("feedbackDiagnosticLogLink")
-        }
-        // 与 Windows 和 macOS 反馈页列出的渠道相同。
-        DesignGroup(title: "交流") {
-          DesignInlineButtonRow(title: "QQ 交流群", subtitle: "群号：\(Self.qqGroup)", info: "日常交流与测试反馈",
-                                buttonTitle: "复制群号", doneTitle: "已复制", identifier: "feedbackQQGroup") {
-            UIPasteboard.general.string = Self.qqGroup
-            ToastCenter.shared.show("已复制群号")
-          }
-          DesignDivider()
-          Link(destination: URL(string: "https://t.me/msimegroup")!) {
-            DesignNavRowLabel(title: "Telegram 群组", subtitle: "t.me/msimegroup", info: "面向国际用户和开发者")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("feedbackTelegram")
         }
       }
       .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 28)
@@ -232,7 +210,7 @@ struct FeedbackView: View {
   private func submit() {
     guard !trimmedDetail.isEmpty else { return }
     let body = String(report().prefix(4000))
-    var components = URLComponents(string: "https://github.com/metasequoiaime/msime/issues/new")
+    var components = URLComponents(string: "https://github.com/Rone89/iboard/issues/new")
     components?.queryItems = [
       URLQueryItem(name: "title", value: kind.rawValue),
       URLQueryItem(name: "body", value: body)

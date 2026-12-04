@@ -117,7 +117,7 @@ enum AppThemePalette {
     refresh()
   }
 
-  /// 清除所选主题，让应用和键盘回到水杉四季，供重置所有设置使用。
+  /// 清除所选主题，让应用和键盘回到四季默认主题，供重置所有设置使用。
   static func resetToDefault() {
     defaults?.removeObject(forKey: storageKey)
     refresh()
@@ -147,7 +147,7 @@ enum AppThemePalette {
     switch season {
     case "spring": return "春芽"
     case "summer": return "夏荫"
-    case "autumn": return "秋杉"
+    case "autumn": return "秋叶"
     case "winter": return "冬雪"
     default: return season
     }

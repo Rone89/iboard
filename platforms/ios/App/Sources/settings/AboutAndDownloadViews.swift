@@ -1,138 +1,6 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 其他平台下载
-
-/// 「其他平台下载」里的一个平台行。`release` 是下载页接受的平台键。
-private struct DownloadPlatform: Identifiable {
-  let name: String
-  let symbol: String
-  let meta: String
-  let release: String
-  var isCurrentDevice = false
-
-  var id: String { name }
-}
-
-struct DesktopDownloadView: View {
-  private static let downloadPage = URL(string: "https://msime.app/download/")!
-  private static let downloadLabel = "msime.app/download"
-  /// 每个安装包也都附在共享客户端仓库的 releases 里。
-  private static let repository = "msime"
-  private static let releases = URL(string: "https://github.com/metasequoiaime/\(repository)/releases")!
-
-  @Environment(\.openURL) private var openURL
-  @State private var copied = false
-
-  private static let desktops = [
-    DownloadPlatform(name: "HarmonyOS 2in1", symbol: "laptopcomputer", meta: "电脑与平板二合一 · 从源码构建", release: "harmony-pc"),
-    DownloadPlatform(name: "Windows", symbol: "pc", meta: "TSF 输入法 · GitHub 发布页下载", release: "windows"),
-    DownloadPlatform(name: "macOS", symbol: "laptopcomputer", meta: "InputMethodKit · 自带自动更新", release: "macos"),
-    DownloadPlatform(name: "Linux", symbol: "desktopcomputer", meta: "IBus 与 Fcitx5 · DEB、RPM 与 TGZ", release: "linux")
-  ]
-
-  private var mobiles: [DownloadPlatform] {
-    let pad = UIDevice.current.userInterfaceIdiom == .pad
-    return [
-      DownloadPlatform(name: "iOS", symbol: "iphone", meta: "TestFlight 测试版", release: "ios", isCurrentDevice: !pad),
-      DownloadPlatform(name: "iPadOS", symbol: "ipad.landscape", meta: "与 iPhone 共用同一个 TestFlight", release: "ios", isCurrentDevice: pad),
-      DownloadPlatform(name: "Android", symbol: "smartphone", meta: "各版本的 APK 在 GitHub 发布页", release: "android"),
-      DownloadPlatform(name: "HarmonyOS", symbol: "smartphone", meta: "从源码构建", release: "harmony")
-    ]
-  }
-
-  var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 24) {
-        linkCard
-        DesignGroup(title: "电脑", radius: MetasequoiaTheme.tabCardRadius) { rows(Self.desktops) }
-        DesignGroup(title: "手机和平板", radius: MetasequoiaTheme.tabCardRadius) { rows(mobiles) }
-        Link(destination: Self.releases) {
-          Text("在 GitHub 发布页查看所有版本").font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.accent)
-        }
-        .padding(.horizontal, 16)
-        .accessibilityIdentifier("desktopReleaseLink")
-      }
-      .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 28)
-      .frame(maxWidth: 760)
-      .frame(maxWidth: .infinity)
-    }
-    .designCanvasBackground()
-    .navigationTitle("其他平台下载").navigationBarTitleDisplayMode(.inline)
-  }
-
-  /// 「在电脑上打开」：`accentSoft` 卡片上的下载页地址，带一个复制胶囊按钮。
-  private var linkCard: some View {
-    HStack(spacing: 14) {
-      Image(systemName: "link").font(.system(size: 20, weight: .semibold))
-        .foregroundStyle(MetasequoiaTheme.onAccent)
-        .frame(width: 44, height: 44)
-        .background(MetasequoiaTheme.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        Text("在电脑上打开").font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
-        Text(Self.downloadLabel).designSubtext()
-      }
-      .accessibilityElement(children: .combine)
-      Spacer(minLength: 8)
-      Button {
-        UIPasteboard.general.url = Self.downloadPage
-        copied = true
-        ToastCenter.shared.show("已复制下载链接")
-      } label: {
-        DesignPillLabel(title: copied ? "已复制" : "复制链接", style: .filled, size: .page)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel(copied ? "已复制下载页链接" : "复制下载页链接")
-      .accessibilityIdentifier("copyDesktopDownloadLink")
-    }
-    .padding(16)
-    .background(MetasequoiaTheme.accentSoft, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-  }
-
-  @ViewBuilder private func rows(_ platforms: [DownloadPlatform]) -> some View {
-    ForEach(Array(platforms.enumerated()), id: \.element.id) { index, platform in
-      if index > 0 { DesignDivider(leading: 66) }
-      row(platform)
-    }
-  }
-
-  private func row(_ platform: DownloadPlatform) -> some View {
-    HStack(spacing: 14) {
-      Image(systemName: platform.symbol).font(.system(size: 17))
-        .foregroundStyle(.primary)
-        .frame(width: 36, height: 36)
-        .background(MetasequoiaTheme.segBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(platform.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(.primary)
-        Text(platform.meta).font(.system(size: 12)).foregroundStyle(MetasequoiaTheme.sub)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .accessibilityElement(children: .combine)
-      Spacer(minLength: 8)
-      if platform.isCurrentDevice {
-        DesignPillLabel(title: "当前设备", style: .neutral, size: .page)
-      } else {
-        Button { openURL(Self.releaseURL(platform.release)) } label: {
-          DesignPillLabel(title: "获取", size: .page)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("获取，\(platform.name)")
-      }
-    }
-    .padding(.horizontal, 16).padding(.vertical, 10)
-    .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
-  }
-
-  /// 定位到某个平台分区的下载页，与 Android「其他平台下载」打开的地址相同。
-  private static func releaseURL(_ release: String) -> URL {
-    var components = URLComponents(url: downloadPage, resolvingAgainstBaseURL: false)!
-    components.queryItems = [URLQueryItem(name: "release", value: release)]
-    return components.url!
-  }
-}
-
 // MARK: - 关于
 
 /// 本应用在 App Store 上的条目，从 iTunes lookup API 读取：用于写评价链接的 id、在售版本和商店页面。
@@ -204,13 +72,8 @@ struct AboutView: View {
       VStack(spacing: 24) {
         hero
         DesignCard(radius: MetasequoiaTheme.tabCardRadius) {
-          Link(destination: URL(string: "https://msime.app/")!) {
-            SettingsNavigationLabel(title: "官网", value: "msime.app")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          DesignDivider()
           Link(destination: URL(string: "https://msime.app/privacy/")!) {
-              SettingsNavigationLabel(title: "隐私政策")
+            SettingsNavigationLabel(title: "隐私政策")
           }
           .buttonStyle(PressFillButtonStyle())
           if noticeCount > 0 {
@@ -222,8 +85,8 @@ struct AboutView: View {
             .accessibilityIdentifier("aboutLicensesLink")
           }
           DesignDivider()
-          Link(destination: URL(string: "https://github.com/metasequoiaime/msime")!) {
-              SettingsNavigationLabel(title: "源代码", value: "GitHub")
+          Link(destination: URL(string: "https://github.com/Rone89/iboard")!) {
+            SettingsNavigationLabel(title: "源代码", value: "GitHub")
           }
           .buttonStyle(PressFillButtonStyle())
           if let review = listing?.reviewURL {
@@ -340,7 +203,7 @@ private struct LicenseNotice: Identifiable {
 
   private static let all = [
     // 本应用和键盘扩展里拼音词库的 rime-ice 数据都按 GPL-3.0 分发，排在第一项。
-    LicenseNotice(file: "LICENSE", title: "iBoard", detail: "基于水杉输入法（msime）与拼音词库 · GPL-3.0", fileExtension: ""),
+    LicenseNotice(file: "LICENSE", title: "iBoard", detail: "基于开源输入法 msime 与拼音词库 · GPL-3.0", fileExtension: ""),
     LicenseNotice(file: "GlideEngine-LICENSE", title: "GlideBeam 滑行引擎", detail: "来自 GlideKeyboard · MIT", fileExtension: ".txt"),
     LicenseNotice(file: "GlideEngine-NOTICE", title: "GlideBeam 词典数据", detail: "滑行与拼音词库来源 · CC BY-SA 4.0 等", fileExtension: ".txt"),
     LicenseNotice(file: "MLKit-NOTICES", title: "Google ML Kit", detail: "手写识别 · 第三方声明"),

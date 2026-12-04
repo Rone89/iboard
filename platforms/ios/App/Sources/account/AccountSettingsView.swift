@@ -354,13 +354,6 @@ struct AccountSettingsView: View {
 
   private var moreGroup: some View {
     MeGroup(title: nil) {
-      // 沿用本仓库原来页面上的入口：桌面版从这里下载，上游的账号页没有对应的入口可以继承。
-      NavigationLink { DesktopDownloadView() } label: {
-        MeRow(symbol: "arrow.down.to.line", title: "其他平台下载", value: "7 个平台")
-      }
-      .buttonStyle(PressFillButtonStyle())
-      .accessibilityIdentifier("desktopDownloadLink")
-      MeDivider()
       NavigationLink { FeedbackView() } label: {
         MeRow(symbol: "person.bubble.fill", title: "帮助与反馈")
       }

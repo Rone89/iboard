@@ -40,7 +40,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(field.waitForExistence(timeout: 10))
     field.tap()
     let toolbar = app.buttons["moreShortcut"]
-    XCTAssertTrue(toolbar.waitForExistence(timeout: 10), "请预先启用水杉系统键盘")
+    XCTAssertTrue(toolbar.waitForExistence(timeout: 10), "请预先启用 iBoard 系统键盘")
     app.buttons["schemeButton"].tap()
     let card = app.buttons["schemeCard-cantonese"]
     let grid = app.descendants(matching: .any)["schemePickerScroll"].firstMatch
@@ -495,7 +495,7 @@ final class OnboardingUITests: XCTestCase {
     // 设置标签页仍停在词库页。
     app.tabBars.buttons["首页"].tap()
     XCTAssertTrue(app.navigationBars["词库"].waitForExistence(timeout: 5))
-    back(to: "水杉输入法")
+    back(to: "iBoard")
     // 回复模板只给高情商回复用，所以在配置它所用 AI 服务的页面里。
     openAISettings(app)
     XCTAssertTrue(scrollIntoView({ settingsEntry("replyCommunityAdd-10000000-0000-4000-8000-000000000003", in: app) }, in: app),
@@ -512,7 +512,7 @@ final class OnboardingUITests: XCTestCase {
     app.buttons["取消"].tap()
     back(to: "AI 设置")
     back(to: "键盘")
-    back(to: "水杉输入法")
+    back(to: "iBoard")
     reachSettingsLink("skinSettingsLink", in: app)
     settingsEntry("skinSettingsLink", in: app).tap()
     app.buttons["skinTab-2"].tap()
@@ -585,7 +585,6 @@ final class OnboardingUITests: XCTestCase {
       if app.buttons["aboutSettingsLink"].isHittable { break }
       app.swipeUp()
     }
-    XCTAssertTrue(app.buttons["desktopDownloadLink"].exists)
     app.buttons["aboutSettingsLink"].tap()
     XCTAssertTrue(app.navigationBars["关于"].waitForExistence(timeout: 5))
   }
@@ -668,7 +667,7 @@ final class OnboardingUITests: XCTestCase {
     if settingsTab.exists && !settingsTab.isSelected { settingsTab.tap() }
     // 设置入口位于根页面；遍历时逐层返回，重复点选标签不会弹出 SwiftUI 导航栈。
     for _ in 0..<4 {
-      if app.navigationBars["水杉输入法"].exists { break }
+      if app.navigationBars["iBoard"].exists { break }
       let title = app.navigationBars.firstMatch.identifier
       let back = app.navigationBars.buttons.element(boundBy: 0)
       guard back.exists, back.isHittable else { break }
@@ -803,8 +802,8 @@ final class OnboardingUITests: XCTestCase {
     let dismissKeyboard = app.buttons["dismissKeyboardButton"]
     if dismissKeyboard.waitForExistence(timeout: 5) && dismissKeyboard.isHittable { dismissKeyboard.tap() }
     XCTAssertFalse(app.tabBars.buttons["首页"].isHittable)
-    app.navigationBars.buttons.matching(identifier: "水杉输入法").firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    app.navigationBars.buttons.matching(identifier: "iBoard").firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["keyboardTryoutLink"].exists)
   }
 
@@ -833,7 +832,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.navigationBars["输入"].exists)
     // 设置 正在显示时再次点击它会回到根页面，与 Android 的标签栏一致。
     app.tabBars.buttons["首页"].tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["inputSettingsLink"].exists)
     let attachment = XCTAttachment(screenshot: app.screenshot())
     attachment.name = "Independent bottom tabs"
@@ -854,12 +853,12 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.navigationBars["键盘"].waitForExistence(timeout: 5))
     for round in 1...2 {
       settingsTab.tap()
-      XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5), "第 \(round) 次重选没有回到根页面: \(visible(app))")
+      XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5), "第 \(round) 次重选没有回到根页面: \(visible(app))")
       tapRevealed("dictionarySettingsLink", in: app)
       XCTAssertTrue(app.navigationBars["词库"].waitForExistence(timeout: 5), "第 \(round) 次重选后 词库 行没有推入页面: \(visible(app))")
     }
     app.navigationBars["词库"].buttons.element(boundBy: 0).tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     tapRevealed("keyboardLayoutLink", in: app)
     XCTAssertTrue(app.navigationBars["键盘"].waitForExistence(timeout: 5), "返回根页面后 键盘 行没有推入页面: \(visible(app))")
 
@@ -867,7 +866,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.navigationBars["表达"].waitForExistence(timeout: 10), "深链接没有落到 表达 页: \(visible(app))")
     XCTAssertFalse(app.navigationBars["键盘"].exists)
     app.navigationBars["表达"].buttons.element(boundBy: 0).tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     tapRevealed("dictionarySettingsLink", in: app)
     XCTAssertTrue(app.navigationBars["词库"].waitForExistence(timeout: 5), "深链接以后 词库 行没有推入页面: \(visible(app))")
   }
@@ -897,7 +896,7 @@ final class OnboardingUITests: XCTestCase {
     app.navigationBars["标点"].buttons.element(boundBy: 0).tap()
     XCTAssertTrue(app.navigationBars["表达"].waitForExistence(timeout: 5))
     app.navigationBars["表达"].buttons.element(boundBy: 0).tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
 
     communityTab.tap()
     XCTAssertTrue(app.buttons["communityTab-1"].waitForExistence(timeout: 5))
@@ -1001,7 +1000,7 @@ final class OnboardingUITests: XCTestCase {
     app.buttons["skin_system"].tap()
     XCTAssertEqual(app.buttons["skin_system"].value as? String, "已选择")
     app.navigationBars.buttons.firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["keyboardTryoutLink"].exists)
     app.tabBars.buttons["我的"].tap()
     let replay = app.buttons["replayOnboardingLink"]
@@ -1025,7 +1024,7 @@ final class OnboardingUITests: XCTestCase {
     login.tap()
     // 登录弹窗没有导航栏：它自己的页头放着 登录水杉 和关闭按钮。
     XCTAssertTrue(app.descendants(matching: .any)["accountLoginSheet"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.staticTexts["登录水杉"].exists)
+    XCTAssertTrue(app.staticTexts["登录账号"].exists)
     XCTAssertFalse(app.buttons["accountLocalDesigns"].exists)
     XCTAssertFalse(app.buttons["aboutSettingsLink"].exists)
     app.buttons["accountLoginClose"].tap()
@@ -1033,8 +1032,8 @@ final class OnboardingUITests: XCTestCase {
     // 「试用键盘」把焦点放进了输入框，先收起键盘；对话页不带底部标签栏，用导航栏返回「设置」。
     let dismissKeyboard = app.buttons["dismissKeyboardButton"]
     if dismissKeyboard.waitForExistence(timeout: 2) { dismissKeyboard.tap() }
-    app.navigationBars.buttons.matching(identifier: "水杉输入法").firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    app.navigationBars.buttons.matching(identifier: "iBoard").firstMatch.tap()
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["keyboardTryoutLink"].exists)
   }
 
@@ -1192,7 +1191,7 @@ final class OnboardingUITests: XCTestCase {
     let app = XCUIApplication()
     app.launchArguments = ["-launchScreenPreview"]
     app.launch()
-    XCTAssertTrue(app.staticTexts["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.staticTexts["让输入更自然"].exists)
     let screenshot = XCTAttachment(screenshot: app.screenshot())
     screenshot.name = "System launch storyboard"
@@ -1259,7 +1258,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.buttons["splashView"].waitForExistence(timeout: 5))
     let title = app.staticTexts["onboardingTitle"]
     XCTAssertTrue(title.waitForExistence(timeout: 10))
-    XCTAssertEqual(title.label, "把水杉加进键盘")
+    XCTAssertEqual(title.label, "把 iBoard 加进键盘")
     XCTAssertEqual(app.staticTexts["onboardingProgress"].label, "1 / 4")
     let welcome = XCTAttachment(screenshot: app.screenshot())
     welcome.name = "Welcome onboarding"
@@ -1521,7 +1520,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.staticTexts["插入验证：语音交接测试。"].waitForExistence(timeout: 5))
     app.terminate()
     app.launch()
-    XCTAssertTrue(app.staticTexts["请在水杉 App 的“语音设置”中录音识别，点击“发送到键盘”，再返回这里插入。"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["请在iBoard App 的“语音设置”中录音识别，点击“发送到键盘”，再返回这里插入。"].waitForExistence(timeout: 5))
     XCTAssertFalse(app.buttons["keyboardVoiceInsert"].exists)
   }
 
@@ -1761,7 +1760,7 @@ final class OnboardingUITests: XCTestCase {
     app.buttons["confirmSaveCustomSkin"].tap()
     XCTAssertTrue(app.buttons["savedSkin_" + name].waitForExistence(timeout: 5))
     app.buttons["skinEditorTools"].tap(); app.buttons["设计模板"].tap()
-    app.buttons["skinTemplate_水杉留白"].tap()
+    app.buttons["skinTemplate_iBoard 留白"].tap()
     app.buttons["undoSkinDesign"].tap()
     // The editor's own gradient state was asserted here by scrolling the control into view a second
     // time. What a design renders is covered by KeyboardSkinTests without a Simulator; the reload
@@ -1777,7 +1776,7 @@ final class OnboardingUITests: XCTestCase {
     app.buttons["skinEditorTools"].tap(); app.buttons["我的皮肤"].tap()
     XCTAssertTrue(app.buttons["savedSkin_" + name].exists)
     app.buttons["skinEditorTools"].tap(); app.buttons["设计模板"].tap()
-    app.buttons["skinTemplate_水杉留白"].tap()
+    app.buttons["skinTemplate_iBoard 留白"].tap()
     app.buttons["skinEditorTools"].tap(); app.buttons["我的皮肤"].tap()
     app.buttons["管理" + name].tap()
     app.buttons["用当前设计更新"].tap()
@@ -2234,25 +2233,6 @@ final class OnboardingUITests: XCTestCase {
     app.navigationBars.buttons.element(boundBy: 0).tap()
     app.tabBars.buttons["我的"].tap()
     for _ in 0..<6 {
-      if app.buttons["desktopDownloadLink"].isHittable { break }
-      app.swipeUp()
-    }
-    app.buttons["desktopDownloadLink"].tap()
-    // 同一个页面列出所有平台，每个平台有自己的 获取 胶囊按钮，下方是可复制的下载链接。
-    XCTAssertTrue(app.navigationBars["其他平台下载"].waitForExistence(timeout: 5))
-    XCTAssertTrue(app.buttons["copyDesktopDownloadLink"].exists)
-    for platform in ["macOS", "Windows", "Linux"] {
-      XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", platform)).firstMatch.exists, platform)
-    }
-    // SwiftUI 的 `Link` 以链接而不是按钮的形式出现，所以只查找按钮永远找不到它。
-    reveal(app.descendants(matching: .any)["desktopReleaseLink"], in: app)
-    let screenshot = XCTAttachment(screenshot: app.screenshot())
-    screenshot.name = "Desktop download guide"
-    screenshot.lifetime = .deleteOnSuccess
-    add(screenshot)
-    app.navigationBars.buttons.element(boundBy: 0).tap()
-    // 关于 closes the page, below the rows the download entry sits among.
-    for _ in 0..<6 {
       if app.buttons["aboutSettingsLink"].isHittable { break }
       app.swipeUp()
     }
@@ -2357,7 +2337,7 @@ final class OnboardingUITests: XCTestCase {
     expectNativePage("翻译服务", in: app)
     XCTAssertTrue(app.descendants(matching: .any)["translationProviderPicker"].firstMatch.exists)
     returnFromNativePage(to: "输入", in: app)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
   }
 
   @MainActor
@@ -2376,7 +2356,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertTrue(app.descendants(matching: .any)["vocabularyWordbookPicker"].firstMatch.exists)
     XCTAssertTrue(app.buttons["vocabularyImportButton"].exists)
     returnFromNativePage(to: "词库", in: app)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
   }
 
   @MainActor
@@ -2396,7 +2376,7 @@ final class OnboardingUITests: XCTestCase {
     expectNativePage("语音设置", in: app)
     XCTAssertTrue(app.buttons["voiceProviderPicker"].exists)
     returnFromNativePage(to: "语音输入", in: app)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
   }
 
   @MainActor
@@ -2414,7 +2394,7 @@ final class OnboardingUITests: XCTestCase {
     expectNativePage("键盘工具栏", in: app)
     XCTAssertTrue(app.descendants(matching: .any)["keyboardToolbarPreview"].firstMatch.exists)
     returnFromNativePage(to: "键盘", in: app)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
   }
 
   @MainActor
@@ -2429,7 +2409,7 @@ final class OnboardingUITests: XCTestCase {
     app.buttons["statisticsMenu"].tap()
     app.buttons["typingStatisticsAbout"].tap()
     expectNativePage("关于统计", in: app)
-    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "字数只统计水杉键盘提交的字符")).firstMatch.exists)
+    XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "字数只统计iBoard 键盘提交的字符")).firstMatch.exists)
     app.navigationBars["关于统计"].buttons["完成"].tap()
     XCTAssertTrue(wait(app.navigationBars["关于统计"], until: "exists == false"))
     XCTAssertTrue(app.navigationBars["统计"].exists)
@@ -2445,7 +2425,7 @@ final class OnboardingUITests: XCTestCase {
     XCTAssertEqual(app.switches["diagnosticLogEnabled"].value as? String, original)
     returnFromNativePage(to: "开发者选项", in: app)
     XCTAssertEqual(logging.value as? String, original)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
   }
 
   @MainActor
@@ -2557,7 +2537,7 @@ final class OnboardingUITests: XCTestCase {
     }
     // 未保存的总开关在重新进入时从原有配置加载，不必触发停用服务。
     returnFromNativePage(to: "键盘", in: app)
-    returnFromNativePage(to: "水杉输入法", in: app)
+    returnFromNativePage(to: "iBoard", in: app)
     tapRevealed("expressionSettingsLink", in: app)
     tapRevealed("punctuationSettingsLink", in: app)
     expectNativePage("标点", in: app)
@@ -2849,7 +2829,7 @@ final class OnboardingUITests: XCTestCase {
     // 对话页不带标签栏，收起键盘后仍通过顶部返回来源页。
     XCTAssertFalse(app.tabBars.buttons["首页"].exists)
     app.navigationBars.buttons.firstMatch.tap()
-    XCTAssertTrue(app.navigationBars["水杉输入法"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.navigationBars["iBoard"].waitForExistence(timeout: 5))
     XCTAssertTrue(app.tabBars.buttons["首页"].isSelected)
     XCTAssertFalse(app.buttons["keyboardGuideLink"].exists)
     // 去开启 在页面顶部的状态卡片里，遍历结束时页面已滚到它下方，所以要把它滚回视野内。

@@ -22,7 +22,7 @@ final class KeyboardStickerCatalogTests: XCTestCase {
   func testManifestRejectsUnsafeOrMalformedEntries() {
     let directory = URL(fileURLWithPath: "/fixture", isDirectory: true)
     func parse(_ entries: [[String: Any]]) throws -> [KeyboardStickerCatalog.Sticker] {
-      let data = try JSONSerialization.data(withJSONObject: ["name": "水杉娘", "stickers": entries])
+      let data = try JSONSerialization.data(withJSONObject: ["name": "iBoard", "stickers": entries])
       return try KeyboardStickerCatalog.parse(manifest: data, directory: directory)
     }
     XCTAssertEqual(try parse([["file": "01.webp", "name": " 开心 "]]).map(\.name), ["开心"])
@@ -55,7 +55,7 @@ final class KeyboardStickerCatalogTests: XCTestCase {
     XCTAssertEqual(image.width, 320)
     XCTAssertTrue([.first, .last, .premultipliedFirst, .premultipliedLast].contains(image.alphaInfo),
                   "the copied sticker keeps its transparent background")
-    XCTAssertEqual(KeyboardStickerCatalog.copiedMessage(sticker), "已复制水杉娘「开心」，长按输入框粘贴发送")
+    XCTAssertEqual(KeyboardStickerCatalog.copiedMessage(sticker), "已复制iBoard「开心」，长按输入框粘贴发送")
   }
 
   func testPickerOpensOnStickersFirstAndHandsATappedOneToTheHost() throws {
@@ -75,7 +75,7 @@ final class KeyboardStickerCatalogTests: XCTestCase {
 
     let chips = descendants(picker).compactMap { $0 as? UIButton }
       .filter { $0.accessibilityIdentifier?.hasPrefix("emojiCategory-") == true }
-    let chip = try XCTUnwrap(chips.first { $0.accessibilityLabel == "水杉娘表情包" })
+    let chip = try XCTUnwrap(chips.first { $0.accessibilityLabel == "iBoard表情包" })
     XCTAssertEqual(chip.accessibilityIdentifier, "emojiCategory-0", "the sticker tab comes first")
     XCTAssertNotNil(chip.configuration?.image, "the chip shows the first sticker")
     XCTAssertTrue(chip.accessibilityTraits.contains(.selected), "the panel opens on the stickers")
@@ -93,7 +93,7 @@ final class KeyboardStickerCatalogTests: XCTestCase {
       loader: { _, _ in KeyboardEmojiCatalog.Page(items: [], nextOffset: 0, complete: true) },
       showsHeader: false,
       onInsert: { _ in }, onDelete: {}, onClose: {})
-    XCTAssertFalse(descendants(picker).contains { $0.accessibilityLabel == "水杉娘表情包" })
+    XCTAssertFalse(descendants(picker).contains { $0.accessibilityLabel == "iBoard表情包" })
   }
 
   private func descendants(_ root: UIView) -> [UIView] {

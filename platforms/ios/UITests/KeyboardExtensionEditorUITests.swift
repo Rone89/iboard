@@ -242,7 +242,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     let ring = settings.cells["KEYBOARDS"].firstMatch
     if ring.waitForExistence(timeout: 5) { ring.tap() } else { _ = tapRow("键盘", scrolling: false) }
     // 已登记的扩展仍需核对完全访问，不能在这里提前返回。
-    if !settings.staticTexts["水杉输入法"].waitForExistence(timeout: 3) {
+    if !settings.staticTexts["iBoard"].waitForExistence(timeout: 3) {
       // iOS 27 上这一行写作「添加新键盘」，没有省略号，而且是按钮不是文本；只按前缀找，哪种都认。原来写死「添加新键盘…」找不到它，于是键盘从未被添加，本套件在 iOS 27 上每次都整体跳过。
       let add = settings.descendants(matching: .any)
         .matching(NSPredicate(format: "label BEGINSWITH %@", "添加新键盘")).firstMatch
@@ -250,7 +250,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
       add.tap()
 
       let ours = settings.descendants(matching: .any)
-        .matching(NSPredicate(format: "label BEGINSWITH %@", "水杉输入法")).firstMatch
+        .matching(NSPredicate(format: "label BEGINSWITH %@", "iBoard")).firstMatch
       for _ in 0..<8 where !ours.exists { settings.swipeUp() }
       guard ours.waitForExistence(timeout: 8) else { return false }
       ours.tap()
@@ -258,7 +258,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
 
     // Full access is a second, separate confirmation. The keyboard runs without it; only the
     // features that need a network or the shared container do.
-    let entry = settings.staticTexts["水杉输入法"].firstMatch
+    let entry = settings.staticTexts["iBoard"].firstMatch
     guard entry.waitForExistence(timeout: 5) else { return false }
     entry.tap()
     let fullAccess = settings.switches["允许完全访问"].firstMatch
@@ -338,7 +338,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
       // 从系统列表直接选中扩展，避免同名系统键盘影响轮转。
       globe.press(forDuration: 1)
       let entry = app.descendants(matching: .any)
-        .matching(NSPredicate(format: "label BEGINSWITH %@", "水杉输入法")).firstMatch
+        .matching(NSPredicate(format: "label BEGINSWITH %@", "iBoard")).firstMatch
       if entry.waitForExistence(timeout: 3) {
         entry.tap()
         if try waitForKeyboard(timeout: 6) { return readyKeyboard() }

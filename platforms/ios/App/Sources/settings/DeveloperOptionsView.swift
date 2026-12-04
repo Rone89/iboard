@@ -203,7 +203,7 @@ private enum DeveloperDiagnostics {
     let stamp = DateFormatter()
     stamp.locale = Locale(identifier: "en_US_POSIX")
     stamp.dateFormat = "yyyyMMdd-HHmmss"
-    let destination = directory.appendingPathComponent("msime-diagnostics-\(stamp.string(from: Date())).zip")
+    let destination = directory.appendingPathComponent("iboard-diagnostics-\(stamp.string(from: Date())).zip")
     let request: [String: Any] = [
       "state_root": stateRoot,
       "include": ["crash_logs": true, "performance_logs": false, "input_events": false, "config_snapshot": true],

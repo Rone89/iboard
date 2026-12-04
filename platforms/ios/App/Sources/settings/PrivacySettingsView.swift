@@ -62,7 +62,6 @@ struct PrivacySettingsView: View {
             HStack(spacing: 12) {
               Text("隐私政策").font(.system(size: 17)).foregroundStyle(.primary)
               Spacer(minLength: 8)
-              Text("msime.app").font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub)
               DesignExternalLinkIcon()
             }
             .padding(.vertical, 8)

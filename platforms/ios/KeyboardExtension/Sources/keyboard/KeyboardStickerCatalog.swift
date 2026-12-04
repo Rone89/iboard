@@ -12,7 +12,7 @@ enum KeyboardStickerCatalog {
     let name: String
   }
 
-  static let pack = "水杉娘"
+  static let pack = "iBoard"
   static let maximumStickers = 256
   static let maximumNameLength = 16
   static let maximumManifestBytes = 64 * 1024
