@@ -441,7 +441,9 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertEqual(nPill.layer.cornerRadius, CandidateSelectionConfiguration.defaultCornerRadius, accuracy: 0.1)
     XCTAssertEqual(nPill.frame.height, qPill.frame.height, accuracy: 0.5, "九键与 26 键候选选中胶囊高度必须完全一致")
 
-    // 4. 九键多音节 746946（pinyin）：未选时输入框为空；点选 pin 后 pin 进入输入框且顶栏切换为 yin | xin…；再点选 yin 后 pin'yin 进入输入框且顶栏隐藏已选拼音。
+    // 4. 九键多音节 746946（pinyin）：选中拼音不进宿主输入框，而是留在顶栏最左侧合并选中气泡：
+    //    未选时无气泡；点选 pin 后最左侧气泡显示 pin、右侧继续显示 946 候选拼音（yin | xin…）；
+    //    再点选 yin 后 yin 合并进同一个最左侧选中气泡显示 pinyin，右侧待选清空，输入框始终为空直至上屏。
     let clearButton = try XCTUnwrap(descendants(nController.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyMiddle"
     } as? UIButton)
@@ -453,27 +455,39 @@ final class CandidateSelectionEffectTests: XCTestCase {
       key.sendActions(for: .primaryActionTriggered)
     }
     nController.view.layoutIfNeeded()
+    let nLockedBubble = try XCTUnwrap(descendants(nTopBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
     XCTAssertEqual(nController.inlineMarkedText, "", "刚按完 746946 尚未点选拼音时输入框应保持为空")
     XCTAssertFalse(nTopBar.isHidden)
+    XCTAssertTrue(nLockedBubble.isHidden, "尚未选中任何候选拼音时最左侧选中气泡应隐藏")
     let pinButton = try XCTUnwrap(descendants(nTopBar).compactMap { $0 as? UIButton }.first {
       !$0.isHidden && $0.configuration?.title == "pin"
     })
     pinButton.sendActions(for: .primaryActionTriggered)
     nController.view.layoutIfNeeded()
-    XCTAssertEqual(nController.inlineMarkedText, "pin", "点选 pin 后已选拼音 pin 应立即进入宿主输入框预编辑")
-    XCTAssertFalse(nTopBar.isHidden, "仍有第二段 946 待选时顶栏应继续展示下一段候选拼音")
+    XCTAssertEqual(nController.inlineMarkedText, "", "点选 pin 后暂不写入宿主输入框")
+    XCTAssertFalse(nTopBar.isHidden)
+    XCTAssertFalse(nLockedBubble.isHidden, "点选 pin 后最左侧应展示已选拼音气泡")
+    XCTAssertNotEqual(nLockedBubble.backgroundColor, .clear, "最左侧已选拼音应带选中气泡底色")
+    XCTAssertEqual(nPrefixLabel.text, "pin")
     let remainingTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
-    XCTAssertTrue(remainingTitles.contains("yin"), "选完 pin 后顶栏应切换为第二段候选拼音（含 yin）：\(remainingTitles)")
-    XCTAssertFalse(remainingTitles.contains("pin"), "已进入输入框的 pin 不应再留在顶栏候选拼音中")
+    XCTAssertTrue(remainingTitles.contains("yin"), "选完 pin 后顶栏右侧应继续展示 946 的候选拼音（含 yin）：\(remainingTitles)")
+    XCTAssertFalse(remainingTitles.contains("ying"), "946 为 3 键，右侧不得包含超长补全音节 ying：\(remainingTitles)")
+    XCTAssertFalse(remainingTitles.contains("pin"), "已选中的 pin 已移至最左侧气泡，不应留在右侧待选列")
 
     let yinButton = try XCTUnwrap(descendants(nTopBar).compactMap { $0 as? UIButton }.first {
       !$0.isHidden && $0.configuration?.title == "yin"
     })
     yinButton.sendActions(for: .primaryActionTriggered)
     nController.view.layoutIfNeeded()
-    XCTAssertEqual(nController.inlineMarkedText, "pin'yin", "继续点选 yin 后输入框预编辑应更新为 pin'yin")
-    XCTAssertTrue(nTopBar.isHidden, "全部音节均已选入输入框后顶栏不再重复显示已选候选拼音")
-    XCTAssertEqual(nTopBar.bounds.height, 28.0, accuracy: 0.5, "隐藏已选拼音内容时仍保留 28pt 顶栏占位，按键零跳动")
+    XCTAssertEqual(nController.inlineMarkedText, "", "继续点选 yin 后仍不提前写入宿主输入框")
+    XCTAssertFalse(nTopBar.isHidden, "全部音节选完后顶栏保持可见以展示最左侧合并选中气泡")
+    XCTAssertFalse(nLockedBubble.isHidden)
+    XCTAssertEqual(nPrefixLabel.text, "pinyin", "yin 应合并进入最左侧同一个选中气泡，连写为 pinyin")
+    let afterAllSelectedTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
+    XCTAssertEqual(afterAllSelectedTitles, [], "全部音节均已选入左侧气泡后右侧不再重复展示待选拼音")
+    XCTAssertEqual(nTopBar.bounds.height, 28.0, accuracy: 0.5, "顶栏全程保持 28pt 高度，按键零跳动")
 
     // 5. 固定排位 / 九键最近记忆词（pinned = true）无论在首位还是次位均保持常规字色，不染成刺眼蓝字。
     let skin = KeyboardTheme.current

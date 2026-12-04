@@ -21,10 +21,11 @@ enum NineKeySpellingCyclePolicy {
     return (65...90).contains(byte)
   }
 
-  /// 判断当前是否处于「单个未锁定数字键」状态（例如刚按 1 下 `5(JKL)` / `8(TUV)`，或锁定前段音节后末尾仅剩 1 个数字 `ni'5`）。
+  /// 判断当前是否处于「单个未锁定数字键」状态（例如刚按 1 下 `5(JKL)` / `8(TUV)`，或锁定前段音节后末尾仅剩 1 个数字 `ni'5` / `w'9`）。
   static func isSingleUnlockedDigit(
     preedit: String,
     editingText: String,
+    lastChosenIsLetter: Bool = false,
     isBrowsing: Bool = false,
     browsingSingleDigit: Bool? = nil
   ) -> Bool {
@@ -34,25 +35,55 @@ enum NineKeySpellingCyclePolicy {
     if editingText.count == 1 {
       return true
     }
+    if !editingText.isEmpty {
+      let unlocked = unlockedDigitCount(
+        preedit: preedit,
+        editingText: editingText,
+        lastChosenIsLetter: lastChosenIsLetter,
+        isBrowsing: isBrowsing
+      )
+      if unlocked > 0 {
+        return unlocked == 1
+      }
+    }
     guard !preedit.isEmpty else { return false }
     let tail = preedit.split(separator: "'").last.map(String.init) ?? ""
     return tail.count == 1
   }
 
+  /// 当前未锁定数字位数（全部锁定时为 0）。
+  static func unlockedDigitCount(
+    preedit: String,
+    editingText: String,
+    lastChosenIsLetter: Bool = false,
+    isBrowsing: Bool = false
+  ) -> Int {
+    guard !editingText.isEmpty else { return 0 }
+    let lockedCount = lockedSegments(
+      preedit: preedit,
+      editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    ).reduce(0) { $0 + $1.utf8.count }
+    return max(0, editingText.utf8.count - lockedCount)
+  }
+
   /// 为 iOS 原生九键顶栏投影要展示的候选拼音列表：
   /// - 单键态（未锁定数字只有 1 位）与系统原生九键一致，仅展示当前键可作拼音起头的单字母（小写，如 `5`→`j | k | l`、`6`→`m | n | o`、`8`→`t`）；
-  /// - 多键态若能组合成合法拼音音节（如 `96`→`you | zou | yong | zong`），仅展示可组合的拼音音节，不再展示末尾的 `W/X/Y/Z/9`；
-  /// - 多键纯声母无组合音节态（如 `99`）回退展示当前首键小写声母 `w | x | y | z`。
+  /// - 多键态只保留**当前已按按键实际能拼出的音节**（长度不超过当前未锁定按键数，如 `746` 仅展示 `pin | qin | qi | si | pi | ri`，过滤掉超长预测补全 `shou/qing/ping/qiong` 与末尾 `W/X/Y/Z/9`）；
+  /// - 多键无任何可组合音节时（如 `99`、`46`）回退展示当前首键小写声母（如 `w | x | y | z`、`g | h`）。
   static func nativeDisplayedItems(
     from spellings: [String],
     preedit: String,
     editingText: String,
+    lastChosenIsLetter: Bool = false,
     isBrowsing: Bool = false,
     browsingSingleDigit: Bool? = nil
   ) -> [DisplayedItem] {
     if isSingleUnlockedDigit(
       preedit: preedit,
       editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
       isBrowsing: isBrowsing,
       browsingSingleDigit: browsingSingleDigit
     ) {
@@ -64,8 +95,25 @@ enum NineKeySpellingCyclePolicy {
         return letters
       }
     }
+    let maxSyllableLength: Int? = {
+      guard !editingText.isEmpty else { return nil }
+      let unlocked = unlockedDigitCount(
+        preedit: preedit,
+        editingText: editingText,
+        lastChosenIsLetter: lastChosenIsLetter,
+        isBrowsing: isBrowsing
+      )
+      if unlocked > 0 {
+        return unlocked
+      }
+      let tailLen = preedit.split(separator: "'", omittingEmptySubsequences: true).last?.utf8.count ?? 0
+      return tailLen > 0 ? tailLen : nil
+    }()
     let syllables = spellings.enumerated().compactMap { index, raw -> DisplayedItem? in
       guard isSyllable(raw) else { return nil }
+      if let maxSyllableLength, raw.utf8.count > maxSyllableLength {
+        return nil
+      }
       return DisplayedItem(title: raw, raw: raw, engineIndex: index)
     }
     if !syllables.isEmpty {
@@ -175,30 +223,40 @@ enum NineKeySpellingCyclePolicy {
 
   private static let singleVowelSyllables: Set<String> = ["a", "o", "e"]
 
-  /// 判断单段 `preedit` 分片是否已是用户选定锁定的拼音分片（含完整音节及多键简拼锁定的单声母，排除未锁定数字段、单键首字母限定与原地浏览中的临时段）。
-  private static func isLockedSyllableSegment(
-    _ segment: Substring,
-    isLastSegment: Bool,
-    editingText: String,
-    lastChosenIsLetter: Bool,
-    isBrowsing: Bool
-  ) -> Bool {
-    guard !segment.isEmpty else { return false }
-    let allLowercaseASCII = segment.utf8.allSatisfy { (97...122).contains($0) }
-    guard allLowercaseASCII else { return false }
-    if segment.utf8.count >= 2 {
-      return !(isBrowsing && isLastSegment)
+  /// 提取 `preedit` 中已真正点选锁定的前段拼音分片（含完整音节及多键简拼锁定的单声母，排除单键首字母限定与底部「选拼音」原地浏览中的临时段）。
+  static func lockedSegments(
+    preedit: String,
+    editingText: String = "",
+    lastChosenIsLetter: Bool = false,
+    isBrowsing: Bool = false
+  ) -> [String] {
+    let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
+    guard !parts.isEmpty else { return [] }
+    let hasAnyDigits = parts.contains { part in
+      part.utf8.contains { (48...57).contains($0) }
     }
-    if editingText.count == 1 && lastChosenIsLetter {
-      return false
+    var segments: [String] = []
+    for part in parts {
+      guard !part.isEmpty, part.utf8.allSatisfy({ (97...122).contains($0) }) else {
+        break
+      }
+      if part.utf8.count == 1 && editingText.count == 1 && lastChosenIsLetter {
+        break
+      }
+      if part.utf8.count == 1 && editingText.count < 2 && !singleVowelSyllables.contains(String(part)) {
+        break
+      }
+      segments.append(String(part))
     }
-    if isBrowsing && isLastSegment && lastChosenIsLetter {
-      return false
+    if isBrowsing, !segments.isEmpty {
+      if !lastChosenIsLetter || !hasAnyDigits {
+        segments.removeLast()
+      }
     }
-    return singleVowelSyllables.contains(String(segment)) || editingText.count >= 2
+    return segments
   }
 
-  /// 当前九键组字是否仍有尚未锁定为候选拼音的按键段（用于决定顶栏候选拼音行是否继续展示待选音节）。
+  /// 当前九键组字是否仍有尚未锁定为候选拼音的按键段（用于决定顶栏右侧是否继续展示待选候选拼音）。
   static func hasPendingSpellingSelection(
     preedit: String,
     editingText: String = "",
@@ -207,20 +265,33 @@ enum NineKeySpellingCyclePolicy {
   ) -> Bool {
     let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
     guard !parts.isEmpty else { return false }
-    let lastIndex = parts.count - 1
-    return parts.enumerated().contains { index, part in
-      !isLockedSyllableSegment(
-        part,
-        isLastSegment: index == lastIndex,
-        editingText: editingText,
-        lastChosenIsLetter: lastChosenIsLetter,
-        isBrowsing: isBrowsing
-      )
-    }
+    let locked = lockedSegments(
+      preedit: preedit,
+      editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
+    return locked.count < parts.count
   }
 
-  /// 提取九键组字中「已明确选定」的前缀文本（含已选前段汉字 `phrasePrefix` 与已点选锁定的拼音段，供写入宿主输入框 `markedText`）；
-  /// 尚未选定拼音的原始按键段不写入输入框。
+  /// 提取九键顶栏最左侧合并选中气泡内的展示文本（已选前段汉字 + 已选拼音连写拼接，如 `pin`、`pinyin`、`wx`）。
+  static func lockedBubbleText(
+    phrasePrefix: String,
+    preedit: String,
+    editingText: String = "",
+    lastChosenIsLetter: Bool = false,
+    isBrowsing: Bool = false
+  ) -> String {
+    let locked = lockedSegments(
+      preedit: preedit,
+      editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
+    return phrasePrefix + locked.joined()
+  }
+
+  /// 兼容旧调用点：返回带 `'` 分隔符的已选前段串。
   static func lockedInlineMarkedText(
     phrasePrefix: String,
     preedit: String,
@@ -228,22 +299,13 @@ enum NineKeySpellingCyclePolicy {
     lastChosenIsLetter: Bool = false,
     isBrowsing: Bool = false
   ) -> String {
-    let parts = preedit.split(separator: "'", omittingEmptySubsequences: true)
-    let lastIndex = parts.count - 1
-    var lockedSyllables: [String] = []
-    for (index, part) in parts.enumerated() {
-      guard isLockedSyllableSegment(
-        part,
-        isLastSegment: index == lastIndex,
-        editingText: editingText,
-        lastChosenIsLetter: lastChosenIsLetter,
-        isBrowsing: isBrowsing
-      ) else {
-        break
-      }
-      lockedSyllables.append(String(part))
-    }
-    return phrasePrefix + lockedSyllables.joined(separator: "'")
+    let locked = lockedSegments(
+      preedit: preedit,
+      editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
+    return phrasePrefix + locked.joined(separator: "'")
   }
 }
 
@@ -259,16 +321,21 @@ final class NineKeyStripSpellingBar: UIView {
   private let showsSeparators: Bool
   private let stack = UIStackView()
   private let selectionCapsuleView = UIView()
+  private let lockedPrefixBubbleView = UIView()
   private let readingPrefixLabel = UILabel()
   private let readingPrefixDivider = UIView()
   private let previewLabel = UILabel()
   private var buttons: [KeyboardKeyButton] = []
   private var separators: [UIView] = []
   private var appliedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = []
+  private var appliedReadingPrefix: String?
+  private var appliedBubbleCornerRadius: CGFloat = 11
   private(set) var appliedSelectedIndex: Int?
   private var capsuleAnimationGeneration: UInt64 = 0
   private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
   private var scrollLeadingAfterPrefixConstraint: NSLayoutConstraint?
+  private var prefixMaxWidthWithItemsConstraint: NSLayoutConstraint?
+  private var prefixMaxWidthFullConstraint: NSLayoutConstraint?
 
   init(
     accessibilityIdentifier: String = "nineKeyStripSpellingBar",
@@ -307,15 +374,24 @@ final class NineKeyStripSpellingBar: UIView {
     stack.translatesAutoresizingMaskIntoConstraints = false
     scrollView.addSubview(stack)
 
+    lockedPrefixBubbleView.isHidden = true
+    lockedPrefixBubbleView.isUserInteractionEnabled = false
+    lockedPrefixBubbleView.accessibilityIdentifier = "\(accessibilityIdentifier)_lockedPrefixBubble"
+    lockedPrefixBubbleView.layer.cornerCurve = .continuous
+    lockedPrefixBubbleView.setContentHuggingPriority(.required, for: .horizontal)
+    lockedPrefixBubbleView.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+    lockedPrefixBubbleView.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(lockedPrefixBubbleView)
+
     readingPrefixLabel.isHidden = true
-    readingPrefixLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
+    readingPrefixLabel.font = .systemFont(ofSize: showsSeparators ? 15.5 : 16, weight: .semibold)
     readingPrefixLabel.lineBreakMode = .byTruncatingHead
     readingPrefixLabel.isUserInteractionEnabled = false
     readingPrefixLabel.accessibilityIdentifier = "\(accessibilityIdentifier)_readingPrefix"
     readingPrefixLabel.setContentHuggingPriority(.required, for: .horizontal)
     readingPrefixLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     readingPrefixLabel.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(readingPrefixLabel)
+    lockedPrefixBubbleView.addSubview(readingPrefixLabel)
 
     readingPrefixDivider.isHidden = true
     readingPrefixDivider.isUserInteractionEnabled = false
@@ -339,8 +415,14 @@ final class NineKeyStripSpellingBar: UIView {
     let dividerWidth = readingPrefixDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0))
     let dividerHeight = readingPrefixDivider.heightAnchor.constraint(equalToConstant: 14)
     dividerHeight.priority = .defaultHigh
-    let prefixMaxWidth = readingPrefixLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
-    prefixMaxWidth.priority = .defaultHigh
+    let prefixMaxWidthWithItems = lockedPrefixBubbleView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
+    prefixMaxWidthWithItems.priority = .defaultHigh
+    let prefixMaxWidthFull = lockedPrefixBubbleView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
+    prefixMaxWidthFull.priority = .defaultHigh
+    prefixMaxWidthWithItemsConstraint = prefixMaxWidthWithItems
+    prefixMaxWidthFullConstraint = prefixMaxWidthFull
+    let bubbleHeight = lockedPrefixBubbleView.heightAnchor.constraint(equalToConstant: showsSeparators ? 24 : 28)
+    bubbleHeight.priority = .defaultHigh
 
     let stackHeight = stack.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
     stackHeight.priority = .init(998)
@@ -349,10 +431,14 @@ final class NineKeyStripSpellingBar: UIView {
       scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
       scrollView.topAnchor.constraint(equalTo: topAnchor),
       scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
-      readingPrefixLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-      readingPrefixLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-      prefixMaxWidth,
-      readingPrefixDivider.leadingAnchor.constraint(equalTo: readingPrefixLabel.trailingAnchor, constant: 8),
+      lockedPrefixBubbleView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+      lockedPrefixBubbleView.centerYAnchor.constraint(equalTo: centerYAnchor),
+      bubbleHeight,
+      prefixMaxWidthWithItems,
+      readingPrefixLabel.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.leadingAnchor, constant: showsSeparators ? 11 : 10),
+      readingPrefixLabel.trailingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: -(showsSeparators ? 11 : 10)),
+      readingPrefixLabel.centerYAnchor.constraint(equalTo: lockedPrefixBubbleView.centerYAnchor),
+      readingPrefixDivider.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: 6),
       readingPrefixDivider.centerYAnchor.constraint(equalTo: centerYAnchor),
       dividerWidth,
       dividerHeight,
@@ -367,15 +453,29 @@ final class NineKeyStripSpellingBar: UIView {
     ])
   }
 
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if !lockedPrefixBubbleView.isHidden {
+      let maxRadius = min(lockedPrefixBubbleView.bounds.width, lockedPrefixBubbleView.bounds.height) * 0.5
+      if maxRadius > 0 {
+        lockedPrefixBubbleView.layer.cornerRadius = min(appliedBubbleCornerRadius, maxRadius)
+      }
+    }
+  }
+
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  /// 切换九键左侧当前完整未确认拼音前缀的显示状态与约束。
-  private func setReadingPrefixVisible(_ visible: Bool) {
+  /// 切换九键最左侧已选拼音合并选中气泡与分割线的显示状态及约束。
+  private func setReadingPrefixVisible(_ visible: Bool, hasItems: Bool) {
+    if lockedPrefixBubbleView.isHidden == visible { lockedPrefixBubbleView.isHidden = !visible }
     if readingPrefixLabel.isHidden == visible { readingPrefixLabel.isHidden = !visible }
-    if readingPrefixDivider.isHidden == visible { readingPrefixDivider.isHidden = !visible }
+    let showDivider = visible && hasItems
+    if readingPrefixDivider.isHidden == showDivider { readingPrefixDivider.isHidden = !showDivider }
     scrollLeadingToEdgeConstraint?.isActive = !visible
     scrollLeadingAfterPrefixConstraint?.isActive = visible
+    prefixMaxWidthWithItemsConstraint?.isActive = visible && hasItems
+    prefixMaxWidthFullConstraint?.isActive = visible && !hasItems
   }
 
   /// 26 键输入 / 滑行实时预览态：在候选词上方行里直接展示当前未确认拼音串（不拦截触摸），空态自动折叠归零。
@@ -386,8 +486,9 @@ final class NineKeyStripSpellingBar: UIView {
   ) {
     cancelSelectionCapsuleAnimation()
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
+    appliedReadingPrefix = nil
     readingPrefixLabel.text = nil
-    setReadingPrefixVisible(false)
+    setReadingPrefixVisible(false, hasItems: false)
     previewLabel.text = reading
     previewLabel.textColor = usesDesktopPalette
       ? (palette?.preeditText ?? palette?.secondary ?? skin.secondary)
@@ -399,8 +500,9 @@ final class NineKeyStripSpellingBar: UIView {
   /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条。
   func clearPreviewReading() {
     cancelSelectionCapsuleAnimation()
+    appliedReadingPrefix = nil
     readingPrefixLabel.text = nil
-    setReadingPrefixVisible(false)
+    setReadingPrefixVisible(false, hasItems: false)
     previewLabel.text = nil
     if !previewLabel.isHidden { previewLabel.isHidden = true }
     if scrollView.isHidden { scrollView.isHidden = false }
@@ -429,16 +531,82 @@ final class NineKeyStripSpellingBar: UIView {
     let separatorColor: UIColor = usesDesktopPalette
       ? (palette?.border ?? skin.hairline)
       : skin.keyForeground.withAlphaComponent(0.20)
-    if let readingPrefix, !readingPrefix.isEmpty {
-      readingPrefixLabel.text = readingPrefix
-      readingPrefixLabel.textColor = usesDesktopPalette
-        ? (palette?.preeditText ?? palette?.secondary ?? skin.secondary)
-        : skin.keyForeground.withAlphaComponent(0.84)
-      readingPrefixDivider.backgroundColor = separatorColor
-      setReadingPrefixVisible(true)
+    let normalizedPrefix = (readingPrefix?.isEmpty == false) ? readingPrefix : nil
+    let previousPrefix = appliedReadingPrefix
+    appliedReadingPrefix = normalizedPrefix
+    let selectedFill: UIColor
+    let selectedRadius: CGFloat
+    let selectedStrokeWidth: CGFloat
+    let selectedStrokeColor: UIColor?
+    if usesDesktopPalette, let palette {
+      selectedFill = palette.selected
+      selectedRadius = palette.layout?.itemRadius ?? 9
+      selectedStrokeWidth = palette.layout?.borderWidth ?? 1
+      selectedStrokeColor = palette.border
     } else {
+      selectedFill = skin.keyBackground
+      selectedRadius = showsSeparators ? (skin.isNative ? 11 : 8) : (skin.isNative ? 14 : 9)
+      selectedStrokeWidth = skin.isNative ? 0.5 : 0
+      selectedStrokeColor = skin.isNative ? skin.calloutBorder : nil
+    }
+    appliedBubbleCornerRadius = selectedRadius
+
+    let fontSize: CGFloat = showsSeparators ? 15.5 : 16
+    let regularFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
+    let selectedFont = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
+    let insets = showsSeparators
+      ? NSDirectionalEdgeInsets(top: 2, leading: 13, bottom: 2, trailing: 13)
+      : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
+
+    if let normalizedPrefix {
+      readingPrefixLabel.text = normalizedPrefix
+      readingPrefixLabel.font = selectedFont
+      readingPrefixLabel.textColor = usesDesktopPalette
+        ? (palette?.selectedText ?? palette?.accent ?? skin.keyForeground)
+        : skin.keyForeground
+      lockedPrefixBubbleView.backgroundColor = selectedFill
+      lockedPrefixBubbleView.layer.cornerRadius = selectedRadius
+      lockedPrefixBubbleView.layer.borderWidth = selectedStrokeWidth
+      lockedPrefixBubbleView.layer.borderColor = selectedStrokeColor?.resolvedColor(with: traitCollection).cgColor
+      readingPrefixDivider.backgroundColor = separatorColor
+      setReadingPrefixVisible(true, hasItems: !items.isEmpty)
+      if window != nil, !UIAccessibility.isReduceMotionEnabled, previousPrefix != normalizedPrefix {
+        if previousPrefix == nil {
+          lockedPrefixBubbleView.alpha = 0
+          lockedPrefixBubbleView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+          UIView.animate(
+            withDuration: 0.20,
+            delay: 0,
+            usingSpringWithDamping: 0.88,
+            initialSpringVelocity: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction],
+            animations: {
+              self.lockedPrefixBubbleView.alpha = 1
+              self.lockedPrefixBubbleView.transform = .identity
+            }
+          )
+        } else {
+          UIView.animate(
+            withDuration: 0.22,
+            delay: 0,
+            usingSpringWithDamping: 0.88,
+            initialSpringVelocity: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction],
+            animations: {
+              self.layoutIfNeeded()
+            }
+          )
+        }
+      } else {
+        lockedPrefixBubbleView.alpha = 1
+        lockedPrefixBubbleView.transform = .identity
+      }
+    } else {
+      lockedPrefixBubbleView.layer.removeAllAnimations()
+      lockedPrefixBubbleView.alpha = 1
+      lockedPrefixBubbleView.transform = .identity
       readingPrefixLabel.text = nil
-      setReadingPrefixVisible(false)
+      setReadingPrefixVisible(false, hasItems: !items.isEmpty)
     }
     let listChanged = appliedItems != items
     let previousSelected = appliedSelectedIndex
@@ -467,29 +635,6 @@ final class NineKeyStripSpellingBar: UIView {
       let button = makeSpellingButton()
       buttons.append(button)
       stack.addArrangedSubview(button)
-    }
-
-    let fontSize: CGFloat = showsSeparators ? 15.5 : 16
-    let regularFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
-    let selectedFont = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
-    let insets = showsSeparators
-      ? NSDirectionalEdgeInsets(top: 2, leading: 13, bottom: 2, trailing: 13)
-      : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
-
-    let selectedFill: UIColor
-    let selectedRadius: CGFloat
-    let selectedStrokeWidth: CGFloat
-    let selectedStrokeColor: UIColor?
-    if usesDesktopPalette, let palette {
-      selectedFill = palette.selected
-      selectedRadius = palette.layout?.itemRadius ?? 9
-      selectedStrokeWidth = palette.layout?.borderWidth ?? 1
-      selectedStrokeColor = palette.border
-    } else {
-      selectedFill = skin.keyBackground
-      selectedRadius = showsSeparators ? (skin.isNative ? 11 : 8) : (skin.isNative ? 14 : 9)
-      selectedStrokeWidth = skin.isNative ? 0.5 : 0
-      selectedStrokeColor = skin.isNative ? skin.calloutBorder : nil
     }
 
     let canAnimateCapsule = window != nil

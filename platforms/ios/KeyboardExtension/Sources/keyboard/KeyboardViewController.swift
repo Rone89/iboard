@@ -7939,18 +7939,24 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
   }
 
-  /// iOS 原生九键组字态在上方候选拼音行里展示横向待选候选拼音（类似系统原生十键 `j | k | l`）；
-  /// 当全部音节均已点选锁定进宿主输入框（且未处于底部「选拼音」原地循环浏览态）、展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容，确保已选拼音只在输入框显示而不在候选栏重复出现。
-  private var showsNativeNineKeyTopSpellingBar: Bool {
+  /// iOS 原生九键当前已点选锁定的拼音合并展示文本（显示在候选拼音栏最左侧的同一个选中气泡内，连写如 `pin`、`pinyin`、`wx`）。
+  private var currentNativeNineKeyLockedBubbleText: String {
+    guard inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative else { return "" }
     let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
     let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
-    let hasPendingSpelling = NineKeySpellingCyclePolicy.hasPendingSpellingSelection(
+    return NineKeySpellingCyclePolicy.lockedBubbleText(
+      phrasePrefix: visiblePhrasePrefix,
       preedit: currentNineKeyPreedit,
       editingText: currentNineKeyEditingText,
       lastChosenIsLetter: lastChosenIsLetter,
       isBrowsing: isBrowsing
     )
-    return usesNativeNineKeyTopSpellingRow
+  }
+
+  /// iOS 原生九键组字态在上方候选拼音行里展示「最左侧已选拼音合并气泡 + 右侧剩余待选候选拼音」；
+  /// 展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容。
+  private var showsNativeNineKeyTopSpellingBar: Bool {
+    usesNativeNineKeyTopSpellingRow
       && stripShowsCandidates
       && hasComposition
       && isChineseMode
@@ -7960,8 +7966,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       && activeGlidePreviewWords.isEmpty
       && visibleDiagnostic == nil
       && nineKeyQuickSymbols.isEmpty
-      && !currentNineKeySpellings.isEmpty
-      && (hasPendingSpelling || lastChosenNineKeySpelling?.isBrowsing == true)
+      && (!currentNineKeySpellings.isEmpty || !currentNativeNineKeyLockedBubbleText.isEmpty)
   }
 
   /// 26 键中文输入（含滑行实时预览）及 iOS 原生九键滑行实时预览态：
@@ -9176,13 +9181,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// iOS 原生九键顶栏与展开面板顶栏展示的候选拼音项：
-  /// 单未锁定按键下与系统原生九键一致只展示当前键可作起头的单字母（如 `5`→`j | k | l`、`8`→`t`），2 键及以上和非原生九键保持引擎原列表。
+  /// 单键态只展示小写首字母，多键态仅展示长度不超过当前未锁定按键数的可组合音节（无组合音节时回退小写首字母）；非原生九键保持引擎原列表。
   private var visibleTopBarNineKeySpellings: [NineKeySpellingCyclePolicy.DisplayedItem] {
     if inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative {
+      let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
       return NineKeySpellingCyclePolicy.nativeDisplayedItems(
         from: currentNineKeySpellings,
         preedit: currentNineKeyPreedit,
         editingText: currentNineKeyEditingText,
+        lastChosenIsLetter: lastChosenIsLetter,
         isBrowsing: lastChosenNineKeySpelling?.isBrowsing == true,
         browsingSingleDigit: lastChosenNineKeySpelling?.isSingleDigit)
     }
@@ -9197,15 +9204,25 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let skin = KeyboardTheme.current
     let showsGlidePreview = !activeGlidePreviewWords.isEmpty
     let usesTopBarSpellings = !showsGlidePreview && nineKeyPanelUsesTopBarSpellings
+    let lockedBubbleText = currentNativeNineKeyLockedBubbleText
+    let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+    let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
+    let hasPendingSpelling = NineKeySpellingCyclePolicy.hasPendingSpellingSelection(
+      preedit: currentNineKeyPreedit,
+      editingText: currentNineKeyEditingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
+    let hidesRightChoices = !lockedBubbleText.isEmpty && !hasPendingSpelling && !isBrowsing
     let showPanelSpellings = usesTopBarSpellings
       && !nineKeyPanelStrokeMode
       && visibleDiagnostic == nil
-      && !currentNineKeySpellings.isEmpty
+      && (!currentNineKeySpellings.isEmpty || !lockedBubbleText.isEmpty)
     let showNativeTopSpellings = showsNativeNineKeyTopSpellingBar
-    let displayedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = (showPanelSpellings || showNativeTopSpellings)
+    let displayedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = ((showPanelSpellings || showNativeTopSpellings) && !hidesRightChoices)
       ? visibleTopBarNineKeySpellings
       : []
-    let rawSelectedIndex: Int? = (showPanelSpellings || showNativeTopSpellings)
+    let rawSelectedIndex: Int? = ((showPanelSpellings || showNativeTopSpellings) && !hidesRightChoices)
       ? NineKeySpellingCyclePolicy.selectedIndex(
           in: currentNineKeySpellings,
           preedit: currentNineKeyPreedit,
@@ -9216,6 +9233,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       in: displayedItems,
       rawSelectedIndex: rawSelectedIndex,
       rawSpellings: currentNineKeySpellings)
+    let bubblePrefixArg = lockedBubbleText.isEmpty ? nil : lockedBubbleText
 
     let showTopBarPinyinPreview = showsTopBarPinyinPreview
     let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
@@ -9235,7 +9253,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeNineKeyTopSpellingBar.update(
         items: displayedItems,
         selectedIndex: selectedSpellingIndex,
-        readingPrefix: nil,
+        readingPrefix: bubblePrefixArg,
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
@@ -9269,6 +9287,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nineKeyStripSpellingBar.update(
         items: displayedItems,
         selectedIndex: selectedSpellingIndex,
+        readingPrefix: bubblePrefixArg,
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true)
@@ -11873,31 +11892,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let spellingCaret = inputScheme.hasSpellingCaret && !wubiGrid
     visibleCaretSpelling = spellingCaret ? snapshot.editingTextWithCaret : nil
     let japaneseReading = inputScheme.isJapanese && !snapshot.reading.isEmpty ? snapshot.reading : nil
-    // 26 键与 14/18 键中文输入不在宿主输入框内写入未确认拼音（`markedText`）；
-    // 九键中文仅把用户已明确选定锁定的前段汉字/拼音（如 `746946` 选 `pin` 后的 `pin`）写入 `markedText`，未选定的按键不在输入框显示；
+    // 26 键、九键及 14/18 键的中文输入不在宿主输入框内写入未确认拼音（`markedText`）；
+    // 九键已选拼音留在候选拼音栏最左侧的同一个选中气泡内，待选词确认后直接上屏汉字；
     // 英文模式、本地输入模式、日语与就地组字（韩语/注音/越南语）仍按原规则写入 `markedText`。
-    let inlineCompositionText: String
-    if !hasComposition {
-      inlineCompositionText = ""
-    } else if isChineseMode && !isInLocalMode && inputScheme.isMandarinNineKey {
-      let lastIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
-      let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
-      inlineCompositionText = NineKeySpellingCyclePolicy.lockedInlineMarkedText(
-        phrasePrefix: snapshot.phrasePrefix,
-        preedit: snapshot.preedit,
-        editingText: snapshot.editingText,
-        lastChosenIsLetter: lastIsLetter,
-        isBrowsing: isBrowsing
-      )
-    } else if !suppressesInlineComposition {
-      inlineCompositionText = InlineCompositionPolicy.markedText(
+    showInlineComposition(hasComposition && !suppressesInlineComposition
+      ? InlineCompositionPolicy.markedText(
         inPlace: isChineseMode && inputScheme.composesInPlace, style: .pinyin,
         drawsKeysAsGlyphs: isChineseMode && inputScheme.drawsKeysAsGlyphs, phrasePrefix: snapshot.phrasePrefix, preedit: shownPreedit,
         editingText: snapshot.editingText, japaneseReading: japaneseReading)
-    } else {
-      inlineCompositionText = ""
-    }
-    showInlineComposition(inlineCompositionText)
+      : "")
     visibleInputGeneration = snapshot.generation
     var visibleIndices = CandidateMarker.visibleIndices(sources: snapshot.candidateSources)
     visibleCandidateIdentities = visibleIndices.map {

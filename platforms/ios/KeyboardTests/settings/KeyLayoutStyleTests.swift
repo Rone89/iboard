@@ -2987,8 +2987,7 @@ final class KeyLayoutStyleTests: XCTestCase {
 
     let initialButtons = visibleSpellingButtons()
     let titles = initialButtons.compactMap { $0.configuration?.title }
-    XCTAssertEqual(titles.first, "lo", "56 顶栏首位应为精确 2 键音节 lo：\(titles)")
-    XCTAssertTrue(titles.contains("kou"), "\(titles)")
+    XCTAssertEqual(titles, ["lo"], "56 仅 2 键，顶栏应只展示精确 2 键音节 lo，不含超长补全 kou：\(titles)")
     XCTAssertEqual(try firstPanelCandidateTitle(), "口", "未限定拼音时 56 单字首选应为 口")
     XCTAssertTrue(
       initialButtons.allSatisfy { !$0.isSelected && $0.configuration?.background.backgroundColor == .clear },
@@ -3003,13 +3002,6 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertFalse(["口", "空", "扣"].contains(loFirst), "选中 lo 后首选不得再是 kou/kong 读音：\(loFirst)")
     XCTAssertTrue(["咯", "囖", "啰"].contains(loFirst), "选中 lo 后首选应切为 lo 读音的字：\(loFirst)")
 
-    // 再按「选拼音」切到 kou：顶栏仅 kou 高亮，首候选回到「口」
-    cycleButton.sendActions(for: .primaryActionTriggered)
-    controller.view.layoutIfNeeded()
-    let afterKou = visibleSpellingButtons()
-    XCTAssertEqual(afterKou.filter(\.isSelected).compactMap { $0.configuration?.title }, ["kou"])
-    XCTAssertEqual(try firstPanelCandidateTitle(), "口", "切到 kou 后首选应为「口」")
-
     // 按退格撤销原地浏览：恢复未限定状态，顶栏不再高亮任何容器，首候选仍为「口」
     try button("candidatePanelDelete", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
@@ -3017,11 +3009,13 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertTrue(afterUndo.allSatisfy { !$0.isSelected }, "退格撤销选拼音后顶栏应恢复未高亮态")
     XCTAssertEqual(try firstPanelCandidateTitle(), "口")
 
-    // 直接点选顶栏的 lo：正式锁定 lo，仅 lo 高亮且首候选切为 lo 读音的字而非「口」
+    // 直接点选顶栏的 lo：正式锁定 lo 进入最左侧选中气泡，首候选切为 lo 读音的字而非「口」
     try button("candidatePanelSpelling_lo", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    let afterDirectLo = visibleSpellingButtons()
-    XCTAssertEqual(afterDirectLo.filter(\.isSelected).compactMap { $0.configuration?.title }, ["lo"])
+    let panelBubble = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_lockedPrefixBubble" })
+    let panelBubbleLabel = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_readingPrefix" } as? UILabel)
+    XCTAssertFalse(panelBubble.isHidden)
+    XCTAssertEqual(panelBubbleLabel.text, "lo")
     let directLoFirst = try firstPanelCandidateTitle()
     XCTAssertFalse(["口", "空", "扣"].contains(directLoFirst), "直点 lo 后首选不得再是 kou/kong 读音：\(directLoFirst)")
     XCTAssertTrue(["咯", "囖", "啰"].contains(directLoFirst), "直点 lo 后首选应切为 lo 读音的字：\(directLoFirst)")
@@ -3367,9 +3361,9 @@ final class KeyLayoutStyleTests: XCTestCase {
   }
 
   /// 验证 iOS 原生九键：
-  /// 1) 多键可组合音节（如 `96`）顶栏只展示 `you/zou/yong/zong`，不展示 `W/X/Y/Z/9`；
-  /// 2) 纯声母多键（如 `99`）展示 `w/x/y/z` 并提供中文简拼与单字候选，逐位点选 `w`、`x` 进入输入框并支持退格取消重选；
-  /// 3) `746946` 已确认候选拼音（`pin'yin`）按删除键仅取消 `yin` 供重选 `946`，未确认候选拼音时按音节整段回删。
+  /// 1) 多键仅展示当前已按按键能实际拼出的音节（如 `746` 仅展示 `pin/qin/qi/si/pi/ri`，不含超长补全 `shou/qing/ping/qiong` 与 `P/7`；`96` 仅展示 `wo/yo`）；
+  /// 2) 纯声母多键（如 `99`）展示 `w/x/y/z` 并提供中文简拼与单字候选，点选 `w`、`x` 留在顶栏最左侧合并选中气泡（`w` → `wx`）而不提前进输入框；
+  /// 3) `746946` 选中 `pin` → 最左侧气泡 `pin` + 右侧 `946` 候选，再选 `yin` → 合并进同一气泡 `pinyin`，退格依次取消 `yin` / 按音节删 `946` / 取消 `pin`。
   func testIOSNativeNineKeyMultiKeyFilteringDoubleNineAndBackspaceRules() throws {
     let document = SidebarDocument()
     try attach(document)
@@ -3379,11 +3373,21 @@ final class KeyLayoutStyleTests: XCTestCase {
     defer { controller.viewDidDisappear(false) }
 
     let topSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
+    let lockedBubble = try XCTUnwrap(descendants(topSpellingBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
+    let lockedBubbleLabel = try XCTUnwrap(descendants(topSpellingBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
+    } as? UILabel)
     let deleteBtn = try button("iosNativeNineKeyDelete", in: controller)
 
     func visibleTopSpellings() -> [UIButton] {
       guard shown(topSpellingBar) else { return [] }
       return descendants(topSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    }
+    func lockedBubbleText() -> String? {
+      guard shown(topSpellingBar), !lockedBubble.isHidden else { return nil }
+      return lockedBubbleLabel.text
     }
     func visibleStripCandidates() -> [String] {
       descendants(controller.view)
@@ -3392,31 +3396,46 @@ final class KeyLayoutStyleTests: XCTestCase {
         .compactMap { $0.configuration?.attributedTitle.map { String($0.characters) } ?? $0.configuration?.title }
     }
 
-    // 1. 按 `96`：只显示可组合拼音音节，不显示 W/X/Y/Z/9
+    // 1. 按 `746`：只显示 3 键内能拼出的音节（pin/qin/qi/si/pi/ri），不显示超长补全 shou/qing/ping/qiong 与 P/Q/R/S/7
+    for digit in ["7", "4", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    let spellings746 = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(spellings746.contains("pin") && spellings746.contains("qin") && spellings746.contains("qi"), "\(spellings746)")
+    XCTAssertFalse(
+      spellings746.contains(where: { ["shou", "qing", "ping", "qiong", "P", "Q", "R", "S", "7"].contains($0) }),
+      "746 顶栏不得出现超长补全音节或字母数字：\(spellings746)")
+    XCTAssertTrue(spellings746.allSatisfy { $0.count <= 3 }, "746 所有顶栏音节长度不得超过 3：\(spellings746)")
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(visibleTopSpellings(), [], "未确认 746 按一次退格应按音节整段清空")
+
+    // 1b. 按 `96`：只显示 2 键能拼出的 wo/yo，不显示超长补全 you/zou/yong/zong 或 W/X/Y/Z/9
     for digit in ["9", "6"] {
       try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
     }
     controller.view.layoutIfNeeded()
     let spellings96 = visibleTopSpellings().compactMap { $0.configuration?.title }
-    XCTAssertTrue(spellings96.contains("you") && spellings96.contains("zou"), "\(spellings96)")
-    XCTAssertFalse(
-      spellings96.contains(where: { ["W", "X", "Y", "Z", "9", "w", "x", "y", "z"].contains($0) }),
-      "96 顶栏只应展示可组合拼音音节：\(spellings96)")
+    XCTAssertTrue(spellings96.contains("wo"), "\(spellings96)")
+    XCTAssertTrue(spellings96.allSatisfy { $0.count <= 2 && NineKeySpellingCyclePolicy.isSyllable($0) }, "\(spellings96)")
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(visibleTopSpellings(), [], "未确认 96 按一次退格应按音节整段清空")
 
-    // 2. 按 `99`：顶栏提供 `w/x/y/z`，候选栏展示中文候选词，点选 `w` -> `x` 依次进输入框，退格取消 `x`
+    // 2. 按 `99`：顶栏提供 `w/x/y/z`，候选栏展示中文候选词，点选 `w` -> `x` 依次合并进最左侧气泡（不进输入框），退格取消 `x`
     for digit in ["9", "9"] {
       try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
     }
     controller.view.layoutIfNeeded()
     XCTAssertEqual(visibleTopSpellings().compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
+    XCTAssertNil(lockedBubbleText())
     XCTAssertFalse(visibleStripCandidates().isEmpty, "99 必须展示中文候选词")
 
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "w" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "w")
+    XCTAssertEqual(document.marked, "", "选中 w 不提前写入宿主输入框")
+    XCTAssertEqual(lockedBubbleText(), "w")
     let secondNineButtons = visibleTopSpellings()
     XCTAssertEqual(secondNineButtons.compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
     XCTAssertTrue(secondNineButtons.allSatisfy { !$0.isSelected }, "第二个 9 待选前不应误高亮")
@@ -3424,20 +3443,21 @@ final class KeyLayoutStyleTests: XCTestCase {
 
     try XCTUnwrap(secondNineButtons.first { $0.configuration?.title == "x" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "w'x")
-    XCTAssertFalse(shown(topSpellingBar), "两段简拼均锁进输入框后顶栏隐藏")
+    XCTAssertEqual(document.marked, "")
+    XCTAssertEqual(lockedBubbleText(), "wx", "连续选中 w 与 x 后应合并进最左侧同一个气泡连写为 wx")
+    XCTAssertEqual(visibleTopSpellings(), [], "两段简拼均已选入左侧气泡后右侧待选清空")
     XCTAssertTrue(visibleStripCandidates().contains("微信"), "\(visibleStripCandidates())")
 
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "w")
+    XCTAssertEqual(lockedBubbleText(), "w")
     XCTAssertEqual(visibleTopSpellings().compactMap { $0.configuration?.title }, ["w", "x", "y", "z"])
 
     try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "")
+    XCTAssertNil(lockedBubbleText())
 
-    // 3. `746946` 退格双行为：未确认按音节删；选完 `pin` + `yin` 后按退格先取消 `yin` 供重选 `946`
+    // 3. `746946` 退格与最左侧合并气泡：未确认按音节删；选完 `pin` + `yin` 合并为左侧气泡 `pinyin`，按退格先取消 `yin` 供重选 `946`
     for digit in ["7", "4", "6", "9", "4", "6"] {
       try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
     }
@@ -3455,26 +3475,32 @@ final class KeyLayoutStyleTests: XCTestCase {
     controller.view.layoutIfNeeded()
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "pin" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "pin")
+    XCTAssertEqual(document.marked, "")
+    XCTAssertEqual(lockedBubbleText(), "pin")
+    let afterPinTitles = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(afterPinTitles.contains("yin") && afterPinTitles.contains("xin"), "\(afterPinTitles)")
+    XCTAssertTrue(afterPinTitles.allSatisfy { $0.count <= 3 }, "946 为 3 键，右侧音节长度不得超过 3：\(afterPinTitles)")
+
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "pin'yin")
-    XCTAssertFalse(shown(topSpellingBar))
+    XCTAssertEqual(document.marked, "")
+    XCTAssertEqual(lockedBubbleText(), "pinyin")
+    XCTAssertEqual(visibleTopSpellings(), [])
 
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "pin", "选完 pin'yin 后按一次退格应取消 yin，输入框退回 pin")
+    XCTAssertEqual(lockedBubbleText(), "pin", "选完 pinyin 后按一次退格应取消 yin，左侧气泡退回 pin")
     let reopened946 = visibleTopSpellings().compactMap { $0.configuration?.title }
     XCTAssertTrue(reopened946.contains("yin") && reopened946.contains("xin"), "应重新展开 946 的候选拼音供重选：\(reopened946)")
 
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "pin", "未重选 946 继续按退格应按音节删掉未确认的 946")
-    XCTAssertFalse(shown(topSpellingBar))
+    XCTAssertEqual(lockedBubbleText(), "pin", "未重选 946 继续按退格应按音节删掉未确认的 946")
+    XCTAssertEqual(visibleTopSpellings(), [])
 
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(document.marked, "", "再次退格取消 pin 的锁定回到 746 待选态")
+    XCTAssertNil(lockedBubbleText(), "再次退格取消 pin 的锁定回到 746 待选态")
     XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("pin"))
   }
 
