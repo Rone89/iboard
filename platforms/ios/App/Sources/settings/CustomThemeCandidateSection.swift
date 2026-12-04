@@ -11,10 +11,10 @@ struct CustomThemeCandidateSection: View {
   @AppStorage(CandidatePalette.followsDesktopKey, store: CandidatePalette.defaults)
   private var followsDesktopPalette = false
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
-  private var selectedTheme = GlobalThemeCatalog.systemId
+  private var selectedTheme = GlobalThemeCatalog.defaultId
   @State private var candidateTheme = "follow"
   @State private var appMode = "system"
-  @State private var themeId = GlobalThemeCatalog.systemId
+  @State private var themeId = GlobalThemeCatalog.defaultId
   @State private var customTheme: [String: Any] = [:]
   @State private var candidateColors: [String: String] = [:]
   @State private var installedSkins: [(id: String, skin: ExternalCandidateSkin)] = []

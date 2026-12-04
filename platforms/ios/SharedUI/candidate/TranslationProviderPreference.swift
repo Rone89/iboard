@@ -5,6 +5,9 @@ import CoreFoundation
 enum TranslationProvider: String, CaseIterable, Sendable {
   case off, account, niutrans, tencent, custom, ai
 
+  /// iOS 设置页实际提供的翻译服务选项（已移除 AI 辅助翻译）。
+  static let availableCases: [TranslationProvider] = [.off, .account, .niutrans, .tencent, .custom]
+
   var title: String {
     switch self {
     case .off: "不使用在线翻译"
@@ -96,16 +99,7 @@ enum TranslationProviderPreference {
       return .tencent(secretID: secretID, secretKey: secretKey, region: region.isEmpty ? defaultTencentRegion : region)
     }
     if preferences?[accountKey] as? Bool == true { return .account }
-    // Like `selected_translation_services`: an enabled Tencent without secrets is still the selected service there, so it sends nothing and AI does not stand in for it. Choosing 「AI 辅助」 writes Tencent disabled, and so does the one-time migration of older documents.
-    let ai = preferences?["ai_assistant"] as? [String: Any] ?? [:]
-    if preferences?[aiKey] as? Bool == true,
-       tencent["enabled"] as? Bool == false,
-       let provider = ai["provider"] as? String,
-       let endpoint = ai["endpoint"] as? String,
-       let model = ai["model"] as? String,
-       !provider.isEmpty, !endpoint.isEmpty, !model.isEmpty {
-      return .ai(provider: provider, endpoint: endpoint, model: model, token: "")
-    }
+    // iOS 已移除 AI 辅助翻译；即使旧共享文档带 `translation_ai`，也不再路由到 AI。
     return .none
   }
 
@@ -125,8 +119,7 @@ enum TranslationProviderPreference {
     if (preferences?[customKey] as? [String: Any])?["enabled"] as? Bool == true { return .custom }
     if case .tencent = route(in: preferences) { return .tencent }
     if preferences?[accountKey] as? Bool == true { return .account }
-    let tencentEnabled = (preferences?[tencentKey] as? [String: Any])?["enabled"] as? Bool ?? true
-    return preferences?[aiKey] as? Bool == true && !tencentEnabled ? .ai : .off
+    return .off
   }
 
   /// Write one provider as the only enabled one. Credentials of the others are kept so switching back does not lose them; Tencent is written disabled explicitly because its default is enabled.

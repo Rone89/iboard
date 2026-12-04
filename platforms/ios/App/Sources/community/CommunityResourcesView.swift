@@ -73,7 +73,7 @@ struct CommunityResourcesView: View {
           VStack(spacing: 12) {
             Image(systemName: kind.icon).font(.largeTitle).foregroundStyle(MetasequoiaTheme.accent)
             Text(scope == "" ? "期待第一份\(kind == .dictionary ? "词库" : "回复模板")" : "这里还没有作品")
-            Text(scope == "saved" ? "在「\(kind == .dictionary ? "词库" : "AI 润色与回复")」页浏览更多\(kind.title)，收藏喜欢的作品。" : "点右上角 + 发布你的第一份作品。")
+            Text(scope == "saved" ? "在「词库」页浏览更多\(kind.title)，收藏喜欢的作品。" : "点右上角 + 发布你的第一份作品。")
               .font(.caption).foregroundStyle(MetasequoiaTheme.sub)
           }.frame(maxWidth: .infinity).padding(.vertical, 35)
         }

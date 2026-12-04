@@ -31,9 +31,6 @@ struct CandidateOptionsSettingsView: View {
   @State private var candidateSize = CandidateFontPreference.defaultCandidateSize
   @State private var preeditSize = CandidateFontPreference.defaultPreeditSize
   @State private var scalePercent = CandidateFontPreference.defaultScalePercent
-  @State private var fontFamily = CandidateFontPreference.defaultFamily
-  @State private var englishFamily: String?
-  @State private var fontFamilies: [String] = []
   @State private var saveFailed = false
   @State private var cloudRecipient = "Google input-tools（inputtools.google.com）"
   /// A docked iPad keyboard has room for larger candidates than a phone strip; the keyboard applies the same limits when it draws.
@@ -50,6 +47,13 @@ struct CandidateOptionsSettingsView: View {
           DesignSliderRow(title: "候选栏大小", info: "候选字和工具栏一起缩放，按键大小不变", value: scaleSlider,
                           range: Double(CandidateFontPreference.scaleRange.lowerBound)...Double(CandidateFontPreference.scaleRange.upperBound),
                           step: Double(CandidateFontPreference.scaleStep), identifier: "candidateScale") { "\(Int($0))%" }
+          DesignDivider()
+          stepperRow("编码字号", value: "\(preeditSize)", binding: storedTop(CandidateFontPreference.preeditKey, $preeditSize),
+                     in: CandidateFontPreference.preeditRange(tablet: tablet), identifier: "candidatePreeditFontSize") {
+            Text("shui'shan").font(Font(CandidateFontPreference.font(
+              .subheadline, scale: CGFloat(preeditSize) / CGFloat(CandidateFontPreference.defaultPreeditSize))))
+              .foregroundStyle(MetasequoiaTheme.sub)
+          }
           DesignDivider()
           DesignSelectRow(
             title: "候选词切换动画",
@@ -75,35 +79,6 @@ struct CandidateOptionsSettingsView: View {
             spellingConfig: $spellingSelectionConfig,
             estimatedBarHeight: estimatedCandidateBarHeight
           )
-        }
-
-        DesignGroup(title: "字体") {
-          stepperRow("编码字号", value: "\(preeditSize)", binding: storedTop(CandidateFontPreference.preeditKey, $preeditSize),
-                     in: CandidateFontPreference.preeditRange(tablet: tablet), identifier: "candidatePreeditFontSize") {
-            Text("shui'shan").font(Font(CandidateFontPreference.font(
-              .subheadline, scale: CGFloat(preeditSize) / CGFloat(CandidateFontPreference.defaultPreeditSize))))
-              .foregroundStyle(MetasequoiaTheme.sub)
-          }
-          DesignDivider()
-          NavigationLink {
-            CandidateFontFamilyList(title: "中文字体", selection: fontFamily, none: nil) { family in
-              write { $0[CandidateFontPreference.familyKey] = family ?? CandidateFontPreference.defaultFamily }
-            }
-          } label: {
-            DesignNavRowLabel(title: "中文字体", value: familyTitle(fontFamily))
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("candidateFontFamily")
-          DesignDivider()
-          NavigationLink {
-            CandidateFontFamilyList(title: "英文字体", selection: englishFamily, none: "跟随中文字体") { family in
-              write { $0[CandidateFontPreference.englishFamilyKey] = family }
-            }
-          } label: {
-            DesignNavRowLabel(title: "英文字体", value: englishFamily.map(familyTitle) ?? "跟随中文字体")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("candidateEnglishFont")
         }
 
         DesignGroup(title: "每页候选数") {
@@ -281,11 +256,6 @@ struct CandidateOptionsSettingsView: View {
     }
   }
 
-  /// A family name, marked when this device does not have it and the keyboard therefore skips it.
-  private func familyTitle(_ family: String) -> String {
-    CandidateFontPreference.isInstalled(family) ? family : "\(family)（未安装）"
-  }
-
   /// 修改一个语言时保留其它语言和未来字段；显式空列表不回退到默认值。
   private func multilingualLanguage(_ language: String) -> Binding<Bool> {
     Binding(get: { multilingualLanguages.contains(language) }, set: { selected in
@@ -333,9 +303,6 @@ struct CandidateOptionsSettingsView: View {
     candidateSize = CandidateFontPreference.candidateSize(in: preferences, tablet: tablet)
     preeditSize = CandidateFontPreference.preeditSize(in: preferences, tablet: tablet)
     scalePercent = CandidateFontPreference.scalePercent(in: preferences)
-    fontFamily = preferences[CandidateFontPreference.familyKey] as? String ?? CandidateFontPreference.defaultFamily
-    englishFamily = (preferences[CandidateFontPreference.englishFamilyKey] as? String).flatMap { $0.isEmpty ? nil : $0 }
-    fontFamilies = CandidateFontPreference.families(in: preferences)
     wordCharacter = (preferences["word_character"] as? [String: Any])?["enabled"] as? Bool ?? wordCharacter
     selectionConfig = CandidateSelectionPreference.current
     spellingSelectionConfig = SpellingSelectionPreference.current
@@ -355,54 +322,6 @@ struct CandidateOptionsSettingsView: View {
     return integer
   }
 }
-
-/// The font families this device has, each drawn in itself, for one of the candidate font fields. A name synced from another device that this one lacks stays listed at the top, so the page shows what the document says rather than silently picking something else.
-private struct CandidateFontFamilyList: View {
-  let title: String
-  let selection: String?
-  /// The title of the "no family" row, or nil when the field always names one; choosing it passes nil.
-  let none: String?
-  let choose: (String?) -> Void
-  @Environment(\.dismiss) private var dismiss
-  @State private var query = ""
-  private let installed = UIFont.familyNames.sorted()
-
-  var body: some View {
-    List {
-      if let none, query.isEmpty { row(none, family: nil, font: .body) }
-      if let selection, !installed.contains(selection), query.isEmpty {
-        Section {
-          row(selection, family: selection, font: .body)
-        } footer: {
-          Text("此设备没有这个字体，键盘会跳过它。")
-        }
-      }
-      Section {
-        ForEach(installed.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { family in
-          row(family, family: family, font: .custom(family, size: UIFont.preferredFont(forTextStyle: .body).pointSize,
-                                                  relativeTo: .body))
-        }
-      }
-    }
-    .searchable(text: $query)
-    .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
-  }
-
-  private func row(_ title: String, family: String?, font: Font) -> some View {
-    Button {
-      choose(family)
-      dismiss()
-    } label: {
-      HStack {
-        Text(title).font(font).foregroundStyle(.primary)
-        Spacer()
-        if family == selection { Image(systemName: "checkmark").foregroundStyle(.tint) }
-      }
-    }
-    .accessibilityAddTraits(family == selection ? .isSelected : [])
-  }
-}
-
 
 /// 所有服务字段一次交给共享偏好保存，避免编辑尚未完成时覆盖有效配置。
 private struct CloudCandidateServiceSettingsView: View {

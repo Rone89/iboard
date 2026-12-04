@@ -274,7 +274,7 @@ enum NineKeySpellingCyclePolicy {
     return locked.count < parts.count
   }
 
-  /// 提取九键顶栏最左侧合并选中气泡内的展示文本（已选前段汉字 + 已选拼音连写拼接，如 `pin`、`pinyin`、`wx`）。
+  /// 提取九键顶栏最左侧合并选中气泡内的展示文本（已选前段汉字 + 已选拼音音节之间以 `'` 分词，如 `pin`、`pin'yin`、`w'x`）。
   static func lockedBubbleText(
     phrasePrefix: String,
     preedit: String,
@@ -288,7 +288,7 @@ enum NineKeySpellingCyclePolicy {
       lastChosenIsLetter: lastChosenIsLetter,
       isBrowsing: isBrowsing
     )
-    return phrasePrefix + locked.joined()
+    return phrasePrefix + locked.joined(separator: "'")
   }
 
   /// 兼容旧调用点：返回带 `'` 分隔符的已选前段串。

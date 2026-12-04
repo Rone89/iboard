@@ -3457,7 +3457,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     try XCTUnwrap(secondNineButtons.first { $0.configuration?.title == "x" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(document.marked, "")
-    XCTAssertEqual(lockedBubbleText(), "wx", "连续选中 w 与 x 后应合并进最左侧同一个气泡连写为 wx")
+    XCTAssertEqual(lockedBubbleText(), "w'x", "连续选中 w 与 x 后应合并进最左侧同一个气泡并以 ' 分词为 w'x")
     XCTAssertEqual(visibleTopSpellings(), [], "两段简拼均已选入左侧气泡后右侧待选清空")
     XCTAssertTrue(visibleStripCandidates().contains("微信"), "\(visibleStripCandidates())")
 
@@ -3497,12 +3497,12 @@ final class KeyLayoutStyleTests: XCTestCase {
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(document.marked, "")
-    XCTAssertEqual(lockedBubbleText(), "pinyin")
+    XCTAssertEqual(lockedBubbleText(), "pin'yin")
     XCTAssertEqual(visibleTopSpellings(), [])
 
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(lockedBubbleText(), "pin", "选完 pinyin 后按一次退格应取消 yin，左侧气泡退回 pin")
+    XCTAssertEqual(lockedBubbleText(), "pin", "选完 pin'yin 后按一次退格应取消 yin，左侧气泡退回 pin")
     let reopened946 = visibleTopSpellings().compactMap { $0.configuration?.title }
     XCTAssertTrue(reopened946.contains("yin") && reopened946.contains("xin"), "应重新展开 946 的候选拼音供重选：\(reopened946)")
 
@@ -3541,11 +3541,57 @@ final class KeyLayoutStyleTests: XCTestCase {
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "pin" }).sendActions(for: .primaryActionTriggered)
     try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(lockedBubbleText(), "pinyin")
+    XCTAssertEqual(lockedBubbleText(), "pin'yin")
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(lockedBubbleText(), "pin", "仅滑行输入生效开启时，已选完 pinyin 按退格仍优先取消 yin 供重选 946")
+    XCTAssertEqual(lockedBubbleText(), "pin", "仅滑行输入生效开启时，已选完 pin'yin 按退格仍优先取消 yin 供重选 946")
     XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("yin"))
+
+    // 5. 确认候选词上屏到输入框后，按删除键应直接删除输入框正文末尾字，不再回退重组字重选候选词。
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    let commitCandidate = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? UIButton }.first {
+      $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden
+    })
+    let committedWord = commitCandidate.configuration?.title ?? commitCandidate.currentTitle ?? ""
+    XCTAssertGreaterThanOrEqual(committedWord.count, 2)
+    commitCandidate.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(document.text.hasSuffix(committedWord), "候选词应已上屏到输入框")
+    let beforeDelete = document.text
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(document.text, String(beforeDelete.dropLast()), "上屏后按删除键应直接删掉末尾一字")
+    XCTAssertNil(lockedBubbleText(), "上屏后按删除键不得回退重新进入拼音组字态")
+
+    // 6. 26 键全拼确认多字候选词上屏后，按删除键同样直接删掉输入框末尾一字，不回退重组字。
+    controller.viewDidDisappear(false)
+    select(.quanpin)
+    let qController = keyboard()
+    defer { qController.viewDidDisappear(false) }
+    for letter in ["P", "I", "N", "Y", "I", "N"] {
+      let key = try XCTUnwrap(descendants(qController.view).first {
+        $0.accessibilityLabel == "字母 \(letter)"
+      } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+    }
+    qController.view.layoutIfNeeded()
+    let qCommit = try XCTUnwrap(descendants(qController.view).compactMap { $0 as? UIButton }.first {
+      $0.accessibilityIdentifier == "candidate-1" && !$0.isHidden
+    })
+    let qCommittedWord = qCommit.configuration?.title ?? qCommit.currentTitle ?? ""
+    XCTAssertGreaterThanOrEqual(qCommittedWord.count, 2)
+    qCommit.sendActions(for: .primaryActionTriggered)
+    qController.view.layoutIfNeeded()
+    XCTAssertTrue(document.text.hasSuffix(qCommittedWord))
+    let qBeforeDelete = document.text
+    let qDeleteBtn = try XCTUnwrap(descendants(qController.view).first {
+      $0.accessibilityLabel == "删除"
+    } as? UIButton)
+    qDeleteBtn.sendActions(for: .touchUpInside)
+    qController.view.layoutIfNeeded()
+    XCTAssertEqual(document.text, String(qBeforeDelete.dropLast()), "26 键上屏后按删除键应直接删掉末尾一字")
+    XCTAssertEqual(document.marked, "")
   }
 
   private func attach(_ controller: KeyboardViewController, _ name: String) {

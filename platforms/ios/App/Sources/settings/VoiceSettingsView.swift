@@ -152,11 +152,11 @@ struct VoiceSettingsView: View {
   /// 与 Android `VoicePage` 的「自动添加标点」说明相同。
   static let doubaoPunctuationHint = "只决定豆包识别要不要在结果里加标点。本地模型、系统识别和其他服务自己会加标点，要去掉或替换它们，用下面的「语音标点」"
 
-  /// 与 Android `VoicePage.PUNCTUATION_MODE_HINT` 相同。
-  static let punctuationModeHint = "识别结果上屏前怎么处理标点，对所有识别服务和 AI 润色后的结果都生效。智能添加：识别出什么标点就上屏什么；省略句末标点：「你好。」上屏为「你好」；省略所有标点：「天啊！他是谁？」上屏为「天啊他是谁」；空格代替标点：上屏为「天啊 他是谁」。小数点、时间里的冒号和引号括号不受影响"
+  /// 语音标点说明（iOS 已移除 AI 语音润色）。
+  static let punctuationModeHint = "识别结果上屏前怎么处理标点，对所有识别服务的结果都生效。智能添加：识别出什么标点就上屏什么；省略句末标点：「你好。」上屏为「你好」；省略所有标点：「天啊！他是谁？」上屏为「天啊他是谁」；空格代替标点：上屏为「天啊 他是谁」。小数点、时间里的冒号和引号括号不受影响"
 
-  /// 与 Android `VoicePage.PUNCTUATION_MODE_SHEET_HINT` 相同。
-  static let punctuationModeSheetHint = "对所有识别服务和 AI 润色后的结果生效，下一次识别起作用"
+  /// 语音标点弹窗说明。
+  static let punctuationModeSheetHint = "对所有识别服务的结果生效，下一次识别起作用"
 
   /// 第一句与鸿蒙语音页相同。iOS 点按开始的听写来自「更多工具」里的「语音输入」；系统识别在 iOS 上不自己判停，和云服务一样点「说完了」结束，所以第二句与鸿蒙不同。
   static let pauseFooter = "这两项只用于点按开始的本地识别，只保存在本机，下次录音生效；判停灵敏度只对带语音活动检测的本地整段模型生效。系统识别和云服务点「说完了」结束。"

@@ -27,7 +27,7 @@ struct KeyboardToolbarSettingsView: View {
   /// 按设计稿顺序和措辞排列的开关：表情 / 常用语 / 剪贴板 / 皮肤 / 输入方式，之后是 iOS 独有的项。标题是本页自己的；共享的 `TouchToolbarPreference.options` 保留共享设置页的措辞。
   private static let buttons: [(name: String, title: String)] = [
     ("emoji", "表情"), ("phrases", "常用语"), ("clipboard", "剪贴板"), ("skin", "皮肤"), ("scheme", "输入方式"),
-    ("ai", "AI 润色"), ("character_set", "简繁切换"), ("fullwidth", "全角 / 半角"),
+    ("character_set", "简繁切换"), ("fullwidth", "全角 / 半角"),
     ("punctuation", "中英文标点"), ("language", "中英文切换"),
   ]
 

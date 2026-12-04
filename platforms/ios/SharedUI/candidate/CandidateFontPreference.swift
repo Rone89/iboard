@@ -63,12 +63,11 @@ enum CandidateFontPreference {
     return UIFontMetrics(forTextStyle: style).scaledFont(for: base.withSize((base.pointSize * scale).rounded()))
   }
 
-  /// The families the candidates are drawn in, in order: the Latin face, the family, then its fallbacks, as the desktop candidate window chains them. Only families this device has are kept, since a document synced from Windows names faces an iPhone has never heard of; an empty chain means the system font.
+  /// iOS 端已移除应用内字体选择，统一返回空链以始终采用系统字体绘制候选与编码。
   static func families(in preferences: [String: Any]?, installed: (String) -> Bool = isInstalled) -> [String] {
-    let named = [preferences?[englishFamilyKey] as? String, preferences?[familyKey] as? String ?? defaultFamily]
-      + ((preferences?[fallbackFamiliesKey] as? [Any]) ?? []).map { $0 as? String }
-    var seen = Set<String>()
-    return named.compactMap { $0 }.filter { !$0.isEmpty && installed($0) && seen.insert($0).inserted }
+    _ = preferences
+    _ = installed
+    return []
   }
 
   /// client-core's default supplementary chain, for a document that has never stored one.
@@ -90,17 +89,10 @@ enum CandidateFontPreference {
 
   static func isInstalled(_ family: String) -> Bool { !UIFont.fontNames(forFamilyName: family).isEmpty }
 
-  /// `font(_:scale:)` drawn in `families`: the first face leads and the rest cascade, so a Latin face takes the letters and a CJK face the Han characters, and whatever none of them has comes from the system font.
+  /// iOS 统一使用系统字体，忽略外部传入的自定义字体族列表。
   static func font(_ style: UIFont.TextStyle, scale: CGFloat, families: [String]) -> UIFont {
-    guard let first = families.first else { return font(style, scale: scale) }
-    let base = UIFont.preferredFont(
-      forTextStyle: style, compatibleWith: UITraitCollection(preferredContentSizeCategory: .large))
-    let descriptor = UIFontDescriptor(fontAttributes: [
-      .family: first,
-      .cascadeList: families.dropFirst().map { UIFontDescriptor(fontAttributes: [.family: $0]) },
-    ])
-    return UIFontMetrics(forTextStyle: style).scaledFont(
-      for: UIFont(descriptor: descriptor, size: (base.pointSize * scale).rounded()))
+    _ = families
+    return font(style, scale: scale)
   }
 
   private static func size(_ value: Any?, default fallback: Int, range: ClosedRange<Int>) -> Int {

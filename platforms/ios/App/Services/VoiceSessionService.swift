@@ -340,13 +340,6 @@ final class VoiceSessionService: ObservableObject {
       guard dictation?.id == id else { return }
       if settings.soundEnabled && settings.endSound { AudioServicesPlaySystemSound(1114) }
       recordDuration(result)
-      if settings.polishEnabled && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        publish(.recognizing, request: id, text: result, message: "正在润色…")
-        // 润色失败时用识别原文，和语音页一样不丢结果。
-        if let polished = try? await VoicePolishService.polish(result, settings: settings) { result = polished }
-        try Task.checkCancellation()
-        guard dictation?.id == id else { return }
-      }
       finish(id)
       publish(.finished, request: id, text: result)
     } catch is CancellationError {

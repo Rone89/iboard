@@ -131,10 +131,10 @@ enum KeyboardToolbarPreviewRow {
   static func items(_ toolbar: TouchToolbarPreference, phrases: Bool, scheme: Bool,
                     language: Bool = false, hidden: Bool,
                     keyLayout: TouchKeyLayoutStyle) -> [KeyboardPreviewToolbarItem]? {
-    // 按键盘绘制顺序：表情、常用语、剪贴板、皮肤、输入方式，然后是 iOS 独有项。
+    // 按键盘绘制顺序：表情、常用语、剪贴板、皮肤、输入方式，然后是 iOS 独有项（已移除 AI 润色按钮）。
     let ordered: [(enabled: Bool, item: KeyboardPreviewToolbarItem)] = [
       (toolbar.emoji, .emoji), (phrases, .phrases), (toolbar.clipboard, .clipboard), (toolbar.skin, .skin),
-      (scheme, .scheme), (toolbar.ai, .ai), (toolbar.characterSet, .characterSet),
+      (scheme, .scheme), (toolbar.characterSet, .characterSet),
       (toolbar.fullwidth, .fullwidth), (toolbar.punctuation, .punctuation), (language, .language),
     ]
     let tools = hidden ? [] : ordered.filter(\.enabled).map(\.item)

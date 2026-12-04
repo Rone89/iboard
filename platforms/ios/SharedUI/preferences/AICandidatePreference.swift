@@ -8,8 +8,10 @@ enum AICandidatePreference {
   static let limits = 1...10
   static let defaultLimit = 3
 
+  /// iOS 端已移除 AI 候选功能，始终返回关闭。
   static func isEnabled(_ preferences: [String: Any]?) -> Bool {
-    (preferences?["ai_assistant"] as? [String: Any])?["enabled"] as? Bool ?? false
+    _ = preferences
+    return false
   }
 
   static func limit(_ preferences: [String: Any]?) -> Int {

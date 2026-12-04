@@ -60,14 +60,14 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   var keywords: [String] {
     switch self {
     case .skin: return ["主题", "配色", "外观"]
-    case .candidate: return ["候选", "字号", "候选栏大小", "字体", "候选混输", "中英混输", "首页英文候选数", "动效", "候选动效", "首位候选标识", "选中效果", "下划线", "圆角底色", "描边"]
+    case .candidate: return ["候选", "字号", "候选栏大小", "候选混输", "中英混输", "首页英文候选数", "动效", "候选动效", "首位候选标识", "选中效果", "下划线", "绞绳", "圆角底色", "描边", "隔断"]
     case .toolbar: return ["工具栏", "按钮"]
     case .input: return ["方案", "拼音", "五笔", "模糊音", "简繁", "辅助码", "翻译"]
     case .ai: return ["标点", "联想", "整句联想", "语法", "语法模型", "万象", "八股文", "英文", "空格"]
     case .phrases: return ["短语", "快捷回复"]
     case .dictionary: return ["词库", "自造词", "学习", "语法", "语法模型", "万象", "八股文"]
     case .plugins: return ["短语表", "指令表", "符号集", "单词本", "音效包", "辅助码表", "社区插件"]
-    case .layout: return ["键盘", "高度", "键盘调整", "底部高度", "键盘宽度", "间距", "按键布局", "数字行", "长空格", "表情键", "中/英键放在空格左边", NineKeySidebar.letterTitle, NineKeySidebar.digitTitle, "按键音", "按键预览", "按键动效", "按压动效", "动效", "果冻", "玻璃微光", "邻键微推", "振动", "触控", "命中容差", "触点学习", "手势", "滑行", "中英混合滑行", "光标灵敏度", "下滑收起", "AI", "润色", "回复模板", "端点", "模型", "提示词"]
+    case .layout: return ["键盘", "高度", "键盘调整", "底部高度", "键盘宽度", "间距", "按键布局", "数字行", "长空格", "表情键", "中/英键放在空格左边", NineKeySidebar.letterTitle, NineKeySidebar.digitTitle, "按键音", "按键预览", "按键动效", "按压动效", "动效", "果冻", "玻璃微光", "邻键微推", "振动", "触控", "命中容差", "触点学习", "手势", "滑行", "中英混合滑行", "光标灵敏度", "下滑收起"]
     case .voice: return ["语音", "识别", "语音标点"]
     case .handwriting: return ["手写"]
     case .developer: return ["日志", "诊断", "重置", "九键滑行轨迹", "轨迹"]

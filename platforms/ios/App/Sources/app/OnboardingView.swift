@@ -15,13 +15,10 @@ struct KeyboardSettingsView: View {
             Label("皮肤", systemImage: "paintpalette")
           }.accessibilityIdentifier("skinSettingsLink")
         }
-        Section("词库与智能服务") {
+        Section("词库与语音服务") {
           NavigationLink(destination: DictionarySettingsView()) {
             Label("词库", systemImage: "books.vertical")
           }.accessibilityIdentifier("dictionarySettingsLink")
-          NavigationLink(destination: ServiceSettingsView(kind: .ai)) {
-            Label("AI 设置", systemImage: "sparkles")
-          }.accessibilityIdentifier("aiSettingsLink")
           NavigationLink(destination: ServiceSettingsView(kind: .voice)) {
             Label("语音设置", systemImage: "waveform")
           }.accessibilityIdentifier("voiceSettingsLink")

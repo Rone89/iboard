@@ -75,7 +75,7 @@ struct CustomSkinEditorView: View {
     TypingStatisticsExtras.recordSkin(saved.first { $0.design == design }?.id.uuidString ?? GlobalThemeCatalog.customId)
   }
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
-  private var selected = GlobalThemeCatalog.systemId
+  private var selected = GlobalThemeCatalog.defaultId
 
   private func update<T>(_ path: WritableKeyPath<CustomKeyboardSkin, T>, _ value: T) {
     var next = design
@@ -149,11 +149,6 @@ struct CustomSkinEditorView: View {
 
   private var backgroundGallery: some View {
     Section {
-      Button { showAI = true } label: {
-        Label("AI 皮肤抽卡", systemImage: "sparkles").font(.headline)
-          .frame(maxWidth: .infinity).padding(.vertical, 10)
-      }.accessibilityIdentifier("openAISkinDesigner")
-
       HStack(spacing: 12) {
         Button { section = "设计" } label: {
           Label("设计模板", systemImage: "square.grid.2x2").frame(maxWidth: .infinity).frame(height: 44)
@@ -410,9 +405,6 @@ if section == "我的" {
           }.accessibilityIdentifier("saveCustomSkin")
         }
       }
-    }
-    .sheet(isPresented: $showAI, onDismiss: { saved = CustomSkinLibrary.designs }) {
-      AISkinGenerationView { next in apply(next); useCustomSkin(); section = "按键" }
     }
     .sheet(item: $publishingSkin) { item in SavedSkinPublishFlow(skinID: item.id) }
     .sheet(isPresented: $showPhotos) {

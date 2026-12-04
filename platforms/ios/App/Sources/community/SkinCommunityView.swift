@@ -26,7 +26,7 @@ struct SkinCommunityView: View {
   @State private var takeTasks: [String: Task<Void, Never>] = [:]
   @State private var takeGeneration = OperationGeneration()
   // 只用来重绘胶囊按钮：主题决定键盘上是否显示自定义设计。
-  @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults) private var globalTheme = GlobalThemeCatalog.systemId
+  @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults) private var globalTheme = GlobalThemeCatalog.defaultId
   /// 键盘当前绘制的设计；键盘绘制内置主题时为 nil。设计存在带点的键 `customKeyboardSkin.v1` 下，`@AppStorage` 收不到它的变化：键盘已经在用一款设计时换上另一款，主题键也不变，胶囊按钮就停在「使用」。所以画廊显示时、主题变化时和「使用」之后都重新读取。
   @State private var activeDesign: CustomKeyboardSkin?
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass

@@ -775,7 +775,7 @@ struct KeyboardLayoutSettingsView: View {
   private var moreGroup: some View {
     DesignGroup(title: "更多") {
       NavigationLink(destination: CandidateOptionsSettingsView()) {
-        DesignNavRowLabel(title: "候选栏", info: "字号、字体、预编辑和候选内容")
+        DesignNavRowLabel(title: "候选栏", info: "字号、选中效果、预编辑和候选内容")
       }
       .buttonStyle(PressFillButtonStyle())
       .accessibilityIdentifier("candidateOptionsSettingsLink")
@@ -785,12 +785,6 @@ struct KeyboardLayoutSettingsView: View {
       }
       .buttonStyle(PressFillButtonStyle())
       .accessibilityIdentifier("keyboardToolbarSettingsLink")
-      DesignDivider()
-      NavigationLink(destination: ServiceSettingsView(kind: .ai)) {
-        DesignNavRowLabel(title: "AI 润色与回复", info: "端点、模型、凭据和提示词")
-      }
-      .buttonStyle(PressFillButtonStyle())
-      .accessibilityIdentifier("aiSettingsLink")
     }
   }
 

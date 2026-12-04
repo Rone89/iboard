@@ -39,20 +39,12 @@ final class KeyboardSkinPickerView: UIView {
       return tile
     }
     let appliedDesign = GlobalThemePreference.design(in: document) ?? (document == nil ? CustomKeyboardSkinStore.stored : nil)
-    // 已保存的设计排在目录之后，与 Android 一致；每一份都应用到自定义主题上。
+    // 仅在原生皮肤之后列出用户自己保存/从社区获取的皮肤设计，不再提供其他内置皮肤与内置模板。
     tiles += CustomSkinLibrary.designs.map { item in
       let active = selected == GlobalThemeCatalog.customId && item.design == appliedDesign
       let tile = KeyboardSkinTileView(preview: .designed(item.design), title: item.name, selected: active, panel: panel)
       tile.accessibilityIdentifier = "savedSkinCard-" + item.id.uuidString
       tile.addAction(UIAction { _ in onSelectDesign(item.design) }, for: .primaryActionTriggered)
-      return tile
-    }
-    // 内置模板（含 iOS 原生）也直接可选：点一下就应用为自定义主题，不必先去 App 的编辑器里保存。
-    tiles += CustomKeyboardSkin.curatedTemplates.map { name, design in
-      let active = selected == GlobalThemeCatalog.customId && design == appliedDesign
-      let tile = KeyboardSkinTileView(preview: .designed(design), title: name, selected: active, panel: panel)
-      tile.accessibilityIdentifier = "templateSkinCard-" + name
-      tile.addAction(UIAction { _ in onSelectDesign(design) }, for: .primaryActionTriggered)
       return tile
     }
     grid.setTiles(tiles, preservingPage: false)

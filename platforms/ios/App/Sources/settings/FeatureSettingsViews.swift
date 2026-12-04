@@ -21,10 +21,10 @@ struct SkinSettingsView: View {
   @AppStorage(CustomKeyboardSkinStore.key, store: KeyboardFeedbackPreference.defaults)
   private var customSkinData = Data()
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
-  private var skin = GlobalThemeCatalog.systemId
-  /// 目录里的每个主题都按共享文档的配置给出，好让自定义那一格显示自定义主题的基础主题和设计。
-  @State private var themeCards: [KeyboardTheme] = GlobalThemeCatalog.ids.map { KeyboardTheme.resolve($0, document: nil) }
-  @State private var customBase = GlobalThemeCatalog.systemId
+  private var skin = GlobalThemeCatalog.defaultId
+  /// 内置分类仅保留「原生」皮肤（已移除其余内置皮肤，自定义皮肤在「我的 / 社区」管理）。
+  @State private var themeCards: [KeyboardTheme] = GlobalThemeCatalog.builtinIds.map { KeyboardTheme.resolve($0, document: nil) }
+  @State private var customBase = GlobalThemeCatalog.defaultId
   /// 「键盘明暗」偏好；跟随时键盘的明暗取应用外观，与 `CandidatePreviewCard` 相同。
   @State private var keyboardStyle = UIUserInterfaceStyle.unspecified
   @State private var savedDesigns = CustomSkinLibrary.designs.count
@@ -92,13 +92,13 @@ struct SkinSettingsView: View {
       VStack(alignment: .leading, spacing: 28) {
         VStack(alignment: .leading, spacing: 7) {
           let active = activeDesign
-          LazyVGrid(columns: Self.columns, spacing: 18) {
-            aiTile
-            ForEach(library) { designTile($0, active: active) }
-          }
-          .padding(4)
-          if library.isEmpty {
-            Text("还没有保存的皮肤。可到社区获取喜欢的皮肤。")
+          if !library.isEmpty {
+            LazyVGrid(columns: Self.columns, spacing: 18) {
+              ForEach(library) { designTile($0, active: active) }
+            }
+            .padding(4)
+          } else {
+            Text("还没有保存的皮肤。可到社区获取喜欢的皮肤，或在下方设计自己的皮肤。")
               .font(.system(size: 14)).foregroundStyle(MetasequoiaTheme.sub)
               .padding(.horizontal, 20)
               .accessibilityIdentifier("savedSkinsEmpty")
@@ -279,7 +279,7 @@ struct SkinSettingsView: View {
 
   private func reloadThemes() {
     guard let preferences = MetasequoiaInputSessionBridge.loadSharedPreferences() else { return }
-    themeCards = GlobalThemeCatalog.ids.map { KeyboardTheme.resolve($0, document: preferences) }
+    themeCards = GlobalThemeCatalog.builtinIds.map { KeyboardTheme.resolve($0, document: preferences) }
     customBase = GlobalThemePreference.base(in: preferences)
     keyboardStyle = KeyboardAppearancePreference.style(KeyboardAppearancePreference.keyboardKey, in: preferences)
     previewFace = KeyboardPreviewFace(in: preferences)
@@ -429,7 +429,6 @@ struct ServiceSettingsView: View {
         .designRow()
         if !autoStartVoice {
           voiceOptionsSection.designRow()
-          voicePolishSection.designRow()
         }
       }
       if busy {
@@ -1001,44 +1000,19 @@ struct ServiceSettingsView: View {
       }
     }
   }
-  /// 显示一段识别结果，语音页要求润色时先润色。AI 服务页的「测试」也经过这里，它的回复不是语音结果，不处理标点。语音标点（#10595）在所有识别服务和润色之后处理一次：识别原文和润色结果都存处理后的文字，「改用识别原文」和「发送到键盘」交出去的就是页面上显示的，键盘领取语音结果时不再处理。只剩标点时 `output` 留空，因为语音交接不收空白文字，状态提示没有识别到文字，与 Android 的识别窗口一致；识别原文只剩标点、润色又失败时也这样提示，不说保留了原文。
+  /// 显示一段语音识别结果（iOS 已移除 AI 语音润色，直接应用语音标点处理）。
   @MainActor private func deliver(_ result: String, polish: VoicePolishSettings?, id: UUID) async throws {
+    _ = polish
+    _ = id
     let punctuation = kind == .voice
       ? VoicePunctuation.mode(MetasequoiaInputSessionBridge.loadSharedPreferences()) : VoicePunctuation.auto
-    if let polish, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      transcript = VoicePunctuation.finalText(result, mode: punctuation) ?? ""
-      output = transcript
-      status = "识别完成，正在润色…"
-      do {
-        let polished = try await VoicePolishService.polish(result, settings: polish)
-        try request.checkCurrent(id)
-        guard let text = VoicePunctuation.finalText(polished, mode: punctuation) else {
-          output = ""
-          status = "没有识别到文字"
-          return
-        }
-        output = text
-        status = "已完成"
-      } catch is CancellationError {
-        throw CancellationError()
-      } catch {
-        guard request.isCurrent(id), !Task.isCancelled else { return }
-        // 识别结果只剩标点时 transcript 已是空的，没有原文可保留。
-        if transcript.isEmpty {
-          status = "没有识别到文字"
-        } else {
-          status = "润色失败，已保留识别原文：\(error.localizedDescription)"
-        }
-      }
-    } else {
-      guard let text = VoicePunctuation.finalText(result, mode: punctuation) else {
-        output = ""
-        status = "没有识别到文字"
-        return
-      }
-      output = text
-      status = "已完成"
+    guard let text = VoicePunctuation.finalText(result, mode: punctuation) else {
+      output = ""
+      status = "没有识别到文字"
+      return
     }
+    output = text
+    status = "已完成"
   }
 
   /// 动口不动手：一段录音转成文字后，把它的时长计入统计，每段录音只计一次，与 Android 记录已插入语音输入时长的做法相同。隐私模式下这里同样不记。

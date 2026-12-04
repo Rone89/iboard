@@ -7,7 +7,7 @@ struct AccountSettingsView: View {
   @EnvironmentObject private var router: SettingsRouter
   @Environment(\.horizontalSizeClass) private var widthClass
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
-  private var skin = GlobalThemeCatalog.systemId
+  private var skin = GlobalThemeCatalog.defaultId
   @AppStorage(StatisticsAuthentication.preferenceKey) private var statisticsAuthenticationEnabled = StatisticsAuthentication.enabledByDefault
   @State private var signedIn = false
   @State private var user: CommunityUser?

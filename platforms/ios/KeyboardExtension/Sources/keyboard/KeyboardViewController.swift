@@ -4592,7 +4592,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     schemeButton.isHidden = !toolbarScheme
     skinShortcut.isHidden = !pinned.skin
     clipboardShortcut.isHidden = !pinned.clipboard
-    aiShortcut.isHidden = !pinned.ai
+    // iOS 已移除 AI 润色功能，工具栏按钮始终隐藏。
+    aiShortcut.isHidden = true
     characterSetShortcut.isHidden = !pinned.characterSet
     fullwidthShortcut.isHidden = !pinned.fullwidth
     punctuationShortcut.isHidden = !pinned.punctuation
@@ -4842,12 +4843,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       },
       KeyboardTool(id: "about", title: "关于", face: .icon(.about)) { [weak self] in
         self?.openApp(KeyboardAppLauncher.aboutURL)
-      },
-      KeyboardTool(id: "aiAssist", title: "AI 润色", face: .icon(.aiAssist)) { [weak self] in
-        self?.closeKeyboardPicker(); self?.showKeyboardAI()
-      },
-      KeyboardTool(id: "reply", title: "高情商回复", face: .glyph("回"), selected: replyKeyboardShown) { [weak self] in
-        self?.closeKeyboardPicker(); self?.toggleReplyKeyboard()
       },
       KeyboardTool(id: "localInput", title: "本地输入", face: .icon(.localInput),
                    enabled: supportsLocalTools && !enabledLocalInputModes.isEmpty) { [weak self] in
@@ -7973,7 +7968,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
   }
 
-  /// iOS 原生九键当前已点选锁定的拼音合并展示文本（显示在候选拼音栏最左侧的同一个选中气泡内，连写如 `pin`、`pinyin`、`wx`）。
+  /// iOS 原生九键当前已点选锁定的拼音合并展示文本（显示在候选拼音栏最左侧的同一个选中气泡内，音节间以 `'` 分词，如 `pin`、`pin'yin`、`w'x`）。
   private var currentNativeNineKeyLockedBubbleText: String {
     guard inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative else { return "" }
     let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
@@ -10854,28 +10849,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     } else if !hadBrowsedNineKeySpelling {
       nineKeyLastGlideUndo = nil
     }
-    // 「按音节回删」命中时单次 ⌫ 与长按一致，一次删掉最后一个完整音节（meiyou 退一格变 mei）；组字删空或没有可删的音节时快照未处理，照旧删正文。
-    if !hasComposition, let undo = chineseCommitUndo {
-      chineseCommitUndo = nil
-      let sameDoc = undo.document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
-      let recent = Date().timeIntervalSince(undo.timestamp) < 6.0
-      let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
-      if sameDoc && recent && beforeCursor.hasSuffix(undo.committedText) {
-        _ = session.undoLastLearning(expectedText: undo.engineCommittedText)
-        if undo.committedText.count >= 2 && undo.rawKeys.count >= 2 {
-          for _ in 0..<undo.committedText.count {
-            deleteOwnBackward()
-          }
-          syncSurroundingContext(explicitBeforeCursor: String(beforeCursor.dropLast(undo.committedText.count)))
-          var restored = session.cancel()
-          for ch in undo.rawKeys {
-            restored = session.handleCharacter(String(ch))
-          }
-          render(restored)
-          return
-        }
-      }
-    }
+    chineseCommitUndo = nil
     // 九键组字回删严格遵循「按音节回删」与「仅滑行输入生效」开关：
     // - 开启按音节回删且命中规则（非仅滑行，或当前光标前来自滑行）：走 `segmentBackspace()`（已确认候选拼音优先取消，未确认段按音节整段删除）；
     // - 关闭或「仅滑行输入生效」下逐键点按：走 `handleBackspace()`（已确认候选拼音仍优先取消供重选，未确认按键逐键删除）。
@@ -11651,22 +11625,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if typesZhuyin { updateSymbolKeyFaces() }
   }
 
-  /// Hand the runtime the Keychain key for candidate-bar AI, and take it back when the settings app turns it off or points it somewhere the saved keyboard configuration does not.
+  /// iOS 端已移除 AI 功能，始终清空运行时 AI 凭据。
   private func synchronizeAICredential() {
-    let configuration = KeyboardAIService.configuration()
-    guard let configuration,
-          AICandidatePreference.credentialEndpoint(session.sharedPreferences,
-                                                   configuredEndpoint: configuration.endpoint) != nil
-    else {
-      session.setAICredential(nil)
-      return
-    }
-    session.setAICredential(try? KeyboardAIService.token(for: configuration))
+    session.setAICredential(nil)
   }
 
-  /// 在线候选没有开启时跳过 `online_query` 的 C ABI 往返；设置在键盘重新出现或共享文档重载后同步。
+  /// 在线候选仅保留云候选开关（iOS 端已移除 AI 候选）。
   private func synchronizeOnlineCandidatePreference() {
-    let enabled = CloudCandidatePreference.enabled || AICandidatePreference.isEnabled(session.sharedPreferences)
+    let enabled = CloudCandidatePreference.enabled
     onlineCandidatesEnabled = enabled
     if !enabled { onlineCandidates.cancel() }
   }
@@ -11874,25 +11840,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           text: writtenText,
           stillComposing: !snapshot.preedit.isEmpty,
           document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
-        chineseCommitUndo = nil
-      } else if let engineCommit = snapshot.commitText,
-                snapshot.preedit.isEmpty,
-                appendingLiteral == nil,
-                isChineseMode,
-                inputScheme == .quanpin || inputScheme == .nineKey,
-                !commit.isEmpty,
-                !activeChineseRawKeys.isEmpty,
-                commit.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
-        chineseCommitUndo = ChineseCommitUndoRecord(
-          committedText: commit,
-          engineCommittedText: engineCommit,
-          rawKeys: activeChineseRawKeys,
-          document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
-          timestamp: Date()
-        )
-      } else {
-        chineseCommitUndo = nil
       }
+      // 确认候选词上屏后不再记录回退重组字快照，按删除键直接删除输入框正文。
+      chineseCommitUndo = nil
     }
     let wasComposing = renderedComposition
     let wasKoreanHanjaListOpen = koreanHanjaListOpen
@@ -12948,15 +12898,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 候选下面的释义行和翻译行。
   static let candidateGlossFontSize: CGFloat = 10
 
-  /// 候选字体：18pt 乘以同步的字号比例，本机装有文档字体链里的字体时就用它。与按键一样固定字号而不跟随动态字体：候选条的高度已经跟随字号设置。
+  /// 候选字体：iOS 统一使用系统字体，仅按同步字号比例缩放，不跟随动态字体。
   static func candidateChipFont(scale: CGFloat, families: [String], weight: UIFont.Weight = .regular) -> UIFont {
+    _ = families
     let size = (candidateChipFontSize * scale).rounded()
-    guard let first = families.first else { return .systemFont(ofSize: size, weight: weight) }
-    let descriptor = UIFontDescriptor(fontAttributes: [
-      .family: first,
-      .cascadeList: families.dropFirst().map { UIFontDescriptor(fontAttributes: [.family: $0]) },
-    ])
-    return weighted(UIFont(descriptor: descriptor, size: size), weight)
+    return .systemFont(ofSize: size, weight: weight)
   }
 
   private func makeCandidateButton(index: Int) -> KeyboardKeyButton {

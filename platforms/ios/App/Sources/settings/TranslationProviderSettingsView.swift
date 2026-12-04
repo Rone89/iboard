@@ -36,7 +36,7 @@ struct TranslationProviderSettingsView: View {
     Form {
       Section {
         Picker("翻译服务", selection: $provider) {
-          ForEach(TranslationProvider.allCases, id: \.self) { Text($0.title).tag($0) }
+          ForEach(TranslationProvider.availableCases, id: \.self) { Text($0.title).tag($0) }
         }
         .accessibilityIdentifier("translationProviderPicker")
         .onChange(of: provider) { _, next in

@@ -297,41 +297,57 @@ struct GlobalThemeEntry: Equatable {
 }
 
 enum GlobalThemeCatalog {
-  /// 有自己规则的三个 id：`system`（跟随系统）画季节配色，`native`（原生）画系统键盘的 token，`custom` 叠在一个底上。其余 id 都是内置主题。
+  /// 有自己规则的三个 id：`system`（保留兼容常量）、`native`（iOS 原生默认皮肤）、`custom`（用户我的/社区自定义皮肤）。iOS 端仅保留 `native` 内置皮肤与 `custom` 自定义入口，移除其他内置皮肤。
   static let systemId = "system"
   static let nativeId = "native"
   static let customId = "custom"
+  static let defaultId = nativeId
 
   static let entries: [GlobalThemeEntry] = {
-    guard let value = themeReply(msimeThemeCatalog()) as? [String: Any],
-          let themes = value["themes"] as? [[String: Any]] else { return [] }
-    return themes.compactMap { theme in
-      guard let id = theme["id"] as? String, let title = theme["title"] as? String else { return nil }
-      let preview = (theme["preview"] as? [String: Any]).flatMap { preview -> GlobalThemeEntry.Preview? in
-        guard let background = ThemeColor.parse(preview["background"]), let panel = ThemeColor.parse(preview["panel"]),
-              let accent = ThemeColor.parse(preview["accent"]), let text = ThemeColor.parse(preview["text"]) else { return nil }
-        return GlobalThemeEntry.Preview(background: background, panel: panel, accent: accent, text: text)
+    let allowed: Set<String> = [nativeId, customId]
+    var parsed: [GlobalThemeEntry] = []
+    if let value = themeReply(msimeThemeCatalog()) as? [String: Any],
+       let themes = value["themes"] as? [[String: Any]] {
+      parsed = themes.compactMap { theme in
+        guard let id = theme["id"] as? String, allowed.contains(id),
+              let title = theme["title"] as? String else { return nil }
+        let preview = (theme["preview"] as? [String: Any]).flatMap { preview -> GlobalThemeEntry.Preview? in
+          guard let background = ThemeColor.parse(preview["background"]), let panel = ThemeColor.parse(preview["panel"]),
+                let accent = ThemeColor.parse(preview["accent"]), let text = ThemeColor.parse(preview["text"]) else { return nil }
+          return GlobalThemeEntry.Preview(background: background, panel: panel, accent: accent, text: text)
+        }
+        return GlobalThemeEntry(id: id, title: title, appearance: themeAppearance(theme["appearance"]),
+                                preview: preview, keyboard: ThemeKeyboardPalette(theme["keyboard"]))
       }
-      return GlobalThemeEntry(id: id, title: title, appearance: themeAppearance(theme["appearance"]),
-                              preview: preview, keyboard: ThemeKeyboardPalette(theme["keyboard"]))
     }
+    if !parsed.contains(where: { $0.id == nativeId }) {
+      parsed.insert(GlobalThemeEntry(id: nativeId, title: "原生", appearance: nil, preview: nil, keyboard: nil), at: 0)
+    }
+    if !parsed.contains(where: { $0.id == customId }) {
+      parsed.append(GlobalThemeEntry(id: customId, title: "自定义", appearance: nil, preview: nil, keyboard: nil))
+    }
+    return parsed
   }()
 
   static var ids: [String] { entries.map(\.id) }
+  /// 仅含 iOS 保留的内置皮肤（当前只有 `native` 原生皮肤）。
+  static var builtinIds: [String] { [nativeId] }
   static func entry(_ id: String) -> GlobalThemeEntry? { entries.first { $0.id == id } }
-  static func title(_ id: String) -> String { entry(id)?.title ?? id }
+  static func title(_ id: String) -> String { entry(id)?.title ?? (id == nativeId ? "原生" : id) }
   static func contains(_ id: String?) -> Bool { id.map { entry($0) != nil } ?? false }
-  /// 自定义主题能画在其上的主题：`system` 或内置主题；`custom` 和只在部分宿主上提供的 `native` 不行（client-core `GlobalTheme::is_base`）。
+  /// 自定义主题能画在其上的主题：iOS 端仅剩 `native` 与 `custom`，二者均不作为自定义底色（`custom_theme.base` 留空由系统解析）。
   static func isBase(_ id: String?) -> Bool { contains(id) && id != customId && id != nativeId }
-  /// 固定明暗的主题只属于那一种明暗：浅色模式下不提供深色主题，深色模式下不提供浅色主题，否则键盘和周围的界面颜色反着，风格割裂。`system`、`custom` 和目录里没有的 id 没有固定明暗，两种模式都提供。
+  /// 固定明暗的主题只属于那一种明暗；`native` 与 `custom` 均跟随系统明暗，两种模式都提供。
   static func fits(_ id: String, dark: Bool) -> Bool {
     guard let appearance = entry(id)?.appearance else { return true }
     return (appearance == .dark) == dark
   }
-  /// 某一明暗下提供的主题，按目录顺序。
-  static func ids(offeredIn dark: Bool) -> [String] { ids.filter { fits($0, dark: dark) } }
-  /// 某一明暗下实际生效的全局主题：所选主题属于另一种明暗时按 `system` 画。偏好里存的值不改，切回原来的明暗时原来的主题照旧生效。
-  static func effectiveId(_ id: String, dark: Bool) -> String { fits(id, dark: dark) ? id : systemId }
+  /// 某一明暗下提供的内置主题（仅 `native` 原生）。
+  static func ids(offeredIn dark: Bool) -> [String] { builtinIds.filter { fits($0, dark: dark) } }
+  /// 某一明暗下实际生效的全局主题：不在当前目录或明暗不匹配时回退到默认「原生」皮肤（`native`）。
+  static func effectiveId(_ id: String, dark: Bool) -> String {
+    contains(id) && fits(id, dark: dark) ? id : defaultId
+  }
 }
 
 /// 候选皮肤包放进自定义主题的哪个槽位：它清单 `base` 的明暗（client-services `theme::skin_appearance`）。包也只在这个明暗下绘制。
@@ -474,15 +490,15 @@ enum GlobalThemePreference {
     return skins
   }
 
-  /// The App Group copy; an id the catalog does not list reads as the default.
+  /// The App Group copy; an id the catalog does not list reads as the default (`native`).
   static var selected: String {
     let stored = KeyboardFeedbackPreference.defaults.string(forKey: key)
-    return GlobalThemeCatalog.contains(stored) ? stored! : GlobalThemeCatalog.systemId
+    return GlobalThemeCatalog.contains(stored) ? stored! : GlobalThemeCatalog.defaultId
   }
 
   static func theme(in document: [String: Any]?) -> String {
     let id = document?["global_theme"] as? String
-    return GlobalThemeCatalog.contains(id) ? id! : GlobalThemeCatalog.systemId
+    return GlobalThemeCatalog.contains(id) ? id! : GlobalThemeCatalog.defaultId
   }
 
   static func customTheme(in document: [String: Any]?) -> [String: Any] {
@@ -627,8 +643,9 @@ enum GlobalThemePreference {
   @discardableResult
   static func mirror(_ document: [String: Any]) -> Bool {
     var changed = false
-    if let id = document["global_theme"] as? String, GlobalThemeCatalog.contains(id), id != selected {
-      KeyboardFeedbackPreference.defaults.set(id, forKey: key)
+    let resolved = theme(in: document)
+    if resolved != KeyboardFeedbackPreference.defaults.string(forKey: key) {
+      KeyboardFeedbackPreference.defaults.set(resolved, forKey: key)
       changed = true
     }
     let design = design(in: document)

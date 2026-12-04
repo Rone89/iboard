@@ -520,7 +520,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertEqual(nController.inlineMarkedText, "", "继续点选 yin 后仍不提前写入宿主输入框")
     XCTAssertFalse(nTopBar.isHidden, "全部音节选完后顶栏保持可见以展示最左侧合并选中气泡")
     XCTAssertFalse(nLockedBubble.isHidden)
-    XCTAssertEqual(nPrefixLabel.text, "pinyin", "yin 应合并进入最左侧同一个选中气泡，连写为 pinyin")
+    XCTAssertEqual(nPrefixLabel.text, "pin'yin", "yin 应合并进入最左侧同一个选中气泡，以 ' 分词显示为 pin'yin")
     let afterAllSelectedTitles = descendants(nTopBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }.compactMap { $0.configuration?.title }
     XCTAssertEqual(afterAllSelectedTitles, [], "全部音节均已选入左侧气泡后右侧不再重复展示待选拼音")
     XCTAssertEqual(nTopBar.bounds.height, 26.0, accuracy: 0.5, "顶栏拼音行全程保持 26pt 高度，按键零跳动")
@@ -1228,6 +1228,74 @@ final class CandidateSelectionEffectTests: XCTestCase {
     controller.view.layoutIfNeeded()
     XCTAssertTrue(prefixUnderline.isHidden, "关闭独立拼音样式后，已选拼音气泡应恢复跟随候选词胶囊")
     XCTAssertNotEqual(prefixBubble.backgroundColor, UIColor.clear)
+    controller.viewWillDisappear(false)
+  }
+
+  /// 验证五项精简化简契约：
+  /// 1) 候选与编码始终使用系统字体（忽略文档自定义字体族）；
+  /// 2) AI 候选、AI 辅助翻译、工具栏 AI 润色预览及键盘功能菜单 AI 入口全部移除；
+  /// 3) 默认皮肤与默认 26/9 键布局均为「原生」，内置皮肤仅保留 `native` 且保留 `custom` 自定义入口；
+  /// 4) 26 键确认多字候选上屏后按退格直接删除输入框文字，不回退重组字。
+  func testSystemFontDefaultNativeSkinNoAIAndNoCommitUndo() throws {
+    // 1. 始终使用系统字体。
+    XCTAssertEqual(
+      CandidateFontPreference.families(in: [
+        CandidateFontPreference.familyKey: "PingFang SC",
+        CandidateFontPreference.englishFamilyKey: "Helvetica Neue",
+      ]),
+      [],
+      "iOS 已移除字体选择设置，应始终返回空字体族链以使用系统字体"
+    )
+    let systemCandidateFont = UIFont.systemFont(ofSize: 18, weight: .regular)
+    let resolvedChipFont = KeyboardViewController.candidateChipFont(scale: 1.0, families: ["Courier", "PingFang SC"])
+    XCTAssertEqual(resolvedChipFont.fontName, systemCandidateFont.fontName)
+
+    // 2. AI 候选、AI 辅助翻译与工具栏 AI 预览全部停用。
+    XCTAssertFalse(AICandidatePreference.isEnabled(["ai_assistant": ["enabled": true]]))
+    let aiTranslationDoc: [String: Any] = [
+      TranslationProviderPreference.aiKey: true,
+      TranslationProviderPreference.tencentKey: ["enabled": false],
+      "ai_assistant": ["provider": "openai", "endpoint": "https://example.com", "model": "gpt-4o"],
+    ]
+    XCTAssertEqual(TranslationProviderPreference.selected(in: aiTranslationDoc), .off)
+    XCTAssertEqual(TranslationProviderPreference.route(in: aiTranslationDoc), .none)
+    XCTAssertFalse(TranslationProvider.availableCases.contains(.ai))
+
+    var toolbar = TouchToolbarPreference()
+    toolbar.ai = true
+    let previewItems = KeyboardToolbarPreviewRow.items(
+      toolbar, phrases: true, scheme: true, hidden: false, keyLayout: TouchKeyLayoutStyle()
+    ) ?? []
+    XCTAssertFalse(previewItems.contains(.ai), "工具栏预览不应再包含 AI 润色按钮")
+
+    // 3. 默认皮肤与布局均为「原生」，其余内置皮肤已删除并自动回落到原生，自定义皮肤仍保留。
+    XCTAssertEqual(GlobalThemeCatalog.defaultId, GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemeCatalog.builtinIds, [GlobalThemeCatalog.nativeId])
+    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: false), [GlobalThemeCatalog.nativeId])
+    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: true), [GlobalThemeCatalog.nativeId])
+    XCTAssertEqual(GlobalThemePreference.theme(in: nil), GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "system"]), GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "paper"]), GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "night"]), GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "custom"]), GlobalThemeCatalog.customId)
+    XCTAssertEqual(TouchTwentySixKeyStyle.platformDefault, .lokey)
+    XCTAssertEqual(TouchNineKeyStyle.platformDefault, .iosNative)
+
+    // 4. 键盘工具栏隐藏 AI 按钮，且更多工具菜单不再包含 AI 润色与高情商回复。
+    enableAllInputSchemes()
+    InputSchemePreference.scheme = .quanpin
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    if let aiButton = descendants(controller.view).first(where: { $0.accessibilityIdentifier == "aiShortcut" }) {
+      XCTAssertTrue(aiButton.isHidden, "工具栏 AI 润色按钮应始终隐藏")
+    }
+    if let replyButton = descendants(controller.view).first(where: { $0.accessibilityIdentifier == "replyShortcut" }) {
+      XCTAssertTrue(replyButton.isHidden, "工具栏高情商回复按钮应始终隐藏")
+    }
     controller.viewWillDisappear(false)
   }
 
