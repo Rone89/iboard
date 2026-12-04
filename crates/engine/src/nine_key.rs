@@ -4,10 +4,12 @@
 
 mod glide;
 mod glide_adapt;
+mod glide_english;
 mod glide_lattice;
 mod glide_lexicon;
 mod glide_lm;
 mod glide_prune;
+mod glide_user_words;
 mod grid_helpcode;
 mod syllable_edit;
 
@@ -480,6 +482,10 @@ pub struct NineKeySession {
     glide_strokes: Vec<glide_lattice::GlideStrokeSegment>,
     /// 九键 8 键分横竖屏拇指偏移校准器与个人滑行词频（惰性从 `nine_key_glide_calibration.json` 载入）。
     glide_calibrator: Option<glide_adapt::NineKeyGlideCalibrator>,
+    /// 个人词库（`user_dictionary_operations`）的九键滑行直评缓存（O(1) `MAX(rowid)` 水位同步）。
+    glide_user_words: glide_user_words::NineKeyUserGlideCache,
+    /// 九键英文与中英混滑的 `8×8` 折叠路径惰性紧凑缓存（约 300KB，按需首次构建）。
+    glide_english_cache: glide_english::NineKeyEnglishCache,
     /// 当前活跃的九键滑行轨迹快照，供取消/删空记录拒绝与确认选词后反算键心偏移。
     active_glide_stroke: Option<glide_adapt::ActiveNineKeyGlideStroke>,
     /// 九键滑行落笔后紧接点按数字键时自动插入的音节分隔偏移，供回删首枚追加数字时同步清除自动 `'`。
@@ -639,6 +645,8 @@ impl NineKeySession {
             glide_prefix_alts: Vec::new(),
             glide_strokes: Vec::new(),
             glide_calibrator: None,
+            glide_user_words: glide_user_words::NineKeyUserGlideCache::default(),
+            glide_english_cache: glide_english::NineKeyEnglishCache::default(),
             active_glide_stroke: None,
             auto_glide_split: None,
             last_committed_glide: None,

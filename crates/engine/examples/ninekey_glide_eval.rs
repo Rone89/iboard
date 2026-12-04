@@ -667,5 +667,113 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    println!("\n=== 7. 12 组九键纯英与中文九键中英混滑 ===");
+    const ENGLISH_CASES: &[&str] = &[
+        "hello", "world", "apple", "thanks", "sorry", "good",
+        "coffee", "google", "iphone", "email", "python", "github",
+    ];
+    let mut en_opts = options.clone();
+    en_opts.mixed_english = true;
+    en_opts.mixed_candidates = true;
+    let mut en_sess = Session::new(&en_opts)?;
+    en_sess.set_nine_key_enabled(true)?;
+    en_sess.set_dedicated_english(true)?;
+    let mut ded_top1 = 0usize;
+    let mut ded_top3 = 0usize;
+    let mut ded_ms = Vec::new();
+    let mut ded_misses = Vec::new();
+    for &word in ENGLISH_CASES {
+        en_sess.command(Command::Cancel)?;
+        let pts = synth_stroke(&kb, word, StrokeStyle::Center);
+        let t0 = Instant::now();
+        let _ = en_sess.glide(&kb, &pts);
+        ded_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let snap = en_sess.snapshot()?;
+        let pos = snap
+            .candidates
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(word));
+        match pos {
+            Some(0) => {
+                ded_top1 += 1;
+                ded_top3 += 1;
+            }
+            Some(i) if i < 3 => {
+                ded_top3 += 1;
+                ded_misses.push(format!(
+                    "{word}(#{}, got={})",
+                    i + 1,
+                    snap.candidates.first().map_or("-", String::as_str)
+                ));
+            }
+            _ => {
+                ded_misses.push(format!(
+                    "{word}(MISS, got={})",
+                    snap.candidates.first().map_or("-", String::as_str)
+                ));
+            }
+        }
+    }
+    ded_ms.sort_by(f64::total_cmp);
+    println!(
+        "en-dedicated/12    Top1={ded_top1:2}/12 ({:5.1}%)  Top3={ded_top3:2}/12 ({:5.1}%)  commit p50={:5.2}ms p95={:5.2}ms",
+        ded_top1 as f64 * 100.0 / 12.0,
+        ded_top3 as f64 * 100.0 / 12.0,
+        percentile(&ded_ms, 0.50),
+        percentile(&ded_ms, 0.95),
+    );
+    if !ded_misses.is_empty() {
+        println!("  en-dedicated misses: {}", ded_misses.join(" | "));
+    }
+
+    en_sess.set_dedicated_english(false)?;
+    let mut mix_top1 = 0usize;
+    let mut mix_top5 = 0usize;
+    let mut mix_ms = Vec::new();
+    let mut mix_misses = Vec::new();
+    for &word in ENGLISH_CASES {
+        en_sess.command(Command::Cancel)?;
+        let pts = synth_stroke(&kb, word, StrokeStyle::Center);
+        let t0 = Instant::now();
+        let _ = en_sess.glide(&kb, &pts);
+        mix_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let snap = en_sess.snapshot()?;
+        let pos = snap
+            .candidates
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(word));
+        match pos {
+            Some(0) => {
+                mix_top1 += 1;
+                mix_top5 += 1;
+            }
+            Some(i) if i < 5 => {
+                mix_top5 += 1;
+                mix_misses.push(format!(
+                    "{word}(#{}, got={})",
+                    i + 1,
+                    snap.candidates.first().map_or("-", String::as_str)
+                ));
+            }
+            _ => {
+                mix_misses.push(format!(
+                    "{word}(MISS, got={})",
+                    snap.candidates.first().map_or("-", String::as_str)
+                ));
+            }
+        }
+    }
+    mix_ms.sort_by(f64::total_cmp);
+    println!(
+        "en-mixed-cn/12     Top1={mix_top1:2}/12 ({:5.1}%)  Top5={mix_top5:2}/12 ({:5.1}%)  commit p50={:5.2}ms p95={:5.2}ms",
+        mix_top1 as f64 * 100.0 / 12.0,
+        mix_top5 as f64 * 100.0 / 12.0,
+        percentile(&mix_ms, 0.50),
+        percentile(&mix_ms, 0.95),
+    );
+    if !mix_misses.is_empty() {
+        println!("  en-mixed-cn misses: {}", mix_misses.join(" | "));
+    }
+
     Ok(())
 }

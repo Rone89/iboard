@@ -273,7 +273,7 @@ impl Session {
         if self.key_grid == Some(KeyGrid::NineKey)
             && crate::nine_key::is_nine_key_geometry(keyboard)
         {
-            if self.input.local_mode != LocalInputMode::None || self.input.dedicated_english {
+            if self.input.local_mode != LocalInputMode::None {
                 return None;
             }
             return self.nine_key.preview_glide(keyboard, points);
@@ -335,7 +335,7 @@ impl Session {
         if self.key_grid == Some(KeyGrid::NineKey)
             && crate::nine_key::is_nine_key_geometry(keyboard)
         {
-            if self.input.local_mode != LocalInputMode::None || self.input.dedicated_english {
+            if self.input.local_mode != LocalInputMode::None {
                 return KeyResult::unhandled();
             }
             let result = self.nine_key.glide(keyboard, points);
@@ -380,7 +380,7 @@ impl Session {
         if self.key_grid == Some(KeyGrid::NineKey)
             && crate::nine_key::is_nine_key_geometry(keyboard)
         {
-            if self.input.local_mode != LocalInputMode::None || self.input.dedicated_english {
+            if self.input.local_mode != LocalInputMode::None {
                 return KeyResult::unhandled();
             }
             let result = self.nine_key.glide(keyboard, points);

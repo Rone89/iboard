@@ -6,6 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::glide_adapt::{ActiveNineKeyGlideStroke, NineKeyGlideCalibrator};
+use super::glide_english::{
+    english_should_lead_mixed, select_secondary_mixed_english, EnglishGlideMode,
+    NineKeyEnglishCache, NineKeyEnglishHit,
+};
 use super::glide_lattice::{
     build_stroke_segment, decode_multi_stroke_lattice, GlideStrokeSegment, MultiStrokeLatticeResult,
     MAX_LATTICE_STROKES,
@@ -25,8 +29,11 @@ use super::glide_prune::{
     expand_pinyin_sequences_with_trie_options, rerank_same_digit_candidates_by_context,
     select_diverse_hypotheses, ExpandedSequence, SlotReadings,
 };
+use super::glide_user_words::NineKeyUserGlideCache;
 use super::{open_dictionary, KeyGrid, NineKeySession, DIGIT_LIMIT, KEYPAD, SYLLABLE_FREQUENCY};
+use crate::assets;
 use crate::diagnostics;
+use crate::dictionary::english::EnglishDictionary;
 use crate::pinyin::glide::{GlideKeyboard, GlideLexiconBin, GlidePoint};
 use crate::pinyin::syllables::intact_pinyin_list;
 use crate::types::{CandidateSource, KeyResult, SchemeType, SharedString, WordItem};
@@ -1200,17 +1207,26 @@ fn extract_nine_key_centers(keyboard: &GlideKeyboard) -> Option<[(f32, f32); 8]>
 struct DecodedNineKeyStroke {
     hypotheses: Vec<NineKeyHypothesis>,
     lexicon_hits: Vec<NineKeyLexiconHit>,
+    english_hits: Vec<NineKeyEnglishHit>,
     raw_centers: [(f32, f32); 8],
     sample_points: Vec<(f32, f32)>,
 }
 
-fn decode_nine_key_hypotheses(
+struct PreparedNineKeyDecoder {
+    decoder: NineKeyDecoder,
+    centers: [(f32, f32); 8],
+    raw_centers: [(f32, f32); 8],
+    iso_x: f32,
+    iso_y: f32,
+    sample_points: Vec<(f32, f32)>,
+}
+
+fn build_nine_key_decoder(
     keyboard: &GlideKeyboard,
     points: &[GlidePoint],
-    config: DecodeConfig,
-    bin: Option<&GlideLexiconBin>,
+    is_preview: bool,
     calibrator: Option<&NineKeyGlideCalibrator>,
-) -> Option<DecodedNineKeyStroke> {
+) -> Option<PreparedNineKeyDecoder> {
     if points.len() < 2
         || points
             .iter()
@@ -1243,12 +1259,11 @@ fn decode_nine_key_hypotheses(
     if samples.len() < 2 {
         return None;
     }
-    let sample_points: Vec<(f32, f32)> = if config.is_preview {
+    let sample_points: Vec<(f32, f32)> = if is_preview {
         Vec::new()
     } else {
         samples.iter().map(|s| (s.x, s.y)).collect()
     };
-
     let decoder = NineKeyDecoder::new(
         centers,
         samples,
@@ -1257,11 +1272,81 @@ fn decode_nine_key_hypotheses(
         has_start_repeat,
         has_end_repeat,
     );
+    Some(PreparedNineKeyDecoder {
+        decoder,
+        centers,
+        raw_centers,
+        iso_x,
+        iso_y,
+        sample_points,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_nine_key_hypotheses(
+    keyboard: &GlideKeyboard,
+    points: &[GlidePoint],
+    config: DecodeConfig,
+    bin: Option<&GlideLexiconBin>,
+    calibrator: Option<&NineKeyGlideCalibrator>,
+    user_words_cache: &mut NineKeyUserGlideCache,
+    journal_path: &std::path::Path,
+    english_cache: &mut NineKeyEnglishCache,
+    mixed_english: Option<(Option<&EnglishDictionary>, usize)>,
+) -> Option<DecodedNineKeyStroke> {
+    let PreparedNineKeyDecoder {
+        decoder,
+        centers,
+        raw_centers,
+        iso_x,
+        iso_y,
+        sample_points,
+    } = build_nine_key_decoder(keyboard, points, config.is_preview, calibrator)?;
     // 整词直评通道（`msime-glide.bin` 存在时数毫秒直达真实整词 + SHARK2 圆角兜底），
-    // 同时在有整词通道时收紧音节束预算（仅作组合词/跨笔/生僻词兜底），同步提准降延迟。
-    let lexicon_hits = if let Some(b) = bin {
+    // 同时合并个人词库直评命中，并在有整词通道时收紧音节束预算（仅作组合词/跨笔/生僻词兜底），同步提准降延迟。
+    let mut lexicon_hits = if let Some(b) = bin {
         let lex_limit = if config.is_preview { 24 } else { 48 };
         score_nine_key_binary_lexicon(b, &decoder, centers, iso_x, iso_y, lex_limit, config.is_preview)
+    } else {
+        Vec::new()
+    };
+    let user_hits = user_words_cache.score_entries(
+        journal_path,
+        &decoder,
+        centers,
+        iso_x,
+        iso_y,
+        config.is_preview,
+    );
+    for uh in user_hits {
+        if let Some(existing) = lexicon_hits
+            .iter_mut()
+            .find(|h| h.pinyin_key == uh.pinyin_key)
+        {
+            if uh.geom_cost < existing.geom_cost {
+                existing.geom_cost = uh.geom_cost;
+            }
+        } else {
+            lexicon_hits.push(uh);
+        }
+    }
+    let english_hits = if let Some((en_dict, min_letters)) = mixed_english {
+        if decoder.arc_length >= 1.2 {
+            english_cache.score(
+                bin,
+                en_dict,
+                &decoder,
+                centers,
+                iso_x,
+                iso_y,
+                EnglishGlideMode::Mixed,
+                min_letters,
+                if config.is_preview { 6 } else { 8 },
+                config.is_preview,
+            )
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -1369,13 +1454,13 @@ fn decode_nine_key_hypotheses(
         // 按 `(last_key, sample_at)` 分组：`match_syllable` 仅依赖 `(syl_id, last_key, sample_at)`，
         // 同组内多条不同历史前缀共享一次 DP 结果，数学完全等价、长轨迹计算量直降 8–12×。
         state_groups.clear();
-        let group_ceiling = if completed.len() >= 12 {
+        let step_ceiling = if completed.len() >= 12 {
             best_completed_geom + 9.0
         } else {
             f32::INFINITY
         };
         for &state in &beam {
-            if state.cost <= group_ceiling {
+            if state.cost <= step_ceiling {
                 state_groups
                     .entry((state.last_key, state.sample_at))
                     .or_default()
@@ -1383,11 +1468,7 @@ fn decode_nine_key_hypotheses(
             }
         }
         for (&(last_key, sample_at), states) in &state_groups {
-            let live_ceiling = if completed.len() >= 12 {
-                best_completed_geom + 9.0
-            } else {
-                f32::INFINITY
-            };
+            let live_ceiling = step_ceiling;
             let min_group_cost = states
                 .iter()
                 .map(|s| s.cost)
@@ -1536,12 +1617,13 @@ fn decode_nine_key_hypotheses(
         |hyp| hyp.digits.as_str(),
         |hyp| hyp.syllable_ids.clone(),
     );
-    if hypotheses.is_empty() && lexicon_hits.is_empty() {
+    if hypotheses.is_empty() && lexicon_hits.is_empty() && english_hits.is_empty() {
         return None;
     }
     Some(DecodedNineKeyStroke {
         hypotheses,
         lexicon_hits,
+        english_hits,
         raw_centers,
         sample_points,
     })
@@ -1553,7 +1635,12 @@ fn prune_beam(beam: &mut Vec<BeamState>, sample_count: usize, config: DecodeConf
     if beam.is_empty() {
         return;
     }
-    beam.sort_by(|a, b| a.ranked_cost().total_cmp(&b.ranked_cost()));
+    beam.sort_by(|a, b| {
+        a.ranked_cost()
+            .total_cmp(&b.ranked_cost())
+            .then_with(|| a.len.cmp(&b.len))
+            .then_with(|| a.syllable_ids.cmp(&b.syllable_ids))
+    });
     let mut best_by_path: HashSet<(usize, u8, [u16; MAX_SYLLABLES])> =
         HashSet::with_capacity(beam.len().min(config.beam_width * 2));
     let mut buckets: Vec<Vec<BeamState>> = (0..sample_count).map(|_| Vec::new()).collect();
@@ -1786,6 +1873,8 @@ struct ScoredGlideBatch {
     scored: Vec<ScoredNineKeyHypothesis>,
     /// 开启模糊音时由几何前排读音展开出的 `(fuzzy_reading, source_digits, adjusted_geom_cost)`。
     fuzzy_readings: Vec<(String, String, f32)>,
+    /// 中英混滑开启时同轨迹匹配到的高频英文候选（纯几何 + 词频升序）。
+    english_hits: Vec<NineKeyEnglishHit>,
     weights: HashMap<String, i64>,
     max_weight: f64,
     context: ActiveNineKeyContext,
@@ -1953,17 +2042,57 @@ impl NineKeySession {
         let context = self.active_glide_context();
         let glide_bin = self.glide_lexicon_bin();
         self.ensure_glide_calibrator();
+        let allow_mixed_en = !self.english_only
+            && self.pinyin
+            && !self.active()
+            && self.locked.is_empty()
+            && self.mixed_candidates_enabled
+            && self.english_options.mixed_candidates
+            && self.grid.spells_english();
+        if allow_mixed_en && glide_bin.as_deref().is_none_or(|b| b.english_entry_count() == 0) {
+            let _ = self.open_english();
+        }
+        let journal_path = self.paths.user(assets::USER_JOURNAL);
         let cal_ref = if self.learning {
             self.glide_calibrator.as_ref()
         } else {
             None
         };
-        let decoded =
-            decode_nine_key_hypotheses(keyboard, points, config, glide_bin.as_deref(), cal_ref)?;
+        let mixed_english = allow_mixed_en.then(|| {
+            (
+                self.english.as_ref(),
+                self.english_options.minimum_prefix.max(3),
+            )
+        });
+        let decoded = decode_nine_key_hypotheses(
+            keyboard,
+            points,
+            config,
+            glide_bin.as_deref(),
+            cal_ref,
+            &mut self.glide_user_words,
+            &journal_path,
+            &mut self.glide_english_cache,
+            mixed_english,
+        )?;
         let hypotheses = decoded.hypotheses;
         let lexicon_hits = decoded.lexicon_hits;
+        let english_hits = decoded.english_hits;
         let raw_centers = decoded.raw_centers;
         let sample_points = decoded.sample_points;
+        if hypotheses.is_empty() && lexicon_hits.is_empty() {
+            return Some(ScoredGlideBatch {
+                scored: Vec::new(),
+                fuzzy_readings: Vec::new(),
+                english_hits,
+                weights: HashMap::new(),
+                max_weight: 1.0,
+                context,
+                raw_centers,
+                sample_points,
+                landscape: keyboard.landscape,
+            });
+        }
         let table = syllable_table();
         let mut seqs_per_hyp: Vec<Vec<ExpandedSequence>> = Vec::with_capacity(hypotheses.len());
         let mut all_keys: Vec<String> = Vec::new();
@@ -2254,6 +2383,7 @@ impl NineKeySession {
         Some(ScoredGlideBatch {
             scored,
             fuzzy_readings,
+            english_hits,
             weights,
             max_weight,
             context,
@@ -3018,6 +3148,165 @@ impl NineKeySession {
         )
     }
 
+    /// 专用英文九键（`english_only` 或关闭全拼）滑行解码：复用校准器、零拷贝 `msime-glide.bin` 与 `EnglishDictionary` 回退。
+    fn decode_dedicated_english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        is_preview: bool,
+    ) -> Vec<NineKeyEnglishHit> {
+        if !self.grid.spells_english() {
+            return Vec::new();
+        }
+        let glide_bin = self.glide_lexicon_bin();
+        if glide_bin.as_deref().is_none_or(|b| b.english_entry_count() == 0) {
+            let _ = self.open_english();
+        }
+        self.ensure_glide_calibrator();
+        let cal_ref = if self.learning {
+            self.glide_calibrator.as_ref()
+        } else {
+            None
+        };
+        let Some(prep) = build_nine_key_decoder(keyboard, points, is_preview, cal_ref) else {
+            return Vec::new();
+        };
+        let limit = if is_preview { 9 } else { 16 };
+        self.glide_english_cache.score(
+            glide_bin.as_deref(),
+            self.english.as_ref(),
+            &prep.decoder,
+            prep.centers,
+            prep.iso_x,
+            prep.iso_y,
+            EnglishGlideMode::Dedicated,
+            2,
+            limit,
+            is_preview,
+        )
+    }
+
+    /// 英文领跑九键滑行快速提交（纯英文模式支持连滑自动上屏上一词并加空格；中英混滑模式附带次位中文候选）。
+    fn push_glide_english_fast(
+        &mut self,
+        hits: Vec<NineKeyEnglishHit>,
+        trailing_cn: &[(JointNineKeyCandidate, bool)],
+    ) -> KeyResult {
+        let Some(top) = hits.first() else {
+            return KeyResult::unhandled();
+        };
+        if top.digits.is_empty()
+            || top.digits.len() > DIGIT_LIMIT
+            || !top.digits.bytes().all(|b| self.grid.is_code(b))
+        {
+            return KeyResult::unhandled();
+        }
+        let committed_prefix = if self.active() && (self.english_only || !self.pinyin) {
+            self.candidates
+                .first()
+                .map(|c| format!("{} ", c.word))
+        } else {
+            None
+        };
+        self.clear_composition();
+        self.digits = top.digits.clone();
+        self.set_caret(self.digits.len());
+        let full_digits = SharedString::from(self.digits.as_str());
+        let mut candidates: Vec<WordItem> = Vec::with_capacity(hits.len() + trailing_cn.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(hits.len() + trailing_cn.len());
+        for hit in hits {
+            if !seen.insert(hit.display.clone()) {
+                continue;
+            }
+            candidates.push(WordItem {
+                pinyin: full_digits.clone(),
+                canonical_pinyin: SharedString::default(),
+                word: SharedString::from(hit.display.as_str()),
+                weight: hit.weight,
+                source: CandidateSource::EnglishDictionary,
+                scheme: SchemeType::Quanpin,
+                fixed_position: 0,
+                fuzzy: false,
+                corrected_from: SharedString::default(),
+                sentence_association: false,
+                sentence_words: Vec::new(),
+                touch_supported: false,
+                confident_correction: false,
+            });
+        }
+        for (cand, is_dict_word) in trailing_cn {
+            if !seen.insert(cand.word.clone()) {
+                continue;
+            }
+            candidates.push(WordItem {
+                pinyin: full_digits.clone(),
+                canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
+                word: SharedString::from(cand.word.as_str()),
+                weight: cand.weight,
+                source: if *is_dict_word {
+                    CandidateSource::Database
+                } else {
+                    CandidateSource::Generated
+                },
+                scheme: SchemeType::Quanpin,
+                fixed_position: 0,
+                fuzzy: cand.fuzzy,
+                corrected_from: SharedString::default(),
+                sentence_association: false,
+                sentence_words: Vec::new(),
+                touch_supported: false,
+                confident_correction: false,
+            });
+        }
+        self.candidates = candidates;
+        self.contests.clear();
+        self.spellings.clear();
+        self.reading.clear();
+        match committed_prefix {
+            Some(text) => KeyResult::committed(text),
+            None => KeyResult::handled(),
+        }
+    }
+
+    /// 将通过零污染门控的次位混滑英文候选安全插入已有中文候选第 4 位起（绝不触碰中文 Top1–Top3）。
+    fn splice_secondary_mixed_english(&mut self, secondary: &[&NineKeyEnglishHit]) {
+        if secondary.is_empty() || self.candidates.is_empty() {
+            return;
+        }
+        let full_digits = SharedString::from(self.digits.as_str());
+        let keep_contests = self.contests.len() == self.candidates.len();
+        let mut insert_at = self.candidates.len().min(3);
+        for &hit in secondary {
+            if self
+                .candidates
+                .iter()
+                .any(|c| c.word.as_ref().eq_ignore_ascii_case(&hit.display))
+            {
+                continue;
+            }
+            let item = WordItem {
+                pinyin: full_digits.clone(),
+                canonical_pinyin: SharedString::default(),
+                word: SharedString::from(hit.display.as_str()),
+                weight: hit.weight,
+                source: CandidateSource::EnglishDictionary,
+                scheme: SchemeType::Quanpin,
+                fixed_position: 0,
+                fuzzy: false,
+                corrected_from: SharedString::default(),
+                sentence_association: false,
+                sentence_words: Vec::new(),
+                touch_supported: false,
+                confident_correction: false,
+            };
+            self.candidates.insert(insert_at, item);
+            if keep_contests {
+                self.contests.insert(insert_at, 0);
+            }
+            insert_at += 1;
+        }
+    }
+
     /// 只读实时预览九键滑行：解出最佳拼音串与前若干个中文候选，绝不改动当前正在进行的九键组字与锁定前缀。
     /// 与 `glide()` 共享上下文查权与同路径次优合并逻辑，确保拖动预览与抬手落字前排候选一致无跳变。
     pub fn preview_glide(
@@ -3025,12 +3314,15 @@ impl NineKeySession {
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
     ) -> Option<(String, Vec<String>)> {
-        if self.grid != KeyGrid::NineKey
-            || self.english_only
-            || !self.pinyin
-            || self.helpcode.is_some()
-        {
+        if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return None;
+        }
+        if self.english_only || !self.pinyin {
+            let hits = self.decode_dedicated_english_glide(keyboard, points, true);
+            let top = hits.first()?;
+            let reading = top.display.clone();
+            let words: Vec<String> = hits.into_iter().map(|h| h.display).collect();
+            return Some((reading, words));
         }
         let batch = self.score_glide_hypotheses(keyboard, points, DecodeConfig::PREVIEW)?;
         const PREVIEW_LIMIT: usize = 9;
@@ -3068,9 +3360,48 @@ impl NineKeySession {
             }
         } else {
             let joint = self.build_joint_candidates_for_batch(&batch, PREVIEW_LIMIT);
+            if let Some(best_en) = batch.english_hits.first() {
+                let best_cn_geom = joint.first().map(|c| c.geom_cost);
+                if english_should_lead_mixed(best_en, best_cn_geom, !joint.is_empty()) {
+                    let reading = best_en.display.clone();
+                    let mut words: Vec<String> = batch
+                        .english_hits
+                        .iter()
+                        .map(|h| h.display.clone())
+                        .collect();
+                    for c in joint {
+                        if words.len() >= PREVIEW_LIMIT {
+                            break;
+                        }
+                        if !words.iter().any(|w| w == &c.word) {
+                            words.push(c.word);
+                        }
+                    }
+                    words.truncate(PREVIEW_LIMIT);
+                    return Some((reading, words));
+                }
+            }
             if !joint.is_empty() {
                 let reading = joint[0].canonical_pinyin.clone();
-                let words: Vec<String> = joint.into_iter().map(|c| c.word).collect();
+                let best_cn_geom = joint[0].geom_cost;
+                let best_cn_score = joint[0].joint_score;
+                let mut words: Vec<String> = joint.into_iter().map(|c| c.word).collect();
+                if !batch.english_hits.is_empty() {
+                    let secondary = select_secondary_mixed_english(
+                        &batch.english_hits,
+                        best_cn_geom,
+                        best_cn_score,
+                        self.english_options.minimum_prefix,
+                    );
+                    let mut insert_at = words.len().min(3);
+                    for en in secondary {
+                        if !words.iter().any(|w| w.eq_ignore_ascii_case(&en.display)) {
+                            words.insert(insert_at, en.display.clone());
+                            insert_at += 1;
+                        }
+                    }
+                    words.truncate(PREVIEW_LIMIT);
+                }
                 return Some((reading, words));
             }
         }
@@ -3242,12 +3573,12 @@ impl NineKeySession {
     /// 九键滑行一笔：先按轨迹与有效九键拼音音节表解出候选数字串，再经全拼词典（含连滑上下文、跨笔整词与组合词分段 DP）排序，
     /// 把最优数字串整体写入当前九键会话（已有未确认数字时自动加 `'` 分隔），并在空态与连滑态下均并入相近同路径次优候选。
     pub fn glide(&mut self, keyboard: &GlideKeyboard, points: &[GlidePoint]) -> KeyResult {
-        if self.grid != KeyGrid::NineKey
-            || self.english_only
-            || !self.pinyin
-            || self.helpcode.is_some()
-        {
+        if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return KeyResult::unhandled();
+        }
+        if self.english_only || !self.pinyin {
+            let hits = self.decode_dedicated_english_glide(keyboard, points, false);
+            return self.push_glide_english_fast(hits, &[]);
         }
         let had_composition = self.active();
         let caret_at_end_before = self.caret_position() == self.digits.len();
@@ -3362,6 +3693,7 @@ impl NineKeySession {
             Vec::new()
         };
         let scored = batch.scored;
+        let english_hits = batch.english_hits;
         let weights = batch.weights;
         let max_weight = batch.max_weight;
         let context = batch.context;
@@ -3370,7 +3702,20 @@ impl NineKeySession {
         let landscape = batch.landscape;
         let table = syllable_table();
 
-        let best = &scored[0];
+        // 中文九键空态起滑开启中英混滑时：若无合理中文匹配（或中文轨迹严重绕路失配而高频英文精确命中），由英文领跑首位。
+        if !had_composition && self.locked.is_empty() && !english_hits.is_empty() {
+            let best_cn_geom = joint_candidates.first().map(|(c, _)| c.geom_cost);
+            if english_should_lead_mixed(&english_hits[0], best_cn_geom, !joint_candidates.is_empty()) {
+                return self.push_glide_english_fast(english_hits, &joint_candidates);
+            }
+        }
+
+        let Some(best) = scored.first() else {
+            return KeyResult::unhandled();
+        };
+        let best_cn_geom_and_score = joint_candidates
+            .first()
+            .map(|(c, _)| (c.geom_cost, c.joint_score));
         let best_digits = joint_stroke_digits
             .or_else(|| joint_candidates.first().map(|(c, _)| c.digits.clone()))
             .unwrap_or_else(|| best.digits.clone());
@@ -3564,6 +3909,17 @@ impl NineKeySession {
             self.glide_prefix_alts = next_prefix_alts;
         }
         if result.handled && self.active() {
+            if !had_composition && self.locked.is_empty() && !english_hits.is_empty() {
+                if let Some((best_cn_geom, best_cn_score)) = best_cn_geom_and_score {
+                    let secondary = select_secondary_mixed_english(
+                        &english_hits,
+                        best_cn_geom,
+                        best_cn_score,
+                        self.english_options.minimum_prefix,
+                    );
+                    self.splice_secondary_mixed_english(&secondary);
+                }
+            }
             if !had_composition
                 && caret_at_end_before
                 && self.locked.is_empty()
@@ -4023,7 +4379,7 @@ pub(super) mod tests {
     }
 
     pub(in crate::nine_key) struct TempNineKey {
-        dir: PathBuf,
+        pub(in crate::nine_key) dir: PathBuf,
         pub(in crate::nine_key) session: NineKeySession,
     }
 
