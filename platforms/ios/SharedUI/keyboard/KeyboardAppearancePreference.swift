@@ -11,7 +11,7 @@ enum KeyboardAppearancePreference {
   static let options: [(id: String, title: String)] = [("follow", "跟随系统"), ("light", "浅色"), ("dark", "深色")]
   /// A panel's `follow` ends at the keyboard, so it says so.
   static let panelOptions: [(id: String, title: String)] = [("follow", "跟随键盘"), ("light", "浅色"), ("dark", "深色")]
-  static let panels: [(key: String, title: String)] = [(handwritingKey, "手写面板"), (emojiKey, "表情面板"), (voiceKey, "语音面板")]
+  static let panels: [(key: String, title: String)] = [(handwritingKey, "手写面板"), (emojiKey, "表情面板")]
 
   /// The style `key` asks for: its own value, then the global `theme`, then `.unspecified` to inherit.
   static func style(_ key: String, in preferences: [String: Any]?) -> UIUserInterfaceStyle {

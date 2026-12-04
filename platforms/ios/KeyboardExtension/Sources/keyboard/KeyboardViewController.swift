@@ -4848,15 +4848,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                    enabled: supportsLocalTools && !enabledLocalInputModes.isEmpty) { [weak self] in
         self?.showMoreToolsPage(.localInput)
       },
-      KeyboardTool(id: "voiceInput", title: "语音输入", face: .icon(.voiceResult)) { [weak self] in
-        self?.startVoiceFromSpace(held: false)
-      },
     ]
-    if (try? VoiceTextHandoffStore().read()) != nil {
-      tools.append(KeyboardTool(id: "voiceResult", title: "插入语音文字", face: .icon(.voiceResult)) { [weak self] in
-        self?.closeKeyboardPicker(); self?.showKeyboardVoice()
-      })
-    }
     if KeyboardFeedbackPreference.hapticsAvailable {
       let profile = KeyboardFeedbackPreference.hapticProfile(in: feedbackDefaults)
       tools.append(KeyboardTool(id: "vibrationStrength", title: "振动强度 \(profile.displayTitle)", accessibilityLabel: "振动强度",

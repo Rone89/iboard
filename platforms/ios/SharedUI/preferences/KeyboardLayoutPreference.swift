@@ -197,10 +197,10 @@ enum KeyboardLayoutPreference {
     get { defaults.object(forKey: cursorSwipeKey) as? Bool ?? false }
     set { defaults.set(newValue, forKey: cursorSwipeKey) }
   }
-  /// 「长按空格语音输入」：在空格键上按住 450 ms 打开语音面板。默认开，与 Android 的 `platform.android.space_voice` 相同；只存在本机 App Group，不进共享文档，也不随设置同步。「语音输入」页的「长按空格说话」开关直接读写它；iOS 没有工具栏语音按钮。
+  /// iOS 端已移除语音输入入口，长按空格始终停用语音并仅用于移动光标。
   static var spaceVoice: Bool {
-    get { defaults.object(forKey: spaceVoiceKey) as? Bool ?? true }
-    set { defaults.set(newValue, forKey: spaceVoiceKey) }
+    get { false }
+    set { defaults.set(false, forKey: spaceVoiceKey) }
   }
   /// 「滑动输入符号」：沿设定方向滑动字母键，输入右上角的角标符号。默认开，与 Android 的 `platform.android.swipe_down_symbols` 相同；关掉后长按字母键仍能输入角标，与 Android 一致。只存在本机 App Group，不随设置同步。
   static var swipeSymbols: Bool {

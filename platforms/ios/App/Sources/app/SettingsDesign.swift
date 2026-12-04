@@ -18,7 +18,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   static let groups: [[SettingsPage]] = [
     [.skin, .layout],
     [.input, .ai, .dictionary, .plugins],
-    [.voice, .handwriting],
+    [.handwriting],
     [.developer],
   ]
 
@@ -115,12 +115,12 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
   }
 
-  /// 某个查询要显示的分组：查询为空时显示全部分组，否则每个标题或关键词包含它的页面各占一组。不在根页面上的页面（候选栏、键盘工具栏、常用语）也会被搜索，排在根页面之后。
+  /// 某个查询要显示的分组：查询为空时显示全部分组，否则每个标题或关键词包含它的页面各占一组。不在根页面上的页面（候选栏、键盘工具栏、常用语）也会被搜索，排在根页面之后；已移除的 `.voice` 不参与展示与搜索。
   static func matching(_ query: String) -> [[SettingsPage]] {
     let query = query.trimmingCharacters(in: .whitespaces)
     guard !query.isEmpty else { return groups }
     let rootPages = Array(groups.joined())
-    let ordered = rootPages + allCases.filter { !rootPages.contains($0) }
+    let ordered = (rootPages + allCases.filter { !rootPages.contains($0) }).filter { $0 != .voice }
     let found = ordered.filter { page in
       page.title.localizedCaseInsensitiveContains(query) || page.keywords.contains { $0.localizedCaseInsensitiveContains(query) }
     }

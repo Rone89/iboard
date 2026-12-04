@@ -642,14 +642,6 @@ struct KeyboardLayoutSettingsView: View {
                       }))
       .accessibilityIdentifier("appCursorSwipeSwitch")
       DesignDivider()
-      DesignToggleRow(title: "长按空格语音输入",
-                      info: "开启时长按打开语音；关闭后长按并左右移动可定位光标",
-                      isOn: Binding(get: { spaceVoice }, set: { enabled in
-                        spaceVoice = enabled
-                        KeyboardLayoutPreference.spaceVoice = enabled
-                      }))
-      .accessibilityIdentifier("appSpaceVoiceSwitch")
-      DesignDivider()
       InlineSliderRow(
         title: "光标滑动灵敏度",
         value: $spaceCursorSensitivity,

@@ -1250,8 +1250,10 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let resolvedChipFont = KeyboardViewController.candidateChipFont(scale: 1.0, families: ["Courier", "PingFang SC"])
     XCTAssertEqual(resolvedChipFont.fontName, systemCandidateFont.fontName)
 
-    // 2. AI 候选、AI 辅助翻译与工具栏 AI 预览全部停用。
+    // 2. AI 候选、AI 辅助翻译、工具栏 AI 预览与语音输入入口全部停用。
     XCTAssertFalse(AICandidatePreference.isEnabled(["ai_assistant": ["enabled": true]]))
+    XCTAssertFalse(KeyboardLayoutPreference.spaceVoice, "iOS 已移除语音输入，长按空格语音应始终关闭")
+    XCTAssertFalse(KeyboardAppearancePreference.panels.contains(where: { $0.key == KeyboardAppearancePreference.voiceKey }))
     let aiTranslationDoc: [String: Any] = [
       TranslationProviderPreference.aiKey: true,
       TranslationProviderPreference.tencentKey: ["enabled": false],

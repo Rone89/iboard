@@ -15,13 +15,10 @@ struct KeyboardSettingsView: View {
             Label("皮肤", systemImage: "paintpalette")
           }.accessibilityIdentifier("skinSettingsLink")
         }
-        Section("词库与语音服务") {
+        Section("词库") {
           NavigationLink(destination: DictionarySettingsView()) {
             Label("词库", systemImage: "books.vertical")
           }.accessibilityIdentifier("dictionarySettingsLink")
-          NavigationLink(destination: ServiceSettingsView(kind: .voice)) {
-            Label("语音设置", systemImage: "waveform")
-          }.accessibilityIdentifier("voiceSettingsLink")
         }
 
         Section("系统") {
@@ -716,7 +713,7 @@ struct OnboardingView: View {
             .accessibilityIdentifier("finishOnboardingButton")
         }
 
-        Text("键盘默认离线。打字统计需开启“允许完全访问”以保存本机字数；AI 和语音服务可在设置中单独配置。")
+        Text("键盘默认离线。打字统计需开启“允许完全访问”以保存本机字数。")
           .font(.footnote)
           .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .center)

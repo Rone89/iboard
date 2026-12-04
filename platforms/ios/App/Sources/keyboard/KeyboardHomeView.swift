@@ -110,13 +110,11 @@ struct SettingsView: View {
     let keys = scheme.isMandarinNineKey || scheme == .japaneseNineKey ? "9 键" : grid?.title ?? "26 键"
     let height = KeyboardLayoutPreference.sharedHeightAdjustment(preferences?["touch_keyboard_height_adjustment"])
       ?? KeyboardLayoutPreference.heightAdjustment
-    let language = VoicePolishSettings(preferences).language
     return [
       .input: scheme.shortLabel,
       .ai: chinesePunctuation ? "中文标点" : "英文标点",
       .dictionary: learning ? "学习常用词 已开" : "学习常用词 已关",
       .layout: keys + (height == 0 ? " · 标准高度" : " · 已调高度"),
-      .voice: VoicePolishSettings.languages.first { $0.id == language }?.title ?? "",
       .handwriting: InputSchemePreference.enabledSchemes.contains(.handwriting) ? "已开启" : "未开启",
       .toolbar: TouchToolbarLocalPreference.hidden ? "隐藏" : "输入时显示",
     ]
