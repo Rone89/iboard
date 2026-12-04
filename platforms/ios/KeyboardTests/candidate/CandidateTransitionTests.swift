@@ -1448,6 +1448,144 @@ final class CandidateTransitionTests: XCTestCase {
     XCTAssertNotEqual(kouButton.configuration?.background.backgroundColor, .clear)
   }
 
+  /// 验证选择「上升」等垂直入场动画时，无论是刚上屏进入空闲工具栏后再次打首字母（如 `金鸡奖` 上屏后输入 `k`），
+  /// 还是同帧触发 `viewDidLayoutSubviews` 二次布局刷新，所有候选词块首帧均直接从其最终水平落点正下方垂直上升，
+  /// 绝不出现左端堆叠在 `x = 0` 再自左向右散开的斜向漂移。
+  func testRiseStyleNeverDriftsHorizontallyFromIdleOrCollapsedPreLayoutFrames() throws {
+    // 1. 动画器级防护：首拍若收到尚未展开的 `x = 0` 堆叠预布局矩形，次拍同词拿到真实排布矩形时绝不可挂上 `translation.x`。
+    let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 356, height: 38))
+    let words = ["开", "可", "靠", "看", "卡", "快", "考", "款"]
+    let buttons = words.enumerated().map { _, word -> UIButton in
+      let button = UIButton(frame: CGRect(x: 0, y: 0, width: 42, height: 34))
+      button.setTitle(word, for: .normal)
+      scrollView.addSubview(button)
+      return button
+    }
+    let animator = CandidateStripTransitionAnimator()
+    animator.animateIfNeeded(
+      words: words, buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 80.0
+    )
+    for (index, button) in buttons.enumerated() {
+      button.frame = CGRect(x: CGFloat(index) * 48, y: 0, width: 42, height: 34)
+    }
+    animator.animateIfNeeded(
+      words: words, buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 80.008
+    )
+    for (index, button) in buttons.enumerated() {
+      XCTAssertNotNil(
+        button.layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey),
+        "词块 \(index) 应保持纵向 `.rise` 上升弹簧"
+      )
+      XCTAssertNil(
+        button.layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey),
+        "同词完成水平排布后词块 \(index) 绝不能叠加自左向右的 `translation.x` 伪横移"
+      )
+    }
+
+    // 2. 控制器端到端复现：空闲态 -> 输入 `k` -> 上屏无联想词回到空闲态 -> 再次输入 `k` + `viewDidLayoutSubviews` 同帧重入校验。
+    enableAllInputSchemes()
+    let savedScheme = InputSchemePreference.scheme
+    let savedStyle = CandidateTransitionPreference.style
+    InputSchemePreference.scheme = .quanpin
+    CandidateTransitionPreference.style = .rise
+    defer {
+      InputSchemePreference.scheme = savedScheme
+      CandidateTransitionPreference.style = savedStyle
+    }
+
+    let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    let window: UIWindow = scene.map(UIWindow.init(windowScene:)) ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+    let hostVC = UIViewController()
+    window.rootViewController = hostVC
+    window.makeKeyAndVisible()
+
+    let controller = KeyboardViewController()
+    hostVC.addChild(controller)
+    controller.view.translatesAutoresizingMaskIntoConstraints = true
+    controller.view.frame = CGRect(x: 0, y: 520, width: 402, height: KeyboardViewController.defaultKeyboardHeight)
+    hostVC.view.addSubview(controller.view)
+    controller.didMove(toParent: hostVC)
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+
+    defer {
+      controller.willMove(toParent: nil)
+      controller.view.removeFromSuperview()
+      controller.removeFromParent()
+      window.isHidden = true
+    }
+
+    func visibleCandidateButtons() -> [UIButton] {
+      (1...9).compactMap { ordinal in
+        descendants(controller.view).first {
+          $0.accessibilityIdentifier == "candidate-\(ordinal)" && !$0.isHidden
+        } as? UIButton
+      }
+    }
+
+    func assertPureVerticalRiseOnAllVisibleChips(stage: String) throws {
+      let chips = visibleCandidateButtons()
+      XCTAssertGreaterThanOrEqual(chips.count, 5, "\(stage)：应至少展示 5 个可见候选词块")
+      let stripScroll = try XCTUnwrap(
+        descendants(controller.view).compactMap { $0 as? CandidateScrollView }.first { !$0.isHidden }
+      )
+      var previousMaxX: CGFloat?
+      for (index, chip) in chips.enumerated() {
+        let rect = chip.convert(chip.bounds, to: stripScroll)
+        XCTAssertGreaterThan(rect.width, 20, "\(stage)：词块 \(index) 首帧即应具备真实宽度")
+        if let prevMax = previousMaxX {
+          XCTAssertGreaterThanOrEqual(
+            rect.minX,
+            prevMax - 0.5,
+            "\(stage)：词块 \(index) 首帧水平落点必须排在前一词右侧，不得重叠堆在左侧"
+          )
+        }
+        previousMaxX = rect.maxX
+        XCTAssertNotNil(
+          chip.layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey),
+          "\(stage)：词块 \(index) 必须挂载纵向 `.rise` 入场弹簧"
+        )
+        XCTAssertNil(
+          chip.layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey),
+          "\(stage)：词块 \(index) 绝不能挂载水平 `translation.x` 位移弹簧"
+        )
+      }
+    }
+
+    func keyByLabel(_ letter: String) throws -> UIButton {
+      try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 \(letter)" } as? UIButton)
+    }
+
+    // 阶段 A：初始空闲工具栏态按下 `K`，在 `layoutIfNeeded` 前后均必须无水平漂移。
+    try keyByLabel("K").sendActions(for: .primaryActionTriggered)
+    try assertPureVerticalRiseOnAllVisibleChips(stage: "初始空闲态输入 K（同步首拍）")
+    controller.view.setNeedsLayout()
+    window.layoutIfNeeded()
+    try assertPureVerticalRiseOnAllVisibleChips(stage: "初始空闲态输入 K（viewDidLayoutSubviews 后）")
+
+    // 落稳并上屏词组（模拟打完「金鸡奖」选词上屏，使候选滚动条收起、`bounds.width` 经历归零再展开）。
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+    let firstChip = try XCTUnwrap(visibleCandidateButtons().first)
+    firstChip.sendActions(for: .primaryActionTriggered)
+    if let closePrediction = descendants(controller.view).first(where: {
+      $0.accessibilityLabel == "关闭联想" && !$0.isHidden
+    }) as? UIButton {
+      closePrediction.sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.setNeedsLayout()
+    window.layoutIfNeeded()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+
+    // 阶段 B：再次按下 `K`，紧接 `viewDidLayoutSubviews` 完整布局周期，断言所有候选从首帧起严格垂直上升。
+    try keyByLabel("K").sendActions(for: .primaryActionTriggered)
+    try assertPureVerticalRiseOnAllVisibleChips(stage: "上屏回空闲态后再次输入 K（同步首拍）")
+    controller.view.setNeedsLayout()
+    window.layoutIfNeeded()
+    try assertPureVerticalRiseOnAllVisibleChips(stage: "上屏回空闲态后再次输入 K（viewDidLayoutSubviews 后）")
+  }
+
   private func descendants(_ view: UIView) -> [UIView] {
     [view] + view.subviews.flatMap { descendants($0) }
   }

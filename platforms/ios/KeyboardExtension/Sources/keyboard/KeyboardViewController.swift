@@ -9410,34 +9410,51 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if wasNineKeyPanel && clearingNineKeyFilter { clearNineKeyFilter() }
   }
 
-  private func updateExpandControl() {
+  /// 仅同步展开控件模型显隐（在候选栈布局前无动画执行，避免右侧 `⌄` / `×` 滞后改宽触发同帧二次重排）。
+  @discardableResult
+  private func syncExpandControlVisibility() -> Bool {
+    let expandHidden: Bool
+    let closeHidden: Bool
+    let dividerHidden: Bool
     if activeGlideLivePreview != nil {
-      expandCandidatesButton.isHidden = true
-      closePredictionButton.isHidden = true
-      expandDivider.isHidden = true
-      topStripModeTransitionController.animateExpandControlsVisibilityIfNeeded(
-        expandButton: expandCandidatesButton,
-        closeButton: closePredictionButton,
-        divider: expandDivider,
-        style: candidateTransitionStyle
-      )
-      return
+      expandHidden = true
+      closeHidden = true
+      dividerHidden = true
+    } else {
+      // 只要组字有候选就提供，与设计稿一致。网格列出会话的完整结果，所以会话不持有的列表不提供这个控件：英文联想和手写识别结果。
+      // 上屏后联想没有组字，但候选同样是会话的，展开键和关闭键按用户在「联想栏按键」里选的样式出现（`NextWordPredictionButtons`）。
+      let prediction = visibleCandidatesArePrediction && visibleDiagnostic == nil
+      let buttons = prediction ? NextWordPredictionButtons.style(in: session.sharedPreferences) : .expandOnly
+      expandHidden = !(hasComposition || prediction) || visibleCandidates.isEmpty || visibleDiagnostic != nil
+        || !buttons.allowsExpand(prediction: prediction)
+      closeHidden = !buttons.showsClose(prediction: prediction)
+      dividerHidden = expandHidden && closeHidden
     }
-    // 只要组字有候选就提供，与设计稿一致。网格列出会话的完整结果，所以会话不持有的列表不提供这个控件：英文联想和手写识别结果。
-    // 上屏后联想没有组字，但候选同样是会话的，展开键和关闭键按用户在「联想栏按键」里选的样式出现（`NextWordPredictionButtons`）。
-    let prediction = visibleCandidatesArePrediction && visibleDiagnostic == nil
-    let buttons = prediction ? NextWordPredictionButtons.style(in: session.sharedPreferences) : .expandOnly
-    let expandHidden = !(hasComposition || prediction) || visibleCandidates.isEmpty || visibleDiagnostic != nil
-      || !buttons.allowsExpand(prediction: prediction)
-    let closeHidden = !buttons.showsClose(prediction: prediction)
-    expandCandidatesButton.isHidden = expandHidden
-    closePredictionButton.isHidden = closeHidden
-    expandDivider.isHidden = expandHidden && closeHidden
-    let skin = KeyboardTheme.current
-    topStripModeTransitionController.syncExpandButtonHighlightGeometry(
-      on: expandCandidatesButton,
-      tintColor: candidatePalette?.secondary ?? skin.secondary
-    )
+    var changed = false
+    if expandCandidatesButton.isHidden != expandHidden {
+      expandCandidatesButton.isHidden = expandHidden
+      changed = true
+    }
+    if closePredictionButton.isHidden != closeHidden {
+      closePredictionButton.isHidden = closeHidden
+      changed = true
+    }
+    if expandDivider.isHidden != dividerHidden {
+      expandDivider.isHidden = dividerHidden
+      changed = true
+    }
+    return changed
+  }
+
+  /// 在候选行完成几何布局后同步展开按钮高亮底衬并按需触发首次显现弹簧。
+  private func finalizeExpandControlAppearance() {
+    if activeGlideLivePreview == nil {
+      let skin = KeyboardTheme.current
+      topStripModeTransitionController.syncExpandButtonHighlightGeometry(
+        on: expandCandidatesButton,
+        tintColor: candidatePalette?.secondary ?? skin.secondary
+      )
+    }
     topStripModeTransitionController.animateExpandControlsVisibilityIfNeeded(
       expandButton: expandCandidatesButton,
       closeButton: closePredictionButton,
@@ -12141,17 +12158,45 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     pendingLateCandidateRefresh = false
     let previewWords = activeGlidePreviewWords
     let showsGlidePreview = !previewWords.isEmpty
-    exitLocalModeButton.isHidden = showsGlidePreview || !isInLocalMode
-    updateHanjaButton()
+    let wasShowingCandidates = stripShowsCandidates
     let showsCandidates = showsGlidePreview || isInLocalMode || !visiblePreedit.isEmpty || !visibleCandidates.isEmpty || visibleDiagnostic != nil
+    let stripBecameVisible = !wasShowingCandidates && showsCandidates
     let skin = KeyboardTheme.current
     stripShowsCandidates = showsCandidates
     compositionContainer?.backgroundColor = currentStripBackground(skin)
     compositionContainer?.canvasVisible = showsCandidates && candidateCanvasActive
     syncTopStripVisibility(previousStripSnapshot: previousStripSnapshot)
-    updatePreeditButton()
-    // 先同步原生九键顶栏拼音行显隐/高度与紧凑顶栏光学样式，再更新词块与选中胶囊，避免词块内边距与胶囊几何滞后一帧。
-    let topRowHeightChanged = updateNineKeyStripSpellingBar()
+    var topRowHeightChanged = false
+    var expandVisibilityChanged = false
+    var diagnosticVisibilityChanged = false
+    UIView.performWithoutAnimation {
+      exitLocalModeButton.isHidden = showsGlidePreview || !isInLocalMode
+      updateHanjaButton()
+      updatePreeditButton()
+      // 先同步原生九键顶栏拼音行显隐/高度、右侧展开控件与提示标签显隐，再先把顶栏与候选行容器排到真实宽度，确保后续释义列宽与词块排版直接拿到最终视口宽度。
+      topRowHeightChanged = updateNineKeyStripSpellingBar()
+      expandVisibilityChanged = syncExpandControlVisibility()
+      diagnosticLabel.text = showsGlidePreview ? nil : visibleDiagnostic
+      diagnosticLabel.accessibilityLabel = showsGlidePreview ? nil : visibleDiagnostic.map { "提示：\($0)" }
+      let hideDiagnostic = showsGlidePreview || visibleDiagnostic == nil
+      if diagnosticLabel.isHidden != hideDiagnostic {
+        diagnosticLabel.isHidden = hideDiagnostic
+        diagnosticVisibilityChanged = true
+      }
+      if showsCandidates {
+        if let container = compositionContainer {
+          if container.bounds.width <= 0, let superview = container.superview, superview.bounds.width > 0 {
+            superview.layoutIfNeeded()
+          }
+          if container.bounds.width > 0 {
+            container.layoutIfNeeded()
+          }
+        }
+        if let content = candidateContent, content.bounds.width > 0 {
+          content.layoutIfNeeded()
+        }
+      }
+    }
     // 邮箱后缀不分页：二十个全排在候选条上横向滚动，与 Android 一样。
     refreshDecorationWords()
     let page = showsGlidePreview
@@ -12166,10 +12211,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if showsGlidePreview, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
-    while candidateStrip.buttons.count < page.count {
-      let index = candidateStrip.buttons.count
-      candidateStrip.add(makeCandidateButton(index: index))
-      candidateButtonInputs.append(nil)
+    UIView.performWithoutAnimation {
+      while candidateStrip.buttons.count < page.count {
+        let index = candidateStrip.buttons.count
+        candidateStrip.add(makeCandidateButton(index: index))
+        candidateButtonInputs.append(nil)
+      }
     }
     while candidateButtonInputs.count < candidateStrip.buttons.count { candidateButtonInputs.append(nil) }
     var missingPronunciations: [String] = []
@@ -12179,15 +12226,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     for (offset, chip) in candidateStrip.buttons.enumerated() {
       let hidden = offset >= page.count || (!showsGlidePreview && (expandedStripKeptOffsets.map { !$0.contains(offset) } ?? false))
       if chip.isHidden != hidden { visibilityChanged = true }
-      candidateStrip.setHidden(hidden, at: offset)
+      UIView.performWithoutAnimation {
+        candidateStrip.setHidden(hidden, at: offset)
+      }
       guard offset < page.count else {
         candidateButtonInputs[offset] = nil
         continue
       }
       defer {
-        CandidateStripSizing.apply(to: chip, word: page[offset], viewport: candidateScrollView,
-                                   enabled: bilingualGlideEnabled && glideTypingArmed, hasAlternatives: page.count > 1,
-                                   spacing: candidateStack.spacing)
+        UIView.performWithoutAnimation {
+          CandidateStripSizing.apply(to: chip, word: page[offset], viewport: candidateScrollView,
+                                     enabled: bilingualGlideEnabled && glideTypingArmed, hasAlternatives: page.count > 1,
+                                     spacing: candidateStack.spacing)
+        }
       }
       if showsGlidePreview {
         // 滑行实时预览直接复用正式候选栏词块样式与胶囊高亮；`source: -2` 用于区分预览态与抬手后的正式候选，确保交接后无障碍标签和注释完整更新。
@@ -12252,16 +12303,33 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let selectionChanged = activeCandidateSelectionIndex != selectedOffset
     activeCandidateSelectionIndex = selectedOffset
     let selectionNeedsVisibleMarker = !(candidatePalette?.usesKeyboardStyle ?? true) || candidateSelectionConfig.style.showsMarker
-    if updatedAnyChip || visibilityChanged || selectionChanged || topRowHeightChanged || (selectedOffset != nil && selectionNeedsVisibleMarker && candidateSelectionPill.isHidden) {
+    if (showsCandidates && !page.isEmpty)
+      || updatedAnyChip || visibilityChanged || selectionChanged || topRowHeightChanged
+      || expandVisibilityChanged || diagnosticVisibilityChanged || stripBecameVisible
+      || (selectedOffset != nil && selectionNeedsVisibleMarker && candidateSelectionPill.isHidden) {
       UIView.performWithoutAnimation {
-        if topRowHeightChanged, let container = compositionContainer, container.bounds.width > 0 {
+        // 严格按「顶栏容器 -> 候选行栈 -> 滚动视口 -> 词块栈」自顶向下完成双拍几何收敛：
+        // 第一拍由 scrollView 根据新显隐的按钮更新 contentLayoutGuide 与 candidateStack 总宽，
+        // 第二拍让 candidateStack 在真实总宽下将所有词块容器与按钮一次性排到最终水平落点，
+        // 杜绝首拍采样到 `x = 0` 挤缩旧坐标、次拍再产生自左向右伪平移。
+        if let container = compositionContainer, container.bounds.width > 0 {
           container.layoutIfNeeded()
+        }
+        if let content = candidateContent, content.bounds.width > 0 {
+          content.layoutIfNeeded()
+        }
+        if candidateScrollView.bounds.width > 0 {
+          candidateScrollView.layoutIfNeeded()
         }
         candidateStack.layoutIfNeeded()
         if candidateScrollView.bounds.width > 0 {
           candidateScrollView.layoutIfNeeded()
         }
+        candidateStack.layoutIfNeeded()
       }
+    }
+    if candidateScrollView.bounds.width > 0 {
+      appliedCandidateColumnWidth = candidateColumnWidth()
     }
     let selectedConverting = !showsGlidePreview && visibleEmailSuffixes.isEmpty
       && selectedOffset.map { japaneseConversionIndex == $0 } ?? false
@@ -12304,12 +12372,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       previousStripSnapshot: previousStripSnapshot,
       targetPillFrame: targetPillFrame
     )
-    updateExpandControl()
-
-    diagnosticLabel.text = showsGlidePreview ? nil : visibleDiagnostic
-    diagnosticLabel.accessibilityLabel = showsGlidePreview ? nil : visibleDiagnostic.map { "提示：\($0)" }
-    let hideDiagnostic = showsGlidePreview || visibleDiagnostic == nil
-    if diagnosticLabel.isHidden != hideDiagnostic { diagnosticLabel.isHidden = hideDiagnostic }
+    finalizeExpandControlAppearance()
     candidateScrollView.isScrollEnabled = !showsGlidePreview && expandedStripKeptOffsets == nil
     if candidateCanvasSkin != nil { updateCandidateCanvasMetrics() }
     if !showsGlidePreview { refreshGlossCard() }

@@ -163,14 +163,16 @@ final class TopStripModeTransitionController {
       _ = spec
     }
 
-    if shortcutBar.isHidden != hideShortcutBar {
-      shortcutBar.isHidden = hideShortcutBar
-    }
-    if readingRow.isHidden != hideCandidateContent {
-      readingRow.isHidden = hideCandidateContent
-    }
-    if let candidateContent, candidateContent.isHidden != hideCandidateContent {
-      candidateContent.isHidden = hideCandidateContent
+    UIView.performWithoutAnimation {
+      if shortcutBar.isHidden != hideShortcutBar {
+        shortcutBar.isHidden = hideShortcutBar
+      }
+      if readingRow.isHidden != hideCandidateContent {
+        readingRow.isHidden = hideCandidateContent
+      }
+      if let candidateContent, candidateContent.isHidden != hideCandidateContent {
+        candidateContent.isHidden = hideCandidateContent
+      }
     }
 
     guard let container, let spec = resolvedSpec else {

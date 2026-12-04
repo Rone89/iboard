@@ -11,6 +11,7 @@ Status: implemented
 3. **工具栏与候选栏硬切**：空闲常驻工具栏（`shortcutBar`）与组字候选区（`candidateContent`）切换时仅翻转 `isHidden`，缺少工具栏按钮按样式退场/级联弹簧入场与右侧展开箭头按压弹簧高亮。
 4. **展开候选面板收起迟滞**：`closeCandidatePanel` 依赖主线程离屏 `snapshotView(afterScreenUpdates: false)` 截图并复用慢速 `0.36s` 展开弹簧淡出，既引入同步光栅化卡顿又拖慢视觉让位；下拉满行程后也缺少过拉橡皮筋阻尼与松手速度继承。
 5. **横向滚动硬边裁切与选拼音胶囊跳变**：候选条、拼音条和九键侧边竖向拼音列缺少动态滚动边缘羽化遮罩；顶栏 `NineKeyStripSpellingBar` 切换选中音节时直接在按钮配置上硬切背景，缺少胶囊平滑滑动。
+6. **垂直入场偶发混入自左向右漂移**：上屏无后续联想词回到空闲工具栏态后（`candidateScrollView.isHidden == true` 且 `bounds.width == 0`），再次输入首字母时 `renderCandidateStrip` 原先在未布局 `candidateContent` 且 `candidateStack.bounds.width == 0` 的状态下先对 `candidateStack` 布局并采样动画，把全部词块记录为堆叠在 `x = 0` 的旧帧；随后同帧 `viewDidLayoutSubviews` 因 `candidateColumnWidth()` 从零宽恢复重入 `renderCandidateStrip`，将同词从 `x = 0` 到真实水平落点的变化误判为邻词挤压并叠加 `"candidate.transform.translation.x"`，导致「上升」等纯纵向样式偶发出现候选词先堆在左侧再向右上散开的现象。
 
 ## Decision
 
@@ -20,6 +21,7 @@ Status: implemented
   - 将候选词与独立选中框的表现层动画拆分为 `"candidate.opacity"`、`"candidate.transform"`、`"candidate.transform.scale"`、`"candidate.transform.translation.x"`、`"candidate.transform.translation.y"` 独立 `CASpringAnimation`；未变词因前词宽变被横向挤压时仅更新 `"candidate.transform.translation.x"`，保留在途的透明度与纵向/缩放弹簧。
   - 仅在 `ProcessInfo.processInfo.isLowPowerModeEnabled` 开启时将帧率封顶至 `15–30fps`，常规状态跑满 ProMotion 高刷。
   - 同一组字下云候选/AI 候选异步写回（`isLateRefresh: true`）改走 `0.28s, damping: 0.86` 的柔和透明度淡入与水平避让平移，不重播纵向或 3D 翻牌弹跳。
+  - 在 `KeyboardViewController.renderCandidateStrip` 中将右侧展开/关闭控件显隐拆分为布局前无动画同步（`syncExpandControlVisibility`）与布局后外观收尾（`finalizeExpandControlAppearance`），先按 `compositionContainer -> candidateContent` 结算真实滚动视口宽度，再在词块更新后做 `candidateScrollView <-> candidateStack` 双拍无动画几何收敛并同步更新 `appliedCandidateColumnWidth`；同时在 `CandidateStripTransitionAnimator` 中以 `areFramesHorizontallyOrdered` 拒绝未展开的 `x = 0` 折叠快照进入历史帧，并在词面未变、列表未缩短且无词块宽度变化时禁止附加水平位移，确保垂直入场样式首帧起严格从最终水平落点正下方垂直上升。
 - **顶栏工具栏 ↔ 候选栏双向过渡与展开键高亮（[TopStripModeTransitionController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/TopStripModeTransitionController.swift)）**：
   - 模型层 `isHidden` 保持同步立即切换，杜绝顶栏高度抖动与触摸竞争；在屏且未关闭动画时，进入组字为可见工具栏图标生成轻量非交互退场替身（`.morph` `0.12s`、其余样式 `0.16s` `easeOut`），退出组字为旧候选词与选中框生成顶栏退场残影并以 `min(i, 6) * stagger` 驱动工具栏按钮级联弹簧入场。
   - 右侧展开按钮挂载圆角底衬 `CAShapeLayer`，按下与松手以 `"candidateToggle"` 弹簧平滑过渡透明度，展开控件首次随候选显现时附带轻弹簧淡入缩放。

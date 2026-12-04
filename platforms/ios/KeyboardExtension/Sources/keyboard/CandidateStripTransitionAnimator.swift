@@ -705,6 +705,18 @@ final class CandidateStripTransitionAnimator {
       && abs(lhs.size.height - rhs.size.height) < 0.5
   }
 
+  /// 校验一组候选词块矩形是否已完成有效的横向不重叠排布（拒绝尚未布局时全部堆叠在左端 `x = 0` 的退化快照）。
+  private static func areFramesHorizontallyOrdered(_ frames: [CGRect]) -> Bool {
+    var previousMaxX: CGFloat?
+    for frame in frames where frame.width > 1 && frame.height > 1 {
+      if let prevMax = previousMaxX, frame.minX < prevMax - 1.5 {
+        return false
+      }
+      previousMaxX = frame.maxX
+    }
+    return previousMaxX != nil
+  }
+
   /// 计算按钮在 `scrollView` 坐标系中的布局矩形，兼容容器嵌套（`CandidateStripRow`）与直接子视图。
   private static func frameInScrollView(of button: UIButton, scrollView: UIScrollView) -> CGRect {
     if button.isDescendant(of: scrollView) {
@@ -812,7 +824,8 @@ final class CandidateStripTransitionAnimator {
     }
     let stripWasHidden = !wasShowingStrip
     let previousWords = wasShowingStrip ? lastDisplayedWords : []
-    let previousFrames = wasShowingStrip ? lastDisplayedFrames : []
+    let rawPreviousFrames = wasShowingStrip ? lastDisplayedFrames : []
+    let previousFrames = Self.areFramesHorizontallyOrdered(rawPreviousFrames) ? rawPreviousFrames : []
     let previousSelectedIndex = wasShowingStrip ? lastSelectedIndex : nil
     let resolvedPreviousPill = wasShowingStrip ? (previousStripSnapshot?.pill ?? previousPillSnapshot ?? lastPillSnapshot) : nil
     let resolvedPreviousWords = wasShowingStrip ? (previousStripSnapshot?.words ?? lastWordSnapshots) : []
@@ -820,6 +833,7 @@ final class CandidateStripTransitionAnimator {
       guard buttons.indices.contains(offset), !buttons[offset].isHidden else { return .zero }
       return Self.frameInScrollView(of: buttons[offset], scrollView: scrollView)
     }
+    let currentFramesOrdered = Self.areFramesHorizontallyOrdered(currentFrames)
     let changed = Self.changedOffsets(previous: previousWords, current: words, stripWasHidden: stripWasHidden)
     let resolvedSelectedIndex: Int? = {
       guard let selectedIndex, words.indices.contains(selectedIndex),
@@ -864,7 +878,7 @@ final class CandidateStripTransitionAnimator {
     )
 
     lastDisplayedWords = words
-    lastDisplayedFrames = currentFrames
+    lastDisplayedFrames = currentFramesOrdered ? currentFrames : []
     lastPillSnapshot = currentPillSnapshot
     lastWordSnapshots = currentWordSnapshots
     lastSelectedIndex = resolvedSelectedIndex
@@ -891,8 +905,26 @@ final class CandidateStripTransitionAnimator {
     }
 
     let changedSet = Set(changed)
+    let listShrank = !stripWasHidden && words.count < previousWords.count
+    let anyButtonWidthChanged: Bool = {
+      guard previousFrames.count == currentFrames.count || !previousFrames.isEmpty else { return false }
+      let limit = min(previousFrames.count, currentFrames.count)
+      for index in 0..<limit {
+        let prev = previousFrames[index]
+        let curr = currentFrames[index]
+        if prev.width > 1, curr.width > 1, abs(prev.width - curr.width) >= 0.5 {
+          return true
+        }
+      }
+      return false
+    }()
     let shiftedUnchangedOffsets: [Int] = {
-      guard !previousFrames.isEmpty else { return [] }
+      guard currentFramesOrdered, !previousFrames.isEmpty else { return [] }
+      // 若词面完全未变且列表未缩短，仅当确有词块因晚到释义/标记改变了自身宽度时才允许驱动邻词横移；
+      // 纯视口重排（词面与词宽均未变）绝不附加水平位移，避免垂直入场样式混入左至右漂移。
+      if changed.isEmpty && !listShrank && !anyButtonWidthChanged {
+        return []
+      }
       var shifted: [Int] = []
       for offset in words.indices where !changedSet.contains(offset) {
         guard previousFrames.indices.contains(offset), currentFrames.indices.contains(offset) else { continue }
@@ -915,7 +947,6 @@ final class CandidateStripTransitionAnimator {
       return !Self.rectsApproximatelyEqual(adjustedPrevious, target)
     }()
     let selectionIndexChanged = previousSelectedIndex != resolvedSelectedIndex
-    let listShrank = !stripWasHidden && words.count < previousWords.count
     guard !changed.isEmpty || !shiftedUnchangedOffsets.isEmpty || pillFrameChanged || selectionIndexChanged || listShrank else {
       settleDeferredPillFrameIfNeeded(pill: selectionPill, targetFrame: currentPillFrame)
       return
