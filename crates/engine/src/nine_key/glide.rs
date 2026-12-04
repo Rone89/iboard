@@ -1331,7 +1331,7 @@ fn decode_nine_key_hypotheses(
         }
     }
     let english_hits = if let Some((en_dict, min_letters)) = mixed_english {
-        if decoder.arc_length >= 1.2 {
+        if decoder.arc_length >= 0.85 {
             english_cache.score(
                 bin,
                 en_dict,
@@ -1944,8 +1944,23 @@ fn collect_secondary_runners(
 }
 
 impl NineKeySession {
+    /// 当前活跃九键组字是否正处于英文滑行领跑态（无中文锁段与中文连滑轨迹，首候选来自英文词典）。
+    #[inline]
+    fn is_active_english_glide(&self) -> bool {
+        self.active()
+            && self.locked.is_empty()
+            && self.glide_strokes.is_empty()
+            && self
+                .candidates
+                .first()
+                .is_some_and(|c| c.source == CandidateSource::EnglishDictionary)
+    }
+
     fn active_glide_context(&self) -> ActiveNineKeyContext {
-        if !self.active() || self.caret_position() != self.digits.len() {
+        if !self.active()
+            || self.caret_position() != self.digits.len()
+            || self.is_active_english_glide()
+        {
             return ActiveNineKeyContext {
                 extra_context: None,
                 prefix_tails: Vec::new(),
@@ -2038,17 +2053,20 @@ impl NineKeySession {
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         config: DecodeConfig,
+        bilingual: bool,
     ) -> Option<ScoredGlideBatch> {
         let context = self.active_glide_context();
         let glide_bin = self.glide_lexicon_bin();
         self.ensure_glide_calibrator();
+        let prev_is_english_glide = self.is_active_english_glide();
+        // 完整词滑行不复用逐键前缀补全的 `english_options.minimum_prefix`（iOS 默认 5），
+        // 避免把 `good`/`home`/`love`/`time`/`work`/`test`/`nice`/`yes`/`ok` 等 2–4 字母高频完整英文词全部截断。
         let allow_mixed_en = !self.english_only
             && self.pinyin
-            && !self.active()
+            && (!self.active() || prev_is_english_glide)
             && self.locked.is_empty()
-            && self.mixed_candidates_enabled
-            && self.english_options.mixed_candidates
-            && self.grid.spells_english();
+            && self.grid.spells_english()
+            && (bilingual || (self.mixed_candidates_enabled && self.english_options.mixed_candidates));
         if allow_mixed_en && glide_bin.as_deref().is_none_or(|b| b.english_entry_count() == 0) {
             let _ = self.open_english();
         }
@@ -2058,12 +2076,8 @@ impl NineKeySession {
         } else {
             None
         };
-        let mixed_english = allow_mixed_en.then(|| {
-            (
-                self.english.as_ref(),
-                self.english_options.minimum_prefix.max(3),
-            )
-        });
+        let min_en_letters = if bilingual { 2 } else { 3 };
+        let mixed_english = allow_mixed_en.then(|| (self.english.as_ref(), min_en_letters));
         let decoded = decode_nine_key_hypotheses(
             keyboard,
             points,
@@ -3186,7 +3200,21 @@ impl NineKeySession {
         )
     }
 
-    /// 英文领跑九键滑行快速提交（纯英文模式支持连滑自动上屏上一词并加空格；中英混滑模式附带次位中文候选）。
+    /// 只读纯英文九键滑行解码（供宿主 `english_only: true` 请求在九键几何下直出英文词与备选）。
+    pub fn english_glide(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        preview: bool,
+    ) -> Option<(String, Vec<String>)> {
+        let hits = self.decode_dedicated_english_glide(keyboard, points, preview);
+        let top = hits.first()?;
+        let reading = top.display.clone();
+        let words: Vec<String> = hits.into_iter().map(|h| h.display).collect();
+        Some((reading, words))
+    }
+
+    /// 英文领跑九键滑行快速提交（纯英文或连续英文混滑自动上屏上一词并加空格；中英混滑附带次位中文候选）。
     fn push_glide_english_fast(
         &mut self,
         hits: Vec<NineKeyEnglishHit>,
@@ -3201,13 +3229,16 @@ impl NineKeySession {
         {
             return KeyResult::unhandled();
         }
-        let committed_prefix = if self.active() && (self.english_only || !self.pinyin) {
+        let committed_prefix = if self.active()
+            && (self.english_only || !self.pinyin || self.is_active_english_glide())
+        {
             self.candidates
                 .first()
                 .map(|c| format!("{} ", c.word))
         } else {
             None
         };
+        let top_display = top.display.clone();
         self.clear_composition();
         self.digits = top.digits.clone();
         self.set_caret(self.digits.len());
@@ -3261,21 +3292,26 @@ impl NineKeySession {
         self.candidates = candidates;
         self.contests.clear();
         self.spellings.clear();
-        self.reading.clear();
+        // 对齐宿主契约：首选为英文词时读音栏展示英文词形而非原始数字串。
+        self.reading = top_display;
         match committed_prefix {
             Some(text) => KeyResult::committed(text),
             None => KeyResult::handled(),
         }
     }
 
-    /// 将通过零污染门控的次位混滑英文候选安全插入已有中文候选第 4 位起（绝不触碰中文 Top1–Top3）。
-    fn splice_secondary_mixed_english(&mut self, secondary: &[&NineKeyEnglishHit]) {
+    /// 将通过门控的次位混滑英文候选插入已有中文候选（普通混输从第 4 位起保护中文 Top1–Top3；显式双语从第 2 位起）。
+    fn splice_secondary_mixed_english(
+        &mut self,
+        secondary: &[&NineKeyEnglishHit],
+        insert_slot: usize,
+    ) {
         if secondary.is_empty() || self.candidates.is_empty() {
             return;
         }
         let full_digits = SharedString::from(self.digits.as_str());
         let keep_contests = self.contests.len() == self.candidates.len();
-        let mut insert_at = self.candidates.len().min(3);
+        let mut insert_at = self.candidates.len().min(insert_slot);
         for &hit in secondary {
             if self
                 .candidates
@@ -3309,24 +3345,32 @@ impl NineKeySession {
 
     /// 只读实时预览九键滑行：解出最佳拼音串与前若干个中文候选，绝不改动当前正在进行的九键组字与锁定前缀。
     /// 与 `glide()` 共享上下文查权与同路径次优合并逻辑，确保拖动预览与抬手落字前排候选一致无跳变。
+    #[allow(dead_code)]
     pub fn preview_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
     ) -> Option<(String, Vec<String>)> {
+        self.preview_glide_with_bilingual(keyboard, points, false)
+    }
+
+    /// 支持显式双语标志（`bilingual`）的只读实时九键滑行预览。
+    pub fn preview_glide_with_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        bilingual: bool,
+    ) -> Option<(String, Vec<String>)> {
         if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return None;
         }
         if self.english_only || !self.pinyin {
-            let hits = self.decode_dedicated_english_glide(keyboard, points, true);
-            let top = hits.first()?;
-            let reading = top.display.clone();
-            let words: Vec<String> = hits.into_iter().map(|h| h.display).collect();
-            return Some((reading, words));
+            return self.english_glide(keyboard, points, true);
         }
-        let batch = self.score_glide_hypotheses(keyboard, points, DecodeConfig::PREVIEW)?;
+        let batch = self.score_glide_hypotheses(keyboard, points, DecodeConfig::PREVIEW, bilingual)?;
         const PREVIEW_LIMIT: usize = 9;
         if self.active()
+            && !self.is_active_english_glide()
             && self.locked.is_empty()
             && self.caret_position() == self.digits.len()
             && !self.glide_strokes.is_empty()
@@ -3362,7 +3406,7 @@ impl NineKeySession {
             let joint = self.build_joint_candidates_for_batch(&batch, PREVIEW_LIMIT);
             if let Some(best_en) = batch.english_hits.first() {
                 let best_cn_geom = joint.first().map(|c| c.geom_cost);
-                if english_should_lead_mixed(best_en, best_cn_geom, !joint.is_empty()) {
+                if english_should_lead_mixed(best_en, best_cn_geom, !joint.is_empty(), bilingual) {
                     let reading = best_en.display.clone();
                     let mut words: Vec<String> = batch
                         .english_hits
@@ -3391,9 +3435,10 @@ impl NineKeySession {
                         &batch.english_hits,
                         best_cn_geom,
                         best_cn_score,
-                        self.english_options.minimum_prefix,
+                        bilingual,
                     );
-                    let mut insert_at = words.len().min(3);
+                    let insert_slot = if bilingual { 1 } else { 3 };
+                    let mut insert_at = words.len().min(insert_slot);
                     for en in secondary {
                         if !words.iter().any(|w| w.eq_ignore_ascii_case(&en.display)) {
                             words.insert(insert_at, en.display.clone());
@@ -3573,6 +3618,17 @@ impl NineKeySession {
     /// 九键滑行一笔：先按轨迹与有效九键拼音音节表解出候选数字串，再经全拼词典（含连滑上下文、跨笔整词与组合词分段 DP）排序，
     /// 把最优数字串整体写入当前九键会话（已有未确认数字时自动加 `'` 分隔），并在空态与连滑态下均并入相近同路径次优候选。
     pub fn glide(&mut self, keyboard: &GlideKeyboard, points: &[GlidePoint]) -> KeyResult {
+        self.glide_with_bilingual(keyboard, points, false)
+    }
+
+    /// 支持显式双语标志（`bilingual`）的九键滑行提交：
+    /// `bilingual == true` 时即便设置里关闭了「中英混输」仍启用九键中英混滑并提升英文候选顺位。
+    pub fn glide_with_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        bilingual: bool,
+    ) -> KeyResult {
         if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return KeyResult::unhandled();
         }
@@ -3580,9 +3636,11 @@ impl NineKeySession {
             let hits = self.decode_dedicated_english_glide(keyboard, points, false);
             return self.push_glide_english_fast(hits, &[]);
         }
-        let had_composition = self.active();
+        let prev_is_english_glide = self.is_active_english_glide();
+        let had_composition = self.active() && !prev_is_english_glide;
         let caret_at_end_before = self.caret_position() == self.digits.len();
-        let Some(batch) = self.score_glide_hypotheses(keyboard, points, DecodeConfig::FULL) else {
+        let Some(batch) = self.score_glide_hypotheses(keyboard, points, DecodeConfig::FULL, bilingual)
+        else {
             return KeyResult::unhandled();
         };
         let current_stroke_seg = Self::extract_stroke_segment(&batch);
@@ -3702,16 +3760,29 @@ impl NineKeySession {
         let landscape = batch.landscape;
         let table = syllable_table();
 
-        // 中文九键空态起滑开启中英混滑时：若无合理中文匹配（或中文轨迹严重绕路失配而高频英文精确命中），由英文领跑首位。
+        // 中文九键空态（或紧接上一笔英文滑行）起滑开启中英混滑时：若英文相对中文具备清晰几何优势，由英文领跑首位（连滑英文自动加空格上屏上一词）。
         if !had_composition && self.locked.is_empty() && !english_hits.is_empty() {
             let best_cn_geom = joint_candidates.first().map(|(c, _)| c.geom_cost);
-            if english_should_lead_mixed(&english_hits[0], best_cn_geom, !joint_candidates.is_empty()) {
+            if english_should_lead_mixed(
+                &english_hits[0],
+                best_cn_geom,
+                !joint_candidates.is_empty(),
+                bilingual,
+            ) {
                 return self.push_glide_english_fast(english_hits, &joint_candidates);
             }
         }
 
         let Some(best) = scored.first() else {
             return KeyResult::unhandled();
+        };
+        // 若上一笔停留在未确认英文滑行态、本笔转向中文，则先自然上屏上一英文词再以全新空态承接中文滑行，避免把英文数字串拼进中文。
+        let auto_committed_prev_english = if prev_is_english_glide {
+            let word = self.candidates.first().map(|c| c.word.to_string());
+            self.clear_composition();
+            word
+        } else {
+            None
         };
         let best_cn_geom_and_score = joint_candidates
             .first()
@@ -3915,9 +3986,10 @@ impl NineKeySession {
                         &english_hits,
                         best_cn_geom,
                         best_cn_score,
-                        self.english_options.minimum_prefix,
+                        bilingual,
                     );
-                    self.splice_secondary_mixed_english(&secondary);
+                    let insert_slot = if bilingual { 1 } else { 3 };
+                    self.splice_secondary_mixed_english(&secondary, insert_slot);
                 }
             }
             if !had_composition
@@ -3940,6 +4012,11 @@ impl NineKeySession {
                 top_reading,
                 digits_offset: digits_before,
             });
+        }
+        if result.handled {
+            if let Some(prev_en) = auto_committed_prev_english {
+                return KeyResult::committed(prev_en);
+            }
         }
         result
     }

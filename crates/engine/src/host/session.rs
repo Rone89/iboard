@@ -754,6 +754,24 @@ impl Session {
             .preview_glide_with_scores(keyboard, points, readings, reading_scores))
     }
 
+    /// 带外部候选真实分数与显式双语标志的只读实时滑行预览，见 [`crate::Session::preview_glide_with_scores_and_bilingual`]。
+    pub fn preview_glide_with_scores_and_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+        bilingual: bool,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        Ok(self.inner.preview_glide_with_scores_and_bilingual(
+            keyboard,
+            points,
+            readings,
+            reading_scores,
+            bilingual,
+        ))
+    }
+
     /// 只读纯英文 26 键滑行解码，见 [`crate::Session::english_glide`]。
     pub fn english_glide(
         &mut self,

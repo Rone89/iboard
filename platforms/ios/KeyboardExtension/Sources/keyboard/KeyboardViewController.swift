@@ -2896,11 +2896,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     #endif
 
-    // 拖动中的实时预览走只读 `"preview": true` 快速档（不跑双语全词库扫描、也不触碰现有组字）。
+    // 拖动中的实时预览走只读 `"preview": true` 快速档（26 键预览不跑全词库双语扫描，九键紧凑 8×8 英文缓存 <0.5ms 可同步开启双语预览）。
     if canQuerySession, let request = GlideTyping.request(
       frames: frames,
       samples: samples,
-      bilingual: false,
+      bilingual: inputScheme == .nineKey && bilingualGlideEnabled,
       preview: true,
       englishOnly: !isChineseMode,
       semicolon: semicolonFrame,
@@ -3073,7 +3073,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           let request = GlideTyping.request(
             frames: frames,
             samples: samples,
-            bilingual: (inputScheme == .quanpin || typesShuangpinLetters) && bilingualGlideEnabled,
+            bilingual: (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters) && bilingualGlideEnabled,
             readings: readings,
             readingScores: readingScores,
             semicolon: semicolonFrame,

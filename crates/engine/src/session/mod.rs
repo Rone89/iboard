@@ -270,13 +270,27 @@ impl Session {
         readings: &[String],
         reading_scores: &[f32],
     ) -> Option<(String, Vec<String>)> {
+        self.preview_glide_with_scores_and_bilingual(keyboard, points, readings, reading_scores, false)
+    }
+
+    /// 带外部候选真实分数与显式双语标志的只读实时滑行预览。
+    pub fn preview_glide_with_scores_and_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+        bilingual: bool,
+    ) -> Option<(String, Vec<String>)> {
         if self.key_grid == Some(KeyGrid::NineKey)
             && crate::nine_key::is_nine_key_geometry(keyboard)
         {
             if self.input.local_mode != LocalInputMode::None {
                 return None;
             }
-            return self.nine_key.preview_glide(keyboard, points);
+            return self
+                .nine_key
+                .preview_glide_with_bilingual(keyboard, points, bilingual);
         }
         if self.nine_key.active() {
             return None;
@@ -285,13 +299,16 @@ impl Session {
             .preview_glide(keyboard, points, readings, reading_scores)
     }
 
-    /// 只读纯英文 26 键滑行解码（供宿主英文键盘模式预览与抬手直出，不改动中文会话组字状态）。
+    /// 只读纯英文滑行解码（26 键与九键均支持，供宿主英文键盘模式预览与抬手直出，不改动中文会话组字状态）。
     pub fn english_glide(
         &mut self,
         keyboard: &GlideKeyboard,
         points: &[GlidePoint],
         preview: bool,
     ) -> Option<(String, Vec<String>)> {
+        if crate::nine_key::is_nine_key_geometry(keyboard) {
+            return self.nine_key.english_glide(keyboard, points, preview);
+        }
         let mode = if preview {
             crate::pinyin::glide::GlideDecodeMode::Preview
         } else {
@@ -383,7 +400,7 @@ impl Session {
             if self.input.local_mode != LocalInputMode::None {
                 return KeyResult::unhandled();
             }
-            let result = self.nine_key.glide(keyboard, points);
+            let result = self.nine_key.glide_with_bilingual(keyboard, points, true);
             return self.after_nine_key(result);
         }
         if self.nine_key.active() {

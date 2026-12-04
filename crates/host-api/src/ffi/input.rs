@@ -931,13 +931,20 @@ pub unsafe extern "C" fn msime_client_glide(
         Ok(ParsedGlideRequest::Preview {
             keyboard,
             points,
+            bilingual,
             readings,
             reading_scores,
         }) => response(|| {
             with_session(handle, |session| {
                 let preview = session
                     .runtime
-                    .preview_glide_with_scores(&keyboard, &points, &readings, &reading_scores)
+                    .preview_glide_with_scores_and_bilingual(
+                        &keyboard,
+                        &points,
+                        &readings,
+                        &reading_scores,
+                        bilingual,
+                    )
                     .map_err(|e| e.to_string())?;
                 if let Some((reading, words)) = preview {
                     let candidates: Vec<serde_json::Value> = words
@@ -1020,6 +1027,7 @@ enum ParsedGlideRequest {
     Preview {
         keyboard: Box<GlideKeyboard>,
         points: Vec<GlidePoint>,
+        bilingual: bool,
         readings: Vec<String>,
         reading_scores: Vec<f32>,
     },
@@ -1117,6 +1125,7 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         return Ok(ParsedGlideRequest::Preview {
             keyboard: Box::new(keyboard),
             points,
+            bilingual: request.bilingual,
             readings: request.readings,
             reading_scores: request.reading_scores,
         });

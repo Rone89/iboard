@@ -265,6 +265,18 @@ pub trait InputEngine {
         self.preview_glide(keyboard, points, readings)
     }
 
+    /// 带外部候选真实分数与显式双语标志的只读实时滑行预览；默认适配器转交 `preview_glide_with_scores`。
+    fn preview_glide_with_scores_and_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+        _bilingual: bool,
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        self.preview_glide_with_scores(keyboard, points, readings, reading_scores)
+    }
+
     /// 只读纯英文 26 键滑行解码；未实现的适配器返回 `None`。
     fn english_glide(
         &mut self,
@@ -607,6 +619,25 @@ impl InputEngine for Session {
     ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
         Session::preview_glide_with_scores(self, keyboard, points, readings, reading_scores)
             .map_err(|e| RuntimeError::Engine(e.to_string()))
+    }
+
+    fn preview_glide_with_scores_and_bilingual(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        readings: &[String],
+        reading_scores: &[f32],
+        bilingual: bool,
+    ) -> Result<Option<(String, Vec<String>)>, RuntimeError> {
+        Session::preview_glide_with_scores_and_bilingual(
+            self,
+            keyboard,
+            points,
+            readings,
+            reading_scores,
+            bilingual,
+        )
+        .map_err(|e| RuntimeError::Engine(e.to_string()))
     }
 
     fn english_glide(

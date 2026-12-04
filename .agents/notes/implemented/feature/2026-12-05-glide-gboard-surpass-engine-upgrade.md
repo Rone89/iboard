@@ -56,10 +56,11 @@ Status: implemented
 - **个人自造词实时直评索引（[glide_user_words.rs](../../../../crates/engine/src/nine_key/glide_user_words.rs)）**：
   - 新建 `NineKeyUserGlideCache`，通过 O(1) `MAX(rowid)` 水位与 `user_dictionary_operations` 表增量同步，精确尊重 `delete` 墓碑语义；
   - 用户自造中文短语直接参与九键双通道 DP/SHARK2 评分，即使不在预构建 `msime-glide.bin` 内也能一笔滑出并在删除后立即失效。
-- **紧凑 8×8 九键英文索引：纯英文模式 + 中文九键零污染混滑（[glide_english.rs](../../../../crates/engine/src/nine_key/glide_english.rs)、[nine_key/glide.rs](../../../../crates/engine/src/nine_key/glide.rs)、[session/mod.rs](../../../../crates/engine/src/session/mod.rs)）**：
-  - 新建 `NineKeyEnglishCache`，延迟加载 `msime-glide.bin` 前 12,000 高频英文词（无二进制词典时自动回退 `EnglishDictionary`），预先按九键折叠路径归入 8×8 桶（约 300 KB 内存）；
-  - 移除 `session/mod.rs` 对纯英文九键滑行的拦截，使纯英文九键支持连续滑行、实时预览与自动空格提交（`en-dedicated` Zipf 下限 `1`）；
-  - 中文九键下默认开启轻量混滑通道（Zipf 下限 `the / 50_000`，次选门控与 `best_cn_geom` 对齐比较而非中文含词频 `joint_score`），确保常用英文词可直接浮出首位或首屏，同时对 48 组日常中文词与 284 笔真实中文九键轨迹保持零中文 Top1–Top3 污染。
+- **紧凑 8×8 九键英文索引：纯英文模式 + 中文九键零污染混滑与显式双语（[glide_english.rs](../../../../crates/engine/src/nine_key/glide_english.rs)、[nine_key/glide.rs](../../../../crates/engine/src/nine_key/glide.rs)、[session/mod.rs](../../../../crates/engine/src/session/mod.rs)、[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
+  - 新建 `NineKeyEnglishCache`，延迟加载 `msime-glide.bin` 前 16,000 高频英文词及手工收录零权重/驼峰科技品牌词（`iPhone`/`iPad`/`GitHub`/`WeChat`/`AirPods`/`WiFi`/`Xcode` 等；无二进制词典时自动回退 `EnglishDictionary`），预先按九键折叠路径归入 8×8 桶（约 380 KB 内存）；
+  - 移除 `session/mod.rs` 对纯英文九键滑行的拦截，使纯英文九键与中文九键连续英文滑行均支持实时预览、英文读音栏展示（`self.reading = top.display`）、自动空格上屏与转中文自动提交；
+  - 中文九键完整词滑行不再复用逐键前缀补全的 `english_options.minimum_prefix`（iOS 默认 `5`，曾误删全部 2–4 字母常用词），改以相对中文的几何净优势（而非在真机切角/偏心轨迹上必败的 `<= 1.1`/`1.5` 绝对硬墙）裁决英文首位与第 4 位次选，确保对中文 284 笔真实轨迹保持零 Top1–Top3 污染；
+  - 将 iOS「中英混合滑行」开关（`bilingualGlide`）完整贯通至九键实时预览与抬手提交（`preview_glide_with_scores_and_bilingual` / `glide_with_bilingual`），开启后即便关闭「中英混输」也能在九键上让英文直冲首位或第 2 位。
 
 ### 5. iOS 启用平滑余弦衰减起滑曲线
 
@@ -104,7 +105,10 @@ Status: implemented
 3. **九键真机 284 笔真实人手轨迹聚合回放（[ninekey_trace_replay.rs](../../../../crates/engine/examples/ninekey_trace_replay.rs)）与 7 维基准（[ninekey_glide_eval.rs](../../../../crates/engine/examples/ninekey_glide_eval.rs)）**：
    - 284 笔真实九键轨迹：Top1 保持 `178/284 (62.7%)`，Top3 **`229 → 230/284 (81.0%)`**，Top10 **`253 → 254/284 (89.4%)`**；纯分支定界阶段 commit p50 **`7.19 → 5.22 ms`（-27%）**、p95 **`47.34 → 31.76 ms`（-33%）**；叠加个人自造词与中英混滑后仍保持 Top1/Top3/Top10 零回退、p50 `5.60 ms` / p95 `33.52 ms`；
    - 中文 6 维合成基准零回退：`daily/center` Top1 `70.8%` / Top3 `97.9%` / commit p50 `4.95 ms` / preview p50 `2.41 ms`、`long/center` Top1 `80.0%` / Top3 `90.0%` / Top10 `100.0%` / commit p50 `21.33 ms` / p95 `30.40 ms`、`context/24` `83.3%`（ONNX `91.7%` / Top3 `100%`）、`multi-stroke/16` `81.2%`（ONNX `87.5%` / Top3 `100%` / `pop-undo 16/16`）、`single/center` `95.8%`；
-   - 新增第 7 维九键英文评测：`en-dedicated/12` Top1 `7/12`、Top3 `8/12`、commit p50 **`0.50 ms`** / p95 **`0.85 ms`**；`en-mixed-cn/12` Top1 **`6/12 (50.0%)`**、Top5 **`8/12 (66.7%)`**、commit p50 `4.36 ms`（`hello`/`world`/`thanks`/`sorry`/`email`/`python` 在中文九键直接夺得首位）。
+   - 新增第 7 维 20 词 × 4 档人手误差九键英文评测（覆盖 2–6 字母与科技品牌词，采用 iOS 默认 `minimum_prefix = 5`）：
+     - `en-ded`（纯英文九键）：中心/偏移/切角/复合四档均达 Top1 **`17/20 (85.0%)`**、Top3 **`18/20 (90.0%)`**、p50 **`0.38–0.72 ms`**；
+     - `en-mix`（中文九键默认混滑，`bilingual = false`）：`center` Top1 **`11/20 (55.0%)`** / Top5 **`18/20 (90.0%)`**，`cut_offset` 真实人手复合误差下 Top1 **`8/20 (40.0%)`** / Top5 **`18/20 (90.0%)`**（`anyEnTop5 = 20/20`），且 284 笔真机中文九键轨迹保持 `178 / 230 / 254`、`single/cut_offset` 保持 `47/48` 零回退；
+     - `en-bi`（显式开启「中英混合滑行」，即便 `mixed_english = false`）：`center` Top1 **`14/20 (70.0%)`** / Top5 **`18/20 (90.0%)`**，`cut_offset` Top1 **`13/20 (65.0%)`** / Top5 **`18/20 (90.0%)`**。
 
 ### 代价、边界与重访触发条件
 

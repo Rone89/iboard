@@ -21,10 +21,10 @@ use super::KEYPAD;
 use crate::dictionary::english::EnglishDictionary;
 use crate::pinyin::glide::GlideLexiconBin;
 
-/// 索引内最多保留的英文高频词条数（覆盖日常前 ~1.2 万常用词，总内存 ~300KB）。
-const MAX_INDEXED_ENGLISH_WORDS: usize = 12_000;
+/// 索引内最多保留的英文高频词条数（覆盖日常前 ~1.6 万常用词与手工收录科技/品牌词，总内存 ~380KB）。
+const MAX_INDEXED_ENGLISH_WORDS: usize = 16_000;
 /// 每条唯一九键折叠路径保留的最高频词条上限（按词频降序截断）。
-const MAX_WORDS_PER_PATH: usize = 6;
+const MAX_WORDS_PER_PATH: usize = 8;
 
 /// 九键英文滑行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,28 +104,54 @@ impl NineKeyEnglishCache {
         } else {
             1_000_000.0
         };
-        // 收集候选英文词，按小写词去重取最高权重展示词形。
+        // 收集候选英文词，按小写词去重取最高权重展示词形；
+        // 对 `msime-english.db` 中手工收录的零权重或驼峰/缩写科技品牌词（如 `iPhone`/`iPad`/`GitHub`/`WeChat`/`AirPods`/`WiFi`/`Xcode`）
+        // 赋予合理有效权重底线，防止因缺 SCOWL 语料频次而被截断。
         let min_build_weight = if has_real_floor {
-            (base_floor / 250).max(1)
+            (base_floor / 500).max(1)
         } else {
             1
         };
-        let mut by_word: HashMap<String, (String, i64)> = HashMap::with_capacity(16_384);
-        let mut record = |word: &str, display: &str, weight: i64| {
-            if weight < min_build_weight || !(2..=16).contains(&word.len()) {
+        let curated_brand_weight = if has_real_floor {
+            (the_weight_est / 800.0) as i64
+        } else {
+            250_000
+        };
+        let curated_zero_weight = if has_real_floor {
+            (the_weight_est / 4_000.0) as i64
+        } else {
+            60_000
+        };
+        let mut by_word: HashMap<String, (String, i64)> = HashMap::with_capacity(20_480);
+        let mut record = |word: &str, display: &str, raw_weight: i64| {
+            if !(2..=16).contains(&word.len()) {
                 return;
             }
             if !word.bytes().all(|b| b.is_ascii_lowercase()) {
                 return;
             }
+            let is_camel_or_acronym = display.len() >= 2
+                && display.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+            let effective_weight = if is_camel_or_acronym {
+                raw_weight.max(curated_brand_weight)
+            } else if raw_weight == 0 && display != word {
+                curated_brand_weight
+            } else if raw_weight == 0 {
+                curated_zero_weight
+            } else {
+                raw_weight
+            };
+            if effective_weight < min_build_weight {
+                return;
+            }
             if let Some(existing) = by_word.get_mut(word) {
-                if weight > existing.1 {
+                if effective_weight > existing.1 {
                     existing.0.clear();
                     existing.0.push_str(display);
-                    existing.1 = weight;
+                    existing.1 = effective_weight;
                 }
             } else {
-                by_word.insert(word.to_owned(), (display.to_owned(), weight));
+                by_word.insert(word.to_owned(), (display.to_owned(), effective_weight));
             }
         };
 
@@ -257,7 +283,7 @@ impl NineKeyEnglishCache {
         let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
         let (per_bucket_cap, budget) = match (mode, is_preview) {
             (EnglishGlideMode::Mixed, true) => (80usize, Duration::from_millis(1 * debug_scale)),
-            (EnglishGlideMode::Mixed, false) => (140usize, Duration::from_millis(2 * debug_scale)),
+            (EnglishGlideMode::Mixed, false) => (120usize, Duration::from_millis(2 * debug_scale)),
             (EnglishGlideMode::Dedicated, true) => (220usize, Duration::from_millis(3 * debug_scale)),
             (EnglishGlideMode::Dedicated, false) => (480usize, Duration::from_millis(6 * debug_scale)),
         };
@@ -317,7 +343,7 @@ impl NineKeyEnglishCache {
 
         let min_weight: i64 = if self.has_real_floor {
             match mode {
-                EnglishGlideMode::Mixed => ((self.the_weight_est / 50_000.0) as i64).max(1),
+                EnglishGlideMode::Mixed => ((self.the_weight_est / 80_000.0) as i64).max(1),
                 EnglishGlideMode::Dedicated => 1,
             }
         } else {
@@ -325,7 +351,7 @@ impl NineKeyEnglishCache {
         };
         let min_len = min_letters.max(2);
         let max_score_margin = match mode {
-            EnglishGlideMode::Mixed => 3.5f32,
+            EnglishGlideMode::Mixed => 4.2f32,
             EnglishGlideMode::Dedicated => 6.0f32,
         };
         let mut results: Vec<NineKeyEnglishHit> = Vec::with_capacity(limit * 2);
@@ -377,7 +403,8 @@ impl NineKeyEnglishCache {
                     continue;
                 };
                 for item in &path.words {
-                    if item.weight < min_weight || item.word.len() < min_len {
+                    let allow_short_ok = mode == EnglishGlideMode::Mixed && item.word == "ok";
+                    if item.weight < min_weight || (item.word.len() < min_len && !allow_short_ok) {
                         continue;
                     }
                     let mut geom = base_geom;
@@ -436,38 +463,73 @@ impl NineKeyEnglishCache {
     }
 }
 
-/// 判定在中文九键中英混滑模式下，高频英文是否应胜出首位（仅在中文无匹配或中文轨迹严重绕路失配而英文精确命中时成立）。
+/// 判定在中文九键中英混滑模式下，高频英文是否应胜出首位：
+/// 以「相对中文的几何净优势 + 合理绝对上界」为依据（适配真机拇指切角与偏移，不再用 `<= 1.1` 误杀正常人手英文轨迹）。
+/// 当 `bilingual` 为真（用户显式开启「中英混合滑行」）时进一步放宽门槛，使英文更容易与中文直接竞逐首位。
 pub(super) fn english_should_lead_mixed(
     best_en: &NineKeyEnglishHit,
     best_cn_geom: Option<f32>,
     cn_has_exact_word: bool,
+    bilingual: bool,
 ) -> bool {
+    let max_no_cn_geom = if bilingual { 4.8 } else { 4.2 };
     if !cn_has_exact_word {
-        return best_en.geom_cost <= 2.4;
+        return best_en.geom_cost <= max_no_cn_geom;
     }
     let Some(cn_geom) = best_cn_geom else {
-        return best_en.geom_cost <= 2.4;
+        return best_en.geom_cost <= max_no_cn_geom;
     };
-    best_en.word.len() >= 4 && best_en.geom_cost <= 1.1 && cn_geom > best_en.geom_cost + 2.2
+    let len = best_en.word.len();
+    if bilingual {
+        let lead_margin = if len >= 5 {
+            0.45
+        } else if len == 4 {
+            0.75
+        } else {
+            1.15
+        };
+        len >= 2
+            && best_en.geom_cost <= 4.2
+            && cn_geom > best_en.geom_cost + lead_margin
+            && best_en.score <= cn_geom + 2.6
+    } else {
+        let lead_margin = if len >= 5 {
+            1.45
+        } else if len == 4 {
+            1.75
+        } else {
+            2.15
+        };
+        len >= 3
+            && best_en.geom_cost <= 3.4
+            && cn_geom > best_en.geom_cost + lead_margin
+            && best_en.score <= cn_geom + 1.9
+    }
 }
 
-/// 筛选在已有清晰中文候选时可安全并入次位（绝不进入 Top1–Top3，避免干扰中文）的混滑英文候选。
+/// 筛选在已有清晰中文候选时可安全并入首屏的混滑英文候选：
+/// - 普通中英混输（`bilingual == false`）：排入第 4 位（绝不触碰中文 Top1–Top3，仅插 1 槽保护第 5 位中文单字，除非第 2 词同样极贴合）；
+/// - 显式「中英混合滑行」（`bilingual == true`）：排入第 2 位起，最多保留 3 个英文候选紧随首选中文。
 pub(super) fn select_secondary_mixed_english<'a>(
     en_hits: &'a [NineKeyEnglishHit],
     best_cn_geom: f32,
     _best_cn_score: f32,
-    min_prefix: usize,
+    bilingual: bool,
 ) -> Vec<&'a NineKeyEnglishHit> {
-    let min_len = min_prefix.max(3);
+    let (min_len, max_abs_geom, max_rel_geom, max_rel_score, take_count) = if bilingual {
+        (2usize, 4.6f32, 1.10f32, 3.8f32, 3usize)
+    } else {
+        (3usize, 4.0f32, 0.60f32, 3.2f32, 1usize)
+    };
     en_hits
         .iter()
         .filter(|e| {
-            e.word.len() >= min_len
-                && e.geom_cost <= 1.5
-                && e.geom_cost <= best_cn_geom + 0.55
-                && e.score <= best_cn_geom + 3.2
+            (e.word.len() >= min_len || e.word == "ok")
+                && e.geom_cost <= max_abs_geom
+                && e.geom_cost <= best_cn_geom + max_rel_geom
+                && e.score <= best_cn_geom + max_rel_score
         })
-        .take(2)
+        .take(take_count)
         .collect()
 }
 
@@ -587,6 +649,87 @@ mod tests {
                 .first()
                 .map(|c| c.word.as_ref()),
             Some("你好")
+        );
+    }
+
+    #[test]
+    fn nine_key_mixed_glide_ignores_prefix_limit_sets_reading_and_supports_bilingual_and_handoff() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_n VALUES('ni','n','你',80000);\
+             CREATE TABLE tbl_1_h(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_h VALUES('hao','h','好',90000);\
+             CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',500000);",
+        );
+        write_test_english_db(&harness.dir);
+        // 复现 iOS 真实默认参数：minimum_prefix = 5 时，完整短英文词（如 4 字母 good）仍可滑出。
+        harness.session.english_options.mixed_candidates = true;
+        harness.session.english_options.minimum_prefix = 5;
+        let kb = nine_key_keyboard();
+
+        let good_pts = stroke_digits(&kb, "463");
+        let res_good = harness.session.glide(&kb, &good_pts);
+        assert!(res_good.handled);
+        let snap_good = harness.session.snapshot();
+        assert_eq!(
+            snap_good.candidates.first().map(|c| c.word.as_ref()),
+            Some("good")
+        );
+        assert_eq!(
+            snap_good.nine_key_reading, "good",
+            "英文领跑时读音栏应展示英文词形而非数字串"
+        );
+
+        // 连滑第二笔英文（world）自动上屏 `good ` 并开始新英文词。
+        let world_pts = stroke_digits(&kb, "96753");
+        let res_world = harness.session.glide(&kb, &world_pts);
+        assert!(res_world.handled);
+        assert_eq!(res_world.commit.as_deref(), Some("good "));
+        assert_eq!(
+            harness
+                .session
+                .snapshot()
+                .candidates
+                .first()
+                .map(|c| c.word.as_ref()),
+            Some("world")
+        );
+
+        // 紧接着滑中文（你好）自动上屏 `world` 并以全新空态承接中文滑行。
+        let nihao_pts = stroke_digits(&kb, "6426");
+        let res_cn = harness.session.glide(&kb, &nihao_pts);
+        assert!(res_cn.handled);
+        assert_eq!(res_cn.commit.as_deref(), Some("world"));
+        assert_eq!(
+            harness
+                .session
+                .snapshot()
+                .candidates
+                .first()
+                .map(|c| c.word.as_ref()),
+            Some("你好")
+        );
+        harness.session.command(crate::Command::Cancel);
+
+        // 即便关闭 `mixed_candidates`，显式 `bilingual = true` 仍可同时预览并滑出英文。
+        harness.session.english_options.mixed_candidates = false;
+        let hello_pts = stroke_digits(&kb, "4356");
+        let preview = harness
+            .session
+            .preview_glide_with_bilingual(&kb, &hello_pts, true)
+            .expect("显式双语预览应返回英文");
+        assert_eq!(preview.0, "hello");
+        let res_bi = harness.session.glide_with_bilingual(&kb, &hello_pts, true);
+        assert!(res_bi.handled);
+        assert_eq!(
+            harness
+                .session
+                .snapshot()
+                .candidates
+                .first()
+                .map(|c| c.word.as_ref()),
+            Some("hello")
         );
     }
 }
