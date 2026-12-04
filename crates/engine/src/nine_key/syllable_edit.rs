@@ -1,10 +1,109 @@
 //! 九键按音节回删（已确认候选拼音优先撤销候选、未确认按键段按音节删除）与纯声母简拼（如 `99`）逐位选拼音支持。
 
 use super::{
-    choice_kind, initials_apply, initials_for_digit, Choice, KeyGrid, LockUndo, NineKeySession,
-    DIGIT_LIMIT,
+    boost_used_initials, choice_kind, initials_apply, initials_for_digit, is_initials_row,
+    rank_key, retain_unique_words, Choice, InitialsBoost, KeyGrid, LockUndo, NineKeySession,
+    CANDIDATE_LIMIT, COMPLETION_WEIGHT_RATIO, DIGIT_LIMIT, SYLLABLE_ROWS_BEFORE_INITIALS,
 };
-use crate::types::{Command, KeyResult};
+use crate::types::{Command, KeyResult, WordItem};
+
+/// 九键输入 2 键及以上未锁定数字时，完整覆盖已按数字的精确读音（如 `746` 的 `qin`/`pin`）优先于未按完的超长补全读音（如 `shou`/`qi'ma`/`si'nian`）；
+/// 仅剩 1 位未锁定数字（如单独按 `3` 或锁定 `wo` 后按 `3`）仍允许单字补全（如 `的` 领先 `额`）。
+pub(super) fn prefers_exact_reading(grid: KeyGrid, unlocked_digit_count: usize) -> bool {
+    matches!(grid, KeyGrid::NineKey) && unlocked_digit_count >= 2
+}
+
+/// iOS 原生九键精确优先排序：完整覆盖当前已按按键的精确读音排在未按完的超长补全之前；
+/// 保护最多 `SYLLABLE_ROWS_BEFORE_INITIALS` 个正权重精确音节行后，再与简拼行按精确倍数归并（避免 0 权重生僻字或未按完补全挡住高频简拼，也避免低频三字简拼淹没 `拼/勤/琴`）。
+pub(super) fn order_candidates_preferring_exact(
+    candidates: &mut Vec<WordItem>,
+    initials_lead: bool,
+    boost: Option<&InitialsBoost>,
+    grid: KeyGrid,
+    truncate: bool,
+) {
+    if candidates.len() <= super::SMALL_CANDIDATE_SORT {
+        candidates.sort_by_key(|item| rank_key(item, true, initials_lead, grid));
+    } else {
+        candidates.sort_by_cached_key(|item| rank_key(item, true, initials_lead, grid));
+    }
+    retain_unique_words(candidates);
+    if !initials_lead {
+        interleave_initials_preferring_exact(candidates, grid);
+    }
+    if let Some(boost) = boost {
+        boost_used_initials(candidates, initials_lead, boost);
+    }
+    if truncate {
+        candidates.truncate(CANDIDATE_LIMIT);
+    }
+}
+
+fn interleave_initials_preferring_exact(candidates: &mut Vec<WordItem>, grid: KeyGrid) {
+    let mut start = 0;
+    while start < candidates.len() {
+        let coverage = candidates[start].pinyin.len();
+        let generated = candidates[start].source.is_generated_or_fallback();
+        let end = start
+            + candidates[start..]
+                .iter()
+                .take_while(|item| {
+                    item.pinyin.len() == coverage
+                        && item.source.is_generated_or_fallback() == generated
+                })
+                .count();
+        if !generated {
+            let middle = start
+                + candidates[start..end]
+                    .iter()
+                    .take_while(|item| !is_initials_row(item))
+                    .count();
+            let exact_kept = candidates[start..middle]
+                .iter()
+                .take(SYLLABLE_ROWS_BEFORE_INITIALS)
+                .take_while(|item| {
+                    grid.reading_code_len(&item.canonical_pinyin) == coverage && item.weight > 0
+                })
+                .count();
+            let kept = start + exact_kept;
+            if kept < middle && middle < end {
+                let mut syllables: Vec<WordItem> = candidates.drain(kept..end).collect();
+                let initials = syllables.split_off(middle - kept);
+                let mut syllables = syllables.into_iter().peekable();
+                let mut initials = initials.into_iter().peekable();
+                let mut merged = Vec::with_capacity(end - kept);
+                loop {
+                    let take_initial = match (syllables.peek(), initials.peek()) {
+                        (Some(syllable), Some(initial)) => {
+                            let exact_syllable = grid.reading_code_len(&syllable.canonical_pinyin)
+                                == coverage
+                                && syllable.weight > 0;
+                            if exact_syllable {
+                                initial.weight
+                                    > syllable.weight.saturating_mul(COMPLETION_WEIGHT_RATIO)
+                            } else {
+                                initial.weight > syllable.weight
+                            }
+                        }
+                        (None, Some(_)) => true,
+                        (_, None) => false,
+                    };
+                    let next = if take_initial {
+                        initials.next()
+                    } else {
+                        syllables.next()
+                    };
+                    match next {
+                        Some(item) => merged.push(item),
+                        None => break,
+                    }
+                }
+                candidates.splice(kept..kept, merged);
+            }
+        }
+        start = end;
+    }
+}
 
 /// 判断已锁定分片是否为单声母简拼（如 `99` 下点选的 `w`、`x`，不含零声母单韵母音节 `a`/`o`/`e`）。
 pub(super) fn is_locked_single_consonant(piece: &str) -> bool {
@@ -485,5 +584,83 @@ mod tests {
 
         assert!(session.backspace_syllable_or_undo().handled);
         assert_eq!(session.snapshot().preedit, "w'9");
+    }
+
+    #[test]
+    fn exact_readings_lead_unfinished_completions_on_multi_digit_when_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let sql = "
+            CREATE TABLE tbl_1_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_1_d VALUES('de','d','的',100000);
+            CREATE TABLE tbl_1_e(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_1_e VALUES('e','e','额',1000);
+            CREATE TABLE tbl_1_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_1_p VALUES('pin','p','品',147715);
+            INSERT INTO tbl_1_p VALUES('pin','p','拼',37605);
+            CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_1_q VALUES('qin','q','亲',189512);
+            INSERT INTO tbl_1_q VALUES('qin','q','勤',27148);
+            CREATE TABLE tbl_1_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_1_s VALUES('shou','s','手',575458);
+            CREATE TABLE tbl_2_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_2_q VALUES('qi''ma','qm','起码',376869);
+            CREATE TABLE tbl_2_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_2_s VALUES('si''nian','sn','思念',245226);
+            CREATE TABLE tbl_3_r(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+            INSERT INTO tbl_3_r VALUES('ru''guo''ni','rgn','如果你',3153962);
+            INSERT INTO tbl_3_r VALUES('ru''guo''neng','rgn','如果能',191958);
+        ";
+        Connection::open(root.join(assets::MAIN_DICTIONARY))
+            .and_then(|db| db.execute_batch(sql))
+            .expect("exact fixture");
+        let paths = RuntimePaths {
+            resources: root.clone(),
+            user_data: root.clone(),
+            cache: root.clone(),
+            dictionaries: root,
+        };
+        let mut session = NineKeySession::new(
+            &paths,
+            false,
+            FrequencyAdjustmentOptions {
+                mode: FrequencyAdjustmentMode::Disabled,
+                ..FrequencyAdjustmentOptions::default()
+            },
+            FuzzyPinyinOptions::default(),
+            EnglishInputOptions::default(),
+            true,
+            false,
+        );
+        session.set_prefer_exact_readings(true);
+
+        // 1. 单键 `3` 仍允许单字补全，`的` 领先 `额`
+        assert!(session.character(b'3').handled);
+        let words_3: Vec<String> = session
+            .snapshot()
+            .candidates
+            .iter()
+            .map(|c| c.word.to_string())
+            .collect();
+        assert_eq!(words_3[..2], ["的", "额"]);
+        session.command(Command::Cancel);
+
+        // 2. 三键 `746`：精确 `qin`/`pin` 单字（亲、品、拼、勤）排在未按完补全（手、起码、思念）之前，高频简拼 `如果你` 仍保留在靠前槽位
+        for ch in b"746" {
+            assert!(session.character(*ch).handled);
+        }
+        let words_746: Vec<String> = session
+            .snapshot()
+            .candidates
+            .iter()
+            .map(|c| c.word.to_string())
+            .collect();
+        assert_eq!(words_746[0], "亲", "{words_746:?}");
+        assert_eq!(words_746[1], "品", "{words_746:?}");
+        assert_eq!(words_746[2], "拼", "{words_746:?}");
+        let pos_qin = words_746.iter().position(|w| w == "勤").unwrap();
+        let pos_shou = words_746.iter().position(|w| w == "手").unwrap();
+        let pos_qima = words_746.iter().position(|w| w == "起码").unwrap();
+        assert!(pos_qin < pos_shou && pos_qin < pos_qima, "{words_746:?}");
     }
 }

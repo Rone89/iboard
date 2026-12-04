@@ -150,6 +150,7 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
     engine
         .set_mention_places(applied.local_modes.mention_places)
         .map_err(|e| e.to_string())?;
+    engine.set_nine_key_prefer_exact(crate::nine_key_prefers_exact_readings(&applied));
     // 默认输入状态 says which state a new focus session starts in, and the
     // host applies it as its own English passthrough - letters go straight
     // to the document, with no session involved. It is not the Engine's

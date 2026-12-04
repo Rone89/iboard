@@ -10705,13 +10705,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     if hasHandwritingInk { handwritingView?.canvas.undo(); return }
+    let glideAtCaret = glideOriginTracker.isGlideBeforeCaret(
+      caretLetterOffset: GlideCompositionOriginTracker.caretLetterOffset(in: visibleCaretSpelling)
+    )
     let usesSyllableBackspace = GlideCompositionOriginTracker.shouldUseSyllableBackspace(
       enabled: TouchBackspaceSyllablePreference.isEnabled,
       glideOnly: TouchBackspaceSyllablePreference.glideOnly,
       editsBySyllable: editsCompositionBySyllable,
-      glideAtCaret: glideOriginTracker.isGlideBeforeCaret(
-        caretLetterOffset: GlideCompositionOriginTracker.caretLetterOffset(in: visibleCaretSpelling)
-      )
+      glideAtCaret: glideAtCaret
     )
     // 26 键中文滑行组字走逐字/按音节回删；纯英文滑行刚上屏整词紧接着轻点 ⌫ 时一次删掉整个滑行英文词（含智能前置空格）。
     let pendingEnglishGlideUndo: String? = !isChineseMode
@@ -10816,18 +10817,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
       }
     }
-    // 九键组字智能回删（iOS 原生九键常驻生效，标准九键跟随「按音节回删」开关）：
-    // 已确认候选拼音时仅取消最后一次候选拼音保留对应按键供重选；未确认候选拼音时按音节整段删除。
+    // 九键组字回删严格遵循「按音节回删」与「仅滑行输入生效」开关：
+    // - 开启按音节回删且命中规则（非仅滑行，或当前光标前来自滑行）：走 `segmentBackspace()`（已确认候选拼音优先取消，未确认段按音节整段删除）；
+    // - 关闭或「仅滑行输入生效」下逐键点按：走 `handleBackspace()`（已确认候选拼音仍优先取消供重选，未确认按键逐键删除）。
     let usesNineKeySyllableBackspace = hasComposition
       && isChineseMode
       && !isInLocalMode
       && inputScheme == .nineKey
-      && (usesNativeNineKeyTopSpellingRow
-        || GlideCompositionOriginTracker.shouldUseSyllableBackspace(
-          enabled: TouchBackspaceSyllablePreference.isEnabled,
-          glideOnly: TouchBackspaceSyllablePreference.glideOnly,
-          editsBySyllable: true,
-          glideAtCaret: false))
+      && GlideCompositionOriginTracker.shouldUseSyllableBackspace(
+        enabled: TouchBackspaceSyllablePreference.isEnabled,
+        glideOnly: TouchBackspaceSyllablePreference.glideOnly,
+        editsBySyllable: true,
+        glideAtCaret: glideAtCaret
+      )
     let snapshot = (usesSyllableBackspace || usesNineKeySyllableBackspace)
       ? session.segmentBackspace()
       : session.handleBackspace()

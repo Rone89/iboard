@@ -490,6 +490,8 @@ pub struct NineKeySession {
     rejected_glide: glide_adapt::NineKeyRejectedGlide,
     /// 最近一次九键选词产生的自动学习记录，用于上屏后秒删一键回滚防误学。
     last_learning: Option<LastNineKeyLearning>,
+    /// iOS 原生九键开启：2 键及以上未锁定数字优先展示完整覆盖当前按键的精确读音，避免未按完的超长补全（如 `746` 出 `手`）抢占首页。
+    prefer_exact_readings: bool,
 }
 
 impl Drop for NineKeySession {
@@ -642,6 +644,17 @@ impl NineKeySession {
             last_committed_glide: None,
             rejected_glide: glide_adapt::NineKeyRejectedGlide::default(),
             last_learning: None,
+            prefer_exact_readings: false,
+        }
+    }
+
+    /// 设置九键多键输入是否优先展示完整覆盖已按数字的精确读音（iOS 原生九键开启，默认关以兼容其他宿主）。
+    pub fn set_prefer_exact_readings(&mut self, enabled: bool) {
+        if self.prefer_exact_readings != enabled {
+            self.prefer_exact_readings = enabled;
+            if self.active() {
+                self.refresh();
+            }
         }
     }
 
@@ -2023,7 +2036,11 @@ impl NineKeySession {
         // 各条切分的前缀组彼此大量重复，一次刷新会推入上万行，见 `push_ranked`。
         let mut leading = LeadingMap::default();
         // Only a split the user typed says where a syllable ends; without one, `3` must keep 的 (a completion of d) ahead of the rarer 额 (e).
-        let prefer_exact = !self.splits.is_empty();
+        // iOS 原生九键输入 2 键及以上未锁定数字时优先完整覆盖当前按键的精确读音（如 `746` 优先 `亲`/`品` 而非未按完的 `手`/`起码`/`思念`）。
+        let exact_first = self.prefer_exact_readings
+            && self.splits.is_empty()
+            && syllable_edit::prefers_exact_reading(grid, unlocked_digit_count);
+        let prefer_exact = !self.splits.is_empty() || exact_first;
         // 每个数字都能当一个音节的首字母时也按简拼查（`68` 是 m't：明天、每天）。用户在每个数字之间都打了切分（`6'8`），说的就是简拼，简拼行排在前面；没打切分时数字也可能是完整音节（`68` 是 mu），简拼行排在同样覆盖的音节行之后。
         // 在展开面板里选定了首字母时用户是在逐个拼音节，简拼行不经过 `starts_right` 的首字母过滤，这时不查简拼。
         let initials =
@@ -2254,7 +2271,15 @@ impl NineKeySession {
         }
         // 网格辅助码要在整张已查到的列表上筛，先不截断。
         let constrained = self.grid_helpcode_constrains();
-        if constrained {
+        if exact_first {
+            syllable_edit::order_candidates_preferring_exact(
+                &mut candidates,
+                initials_lead,
+                boost.as_ref(),
+                grid,
+                !constrained,
+            );
+        } else if constrained {
             order_candidates(
                 &mut candidates,
                 prefer_exact,

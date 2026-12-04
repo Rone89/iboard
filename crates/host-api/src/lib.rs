@@ -26,7 +26,8 @@ use msime_client_core::preferences::{
     CantoneseInputMethod, InputScheme, KoreanLayout, KoreanPreferences, MultilingualLanguage,
     NineKeyShuangpinProfile, Preferences, PreferencesSnapshot, PreferencesStore,
     ShuangpinCustomProfile, ShuangpinProfile, TouchKeyboardLayout, TouchKeyboardScheme,
-    TouchShuangpinLayout, TouchWubiLayout, VietnameseInputMethod, VietnamesePreferences,
+    TouchNineKeyStyle, TouchShuangpinLayout, TouchWubiLayout, VietnameseInputMethod,
+    VietnamesePreferences,
     VietnameseToneStyle, WubiProfile,
 };
 use msime_client_core::punctuation::{
@@ -1103,6 +1104,7 @@ impl HostSession {
         engine
             .set_mention_places(preferences.local_modes.mention_places)
             .map_err(|e| e.to_string())?;
+        engine.set_nine_key_prefer_exact(nine_key_prefers_exact_readings(&preferences));
         self.runtime
             .replace_engine_with_touch_layout(engine, page_size, preferences.touch_keyboard_layout)
             .map_err(|e| e.to_string())?;
@@ -4335,6 +4337,17 @@ fn layout_key_grid_for(
         }
         _ => None,
     }
+}
+
+fn nine_key_prefers_exact_readings(preferences: &Preferences) -> bool {
+    nine_key_prefers_exact_readings_for(ffi::host::compiled_platform(), preferences)
+}
+
+/// iOS 原生九键样式（含 iOS 平台默认）开启多键精确读音优先，避免 `746` 等未按完的超长补全词（如 `手`/`起码`）抢占精确 `qin`/`pin` 首页候选。
+fn nine_key_prefers_exact_readings_for(platform: HostPlatform, preferences: &Preferences) -> bool {
+    preferences.touch_nine_key_style == TouchNineKeyStyle::IosNative
+        || (matches!(platform, HostPlatform::Ios)
+            && preferences.touch_nine_key_style == TouchNineKeyStyle::PlatformDefault)
 }
 
 #[cfg(test)]

@@ -589,6 +589,11 @@ impl Session {
         }
     }
 
+    /// 设置九键多键输入是否优先展示完整覆盖当前按键的精确读音（iOS 原生九键开启）。
+    pub fn set_nine_key_prefer_exact(&mut self, enabled: bool) {
+        self.inner.set_nine_key_prefer_exact(enabled);
+    }
+
     /// Live update of the neural rescoring context without a rebuild.
     pub fn set_rescoring_context(&mut self, context: &str) {
         self.inner.set_rescoring_context(context);

@@ -413,6 +413,11 @@ impl Session {
         self.set_key_grid(enabled.then_some(KeyGrid::NineKey));
     }
 
+    /// 设置九键多键输入是否优先完整覆盖当前按键的精确读音（iOS 原生九键开启）。
+    pub fn set_nine_key_prefer_exact(&mut self, enabled: bool) {
+        self.nine_key.set_prefer_exact_readings(enabled);
+    }
+
     /// 换触屏的组码网格，先丢掉网格里的组字，所以在换键盘布局、没有组字时调用。英文九键和注音九键只在九键下打开（注音组字会被丢掉）：14 键的英文模式画全键盘，注音没有 14 键。
     pub fn set_key_grid(&mut self, grid: Option<KeyGrid>) {
         self.candidates_may_change();

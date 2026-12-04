@@ -2988,12 +2988,12 @@ final class KeyLayoutStyleTests: XCTestCase {
     let initialButtons = visibleSpellingButtons()
     let titles = initialButtons.compactMap { $0.configuration?.title }
     XCTAssertEqual(titles, ["lo"], "56 仅 2 键，顶栏应只展示精确 2 键音节 lo，不含超长补全 kou：\(titles)")
-    XCTAssertEqual(try firstPanelCandidateTitle(), "口", "未限定拼音时 56 单字首选应为 口")
+    XCTAssertTrue(["咯", "囖", "啰"].contains(try firstPanelCandidateTitle()), "iOS 原生九键精确优先下 56 首选应匹配精确 2 键音节 lo，而非未按完的 口")
     XCTAssertTrue(
       initialButtons.allSatisfy { !$0.isSelected && $0.configuration?.background.backgroundColor == .clear },
       "未选中 lo 时不得把 lo 画成选中高亮容器")
 
-    // 首次按「选拼音」真正选中 lo：顶栏仅 lo 高亮，候选过滤掉 kou/kong（不再出现「口/空/扣」），只出 lo 读音的单字（如 咯/囖/啰）
+    // 首次按「选拼音」真正选中 lo：顶栏仅 lo 高亮，只出 lo 读音的单字（如 咯/囖/啰）
     cycleButton.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     let afterLo = visibleSpellingButtons()
@@ -3002,14 +3002,13 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertFalse(["口", "空", "扣"].contains(loFirst), "选中 lo 后首选不得再是 kou/kong 读音：\(loFirst)")
     XCTAssertTrue(["咯", "囖", "啰"].contains(loFirst), "选中 lo 后首选应切为 lo 读音的字：\(loFirst)")
 
-    // 按退格撤销原地浏览：恢复未限定状态，顶栏不再高亮任何容器，首候选仍为「口」
+    // 按退格撤销原地浏览：恢复未限定状态，顶栏不再高亮任何容器
     try button("candidatePanelDelete", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     let afterUndo = visibleSpellingButtons()
     XCTAssertTrue(afterUndo.allSatisfy { !$0.isSelected }, "退格撤销选拼音后顶栏应恢复未高亮态")
-    XCTAssertEqual(try firstPanelCandidateTitle(), "口")
 
-    // 直接点选顶栏的 lo：正式锁定 lo 进入最左侧选中气泡，首候选切为 lo 读音的字而非「口」
+    // 直接点选顶栏的 lo：正式锁定 lo 进入最左侧选中气泡，首候选仍为 lo 读音的字而非「口」
     try button("candidatePanelSpelling_lo", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     let panelBubble = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_lockedPrefixBubble" })
@@ -3365,12 +3364,20 @@ final class KeyLayoutStyleTests: XCTestCase {
   /// 2) 纯声母多键（如 `99`）展示 `w/x/y/z` 并提供中文简拼与单字候选，点选 `w`、`x` 留在顶栏最左侧合并选中气泡（`w` → `wx`）而不提前进输入框；
   /// 3) `746946` 选中 `pin` → 最左侧气泡 `pin` + 右侧 `946` 候选，再选 `yin` → 合并进同一气泡 `pinyin`，退格依次取消 `yin` / 按音节删 `946` / 取消 `pin`。
   func testIOSNativeNineKeyMultiKeyFilteringDoubleNineAndBackspaceRules() throws {
+    let previousSyllableBackspace = TouchBackspaceSyllablePreference.isEnabled
+    let previousGlideOnly = TouchBackspaceSyllablePreference.glideOnly
+    defer {
+      TouchBackspaceSyllablePreference.isEnabled = previousSyllableBackspace
+      TouchBackspaceSyllablePreference.glideOnly = previousGlideOnly
+    }
     let document = SidebarDocument()
     try attach(document)
     select(.nineKey)
     XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
     let controller = keyboard()
     defer { controller.viewDidDisappear(false) }
+    TouchBackspaceSyllablePreference.isEnabled = true
+    TouchBackspaceSyllablePreference.glideOnly = false
 
     let topSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     let lockedBubble = try XCTUnwrap(descendants(topSpellingBar).first {
@@ -3396,7 +3403,7 @@ final class KeyLayoutStyleTests: XCTestCase {
         .compactMap { $0.configuration?.attributedTitle.map { String($0.characters) } ?? $0.configuration?.title }
     }
 
-    // 1. 按 `746`：只显示 3 键内能拼出的音节（pin/qin/qi/si/pi/ri），不显示超长补全 shou/qing/ping/qiong 与 P/Q/R/S/7
+    // 1. 按 `746`：只显示 3 键内能拼出的音节（pin/qin/qi/si/pi/ri），且首选候选词匹配精确音节（亲/品/频/拼），不出现超长补全「手/起码/思念」
     for digit in ["7", "4", "6"] {
       try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
     }
@@ -3407,9 +3414,14 @@ final class KeyLayoutStyleTests: XCTestCase {
       spellings746.contains(where: { ["shou", "qing", "ping", "qiong", "P", "Q", "R", "S", "7"].contains($0) }),
       "746 顶栏不得出现超长补全音节或字母数字：\(spellings746)")
     XCTAssertTrue(spellings746.allSatisfy { $0.count <= 3 }, "746 所有顶栏音节长度不得超过 3：\(spellings746)")
+    let candidates746 = visibleStripCandidates()
+    XCTAssertTrue(["亲", "品", "频", "拼"].contains(candidates746.first ?? ""), "746 首选应匹配精确音节 qin/pin 而非超长补全 手：\(candidates746)")
+    XCTAssertFalse(
+      candidates746.prefix(6).contains(where: { ["手", "起码", "思念", "四年"].contains($0) }),
+      "746 首屏候选不得被未按完的超长补全抢占：\(candidates746)")
     deleteBtn.sendActions(for: .touchUpInside)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(visibleTopSpellings(), [], "未确认 746 按一次退格应按音节整段清空")
+    XCTAssertEqual(visibleTopSpellings(), [], "按音节回删（非仅滑行）下，未确认 746 按一次退格应按音节整段清空")
 
     // 1b. 按 `96`：只显示 2 键能拼出的 wo/yo，不显示超长补全 you/zou/yong/zong 或 W/X/Y/Z/9
     for digit in ["9", "6"] {
@@ -3502,6 +3514,37 @@ final class KeyLayoutStyleTests: XCTestCase {
     controller.view.layoutIfNeeded()
     XCTAssertNil(lockedBubbleText(), "再次退格取消 pin 的锁定回到 746 待选态")
     XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("pin"))
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    // 4. 开启「仅滑行输入生效」后：逐键点按 `746` 按一次退格只删 1 位（剩 `74`，仍展示 `qi/si/ri/pi` 而不是清空），
+    //    但选完 `pin`+`yin` 后按退格仍优先取消 `yin` 供重选 `946`。
+    TouchBackspaceSyllablePreference.isEnabled = true
+    TouchBackspaceSyllablePreference.glideOnly = true
+    for digit in ["7", "4", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    let afterOneDigitDelete = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(afterOneDigitDelete.contains("qi") && !afterOneDigitDelete.contains("pin"),
+                  "开启仅滑行输入生效后，逐键点按 746 退一格应只删掉末尾 6 留 74：\(afterOneDigitDelete)")
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    for digit in ["7", "4", "6", "9", "4", "6"] {
+      try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "pin" }).sendActions(for: .primaryActionTriggered)
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "yin" }).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedBubbleText(), "pinyin")
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedBubbleText(), "pin", "仅滑行输入生效开启时，已选完 pinyin 按退格仍优先取消 yin 供重选 946")
+    XCTAssertTrue(visibleTopSpellings().compactMap { $0.configuration?.title }.contains("yin"))
   }
 
   private func attach(_ controller: KeyboardViewController, _ name: String) {
