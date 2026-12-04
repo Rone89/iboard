@@ -25,6 +25,7 @@ struct CandidateOptionsSettingsView: View {
   @AppStorage(CandidateTransitionPreference.key, store: CandidateTransitionPreference.defaults)
   private var candidateTransitionRaw = CandidateTransitionPreference.defaultStyle.rawValue
   @State private var selectionConfig = CandidateSelectionPreference.current
+  @State private var spellingSelectionConfig = SpellingSelectionPreference.current
   @AppStorage(EnglishSuggestionsPreference.enabledKey, store: EnglishSuggestionsPreference.defaults)
   private var englishSuggestions = true
   @State private var candidateSize = CandidateFontPreference.defaultCandidateSize
@@ -61,10 +62,17 @@ struct CandidateOptionsSettingsView: View {
             identifier: "candidateTransitionStyle"
           )
           DesignDivider()
-          CandidateTransitionPreviewRow(style: candidateTransitionStyle, selectionConfig: selectionConfig)
+          CandidateTransitionPreviewRow(
+            style: candidateTransitionStyle,
+            selectionConfig: selectionConfig,
+            spellingSelectionConfig: spellingSelectionConfig.followsCandidate
+              ? nil
+              : spellingSelectionConfig.resolvedConfiguration(fallback: selectionConfig)
+          )
           DesignDivider()
           CandidateSelectionSettingsSection(
             config: $selectionConfig,
+            spellingConfig: $spellingSelectionConfig,
             estimatedBarHeight: estimatedCandidateBarHeight
           )
         }
@@ -330,6 +338,7 @@ struct CandidateOptionsSettingsView: View {
     fontFamilies = CandidateFontPreference.families(in: preferences)
     wordCharacter = (preferences["word_character"] as? [String: Any])?["enabled"] as? Bool ?? wordCharacter
     selectionConfig = CandidateSelectionPreference.current
+    spellingSelectionConfig = SpellingSelectionPreference.current
   }
 
   /// 符号混输（`mixed_input.symbols`）默认开，共享文档只在关掉时才写这个键，所以缺键读作开，不沿用页面上的旧值。
@@ -493,6 +502,8 @@ private struct CloudCandidateServiceSettingsView: View {
 private struct CandidateTransitionPreviewRow: View {
   let style: CandidateTransitionStyle
   let selectionConfig: CandidateSelectionConfiguration
+  /// 独立设置候选拼音样式时传入已合并的拼音选态配置，驱动预览条升级为「拼音行 + 候选词行」双行实时对比预览。
+  var spellingSelectionConfig: CandidateSelectionConfiguration? = nil
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.displayScale) private var displayScale
@@ -564,7 +575,17 @@ private struct CandidateTransitionPreviewRow: View {
   var body: some View {
     Button(action: replay) {
       HStack(spacing: 8) {
-        ZStack(alignment: .topLeading) {
+        VStack(alignment: .leading, spacing: 0) {
+          if let spellingSelectionConfig {
+            SpellingSelectionPreviewStrip(config: spellingSelectionConfig)
+              .padding(.top, 5)
+              .padding(.bottom, 3)
+            Rectangle()
+              .fill(Color.primary.opacity(0.08))
+              .frame(height: 1.0 / max(displayScale, 2.0))
+              .padding(.bottom, 3)
+          }
+          ZStack(alignment: .topLeading) {
           // 独立浮于候选词下层的选中标识（与键盘扩展 `CandidateSelectionPillView` 同源公式）：
           if exitGhostActive, let ghostRect = exitGhostMarkerRect,
              let physics, physics.selectionPillBehavior != .morphFrame {
@@ -652,6 +673,7 @@ private struct CandidateTransitionPreviewRow: View {
           }
         }
         .frame(maxWidth: .infinity, minHeight: Self.previewBarHeight, maxHeight: Self.previewBarHeight, alignment: .topLeading)
+        }
         .padding(.horizontal, 12)
         .background(
           RoundedRectangle(cornerRadius: 10, style: .continuous)

@@ -4,6 +4,7 @@ import XCTest
 @MainActor
 final class CandidateSelectionEffectTests: XCTestCase {
   private var previousConfig: CandidateSelectionConfiguration = .default
+  private var previousSpellingConfig: SpellingSelectionConfiguration = .default
   private var previousTransitionStyle: CandidateTransitionStyle = CandidateTransitionPreference.defaultStyle
   private var previousScheme: ChineseInputScheme = .quanpin
   private var previousFollowsDesktop: Any?
@@ -11,15 +12,18 @@ final class CandidateSelectionEffectTests: XCTestCase {
   override func setUp() {
     super.setUp()
     previousConfig = CandidateSelectionPreference.current
+    previousSpellingConfig = SpellingSelectionPreference.current
     previousTransitionStyle = CandidateTransitionPreference.style
     previousScheme = InputSchemePreference.scheme
     previousFollowsDesktop = CandidatePalette.defaults.object(forKey: CandidatePalette.followsDesktopKey)
     CandidateSelectionPreference.reset()
+    SpellingSelectionPreference.reset()
     CandidatePalette.defaults.set(false, forKey: CandidatePalette.followsDesktopKey)
   }
 
   override func tearDown() {
     CandidateSelectionPreference.current = previousConfig
+    SpellingSelectionPreference.current = previousSpellingConfig
     CandidateTransitionPreference.style = previousTransitionStyle
     InputSchemePreference.scheme = previousScheme
     CandidatePalette.defaults.set(previousFollowsDesktop, forKey: CandidatePalette.followsDesktopKey)
@@ -1069,6 +1073,162 @@ final class CandidateSelectionEffectTests: XCTestCase {
       brand.layoutIfNeeded()
       XCTAssertNotNil(brand.image(for: .normal), "功能入口按钮在 \(style.rawValue) 同步模式下应正常绘制")
     }
+  }
+
+  /// 验证候选拼音与候选词选中效果支持分开设置：
+  /// 1) `SpellingSelectionPreference` 默认 `followsCandidate = true`，存取、夹紧、重置与预设应用正常；
+  /// 2) 开启独立设置后，九键顶部已选定拼音气泡与右侧选中拼音应用拼音独立样式（如绞绳下划线），同时候选词条保持自己的独立样式（如按键胶囊）；
+  /// 3) 切回跟随候选词后，顶部拼音行立即恢复与候选词同源。
+  func testIndependentSpellingSelectionPreferenceAndKeyboardDecoupling() throws {
+    let suiteName = "SpellingSelectionTests.\(UUID().uuidString)"
+    let store = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { store.removePersistentDomain(forName: suiteName) }
+
+    // 1. 默认跟随候选词；开启跟随时 `resolvedConfiguration(fallback:)` 原样返回候选词配置。
+    let emptyLoaded = SpellingSelectionPreference.load(from: store)
+    XCTAssertEqual(emptyLoaded, .default)
+    XCTAssertTrue(emptyLoaded.followsCandidate)
+    XCTAssertTrue(emptyLoaded.hasDefaultVisualValues)
+
+    var candidateBase = CandidateSelectionConfiguration.default
+    candidateBase.style = .outline
+    candidateBase.colorHex = "#34C759"
+    candidateBase.dividerStyle = .dot
+    XCTAssertEqual(emptyLoaded.resolvedConfiguration(fallback: candidateBase), candidateBase)
+
+    // 2. 独立配置存取、预设保留自定义颜色与非法值回落。
+    var independent = SpellingSelectionConfiguration.default
+    independent.followsCandidate = false
+    independent.colorHex = "#FF6A00"
+    independent.applyPreset(.ropeUnderline)
+    XCTAssertEqual(independent.style, .rope)
+    XCTAssertEqual(independent.colorHex, "#FF6A00", "切换拼音风格预设应保留独立自定义标识色")
+    SpellingSelectionPreference.save(independent, to: store)
+    XCTAssertEqual(SpellingSelectionPreference.load(from: store), independent)
+
+    let merged = independent.resolvedConfiguration(fallback: candidateBase)
+    XCTAssertEqual(merged.style, .rope)
+    XCTAssertEqual(merged.colorHex, "#FF6A00")
+    XCTAssertEqual(merged.dividerStyle, .dot, "合并配置应保留候选词基础配置中的非拼音字段")
+
+    store.set("bad_style", forKey: SpellingSelectionPreference.styleKey)
+    store.set("not_hex", forKey: SpellingSelectionPreference.colorHexKey)
+    store.set(99.0, forKey: SpellingSelectionPreference.cornerRadiusKey)
+    store.set(0.01, forKey: SpellingSelectionPreference.underlineLengthKey)
+    let clamped = SpellingSelectionPreference.load(from: store)
+    XCTAssertEqual(clamped.style, .capsule)
+    XCTAssertNil(clamped.colorHex)
+    XCTAssertEqual(clamped.cornerRadius ?? -1, 40.0, accuracy: 0.001)
+    XCTAssertEqual(clamped.underlineLength, 0.2, accuracy: 0.001)
+
+    SpellingSelectionPreference.reset(in: store)
+    for key in SpellingSelectionPreference.allLocalKeys {
+      XCTAssertNil(store.object(forKey: key))
+    }
+
+    // 3. 端到端九键实测：候选词保持「圆角底色 · 按键颜色」，候选拼音独立设为「绞绳下划线」。
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+      }
+    }
+    enableAllInputSchemes()
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: savedStyle.twentySixKey, nineKey: .iosNative)
+    _ = InputSchemePreference.update { selection in
+      selection.enabled = ChineseInputScheme.allCases
+      selection.scheme = .nineKey
+    }
+    InputSchemePreference.scheme = .nineKey
+
+    CandidateSelectionPreference.current = .default
+    var ropeSpelling = SpellingSelectionConfiguration.default
+    ropeSpelling.followsCandidate = false
+    ropeSpelling.style = .rope
+    ropeSpelling.colorHex = "#FF6A00"
+    ropeSpelling.lineWidth = 2.0
+    ropeSpelling.underlineLength = 0.72
+    SpellingSelectionPreference.current = ropeSpelling
+
+    let controller = KeyboardViewController()
+    controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    controller.loadViewIfNeeded()
+    let height = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: height)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    func tapNineKey(_ digit: Int) throws {
+      let key = try XCTUnwrap(descendants(controller.view).first {
+        $0.accessibilityIdentifier == "iosNativeNineKey\(digit)" && !$0.isHidden
+      } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+    }
+
+    // 输入 746946（pinyin），先选中 pin 锁定，再验证已选拼音气泡（pin）、右侧选中拼音（yin）与下方候选词各自独立。
+    for digit in [7, 4, 6, 9, 4, 6] {
+      try tapNineKey(digit)
+    }
+
+    let pinSpelling = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? UIButton }.first {
+      ($0.accessibilityIdentifier?.hasPrefix("nativeNineKeySpelling_") ?? false)
+        && !$0.isHidden
+        && ($0.configuration?.title ?? $0.currentTitle) == "pin"
+    })
+    pinSpelling.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    let candidatePill = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "candidateSelectionPill"
+    })
+    XCTAssertFalse(candidatePill.isHidden)
+    XCTAssertNil(candidatePill.layer.contents, "候选词栏仍应维持默认圆角胶囊，不渲染绞绳位图")
+    XCTAssertEqual(candidatePill.frame.height, 29.0, accuracy: 0.6)
+
+    let topBar = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
+    })
+    let prefixUnderline = try XCTUnwrap(descendants(topBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixUnderline"
+    })
+    let prefixBubble = try XCTUnwrap(descendants(topBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
+    let rightSelection = try XCTUnwrap(descendants(topBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_selectionCapsule"
+    })
+    XCTAssertFalse(prefixUnderline.isHidden, "独立设为绞绳后，左侧已选定拼音气泡应显示绞绳下划线")
+    XCTAssertNotNil(prefixUnderline.layer.contents)
+    XCTAssertEqual(prefixBubble.backgroundColor, UIColor.clear)
+    if !rightSelection.isHidden {
+      XCTAssertEqual(rightSelection.backgroundColor, UIColor.clear)
+      XCTAssertNotNil(rightSelection.layer.contents, "右侧选中拼音也应同步渲染独立绞绳下划线")
+    }
+
+    // 切回「跟随候选词」后重现键盘，顶部已选拼音气泡恢复跟随候选词胶囊。
+    controller.viewWillDisappear(false)
+    SpellingSelectionPreference.reset()
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    for digit in [7, 4, 6, 9, 4, 6] {
+      try tapNineKey(digit)
+    }
+    let pinSpelling2 = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? UIButton }.first {
+      ($0.accessibilityIdentifier?.hasPrefix("nativeNineKeySpelling_") ?? false)
+        && !$0.isHidden
+        && ($0.configuration?.title ?? $0.currentTitle) == "pin"
+    })
+    pinSpelling2.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(prefixUnderline.isHidden, "关闭独立拼音样式后，已选拼音气泡应恢复跟随候选词胶囊")
+    XCTAssertNotEqual(prefixBubble.backgroundColor, UIColor.clear)
+    controller.viewWillDisappear(false)
   }
 
   private func descendants(_ view: UIView) -> [UIView] {

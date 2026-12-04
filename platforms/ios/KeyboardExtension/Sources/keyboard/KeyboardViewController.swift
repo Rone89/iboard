@@ -160,6 +160,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private let topStripModeTransitionController = TopStripModeTransitionController()
   private var candidateTransitionStyle = CandidateTransitionPreference.style
   private var candidateSelectionConfig = CandidateSelectionPreference.current
+  private var spellingSelectionConfig = SpellingSelectionPreference.current
+  private var effectiveSpellingSelectionConfig: CandidateSelectionConfiguration {
+    spellingSelectionConfig.resolvedConfiguration(fallback: candidateSelectionConfig)
+  }
   private let candidateEmptySpacer = UIView()
   private struct CandidateButtonInputs: Equatable {
     let candidate: String
@@ -1405,8 +1409,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     bilingualGlideEnabled = KeyboardLayoutPreference.bilingualGlide
     candidateTransitionStyle = CandidateTransitionPreference.style
     let latestSelectionConfig = CandidateSelectionPreference.current
-    if latestSelectionConfig != candidateSelectionConfig {
+    let latestSpellingSelectionConfig = SpellingSelectionPreference.current
+    if latestSelectionConfig != candidateSelectionConfig || latestSpellingSelectionConfig != spellingSelectionConfig {
       candidateSelectionConfig = latestSelectionConfig
+      spellingSelectionConfig = latestSpellingSelectionConfig
       candidateButtonStyleRevision &+= 1
       updateShortcutButtons()
     }
@@ -9311,7 +9317,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
-        selectionConfig: candidateSelectionConfig)
+        selectionConfig: effectiveSpellingSelectionConfig)
       let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
       nativeNineKeyTopSpellingDivider.backgroundColor = usesDesktopPalette
         ? (candidatePalette?.border ?? skin.hairline)
@@ -9343,7 +9349,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         skin: skin,
         palette: candidatePalette,
         canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
-        selectionConfig: candidateSelectionConfig)
+        selectionConfig: effectiveSpellingSelectionConfig)
     }
     if nineKeyStripSpellingBar.isHidden == showPanelSpellings {
       nineKeyStripSpellingBar.isHidden = !showPanelSpellings

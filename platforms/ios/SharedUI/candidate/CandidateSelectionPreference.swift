@@ -628,3 +628,205 @@ enum CandidateSelectionPreference {
     return value.isFinite ? value : nil
   }
 }
+
+/// 候选拼音（九键顶部已选定拼音气泡与当前选中候选拼音）的独立选中效果配置。
+///
+/// 出厂默认 `followsCandidate = true`（自动沿用「首位候选标识」）；
+/// 关闭跟随后，由本结构体中的独立样式、颜色、圆角、线宽与下划线长度参数生成完整配置并驱动 `NineKeyStripSpellingBar`。
+struct SpellingSelectionConfiguration: Equatable, Hashable, Sendable {
+  static let defaultFollowsCandidate = true
+  static let `default` = SpellingSelectionConfiguration()
+
+  /// 是否跟随候选词的「首位候选标识」设置；为 `false` 时使用下方独立配置。
+  var followsCandidate: Bool = Self.defaultFollowsCandidate
+  var style: CandidateSelectionStyle = CandidateSelectionConfiguration.defaultStyle
+  /// 独立自定义标识颜色（`#RRGGBB`）；为 `nil` 时跟随当前皮肤主题强调色。
+  var colorHex: String? = nil
+  var capsuleColorMode: CandidateCapsuleColorMode = CandidateSelectionConfiguration.defaultCapsuleColorMode
+  /// 独立圆角；为 `nil` 时跟随默认圆角（`8pt`）。
+  var cornerRadius: CGFloat? = nil
+  var lineWidth: CGFloat = CandidateSelectionConfiguration.defaultLineWidth
+  var underlineLength: CGFloat = CandidateSelectionConfiguration.defaultUnderlineLength
+
+  /// 当前独立样式下标识颜色是否直接参与着色。
+  var usesSelectionColor: Bool {
+    style != .capsule || capsuleColorMode == .tint
+  }
+
+  /// 解析独立自定义标识颜色；未设置或非法时返回 `nil`。
+  var resolvedCustomColor: UIColor? {
+    ThemeColor.parse(colorHex)
+  }
+
+  /// 按当前样式夹紧线宽（普通下划线与绞绳最小 `1pt`，描边允许 `0pt`）。
+  func clampedLineWidth(for targetStyle: CandidateSelectionStyle? = nil) -> CGFloat {
+    let target = targetStyle ?? style
+    let range = target.isLineStyle
+      ? CandidateSelectionConfiguration.underlineLineWidthRange
+      : CandidateSelectionConfiguration.outlineLineWidthRange
+    return CandidateSelectionConfiguration.clamp(lineWidth, to: range)
+  }
+
+  /// 夹紧到 `0.2...1.0` 的下划线/绞绳长度比例。
+  var clampedUnderlineLength: CGFloat {
+    CandidateSelectionConfiguration.clamp(underlineLength, to: CandidateSelectionConfiguration.underlineLengthRange)
+  }
+
+  /// 转为临时 `CandidateSelectionConfiguration` 以便复用预设匹配与渲染逻辑。
+  var asSelectionConfiguration: CandidateSelectionConfiguration {
+    var config = CandidateSelectionConfiguration.default
+    config.style = style
+    config.colorHex = colorHex
+    config.capsuleColorMode = capsuleColorMode
+    config.cornerRadius = cornerRadius
+    config.lineWidth = lineWidth
+    config.underlineLength = underlineLength
+    return config
+  }
+
+  /// 是否尚未自定义任何独立样式字段（用于首次开启独立设置时从当前候选词平滑继承起点）。
+  var hasDefaultVisualValues: Bool {
+    style == CandidateSelectionConfiguration.defaultStyle
+      && colorHex == nil
+      && capsuleColorMode == CandidateSelectionConfiguration.defaultCapsuleColorMode
+      && cornerRadius == nil
+      && abs(lineWidth - CandidateSelectionConfiguration.defaultLineWidth) < 0.001
+      && abs(underlineLength - CandidateSelectionConfiguration.defaultUnderlineLength) < 0.001
+  }
+
+  /// 将独立配置与候选词基础配置合并：开启跟随时直接返回候选词配置，独立模式下覆盖拼音条用到的全部视觉字段。
+  func resolvedConfiguration(fallback candidateConfig: CandidateSelectionConfiguration) -> CandidateSelectionConfiguration {
+    guard !followsCandidate else { return candidateConfig }
+    var resolved = candidateConfig
+    resolved.style = style
+    resolved.colorHex = colorHex
+    resolved.capsuleColorMode = capsuleColorMode
+    resolved.cornerRadius = cornerRadius
+    resolved.lineWidth = lineWidth
+    resolved.underlineLength = underlineLength
+    return resolved
+  }
+
+  /// 从候选词配置复制一份视觉起点（不改 `followsCandidate`）。
+  mutating func seed(from candidateConfig: CandidateSelectionConfiguration) {
+    style = candidateConfig.style
+    colorHex = candidateConfig.colorHex
+    capsuleColorMode = candidateConfig.capsuleColorMode
+    cornerRadius = candidateConfig.cornerRadius
+    lineWidth = candidateConfig.lineWidth
+    underlineLength = candidateConfig.underlineLength
+  }
+
+  /// 应用一款可视化预设，保留独立自定义颜色。
+  mutating func applyPreset(_ preset: CandidateSelectionPreset) {
+    var draft = asSelectionConfiguration
+    preset.apply(to: &draft)
+    style = draft.style
+    capsuleColorMode = draft.capsuleColorMode
+    cornerRadius = draft.cornerRadius
+    lineWidth = draft.lineWidth
+    underlineLength = draft.underlineLength
+  }
+}
+
+/// 候选拼音选中效果的 App Group 持久化入口（由设置页写入、键盘扩展在 `viewWillAppear` 读取）。
+enum SpellingSelectionPreference {
+  static let followsCandidateKey = "spellingSelection.followsCandidate"
+  static let styleKey = "spellingSelection.style"
+  static let colorHexKey = "spellingSelection.colorHex"
+  static let capsuleColorModeKey = "spellingSelection.capsuleColorMode"
+  static let cornerRadiusKey = "spellingSelection.cornerRadius"
+  static let lineWidthKey = "spellingSelection.lineWidth"
+  static let underlineLengthKey = "spellingSelection.underlineLength"
+
+  static let allLocalKeys: [String] = [
+    followsCandidateKey,
+    styleKey,
+    colorHexKey,
+    capsuleColorModeKey,
+    cornerRadiusKey,
+    lineWidthKey,
+    underlineLengthKey,
+  ]
+
+  static var defaults: UserDefaults {
+    InputSchemePreference.appGroupDefaults
+  }
+
+  static var current: SpellingSelectionConfiguration {
+    get { load(from: defaults) }
+    set { save(newValue, to: defaults) }
+  }
+
+  static func resolved(
+    candidateConfig: CandidateSelectionConfiguration,
+    in store: UserDefaults = defaults
+  ) -> CandidateSelectionConfiguration {
+    load(from: store).resolvedConfiguration(fallback: candidateConfig)
+  }
+
+  static func load(from store: UserDefaults = defaults) -> SpellingSelectionConfiguration {
+    let followsCandidate = store.object(forKey: followsCandidateKey) as? Bool
+      ?? SpellingSelectionConfiguration.defaultFollowsCandidate
+    let style = CandidateSelectionPreference.parseStyle(store.string(forKey: styleKey))
+    let colorHex = CandidateSelectionPreference.sanitizeColorHex(store.string(forKey: colorHexKey))
+    let capsuleColorMode = CandidateSelectionPreference.parseCapsuleColorMode(store.string(forKey: capsuleColorModeKey))
+    let cornerRadius = optionalCGFloat(forKey: cornerRadiusKey, in: store)
+      .map { CandidateSelectionConfiguration.clamp($0, to: CandidateSelectionConfiguration.cornerRadiusRange) }
+    let lineWidth = optionalCGFloat(forKey: lineWidthKey, in: store)
+      .map { CandidateSelectionConfiguration.clamp($0, to: CandidateSelectionConfiguration.outlineLineWidthRange) }
+      ?? CandidateSelectionConfiguration.defaultLineWidth
+    let underlineLength = optionalCGFloat(forKey: underlineLengthKey, in: store)
+      .map { CandidateSelectionConfiguration.clamp($0, to: CandidateSelectionConfiguration.underlineLengthRange) }
+      ?? CandidateSelectionConfiguration.defaultUnderlineLength
+
+    return SpellingSelectionConfiguration(
+      followsCandidate: followsCandidate,
+      style: style,
+      colorHex: colorHex,
+      capsuleColorMode: capsuleColorMode,
+      cornerRadius: cornerRadius,
+      lineWidth: lineWidth,
+      underlineLength: underlineLength
+    )
+  }
+
+  static func save(_ config: SpellingSelectionConfiguration, to store: UserDefaults = defaults) {
+    store.set(config.followsCandidate, forKey: followsCandidateKey)
+    store.set(config.style.rawValue, forKey: styleKey)
+    if let sanitized = CandidateSelectionPreference.sanitizeColorHex(config.colorHex) {
+      store.set(sanitized, forKey: colorHexKey)
+    } else {
+      store.removeObject(forKey: colorHexKey)
+    }
+    store.set(config.capsuleColorMode.rawValue, forKey: capsuleColorModeKey)
+    if let cornerRadius = config.cornerRadius {
+      store.set(
+        Double(CandidateSelectionConfiguration.clamp(cornerRadius, to: CandidateSelectionConfiguration.cornerRadiusRange)),
+        forKey: cornerRadiusKey
+      )
+    } else {
+      store.removeObject(forKey: cornerRadiusKey)
+    }
+    store.set(
+      Double(CandidateSelectionConfiguration.clamp(config.lineWidth, to: CandidateSelectionConfiguration.outlineLineWidthRange)),
+      forKey: lineWidthKey
+    )
+    store.set(
+      Double(CandidateSelectionConfiguration.clamp(config.underlineLength, to: CandidateSelectionConfiguration.underlineLengthRange)),
+      forKey: underlineLengthKey
+    )
+  }
+
+  static func reset(in store: UserDefaults = defaults) {
+    for key in allLocalKeys {
+      store.removeObject(forKey: key)
+    }
+  }
+
+  private static func optionalCGFloat(forKey key: String, in store: UserDefaults) -> CGFloat? {
+    guard let number = store.object(forKey: key) as? NSNumber else { return nil }
+    let value = CGFloat(number.doubleValue)
+    return value.isFinite ? value : nil
+  }
+}
