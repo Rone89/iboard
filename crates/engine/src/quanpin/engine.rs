@@ -191,6 +191,15 @@ impl QuanpinEngine {
         self.dictionary.context_log_bonuses(words, extra_context)
     }
 
+    /// 批量查询一组规范全拼键对应的精确词典行（单次 SQLite 批量查词，供 26 键滑行重排与多笔词网格免重复全量解码）。
+    pub fn exact_rows_for_keys(
+        &self,
+        keys: &[String],
+        per_key_limit: usize,
+    ) -> HashMap<String, Vec<DictRow>> {
+        self.dictionary.exact_rows_for_keys(keys, per_key_limit)
+    }
+
     /// 按起手字母借用滑行高频词表缓存（首次按需懒加载）。
     pub fn with_glide_lexicon_for_initials(
         &self,

@@ -202,11 +202,23 @@ pub fn decode_glide(
             time_ms: p.time_ms,
         })
         .collect();
-    let samples = resample(&normalized);
+    let mut samples = resample(&normalized);
     if samples.len() < 2 {
         return Vec::new();
     }
-    Decoder::new(keyboard.normalized_centers(), &samples).run(limit)
+    let centers = keyboard.normalized_centers();
+    let raw_samples_xy: Vec<(f32, f32)> = samples.iter().map(|s| (s.x, s.y)).collect();
+    let (shift_x, shift_y) = geometry::compute_common_mode_shift(&centers, &samples);
+    if shift_x != 0.0 || shift_y != 0.0 {
+        for s in &mut samples {
+            s.x -= shift_x;
+            s.y -= shift_y;
+        }
+    }
+    let aspect = (keyboard.key_width / keyboard.key_height).clamp(0.5, 2.5);
+    let iso_x = aspect.sqrt();
+    let iso_y = 1.0 / iso_x;
+    Decoder::new(centers, &samples, raw_samples_xy, iso_x, iso_y).run(limit)
 }
 
 /// `points` 里各次停留的空间位置 `(x, y)`：手指在 [`DWELL_RADIUS`] 以内停了 [`DWELL_MS`] 或更久的地方。
@@ -797,7 +809,13 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(centers: [(f32, f32); 26], samples: &[Sample]) -> Self {
+    fn new(
+        centers: [(f32, f32); 26],
+        samples: &[Sample],
+        raw_samples_xy: Vec<(f32, f32)>,
+        iso_x: f32,
+        iso_y: f32,
+    ) -> Self {
         let length: f32 = samples
             .windows(2)
             .map(|pair| ((pair[0].x - pair[1].x).powi(2) + (pair[0].y - pair[1].y).powi(2)).sqrt())
@@ -853,6 +871,7 @@ impl Decoder {
                     .collect()
             })
         });
+        let tangents = geometry::compute_stabilized_tangents(samples, iso_x, iso_y);
         let mut lines = vec![None; 26 * 26];
         for from in 0..26 {
             for to in 0..26 {
@@ -864,12 +883,15 @@ impl Decoder {
                 let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let span = dx * dx + dy * dy;
                 let length = span.sqrt();
+                let ideal_angle = (from != to && length > 1e-4)
+                    .then(|| (dy * iso_y).atan2(dx * iso_x));
                 let mut total = 0.0;
                 let mut previous: Option<&Sample> = None;
                 lines[from * 26 + to] = Some(
                     samples
                         .iter()
-                        .map(|s| {
+                        .enumerate()
+                        .map(|(idx, s)| {
                             if let Some(p) = previous.filter(|_| length > 0.0) {
                                 let along = ((s.x - p.x) * dx + (s.y - p.y) * dy) / length;
                                 total += (-along).max(0.0) * BACKTRACK_COST;
@@ -882,6 +904,20 @@ impl Decoder {
                             };
                             let off = (s.x - a.0 - dx * t).powi(2) + (s.y - a.1 - dy * t).powi(2);
                             total += off / LINE_SCALE * weight;
+                            if let Some(ideal) = ideal_angle {
+                                if let Some(&(theta, true)) = tangents.get(idx) {
+                                    let dtheta = geometry::wrap_angle_diff(theta, ideal).abs();
+                                    let excess = (dtheta - geometry::TRANSIT_ANGLE_DEADZONE).max(0.0);
+                                    if excess > 0.0 {
+                                        let corner_damp = (1.0 - 0.75 * s.turn).max(0.20);
+                                        total += geometry::TRANSIT_ANGLE_WEIGHT
+                                            * excess
+                                            * excess
+                                            * corner_damp
+                                            * weight;
+                                    }
+                                }
+                            }
                             if s.dwell {
                                 total += SKIPPED_DWELL_COST;
                             } else {
@@ -902,7 +938,7 @@ impl Decoder {
             align,
             reach,
             lines,
-            samples_xy: samples.iter().map(|s| (s.x, s.y)).collect(),
+            samples_xy: raw_samples_xy,
             count: samples.len(),
         }
     }
@@ -940,6 +976,7 @@ impl Decoder {
         hurry_budget: std::time::Duration,
         hard_budget: std::time::Duration,
     ) -> Vec<GlideHypothesis> {
+        let has_lexicon_bin = bigram.is_some_and(|b| b.quanpin_entry_count() > 0);
         let (mut beam, hurried_beam, mut tokens_per_sample, hurried_tokens) = match mode {
             GlideDecodeMode::Final => (BEAM, 8.5f32, TOKENS_PER_SAMPLE, 6usize),
             GlideDecodeMode::Preview => (PREVIEW_BEAM, 6.5f32, PREVIEW_TOKENS_PER_SAMPLE, 4usize),
@@ -976,6 +1013,9 @@ impl Decoder {
         let mut floors = vec![f32::INFINITY; count];
         let mut prune_scratch = PruneScratch::new(count);
         let mut recycled = Vec::new();
+        // 严格可容许下界：无词前缀树时 `segmentation_prior >= 0`，单步下降不超过 `3.5`；
+        // 有词前缀树时单步新增一个完整音节至多带来 ~3.0 词级 A* 奖励与 `0.85` 单元音释放，取宽松 `5.5` 下界确保 100% 数学无损。
+        let max_step_prior_drop: f32 = if has_lexicon_bin { 5.5 } else { 3.5 };
         for _ in 1..MAX_GLIDE_LETTERS {
             // 硬时间预算守护：超时接近时自动切入紧缩束宽（`hurriedBeam`），超时且已有可行解时立刻收尾返回，保证抬手与拖动零卡顿。
             let elapsed = started.elapsed();
@@ -998,6 +1038,11 @@ impl Decoder {
                 let followers = trie.followers(p_states);
                 let earliest = prefix.costs[0].0;
                 let at_syllable_boundary = p_states.contains(&0);
+                let prior_lb = if has_lexicon_bin {
+                    prefix.prior - max_step_prior_drop
+                } else {
+                    (prefix.prior - max_step_prior_drop).max(0.0)
+                };
                 for &letter in &near {
                     let is_repeat = usize::from(letter) == from;
                     let is_vowel = matches!(letter, 0 | 4 | 8 | 14 | 20);
@@ -1030,13 +1075,8 @@ impl Decoder {
                         LETTER_COST
                     };
                     let mut candidate = recycled.pop().unwrap_or_else(Prefix::empty);
-                    let next_len = p_letters.len() + 1;
-                    candidate.letters[..p_letters.len()].copy_from_slice(p_letters);
-                    candidate.letters[p_letters.len()] = letter;
-                    candidate.letters_len = next_len as u8;
-                    candidate.prior = trie.segmentation_prior(candidate.letters_slice(), bigram);
                     candidate.costs.clear();
-                    // `best` 是所有对齐点 i < j 上 cost[i] - lines[i] 的最小值；i 与 j 之间的采样点再付 lines[j - 1] - lines[i]。
+                    // 先跑轻量几何扫描，以数学严格可容许下界 `prior_lb` 筛掉绝不可能进束的分支，仅对存活分支计算精确 `segmentation_prior`。
                     let mut best = f32::INFINITY;
                     let mut taken = 0;
                     for &j in &self.reach[usize::from(letter)] {
@@ -1060,12 +1100,29 @@ impl Decoder {
                         if !cost.is_finite() {
                             continue;
                         }
-                        let ranked_cost = cost + candidate.prior;
-                        if ranked_cost <= floors[j] + beam {
-                            floors[j] = floors[j].min(ranked_cost);
+                        if cost + prior_lb <= floors[j] + beam {
                             candidate.costs.push((j, cost));
                         }
                     }
+                    if candidate.costs.is_empty() {
+                        recycled.push(candidate);
+                        continue;
+                    }
+                    let next_len = p_letters.len() + 1;
+                    candidate.letters[..p_letters.len()].copy_from_slice(p_letters);
+                    candidate.letters[p_letters.len()] = letter;
+                    candidate.letters_len = next_len as u8;
+                    let exact_prior = trie.segmentation_prior(candidate.letters_slice(), bigram);
+                    candidate.prior = exact_prior;
+                    candidate.costs.retain(|&(j, cost)| {
+                        let ranked_cost = cost + exact_prior;
+                        if ranked_cost <= floors[j] + beam {
+                            floors[j] = floors[j].min(ranked_cost);
+                            true
+                        } else {
+                            false
+                        }
+                    });
                     if candidate.costs.is_empty() {
                         recycled.push(candidate);
                         continue;

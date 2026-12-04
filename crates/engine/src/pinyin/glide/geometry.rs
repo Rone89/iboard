@@ -258,6 +258,135 @@ pub(super) fn interior_align_cost(dist_sq: f32, align_scale: f32, sample: &Sampl
     cost
 }
 
+/// 切线方向转移分（对标 Gboard `TransitScore`）的角误差死区（弧度，约 29°）与权重。
+/// 小于死区的自然圆弧与手抖偏移不计罚分，大角度偏航按角差平方递增，并在拐点处按 `turn` 自动衰减。
+pub(super) const TRANSIT_ANGLE_DEADZONE: f32 = 0.50;
+pub(super) const TRANSIT_ANGLE_WEIGHT: f32 = 0.14;
+
+/// 将角度差归一化到 `[-π, π]` 区间，返回圆周最短有向夹角。
+#[inline]
+pub(super) fn wrap_angle_diff(a: f32, b: f32) -> f32 {
+    let mut d = a - b;
+    let pi = std::f32::consts::PI;
+    let two_pi = std::f32::consts::TAU;
+    if d > pi {
+        d -= two_pi;
+    } else if d < -pi {
+        d += two_pi;
+    }
+    d
+}
+
+/// 冷启动瞬时共模拇指平移估计：
+/// 当轨迹平滑（排除高频随机噪点）且起止采样点均落在各自最近键的清晰内部（`|dx|, |dy| <= 0.36`）且偏移同向时，
+/// 提取保守共模平移 `sign * min(|d0|, |d1|)`（上限 `±0.24` 键格），居中轨迹为 `(0, 0)`（零影响），
+/// 新用户冷启动或单手切换左右手时首笔即可消除系统性拇指偏移。
+pub(super) fn compute_common_mode_shift(
+    centers: &[(f32, f32); 26],
+    samples: &[Sample],
+) -> (f32, f32) {
+    if samples.len() < 2 {
+        return (0.0, 0.0);
+    }
+    // 检查相邻重采样步进的局部方向平滑度：真实人手与平滑轨迹在连续 0.25 键步长上方向连贯，
+    // 而高频随机抖动轨迹（每点独立随机偏移）的相邻步进夹角均值显著偏高，不误当系统性共模平移。
+    if samples.len() >= 6 {
+        let mut roughness_sum = 0.0f32;
+        let mut steps = 0usize;
+        for win in samples.windows(3) {
+            let ax = win[1].x - win[0].x;
+            let ay = win[1].y - win[0].y;
+            let bx = win[2].x - win[1].x;
+            let by = win[2].y - win[1].y;
+            let al = ax.hypot(ay);
+            let bl = bx.hypot(by);
+            if al > 1e-4 && bl > 1e-4 {
+                let cos = ((ax * bx + ay * by) / (al * bl)).clamp(-1.0, 1.0);
+                roughness_sum += 1.0 - cos;
+                steps += 1;
+            }
+        }
+        if steps >= 4 && roughness_sum / steps as f32 > 0.22 {
+            return (0.0, 0.0);
+        }
+    }
+    let nearest_delta = |pt: &Sample| -> (f32, f32) {
+        let mut best_d2 = f32::INFINITY;
+        let mut best = (0.0f32, 0.0f32);
+        for &(cx, cy) in centers {
+            let dx = pt.x - cx;
+            let dy = pt.y - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = (dx, dy);
+            }
+        }
+        best
+    };
+    let (dx0, dy0) = nearest_delta(&samples[0]);
+    let (dx1, dy1) = nearest_delta(&samples[samples.len() - 1]);
+    let shift_x = if dx0 * dx1 > 0.0 && dx0.abs() <= 0.36 && dx1.abs() <= 0.36 {
+        dx0.signum() * dx0.abs().min(dx1.abs()).min(0.24)
+    } else {
+        0.0
+    };
+    let shift_y = if dy0 * dy1 > 0.0 && dy0.abs() <= 0.36 && dy1.abs() <= 0.36 {
+        dy0.signum() * dy0.abs().min(dy1.abs()).min(0.24)
+    } else {
+        0.0
+    };
+    (shift_x, shift_y)
+}
+
+/// 预计算逐采样点的物理各向同性切线角，并在低速/小步段与前一帧切线平滑融合防抖（对标 Gboard `TouchSequence`）。
+pub(super) fn compute_stabilized_tangents(
+    samples: &[Sample],
+    iso_x: f32,
+    iso_y: f32,
+) -> Vec<(f32, bool)> {
+    let n = samples.len();
+    let mut out = vec![(0.0f32, false); n];
+    if n < 2 {
+        return out;
+    }
+    let mut prev_dir: Option<(f32, f32)> = None;
+    for i in 0..n {
+        // 用 `±2` 采样点宽弦（约半个键宽）估测主行进切向，天然滤除高频采样噪声，同时保留真实转向方向。
+        let lo = i.saturating_sub(2);
+        let hi = (i + 2).min(n - 1);
+        let (ax, ay, bx, by) = (samples[lo].x, samples[lo].y, samples[hi].x, samples[hi].y);
+        let vx = (bx - ax) * iso_x;
+        let vy = (by - ay) * iso_y;
+        let len = vx.hypot(vy);
+        if len <= 1e-4 {
+            if let Some((px, py)) = prev_dir {
+                out[i] = (py.atan2(px), true);
+            }
+            continue;
+        }
+        let mut ux = vx / len;
+        let mut uy = vy / len;
+        // 低速或微小步长下与前一帧切向按步长比例融合，抑制停顿和微抖导致的切线角跳变。
+        let step_ratio = (len / 0.70).clamp(0.0, 1.0);
+        if let Some((px, py)) = prev_dir {
+            if step_ratio < 1.0 {
+                let keep_prev = (1.0 - step_ratio) * 0.65;
+                let mx = ux * (1.0 - keep_prev) + px * keep_prev;
+                let my = uy * (1.0 - keep_prev) + py * keep_prev;
+                let mlen = mx.hypot(my);
+                if mlen > 1e-4 {
+                    ux = mx / mlen;
+                    uy = my / mlen;
+                }
+            }
+        }
+        prev_dir = Some((ux, uy));
+        out[i] = (uy.atan2(ux), true);
+    }
+    out
+}
+
 fn chord_cos(samples: &[Sample], center: usize, span: usize, min_chord: f32) -> Option<f32> {
     let (ax, ay) = (
         samples[center].x - samples[center - span].x,
@@ -376,5 +505,53 @@ mod tests {
             uncovered_pause_penalty(&anchors, &[(0.0, 0.0), (5.0, 0.0)]) > 0.5,
             "未覆盖减速锚点的候选词在形状通道也必须承担停顿惩罚"
         );
+    }
+
+    #[test]
+    fn common_mode_shift_compensates_smooth_thumb_offset_and_rejects_jitter() {
+        let mut centers = [(100.0f32, 100.0f32); 26];
+        centers[0] = (0.0, 0.0);
+        centers[1] = (4.0, 0.0);
+
+        // 居中平滑轨迹应输出零平移
+        let centered: Vec<Sample> = (0..17).map(|i| sample(i as f32 * 0.25, 0.0)).collect();
+        let (sx, sy) = compute_common_mode_shift(&centers, &centered);
+        assert!(sx.abs() < 1e-5 && sy.abs() < 1e-5, "居中轨迹不应触发平移");
+
+        // 整段一致平移 (+0.18, +0.16) 应被完整捕捉
+        let shifted: Vec<Sample> = (0..17)
+            .map(|i| sample(i as f32 * 0.25 + 0.18, 0.16))
+            .collect();
+        let (sx, sy) = compute_common_mode_shift(&centers, &shifted);
+        assert!((sx - 0.18).abs() < 1e-4, "平滑 X 共模偏移应被捕捉，实测 {sx}");
+        assert!((sy - 0.16).abs() < 1e-4, "平滑 Y 共模偏移应被捕捉，实测 {sy}");
+
+        // 高频锯齿抖动即使起终点同向偏移也必须被粗糙度门控拒绝
+        let jittery: Vec<Sample> = (0..17)
+            .map(|i| {
+                let zig = if i == 0 || i == 16 {
+                    0.18
+                } else if i % 2 == 0 {
+                    0.45
+                } else {
+                    -0.45
+                };
+                sample(i as f32 * 0.25 + 0.16, zig)
+            })
+            .collect();
+        let (sx, sy) = compute_common_mode_shift(&centers, &jittery);
+        assert_eq!((sx, sy), (0.0, 0.0), "高频锯齿噪点不得误判为共模偏移");
+    }
+
+    #[test]
+    fn stabilized_tangents_and_angle_wrap_track_heading() {
+        let pi = std::f32::consts::PI;
+        assert!((wrap_angle_diff(pi - 0.1, -pi + 0.1).abs() - 0.2).abs() < 1e-4);
+        assert!((wrap_angle_diff(-pi + 0.1, pi - 0.1) - 0.2).abs() < 1e-4);
+
+        let samples: Vec<Sample> = (0..10).map(|i| sample(i as f32 * 0.25, 0.0)).collect();
+        let tangents = compute_stabilized_tangents(&samples, 1.0, 1.0);
+        assert!(tangents[4].1, "平滑直线切向角应有效");
+        assert!(tangents[4].0.abs() < 1e-4, "水平向右轨迹切向角应为 0");
     }
 }

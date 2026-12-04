@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use crate::glide_lm::{score_neural_penalties, GlideLmBackend};
 use crate::types::{CandidateSource, WordItem};
 
 /// 参与跨拼音联合重排的最多读音条数（与 GlideBeam 默认输出 5 条对齐，避免扩搜拖慢或引入尾部噪音）。
@@ -19,6 +20,9 @@ pub(super) const RERANK_COST_MARGIN: f32 = 5.5;
 pub(super) const PRIMARY_POOL_DEPTH: usize = 8;
 /// 次优读音参与联合竞争的头部同音词条数。
 pub(super) const SECONDARY_POOL_DEPTH: usize = 4;
+/// 单笔 26 键神经 PMI 消歧的读音代价差护栏与联合分竞争窗口。
+const NEURAL_READING_DELTA_GUARD: f32 = 2.60;
+const NEURAL_JOINT_SCORE_WINDOW: f32 = 4.20;
 
 /// 一条拼音读音及其查询到的完整覆盖中文候选列表。
 pub(super) struct ReadingCandidateBatch {
@@ -93,16 +97,30 @@ fn positive_dict_ln_weight(row: &WordItem) -> Option<f32> {
     }
 }
 
-/// 对多条拼音读音的候选执行联合去重与重排。
-///
-/// - `batches`：按 `reading_cost` 升序排列的读音批次（最多 `MAX_RERANK_READINGS` 条）；
-/// - `profile`：按解码器来源区分正交权重；
-/// - `context_bonuses`：批量查询词级对数语境加成的回调（输入去重词切片，返回同长加成向量）。
-///   个人滑行读音词频加分（`calibrator.word_bonus`）已在读音级 `reading_cost` 中计入，此处不再重复加分。
+/// 对多条拼音读音的候选执行联合去重与重排（无神经后端便捷入口，供单测复用）。
+#[cfg(test)]
 pub(super) fn rerank_cross_pinyin_candidates<F>(
     batches: &[ReadingCandidateBatch],
     profile: RerankProfile,
     context_bonuses: F,
+) -> Option<CrossPinyinRerankOutcome>
+where
+    F: FnOnce(&[&str]) -> Vec<f32>,
+{
+    rerank_cross_pinyin_candidates_with_lm(batches, profile, context_bonuses, None)
+}
+
+/// 26 键跨拼音联合重排（可选叠加共享 ONNX / 键盘神经模型贝叶斯 PMI 语境消歧）：
+///
+/// - `batches`：按 `reading_cost` 升序排列的读音批次（最多 `MAX_RERANK_READINGS` 条）；
+/// - `profile`：按解码器来源区分正交权重；
+/// - `context_bonuses`：批量查询词级静态对数语境加成的回调；
+/// - `neural`：可选 `(combined_context, backend, uncond_cache)`，在明确前文下对护栏内同音及近路径竞争候选计算贝叶斯 PMI。
+pub(super) fn rerank_cross_pinyin_candidates_with_lm<F>(
+    batches: &[ReadingCandidateBatch],
+    profile: RerankProfile,
+    context_bonuses: F,
+    neural: Option<(&str, &mut GlideLmBackend<'_>, &mut HashMap<String, f32>)>,
 ) -> Option<CrossPinyinRerankOutcome>
 where
     F: FnOnce(&[&str]) -> Vec<f32>,
@@ -236,6 +254,84 @@ where
             .then_with(|| a.row.word.cmp(&b.row.word))
     });
 
+    // 2.5 若存在明确前文且已挂载神经打分后端，对几何/读音护栏内的竞争候选执行贝叶斯 PMI 语境消歧。
+    if let Some((ctx, backend, uncond_cache)) = neural {
+        if !ctx.trim().is_empty() && ranked_entries.len() >= 2 {
+            let leader_cost = ranked_entries[0].joint_cost;
+            let limit = backend.pool_limit();
+            let mut eligible: Vec<usize> = Vec::with_capacity(limit * 2);
+            for (idx, entry) in ranked_entries.iter().enumerate() {
+                if entry.row.word.is_empty() || entry.row.word.is_ascii() {
+                    continue;
+                }
+                let reading_ok = idx == 0 || entry.reading_delta <= NEURAL_READING_DELTA_GUARD;
+                let score_ok = idx == 0 || entry.joint_cost <= leader_cost + NEURAL_JOINT_SCORE_WINDOW;
+                if reading_ok && score_ok {
+                    eligible.push(idx);
+                }
+            }
+            // 两轮选池：首轮主读音最多取 6 槽、次读音各最多取 3 槽，确保同音竞争词与跨读音目标词均进入打分池。
+            let pool: Vec<usize> = if eligible.len() <= limit {
+                eligible
+            } else {
+                let mut picked = Vec::with_capacity(limit);
+                let mut deferred = Vec::new();
+                let mut per_reading: HashMap<&str, usize> = HashMap::with_capacity(8);
+                for idx in eligible {
+                    let cap = if ranked_entries[idx].is_primary_reading {
+                        6
+                    } else {
+                        3
+                    };
+                    let cnt = per_reading
+                        .entry(ranked_entries[idx].source_reading.as_str())
+                        .or_insert(0);
+                    if *cnt < cap && picked.len() < limit {
+                        *cnt += 1;
+                        picked.push(idx);
+                    } else {
+                        deferred.push(idx);
+                    }
+                }
+                for idx in deferred {
+                    if picked.len() >= limit {
+                        break;
+                    }
+                    picked.push(idx);
+                }
+                picked
+            };
+            if pool.len() >= 2 {
+                let words: Vec<&str> = pool
+                    .iter()
+                    .map(|&idx| ranked_entries[idx].row.word.as_ref())
+                    .collect();
+                if let Some((penalties, tail_bump)) =
+                    score_neural_penalties(&words, ctx, false, backend, uncond_cache)
+                {
+                    let mut in_pool = vec![false; ranked_entries.len()];
+                    for (&entry_idx, &pen) in pool.iter().zip(penalties.iter()) {
+                        ranked_entries[entry_idx].joint_cost += pen;
+                        in_pool[entry_idx] = true;
+                    }
+                    for (idx, entry) in ranked_entries.iter_mut().enumerate() {
+                        if !in_pool[idx] {
+                            entry.joint_cost += tail_bump;
+                        }
+                    }
+                    ranked_entries.sort_by(|a, b| {
+                        a.joint_cost
+                            .total_cmp(&b.joint_cost)
+                            .then_with(|| a.reading_delta.total_cmp(&b.reading_delta))
+                            .then_with(|| b.is_primary_reading.cmp(&a.is_primary_reading))
+                            .then_with(|| b.row.weight.cmp(&a.row.weight))
+                            .then_with(|| a.row.word.cmp(&b.row.word))
+                    });
+                }
+            }
+        }
+    }
+
     let chosen_reading = ranked_entries[0].source_reading.clone();
     let mut has_secondary_candidates = false;
     let mut candidates: Vec<WordItem> = Vec::with_capacity(ranked_entries.len() + 16);
@@ -367,5 +463,46 @@ mod tests {
         )
         .expect("rerank outcome");
         assert_eq!(outcome.candidates[0].word.as_ref(), "时");
+    }
+
+    #[test]
+    fn neural_pmi_flips_homophone_and_secondary_reading_under_context() {
+        struct MockScorer;
+        impl crate::ordering::SentenceScorer for MockScorer {
+            fn log_probabilities(&self, context: &str, candidates: &[&str]) -> Vec<f32> {
+                candidates
+                    .iter()
+                    .map(|&w| match (context.is_empty(), w) {
+                        // 无条件先验：「使用」远高于「实用」
+                        (true, "使用") => -1.5,
+                        (true, "实用") => -3.2,
+                        // 带前文「这个工具非常方便」：「实用」条件概率显著领先
+                        (false, "实用") => -1.2,
+                        (false, "使用") => -4.5,
+                        _ => -6.0,
+                    })
+                    .collect()
+            }
+        }
+        let batches = vec![ReadingCandidateBatch {
+            reading: "shiyong".into(),
+            reading_cost: 0.0,
+            rows: vec![
+                dict_row("shi'yong", "shi'yong", "使用", 4_000_000),
+                dict_row("shi'yong", "shi'yong", "实用", 500_000),
+            ],
+        }];
+        let scorer = MockScorer;
+        let mut backend = GlideLmBackend::Scorer(&scorer);
+        let mut cache = HashMap::new();
+        let outcome = rerank_cross_pinyin_candidates_with_lm(
+            &batches,
+            RerankProfile::GEOMETRIC,
+            |words| vec![0.0; words.len()],
+            Some(("这个工具非常方便", &mut backend, &mut cache)),
+        )
+        .expect("rerank outcome");
+        assert_eq!(outcome.candidates[0].word.as_ref(), "实用");
+        assert_eq!(cache.len(), 2);
     }
 }

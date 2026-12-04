@@ -10,7 +10,7 @@ use crate::pinyin::glide::{quanpin_syllable_keys, GlideKeyboard, GlidePoint};
 /// 跨笔回溯网格中单笔滑行保留的候选读音上限与最大追踪分段数。
 pub(in crate::session) const MAX_LATTICE_SEGMENTS: usize = 12;
 pub(in crate::session) const MAX_LATTICE_STROKES: usize = 8;
-pub(in crate::session) const MAX_LATTICE_ALTERNATIVES: usize = 4;
+pub(in crate::session) const MAX_LATTICE_ALTERNATIVES: usize = 8;
 
 /// 连续滑行网格中的单笔节点：同时记录 Top-4 读音假设（供下一笔联合回溯重排）与原始轨迹快照（供整句确认上屏后逐笔校准）。
 #[derive(Debug, Clone)]

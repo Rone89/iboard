@@ -365,6 +365,19 @@ impl ProviderRegistry {
         )
     }
 
+    /// 批量查询全拼规范键对应的精确词典行（供 26 键滑行跨拼音联合重排与多笔词网格使用）。
+    pub fn quanpin_exact_rows_for_keys(
+        &self,
+        keys: &[String],
+        per_key_limit: usize,
+    ) -> HashMap<String, Vec<crate::dictionary::DictRow>> {
+        self.quanpin
+            .as_ref()
+            .map_or_else(HashMap::new, |quanpin| {
+                quanpin.exact_rows_for_keys(keys, per_key_limit)
+            })
+    }
+
     /// 按起手字母借用全拼滑行高频词表缓存。
     pub fn with_quanpin_glide_lexicon(
         &self,

@@ -761,6 +761,31 @@ impl ImeSession {
             .quanpin_context_log_bonuses(words, extra_context)
     }
 
+    /// 批量查询全拼规范键对应的精确词典行（单次 SQLite 批量查词，避免滑行重排对多条读音重复触发整句解码）。
+    pub fn quanpin_exact_rows_for_keys(
+        &self,
+        keys: &[String],
+        per_key_limit: usize,
+    ) -> HashMap<String, Vec<crate::dictionary::DictRow>> {
+        self.registry
+            .quanpin_exact_rows_for_keys(keys, per_key_limit)
+    }
+
+    /// 当前挂载的宿主共享整句打分器（如 iOS ONNX 模型），供 26 键滑行零额外内存复用。
+    pub fn sentence_scorer(&self) -> Option<&dyn crate::ordering::SentenceScorer> {
+        self.sentence_scorer.0.as_deref()
+    }
+
+    /// 当前会话的上文重排语境。
+    pub fn rescoring_context(&self) -> &str {
+        &self.rescoring_context
+    }
+
+    /// 当前会话的整句联想与内置键盘神经模型配置。
+    pub fn sentence_association_options(&self) -> &SentenceAssociationOptions {
+        &self.sentence_association
+    }
+
     /// 按起手字母借用全拼滑行高频词表缓存（供 26 键滑行词典直评通道使用）。
     pub fn with_quanpin_glide_lexicon(
         &self,

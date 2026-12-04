@@ -21,6 +21,7 @@ pub mod diagnostics;
 mod dictionary;
 mod error;
 pub mod format;
+mod glide_lm;
 mod handwriting;
 mod helpcode;
 #[doc(hidden)]

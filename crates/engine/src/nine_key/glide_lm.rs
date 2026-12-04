@@ -12,16 +12,14 @@
 use std::collections::HashMap;
 
 use super::glide_lexicon::JointNineKeyCandidate;
-use crate::lattice::neural::{NeuralReranker, MAX_RERANK_PATHS};
-use crate::ordering::SentenceScorer;
+pub(super) use crate::glide_lm::GlideLmBackend;
+use crate::glide_lm::score_neural_penalties;
 use crate::pinyin::fuzzy::fuzzy_segmentations;
 use crate::types::FuzzyPinyinOptions;
 
 /// 模糊音滑行读音相对精确读音的温和几何罚分：保证精确匹配仍优先，同时允许高频模糊目标词顺利进入前排。
 pub(super) const FUZZY_GLIDE_PENALTY: f32 = 0.14;
 
-/// 无条件对数概率缓存上限（上下文无关的 `log P(w | "")`，避免重复跑空前缀推理）。
-const UNCOND_CACHE_LIMIT: usize = 512;
 /// 单笔上下文消歧的几何护栏：同路径同码竞争词（如 `地址/第一`、`二手/的时候`、`招商/线上`）的几何差均在 `<= 0.55` 内，
 /// 收紧护栏可杜绝偏离路径的 4 字词（如 `喜欢小米`）混入打分池污染基准分。
 const NEURAL_SINGLE_GEOM_GUARD: f32 = 0.55;
@@ -29,103 +27,6 @@ const NEURAL_SINGLE_GEOM_GUARD: f32 = 0.55;
 const NEURAL_MULTI_GEOM_GUARD: f32 = 1.15;
 /// 联合分竞争窗口：在几何护栏内，与首位联合分差 `<= 4.20` 的候选进入神经打分池。
 const NEURAL_SCORE_WINDOW: f32 = 4.20;
-/// 贝叶斯 PMI 语境增益中对无条件先验的扣除系数：
-/// 联合基础分已含 `0.45 · ln(w)` 的静态词典先验，将 `β` 设为 `0.42` 并将无条件概率下界钳位在 `-6.2`
-///（仅消除高频词如 `的时候/线上/奥迪/时间` 的先验双计，绝不为低频生僻词如 `小强/香料/餐费` 凭空加分）。
-const PMI_UNCOND_BETA: f32 = 0.42;
-/// 仅对中高先验词（`uncond > -6.2`）扣除无条件先验，避免生僻词因 `u = -7 ~ -10` 获得虚高 PMI 增益。
-const PMI_UNCOND_FLOOR: f32 = -6.2;
-/// 单笔语境消歧的 PMI 相对差值权重与封顶。
-const NEURAL_PMI_WEIGHT: f32 = 1.18;
-const NEURAL_PMI_MAX_PEN: f32 = 3.80;
-/// 多笔连滑整句流畅度（每字平均对数概率差 × 字长补偿）权重与封顶。
-const NEURAL_SENTENCE_WEIGHT: f32 = 1.35;
-const NEURAL_SENTENCE_MAX_PEN: f32 = 5.20;
-/// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）支持的打分池上限：共享前缀只算一次，扩容到 20 槽开销极低且显著减少长句截断。
-const MAX_SCORER_PATHS: usize = 20;
-
-/// 九键滑行神经语言模型后端：优先复用真实宿主挂载在 `Session` 上的共享 `SentenceScorer`（零额外内存），
-/// 在独立引擎或评测模式启用 `sentence_association.neural_keyboard` 时回退到引擎内置 `NeuralReranker`。
-pub(super) enum GlideLmBackend<'a> {
-    Scorer(&'a dyn SentenceScorer),
-    Reranker(&'a mut NeuralReranker),
-}
-
-impl GlideLmBackend<'_> {
-    fn pool_limit(&self) -> usize {
-        match self {
-            GlideLmBackend::Scorer(_) => MAX_SCORER_PATHS,
-            GlideLmBackend::Reranker(_) => MAX_RERANK_PATHS,
-        }
-    }
-
-    fn mean_log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Option<Vec<f32>> {
-        if candidates.is_empty() {
-            return Some(Vec::new());
-        }
-        let scored = candidates.len().min(self.pool_limit());
-        match self {
-            GlideLmBackend::Scorer(s) => {
-                let tail = tail_chars(context, 64);
-                let out = s.log_probabilities(tail, &candidates[..scored]);
-                (out.len() == scored).then_some(out)
-            }
-            GlideLmBackend::Reranker(r) => r.mean_log_probabilities(context, &candidates[..scored]),
-        }
-    }
-}
-
-fn tail_chars(text: &str, max_chars: usize) -> &str {
-    if max_chars == 0 || text.is_empty() {
-        return "";
-    }
-    let mut count = 0usize;
-    for (idx, _) in text.char_indices().rev() {
-        count += 1;
-        if count == max_chars {
-            return &text[idx..];
-        }
-    }
-    text
-}
-
-/// 批量查询候选词的无条件逐字平均对数概率 `log P_LM(w | "")`，命中缓存零推理，未命中一次批算并写入缓存。
-fn fetch_uncond_log_probs(
-    words: &[&str],
-    backend: &mut GlideLmBackend<'_>,
-    cache: &mut HashMap<String, f32>,
-) -> Option<Vec<f32>> {
-    let mut out = vec![f32::NAN; words.len()];
-    let mut missing_indices: Vec<usize> = Vec::new();
-    let mut missing_words: Vec<&str> = Vec::new();
-    for (i, &w) in words.iter().enumerate() {
-        if let Some(&v) = cache.get(w) {
-            out[i] = v;
-        } else {
-            missing_indices.push(i);
-            missing_words.push(w);
-        }
-    }
-    if !missing_words.is_empty() {
-        let computed = backend.mean_log_probabilities("", &missing_words)?;
-        if computed.len() != missing_words.len() {
-            return None;
-        }
-        if cache.len() + computed.len() > UNCOND_CACHE_LIMIT {
-            cache.clear();
-        }
-        for (&idx, (&w, &val)) in missing_indices
-            .iter()
-            .zip(missing_words.iter().zip(computed.iter()))
-        {
-            out[idx] = val;
-            if val.is_finite() {
-                cache.insert(w.to_owned(), val);
-            }
-        }
-    }
-    Some(out)
-}
 
 /// 选取进入神经打分池的候选下标（上限 `MAX_RERANK_PATHS = 12`）：
 /// - 严格满足几何护栏与联合分竞争窗口；
@@ -229,104 +130,16 @@ pub(super) fn rerank_joint_candidates_with_neural_lm(
         .iter()
         .map(|&idx| candidates[idx].word.as_str())
         .collect();
-    let Some(cond_means) = backend.mean_log_probabilities(trimmed_ctx, &words) else {
+    let Some((penalties, tail_bump)) =
+        score_neural_penalties(&words, trimmed_ctx, is_multi_stroke, backend, uncond_cache)
+    else {
         return false;
     };
-    if cond_means.len() != eligible_indices.len() {
-        return false;
-    }
 
-    // 单笔带前文采用贝叶斯 PMI 增益；多笔整句采用条件整句流畅度（结合平滑字长系数防止长句尾词差异被 1/N 过度稀释）。
-    let use_pmi = has_context && !is_multi_stroke;
-    let uncond_means = if use_pmi {
-        fetch_uncond_log_probs(&words, backend, uncond_cache)
-    } else {
-        None
-    };
-
-    let mut eff_scores: Vec<f32> = Vec::with_capacity(eligible_indices.len());
-    let mut best_cond = f32::NEG_INFINITY;
-    let mut best_eff_single = f32::NEG_INFINITY;
-    let mut best_eff_multi = f32::NEG_INFINITY;
-    for (i, &cond_lp) in cond_means.iter().enumerate() {
-        if cond_lp.is_finite() {
-            best_cond = best_cond.max(cond_lp);
-        }
-        let is_single_char = words[i].chars().count() <= 1;
-        let eff = if !cond_lp.is_finite() {
-            f32::NEG_INFINITY
-        } else if let Some(ref uncond) = uncond_means {
-            let u = uncond[i];
-            if u.is_finite() {
-                let floor = if is_single_char { -6.8 } else { PMI_UNCOND_FLOOR };
-                cond_lp - PMI_UNCOND_BETA * u.clamp(floor, -0.5)
-            } else {
-                cond_lp
-            }
-        } else {
-            // 多笔整句保持每字平均对数概率（对不同字长中立），不在负值 `cond_lp` 上乘字长系数以免反罚长句。
-            cond_lp
-        };
-        if eff.is_finite() {
-            if is_single_char {
-                best_eff_single = best_eff_single.max(eff);
-            } else {
-                best_eff_multi = best_eff_multi.max(eff);
-            }
-        }
-        eff_scores.push(eff);
-    }
-
-    let best_eff = best_eff_single.max(best_eff_multi);
-    if !best_eff.is_finite() {
-        return false;
-    }
-
-    // 当所有候选在当前语境下均处于 OOD 极低概率区（如 `best_cond < -6.5`）时，线性衰减重排权重，
-    // 防止模型未见过的新词/专名（如「九键也支持 + 滑行」）被无意义噪点踢下首位。
-    let confidence = if use_pmi {
-        ((best_cond + 7.4) / 1.8).clamp(0.18, 1.0)
-    } else {
-        1.0
-    };
-    // 无前文且仅拼出 2 字短词（如两笔合词「倒霉」「草莓」）时，静态词典整词先验远比字符 LM 的空前文概率可靠，
-    // 收敛其 LM 权重以免常见拆字（如「但没」）压倒整词（如「倒霉」）；
-    // 3 字及以上整句或带前文时启用完整语义流畅度权重，并按句长放大正差值 `delta` 以抵消 `1/N` 对尾词差异的稀释。
-    let leader_chars = words
-        .first()
-        .map(|w| w.chars().count())
-        .unwrap_or(0);
-    let (weight, max_pen) = if use_pmi {
-        (NEURAL_PMI_WEIGHT * confidence, NEURAL_PMI_MAX_PEN * confidence)
-    } else if !has_context && leader_chars <= 2 {
-        (0.32, 1.20)
-    } else {
-        let len_gain = ((leader_chars.max(2) as f32) / 2.5).powf(0.45).clamp(1.0, 1.50);
-        (NEURAL_SENTENCE_WEIGHT * len_gain, NEURAL_SENTENCE_MAX_PEN)
-    };
-
-    // 单笔 PMI 模式下按「单字组」与「多字组」各自锚定最优 `best_eff`：
-    // 字符级 LM 的 `mean_log_probabilities` 在多字词上包含词内高确定转移 `log P(c2|c1) ≈ -0.4`，
-    // 若跨单/多字直接求差会给任意双字词（如 `模拟/得分/把你/试过`）凭空注入 ~1.5 分均值优势而劫持单字滑行；
-    // 组内各自求差既完整保留 24 组多字词 PMI 消歧与单字同音/异音语境消歧，又消除跨字长均值偏差。
-    for (&cand_idx, &eff) in eligible_indices.iter().zip(eff_scores.iter()) {
-        if eff.is_finite() {
-            let group_best = if use_pmi {
-                if candidates[cand_idx].word.chars().count() <= 1 {
-                    best_eff_single
-                } else {
-                    best_eff_multi
-                }
-            } else {
-                best_eff
-            };
-            let delta = (group_best - eff).max(0.0);
-            let pen = (delta * weight).min(max_pen);
-            candidates[cand_idx].joint_score += pen;
-        }
+    for (&cand_idx, &pen) in eligible_indices.iter().zip(penalties.iter()) {
+        candidates[cand_idx].joint_score += pen;
     }
     // 未进入本轮打分池的尾部候选按最大神经惩罚上界对齐，防止被挤到本轮最差竞争词之前。
-    let tail_bump = max_pen * 0.5;
     let mut in_pool = [false; 64];
     for &idx in &eligible_indices {
         if idx < in_pool.len() {
@@ -410,6 +223,8 @@ pub(super) fn expand_fuzzy_glide_readings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lattice::neural::MAX_RERANK_PATHS;
+    use crate::ordering::SentenceScorer;
     use crate::types::fuzzy_rule;
 
     #[test]

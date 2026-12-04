@@ -155,6 +155,10 @@ pub(super) struct InputSession {
     pub glide_lattice: Option<Box<super::glide::GlideStrokeLattice>>,
     /// 当前输入尝试中被用户退格或取消拒绝的滑行读音/跨笔组合，避免紧随其后重滑时反复冒出同一误判（成功选词上屏后清空）。
     pub rejected_glide_readings: Option<Box<Vec<String>>>,
+    /// 26 键滑行无宿主共享 `SentenceScorer` 时的内置键盘神经模型惰性缓存（宿主已挂载 ONNX 时保持 `None`，零额外内存）。
+    pub glide_lm_keyboard: Option<Option<crate::lattice::neural::NeuralReranker>>,
+    /// 26 键滑行贝叶斯 PMI 无条件对数概率会话缓存（上限 512 槽，避免重复推理空上文 `log P(w|"")`）。
+    pub glide_lm_uncond_cache: std::collections::HashMap<String, f32>,
     /// Caret-prefix decoding (overlays.md §7.6).
     pub prefix_active: bool,
     pub prefix_query_input: String,
@@ -293,6 +297,8 @@ impl InputSession {
             glide_user_lexicon: super::glide::UserGlideLexiconCache::default(),
             glide_lattice: None,
             rejected_glide_readings: None,
+            glide_lm_keyboard: None,
+            glide_lm_uncond_cache: std::collections::HashMap::new(),
             prefix_active: false,
             prefix_query_input: String::new(),
             prefix_candidates: Vec::new(),

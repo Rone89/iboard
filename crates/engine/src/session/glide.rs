@@ -2,6 +2,7 @@
 
 mod composition;
 mod contractions;
+mod lattice;
 mod ranking;
 mod rerank;
 mod segments;
@@ -377,7 +378,34 @@ impl InputSession {
             self.glide_lattice = None;
         }
         let caret = remaining.len();
-        Some(self.replace_editing_text(&remaining, caret))
+        let res = self.replace_editing_text(&remaining, caret);
+        // 弹出末笔后若剩余仍为 2–6 笔纯全拼滑行，重跑全局词网格恢复上一状态候选，保证逐笔退格与先前候选一致。
+        if res.handled && self.scheme() == SchemeType::Quanpin {
+            if let Some(trial) = self.extract_pure_quanpin_lattice_segments(None) {
+                if trial.len() >= 2 {
+                    let lattice_res = self.run_quanpin_multi_stroke_lattice(&trial, 16, true);
+                    if let Some(best_path) = lattice_res.first() {
+                        let base_candidates = self.candidates().to_vec();
+                        let mut merged: Vec<WordItem> =
+                            Vec::with_capacity(lattice_res.len() + base_candidates.len());
+                        for item in &lattice_res {
+                            if !merged.iter().any(|w| w.word == item.row.word) {
+                                merged.push(item.row.clone());
+                            }
+                        }
+                        for row in &base_candidates {
+                            if !merged.iter().any(|w| w.word == row.word) {
+                                merged.push(row.clone());
+                            }
+                        }
+                        let _ = best_path;
+                        let key = self.raw_with_cases().to_owned();
+                        self.glide_candidates = Some((key, merged));
+                    }
+                }
+            }
+        }
+        Some(res)
     }
 
     /// 对近期被用户退格/取消拒绝的读音施加温和代价惩罚，帮助歧义词对（如 `zaina` vs `zaima`）在重滑时自然翻盘。
@@ -922,41 +950,43 @@ impl InputSession {
         let mut bin_weight_floor = None;
         if let Some(bin_ref) = bin.as_deref().filter(|b| b.english_entry_count() > 0) {
             bin_weight_floor = bin_ref.english_weight_floor();
-            for &initial in &starting_en {
-                if !initial.is_ascii_lowercase() {
-                    continue;
-                }
-                let first = usize::from(initial - b'a');
-                for last in 0..26usize {
-                    if (end_mask & (1u32 << last)) == 0 {
-                        continue;
+            // 按首尾距键心平方和升序扫描英文双端分桶，动态维护无损上界 `best_en_geom + 12.5`
+            //（下游 `ceiling = best + 10.0`，留足 2.5 频度归一化余量），跳过大量远离落点的 DTW 计算。
+            let mut best_en_geom = f32::INFINITY;
+            for (first, last) in matcher.english_bucket_pairs_sorted() {
+                let mut last_word = String::new();
+                let mut last_cost: Option<f32> = None;
+                bin_ref.for_each_english_bucket(first, last, |word, display, weight, mask, entry_last| {
+                    if !matcher.matches_lexicon_masks(mask, entry_last) {
+                        return;
                     }
-                    let mut last_word = String::new();
-                    let mut last_cost: Option<f32> = None;
-                    bin_ref.for_each_english_bucket(first, last, |word, display, weight, mask, entry_last| {
-                        if !matcher.matches_lexicon_masks(mask, entry_last) {
-                            return;
-                        }
-                        let cost = if word == last_word {
-                            last_cost
+                    let cost = if word == last_word {
+                        last_cost
+                    } else {
+                        last_word.clear();
+                        last_word.push_str(word);
+                        let cap = if best_en_geom.is_finite() {
+                            best_en_geom + 12.5
                         } else {
-                            last_word.clear();
-                            last_word.push_str(word);
-                            last_cost = matcher.score_english_dual(word, mode);
-                            last_cost
+                            f32::INFINITY
                         };
-                        if let Some(cost) = cost {
-                            let row = WordItem::new(
-                                word,
-                                display,
-                                weight,
-                                CandidateSource::EnglishDictionary,
-                                "",
-                            );
-                            english.push((word.to_owned(), row, cost));
+                        last_cost = matcher.score_english_dual_bounded(word, mode, cap);
+                        if let Some(c) = last_cost {
+                            best_en_geom = best_en_geom.min(c);
                         }
-                    });
-                }
+                        last_cost
+                    };
+                    if let Some(cost) = cost {
+                        let row = WordItem::new(
+                            word,
+                            display,
+                            weight,
+                            CandidateSource::EnglishDictionary,
+                            "",
+                        );
+                        english.push((word.to_owned(), row, cost));
+                    }
+                });
             }
         } else {
             self.queries
@@ -1349,7 +1379,11 @@ impl InputSession {
         result
     }
 
-    /// 采集单笔滑行前若干条相近读音的完整覆盖中文候选批次，供 `preview_glide` 与 `glide` 复用，避免重复查询词典。
+    /// 采集单笔滑行前若干条相近读音的完整覆盖中文候选批次，供 `preview_glide` 与 `glide` 复用。
+    ///
+    /// 对常规 26 键全拼（无激活辅助码与模糊音）优先用单次 `quanpin_exact_rows_for_keys` 批量查词，
+    /// 避免对 5 条读音重复触发完整词网格与神经整句解码（把单笔查词耗时从 ~15 ms 压低至 `< 1 ms`）；
+    /// 仅对词典无精确整词命中的读音（如词表外多词短语）回退到 `query_raw_candidates`。
     fn collect_single_stroke_batches(
         &mut self,
         scheme: SchemeType,
@@ -1360,14 +1394,86 @@ impl InputSession {
             return Vec::new();
         };
         let cost_ceiling = best_cost + rerank::RERANK_COST_MARGIN;
-        let mut batches: Vec<rerank::ReadingCandidateBatch> =
-            Vec::with_capacity(rerank::MAX_RERANK_READINGS);
-        for (idx, hyp) in ranked
+        let selected: Vec<&GlideHypothesis> = ranked
             .iter()
             .filter(|h| h.cost <= cost_ceiling)
             .take(rerank::MAX_RERANK_READINGS)
-            .enumerate()
-        {
+            .collect();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let fast_quanpin = scheme == SchemeType::Quanpin
+            && fuzzy.rules == 0
+            && !self.has_active_helpcode()
+            && !self.single_character_only;
+        if fast_quanpin {
+            let mut per_reading_keys: Vec<Vec<String>> = Vec::with_capacity(selected.len());
+            let mut unique_keys: Vec<String> = Vec::with_capacity(selected.len() * 2);
+            for hyp in &selected {
+                let keys = quanpin_syllable_keys(&hyp.letters, 2);
+                for k in &keys {
+                    if !unique_keys.iter().any(|e| e == k) {
+                        unique_keys.push(k.clone());
+                    }
+                }
+                per_reading_keys.push(keys);
+            }
+            let exact_map = if unique_keys.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.engine
+                    .quanpin_exact_rows_for_keys(&unique_keys, rerank::PRIMARY_POOL_DEPTH + 4)
+            };
+            let mut batches: Vec<rerank::ReadingCandidateBatch> =
+                Vec::with_capacity(selected.len());
+            for (idx, (hyp, keys)) in selected.iter().zip(per_reading_keys.iter()).enumerate() {
+                let mut rows: Vec<WordItem> = Vec::new();
+                for key in keys {
+                    if let Some(dict_rows) = exact_map.get(key) {
+                        for dr in dict_rows {
+                            if !rows.iter().any(|r| r.word.as_ref() == dr.value.as_str()) {
+                                let mut item = WordItem::new(
+                                    dr.key.as_str(),
+                                    dr.value.as_str(),
+                                    dr.weight,
+                                    CandidateSource::Database,
+                                    dr.key.as_str(),
+                                );
+                                item.scheme = SchemeType::Quanpin;
+                                rows.push(item);
+                            }
+                        }
+                    }
+                }
+                rows.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.word.cmp(&b.word)));
+                // 词典无精确整词（如词表外多词短语「早上好」「谷歌邮箱」）时，仅对该读音回退完整整句解码。
+                if rows.is_empty() && idx < 2 {
+                    let raw_rows = self
+                        .engine
+                        .query_raw_candidates(&hyp.letters, &hyp.letters);
+                    let mut complete_rows: Vec<WordItem> = raw_rows
+                        .iter()
+                        .filter(|row| complete_glide_candidate(scheme, row, &hyp.letters, fuzzy))
+                        .cloned()
+                        .collect();
+                    if complete_rows.is_empty() && idx == 0 {
+                        complete_rows = raw_rows;
+                    }
+                    rows = complete_rows;
+                }
+                if !rows.is_empty() {
+                    batches.push(rerank::ReadingCandidateBatch {
+                        reading: hyp.letters.clone(),
+                        reading_cost: hyp.cost,
+                        rows,
+                    });
+                }
+            }
+            return batches;
+        }
+        let mut batches: Vec<rerank::ReadingCandidateBatch> =
+            Vec::with_capacity(selected.len());
+        for (idx, hyp) in selected.into_iter().enumerate() {
             let raw_rows = self
                 .engine
                 .query_raw_candidates(&hyp.letters, &hyp.letters);
@@ -1390,13 +1496,45 @@ impl InputSession {
         batches
     }
 
-    /// 对已采集的读音批次执行跨拼音汉字候选联合重排。
+    /// 懒加载 26 键滑行兜底内置键盘神经模型（仅当未挂载宿主共享 `SentenceScorer` 且启用 `neural_keyboard` 时生效）。
+    fn ensure_glide_lm_keyboard(&mut self) {
+        if self.engine.sentence_scorer().is_some()
+            || !self.engine.sentence_association_options().neural_keyboard
+        {
+            return;
+        }
+        if self.glide_lm_keyboard.is_none() {
+            let path = self.paths.resource(crate::assets::NEURAL_MODEL_KEYBOARD);
+            let reranker = crate::lattice::neural::shared_sentence_model(&path).map(|model| {
+                crate::lattice::neural::NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+            });
+            self.glide_lm_keyboard = Some(reranker);
+        }
+    }
+
+    /// 拼接当前会话的完整前文语境（宿主 `rescoring_context` + 最近刚上屏词 `extra_context`）。
+    fn combined_glide_neural_context(&self, extra_context: Option<&str>) -> String {
+        let mut combined = String::new();
+        let rc = self.engine.rescoring_context();
+        if !rc.is_empty() {
+            combined.push_str(rc);
+        }
+        if let Some(extra) = extra_context {
+            if !extra.is_empty() && !combined.ends_with(extra) {
+                combined.push_str(extra);
+            }
+        }
+        combined
+    }
+
+    /// 对已采集的读音批次执行跨拼音汉字候选联合重排（可选融合共享 ONNX / 键盘神经模型贝叶斯 PMI）。
     fn run_cross_pinyin_rerank(
-        &self,
+        &mut self,
         scheme: SchemeType,
         batches: &[rerank::ReadingCandidateBatch],
         extra_context: Option<&str>,
         external_scored: bool,
+        use_neural_lm: bool,
     ) -> Option<rerank::CrossPinyinRerankOutcome> {
         if batches.is_empty() {
             return None;
@@ -1406,14 +1544,129 @@ impl InputSession {
         } else {
             rerank::RerankProfile::GEOMETRIC
         };
+        let combined_ctx = if use_neural_lm {
+            self.combined_glide_neural_context(extra_context)
+        } else {
+            String::new()
+        };
+        let want_lm = use_neural_lm
+            && !combined_ctx.trim().is_empty()
+            && (self.engine.sentence_scorer().is_some()
+                || self.engine.sentence_association_options().neural_keyboard);
+        if want_lm {
+            self.ensure_glide_lm_keyboard();
+        }
         let engine = &self.engine;
-        rerank::rerank_cross_pinyin_candidates(batches, profile, |words| {
-            if scheme == SchemeType::Quanpin {
-                engine.quanpin_context_log_bonuses(words, extra_context)
-            } else {
-                vec![0.0; words.len()]
+        let mut backend = if !want_lm {
+            None
+        } else if let Some(scorer) = engine.sentence_scorer() {
+            Some(crate::glide_lm::GlideLmBackend::Scorer(scorer))
+        } else {
+            self.glide_lm_keyboard
+                .as_mut()
+                .and_then(Option::as_mut)
+                .map(crate::glide_lm::GlideLmBackend::Reranker)
+        };
+        let uncond_cache = &mut self.glide_lm_uncond_cache;
+        let neural_arg = backend
+            .as_mut()
+            .map(|b| (combined_ctx.as_str(), b, uncond_cache));
+        rerank::rerank_cross_pinyin_candidates_with_lm(
+            batches,
+            profile,
+            |words| {
+                if scheme == SchemeType::Quanpin {
+                    engine.quanpin_context_log_bonuses(words, extra_context)
+                } else {
+                    vec![0.0; words.len()]
+                }
+            },
+            neural_arg,
+        )
+    }
+
+    /// 若当前活跃组字为纯连续全拼滑行（`1..MAX_QUANPIN_LATTICE_STROKES` 笔、光标在尾、无点按段、无模糊音/辅助码），
+    /// 提取各笔段的词网格备选，并可选追加新的一笔，供 2–6 笔全局词网格（`preview_glide` / `glide` / `pop_last_glide_stroke`）共用。
+    fn extract_pure_quanpin_lattice_segments(
+        &self,
+        new_stroke_alts: Option<&[(String, f32)]>,
+    ) -> Option<Vec<lattice::QuanpinStrokeSegment>> {
+        if self.scheme() != SchemeType::Quanpin
+            || self.has_active_helpcode()
+            || self.single_character_only
+            || self.engine.fuzzy_pinyin_options().rules != 0
+            || !self.lattice_matches_active_tail()
+        {
+            return None;
+        }
+        let gl = self.glide_lattice.as_deref()?;
+        if gl.segments.is_empty() {
+            return None;
+        }
+        let total = gl.segments.len() + usize::from(new_stroke_alts.is_some());
+        if !(2..=lattice::MAX_QUANPIN_LATTICE_STROKES).contains(&total) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total);
+        for seg in &gl.segments {
+            let GlideSegment::Stroke { node, .. } = seg else {
+                return None;
+            };
+            if node.is_shuangpin || node.alternatives.is_empty() {
+                return None;
             }
-        })
+            let s = lattice::build_quanpin_stroke_segment(&node.alternatives);
+            if s.options.is_empty() {
+                return None;
+            }
+            out.push(s);
+        }
+        if let Some(alts) = new_stroke_alts {
+            let s = lattice::build_quanpin_stroke_segment(alts);
+            if s.options.is_empty() {
+                return None;
+            }
+            out.push(s);
+        }
+        Some(out)
+    }
+
+    /// 执行 26 键 2–6 笔全局词网格 Viterbi 与可选神经整句终审。
+    fn run_quanpin_multi_stroke_lattice(
+        &mut self,
+        segments: &[lattice::QuanpinStrokeSegment],
+        limit: usize,
+        use_neural_lm: bool,
+    ) -> Vec<lattice::QuanpinLatticeResult> {
+        let glide_bin = self.glide_lexicon_bin();
+        if use_neural_lm {
+            self.ensure_glide_lm_keyboard();
+        }
+        let engine = &self.engine;
+        let rescoring_context = engine.rescoring_context().to_owned();
+        let rejected = self.rejected_glide_readings.as_deref().map(Vec::as_slice);
+        let lm_backend = if !use_neural_lm {
+            None
+        } else if let Some(scorer) = engine.sentence_scorer() {
+            Some(crate::glide_lm::GlideLmBackend::Scorer(scorer))
+        } else {
+            self.glide_lm_keyboard
+                .as_mut()
+                .and_then(Option::as_mut)
+                .map(crate::glide_lm::GlideLmBackend::Reranker)
+        };
+        let uncond_cache = &mut self.glide_lm_uncond_cache;
+        lattice::decode_quanpin_multi_stroke_lattice(
+            segments,
+            glide_bin.as_deref(),
+            &rescoring_context,
+            rejected,
+            lm_backend,
+            uncond_cache,
+            limit,
+            |keys, per_key| engine.quanpin_exact_rows_for_keys(keys, per_key),
+            |words, extra| engine.quanpin_context_log_bonuses(words, extra),
+        )
     }
 
     /// 对单笔滑行（无未上屏前缀）的前若干条相近读音执行跨拼音汉字候选联合重排，
@@ -1425,9 +1678,10 @@ impl InputSession {
         fuzzy: FuzzyPinyinOptions,
         extra_context: Option<&str>,
         external_scored: bool,
+        use_neural_lm: bool,
     ) -> Option<rerank::CrossPinyinRerankOutcome> {
         let batches = self.collect_single_stroke_batches(scheme, ranked, fuzzy);
-        self.run_cross_pinyin_rerank(scheme, &batches, extra_context, external_scored)
+        self.run_cross_pinyin_rerank(scheme, &batches, extra_context, external_scored, use_neural_lm)
     }
 
     /// 只读实时预览：使用快速预览档（`GlideDecodeMode::Preview`）解码当前滑行轨迹并查询顶栏候选，
@@ -1452,9 +1706,14 @@ impl InputSession {
         let fuzzy = self.engine.fuzzy_pinyin_options();
         let calibrated = self.glide_calibrator.apply(keyboard);
         let (extra_context, prefix_syllables) = self.active_glide_context();
-        let (ranked, external_scored) = if scheme == SchemeType::Shuangpin {
+        let has_context = !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
+        let (geom_costs, ranked, external_scored) = if scheme == SchemeType::Shuangpin {
             let matcher = ShuangpinGlideMatcher::new(&calibrated, points)?;
             let hypotheses = self.decode_shuangpin_merged(&matcher, GlideDecodeMode::Preview);
+            let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                .iter()
+                .map(|h| (h.letters.clone(), h.cost))
+                .collect();
             let profile = self.profile;
             let engine = &self.engine;
             let ranked = rank_shuangpin_by_dictionary_with_prefix(
@@ -1463,7 +1722,7 @@ impl InputSession {
                 prefix_syllables.as_deref(),
                 |keys| engine.shuangpin_best_weights_with_context(keys, extra_context.as_deref()),
             );
-            (ranked, false)
+            (geom_costs, ranked, false)
         } else {
             let (cleaned_external, has_real_scores) =
                 sanitize_external_readings_with_scores(external_readings, external_scores);
@@ -1472,9 +1731,20 @@ impl InputSession {
                     .into_iter()
                     .map(|(letters, cost)| GlideHypothesis { letters, cost })
                     .collect();
+                let ext_geom: std::collections::HashMap<String, f32> = external_hyps
+                    .iter()
+                    .map(|h| (h.letters.clone(), h.cost))
+                    .collect();
                 let engine = &self.engine;
                 let calibrator = &self.glide_calibrator;
-                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let bonus_fn = |key: &str| {
+                    let b = calibrator.word_bonus(key);
+                    if has_context {
+                        (b * 0.30).min(0.45)
+                    } else {
+                        b
+                    }
+                };
                 let opts = GlideRankOptions {
                     prefix_syllables: prefix_syllables.as_deref(),
                     fuzzy,
@@ -1488,13 +1758,24 @@ impl InputSession {
                 let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
                 });
-                (ranked, has_real_scores)
+                (ext_geom, ranked, has_real_scores)
             } else {
                 let matcher = GlideMatcher::new(&calibrated, points)?;
                 let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Preview);
+                let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                    .iter()
+                    .map(|h| (h.letters.clone(), h.cost))
+                    .collect();
                 let engine = &self.engine;
                 let calibrator = &self.glide_calibrator;
-                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let bonus_fn = |key: &str| {
+                    let b = calibrator.word_bonus(key);
+                    if has_context {
+                        (b * 0.30).min(0.45)
+                    } else {
+                        b
+                    }
+                };
                 let opts = GlideRankOptions {
                     prefix_syllables: prefix_syllables.as_deref(),
                     fuzzy,
@@ -1504,16 +1785,39 @@ impl InputSession {
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
                 });
-                (ranked, false)
+                (geom_costs, ranked, false)
             }
         };
         const PREVIEW_LIMIT: usize = 9;
+        // 连续多笔全拼滑行预览：复用 2–6 笔全局词网格（拖动预览跳过神经推理以保帧率，与九键同策略）。
+        if self.has_composition() && scheme == SchemeType::Quanpin {
+            let curr_alts: Vec<(String, f32)> = ranked
+                .iter()
+                .take(MAX_LATTICE_ALTERNATIVES)
+                .map(|h| {
+                    let g = geom_costs.get(&h.letters).copied().unwrap_or(h.cost);
+                    (h.letters.clone(), g)
+                })
+                .collect();
+            if let Some(trial) = self.extract_pure_quanpin_lattice_segments(Some(&curr_alts)) {
+                let lattice_res = self.run_quanpin_multi_stroke_lattice(&trial, PREVIEW_LIMIT, false);
+                if let Some(best_path) = lattice_res.first() {
+                    let reading = best_path.row.canonical_pinyin.to_string();
+                    let words: Vec<String> = lattice_res
+                        .into_iter()
+                        .map(|item| item.row.word.to_string())
+                        .collect();
+                    return Some((reading, words));
+                }
+            }
+        }
         if let Some(outcome) = self.rerank_single_stroke_for_display(
             scheme,
             &ranked,
             fuzzy,
             extra_context.as_deref(),
             external_scored,
+            true,
         ) {
             let reading = outcome
                 .candidates
@@ -1607,6 +1911,7 @@ impl InputSession {
         let fuzzy = self.engine.fuzzy_pinyin_options();
         let calibrated = self.glide_calibrator.apply(keyboard);
         let (extra_context, prefix_syllables) = self.active_glide_context();
+        let has_context = !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
         let prefix_before_glide = had_composition.then(|| self.raw_with_cases().to_owned());
         let (geom_costs, mut ranked, external_scored) = if scheme == SchemeType::Shuangpin {
             if let Some(matcher) = ShuangpinGlideMatcher::new(&calibrated, points) {
@@ -1643,7 +1948,14 @@ impl InputSession {
                 let ranked_external = {
                     let engine = &self.engine;
                     let calibrator = &self.glide_calibrator;
-                    let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                    let bonus_fn = |key: &str| {
+                        let b = calibrator.word_bonus(key);
+                        if has_context {
+                            (b * 0.30).min(0.45)
+                        } else {
+                            b
+                        }
+                    };
                     let opts = GlideRankOptions {
                         prefix_syllables: prefix_syllables.as_deref(),
                         fuzzy,
@@ -1680,7 +1992,14 @@ impl InputSession {
                         .collect();
                     let engine = &self.engine;
                     let calibrator = &self.glide_calibrator;
-                    let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                    let bonus_fn = |key: &str| {
+                        let b = calibrator.word_bonus(key);
+                        if has_context {
+                            (b * 0.30).min(0.45)
+                        } else {
+                            b
+                        }
+                    };
                     let opts = GlideRankOptions {
                         prefix_syllables: prefix_syllables.as_deref(),
                         fuzzy,
@@ -1702,7 +2021,14 @@ impl InputSession {
                     .collect();
                 let engine = &self.engine;
                 let calibrator = &self.glide_calibrator;
-                let bonus_fn = |key: &str| calibrator.word_bonus(key);
+                let bonus_fn = |key: &str| {
+                    let b = calibrator.word_bonus(key);
+                    if has_context {
+                        (b * 0.30).min(0.45)
+                    } else {
+                        b
+                    }
+                };
                 let opts = GlideRankOptions {
                     prefix_syllables: prefix_syllables.as_deref(),
                     fuzzy,
@@ -1733,12 +2059,32 @@ impl InputSession {
                 &batches,
                 extra_context.as_deref(),
                 external_scored,
+                true,
             );
             (batches, reranked)
         } else {
             (Vec::new(), None)
         };
-        let backtrack = if had_composition {
+        // 2–6 笔纯连续全拼滑行优先走全局词网格 + 共享神经整句终审；其余（双拼/点滑混合/模糊音）沿用相邻 2 笔回溯。
+        let multi_lattice = if had_composition && scheme == SchemeType::Quanpin {
+            let curr_alts: Vec<(String, f32)> = ranked
+                .iter()
+                .take(MAX_LATTICE_ALTERNATIVES)
+                .map(|h| {
+                    let g = geom_costs.get(&h.letters).copied().unwrap_or(h.cost);
+                    (h.letters.clone(), g)
+                })
+                .collect();
+            if let Some(trial) = self.extract_pure_quanpin_lattice_segments(Some(&curr_alts)) {
+                let res = self.run_quanpin_multi_stroke_lattice(&trial, 16, true);
+                (!res.is_empty()).then_some(res)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let backtrack = if had_composition && multi_lattice.is_none() {
             self.resolve_cross_stroke_backtrack(
                 scheme,
                 &ranked,
@@ -1749,7 +2095,45 @@ impl InputSession {
             None
         };
         let (chosen_best_letters, chosen_best_cost, result, effective_prefix_before_glide) =
-            if let Some((new_prev_idx, new_prev_sp, chosen_curr_sp)) = backtrack {
+            if let Some(ref lattice_rows) = multi_lattice {
+                let best_path = &lattice_rows[0];
+                let mut rewritten_prefix = String::new();
+                if let Some(gl) = self.glide_lattice.as_mut() {
+                    let prior_len = gl.segments.len();
+                    if best_path.stroke_spellings.len() == prior_len + 1 {
+                        for (idx, seg) in gl.segments.iter_mut().enumerate() {
+                            if let GlideSegment::Stroke { node, .. } = seg {
+                                let sp = &best_path.stroke_spellings[idx];
+                                if &node.chosen_spelling != sp {
+                                    if let Some(pos) =
+                                        node.alternatives.iter().position(|(s, _)| s == sp)
+                                    {
+                                        node.chosen_index = pos;
+                                    }
+                                    node.chosen_spelling = sp.clone();
+                                }
+                            }
+                        }
+                    }
+                    rewritten_prefix = gl.joined_raw();
+                }
+                let chosen_curr_sp = best_path
+                    .stroke_spellings
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| ranked[0].letters.clone());
+                let combined_text = if rewritten_prefix.is_empty() {
+                    chosen_curr_sp.clone()
+                } else {
+                    format!("{rewritten_prefix}'{chosen_curr_sp}")
+                };
+                let res = self.replace_editing_text(&combined_text, combined_text.len());
+                let cost = ranked
+                    .iter()
+                    .find(|h| h.letters == chosen_curr_sp)
+                    .map_or(ranked[0].cost, |h| h.cost);
+                (chosen_curr_sp, cost, res, Some(rewritten_prefix))
+            } else if let Some((new_prev_idx, new_prev_sp, chosen_curr_sp)) = backtrack {
                 let mut rewritten_prefix = String::new();
                 if let Some(lattice) = self.glide_lattice.as_mut() {
                     if let Some(prev) = lattice.last_stroke_mut() {
@@ -1801,28 +2185,49 @@ impl InputSession {
         }
         let prefix_before_glide = effective_prefix_before_glide;
         if !had_composition && result.handled {
-            // 落字后用经 `update_mixed_candidates`（置顶、固定位、动态调频、敏感词后置）处理过的权威候选
-            // 替换胜出读音的批次再生成最终列表，兼顾跨拼音联合重排与会话调频语义。
+            // 落字后检查经 `update_mixed_candidates`（置顶、固定位、动态调频、敏感词后置）处理过的权威候选：
+            // 仅当权威头部与单笔批次发生置顶/调频变化时才重跑重排，否则直接复用首轮（含神经 PMI）结果避免重复推理。
             let base_candidates = self.candidates().to_vec();
             let authoritative_rows: Vec<WordItem> = base_candidates
                 .iter()
                 .filter(|row| complete_glide_candidate(scheme, row, &best.letters, fuzzy))
                 .cloned()
                 .collect();
-            if !authoritative_rows.is_empty() {
+            let head_changed = if let Some(batch) = single_stroke_batches
+                .iter()
+                .find(|b| b.reading == best.letters)
+            {
+                let has_pin = authoritative_rows
+                    .iter()
+                    .take(4)
+                    .any(|r| r.fixed_position == 1);
+                let order_diff = authoritative_rows
+                    .iter()
+                    .take(4)
+                    .map(|r| r.word.as_ref())
+                    .ne(batch.rows.iter().take(4).map(|r| r.word.as_ref()));
+                !authoritative_rows.is_empty() && (has_pin || order_diff)
+            } else {
+                false
+            };
+            let final_rerank = if head_changed {
                 if let Some(batch) = single_stroke_batches
                     .iter_mut()
                     .find(|b| b.reading == best.letters)
                 {
                     batch.rows = authoritative_rows;
                 }
-            }
-            if let Some(reranked) = self.run_cross_pinyin_rerank(
-                scheme,
-                &single_stroke_batches,
-                extra_context.as_deref(),
-                external_scored,
-            ) {
+                self.run_cross_pinyin_rerank(
+                    scheme,
+                    &single_stroke_batches,
+                    extra_context.as_deref(),
+                    external_scored,
+                    true,
+                )
+            } else {
+                single_stroke_rerank
+            };
+            if let Some(reranked) = final_rerank {
                 let mut merged = reranked.candidates;
                 for row in &base_candidates {
                     if !merged.iter().any(|existing| existing.word == row.word) {
@@ -1840,8 +2245,24 @@ impl InputSession {
                 }
             }
         } else if had_composition && result.handled {
-            // 连续滑行第二、第三笔时，同样将代价接近的次优读音拼上原前缀后的高频整词前置到 1..2 位，减少续滑微偏时的整段重打。
-            if let Some(prefix_raw) = prefix_before_glide.filter(|p| !p.is_empty()) {
+            if let Some(lattice_rows) = multi_lattice {
+                let combined_best = self.raw_with_cases().to_owned();
+                let base_candidates = self.candidates().to_vec();
+                let mut merged: Vec<WordItem> =
+                    Vec::with_capacity(lattice_rows.len() + base_candidates.len());
+                for item in lattice_rows {
+                    if !merged.iter().any(|existing| existing.word == item.row.word) {
+                        merged.push(item.row);
+                    }
+                }
+                for row in &base_candidates {
+                    if !merged.iter().any(|existing| existing.word == row.word) {
+                        merged.push(row.clone());
+                    }
+                }
+                self.glide_candidates = Some((combined_best, merged));
+            } else if let Some(prefix_raw) = prefix_before_glide.filter(|p| !p.is_empty()) {
+                // 双拼或点按+滑行混合续滑：将代价接近的次优读音拼上原前缀后的高频整词前置到 1..2 位，减少续滑微偏时的整段重打。
                 let combined_best = self.raw_with_cases().to_owned();
                 let mut merged = self.candidates().to_vec();
                 let mut insert_at = merged.len().min(1);
