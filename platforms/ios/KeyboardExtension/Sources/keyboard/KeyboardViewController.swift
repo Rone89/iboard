@@ -152,7 +152,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var activeCandidateSelectionIndex: Int?
   private var activeCandidateSelectionConverting = false
   private var pendingPreviousStripSnapshot: CandidateStripSnapshot?
+  private var pendingLateCandidateRefresh = false
   private let candidateTransitionAnimator = CandidateStripTransitionAnimator()
+  private let topStripModeTransitionController = TopStripModeTransitionController()
   private var candidateTransitionStyle = CandidateTransitionPreference.style
   private var candidateSelectionConfig = CandidateSelectionPreference.current
   private let candidateEmptySpacer = UIView()
@@ -320,8 +322,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var handwritingResults: [String] = []
   private var handwritingActionHeight: NSLayoutConstraint?
   private var candidatePanel: KeyboardCandidatePanelView?
-  /// 收起候选面板时的瞬时视觉快照：模型态立即卸载面板、恢复按键可点，快照仅负责平滑淡出。
-  private weak var closingCandidatePanelSnapshot: UIView?
+  /// 展开候选面板实景快收、交互下拉阻尼与九键侧栏浮现控制器。
+  private let candidatePanelTransitionController = CandidatePanelTransitionController()
   /// 主键盘布局切换退场/入场动画器（防止九键与 26 键等切换时字符漂移与叠影）。
   private let layoutTransitionAnimator = KeyboardLayoutTransitionAnimator()
   private var lastLayoutVisualMode: KeyboardLayoutVisualMode?
@@ -526,7 +528,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 14 键和 18 键第三排最左的键：组字时是「分词」，送 `'`；空闲时是「符」，打开符号面板，与九键的 1 键相同。
   private var letterGridSeparatorButtons: [UIButton] = []
   /// 14 键的拼音选择条：挂在读音行右侧，横向滚动，不盖住候选行。九键的拼音条仍在网格左侧的侧栏里。
-  private let readingSpellingScrollView = UIScrollView()
+  private let readingSpellingScrollView = EdgeFadingScrollView(axis: .horizontal, preset: .compactSyllable)
   private let readingSpellingStack = UIStackView()
   private var readingSpellingButtons: [UIButton] = []
   /// 拼音选择条显示时给它留的最小宽度，读音再长也不会把它挤没；隐藏时停用，读音照旧占满这一行。
@@ -1783,9 +1785,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     clearUndoDeleteShortcut()
     stopGlideLivePreview()
     pendingPreviousStripSnapshot = nil
+    pendingLateCandidateRefresh = false
     activeCandidateSelectionIndex = nil
     candidateSelectionPill.isHidden = true
     candidateTransitionAnimator.reset(buttons: candidateStrip.buttons, selectionPill: candidateSelectionPill)
+    topStripModeTransitionController.reset(
+      shortcutBar: shortcutBar,
+      expandControls: [expandDivider, closePredictionButton, expandCandidatesButton]
+    )
+    candidatePanelTransitionController.reset(sideRailScrollView: spellingScrollView)
     glideUndoTracker.clearAll()
     lastEnglishGlideWord = nil
     nineKeyLastGlideUndo = nil
@@ -2770,17 +2778,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     renderCandidateStrip()
   }
 
-  /// 统一裁决顶栏（工具栏与候选/读音区）的互斥可见性。
-  private func syncTopStripVisibility() {
-    let showsCandidates = stripShowsCandidates
+  /// 统一裁决顶栏（工具栏与候选/读音区）的互斥可见性，并在模式切换时施加与 Y 键盘对齐的双向过渡动效。
+  private func syncTopStripVisibility(previousStripSnapshot: CandidateStripSnapshot? = nil) {
     // 工具栏内容可以隐藏，但 iOS 键盘扩展不能在组字开始和结束时改变顶栏高度；否则 UIKit 会重排键盘，表现为键盘抖动，严重时还会重新选择输入法。
-    let hideShortcutBar = showsCandidates || toolbarRowHidden
-    if shortcutBar.isHidden != hideShortcutBar { shortcutBar.isHidden = hideShortcutBar }
-    let hideCandidateContent = !showsCandidates
-    if readingRow.isHidden != hideCandidateContent { readingRow.isHidden = hideCandidateContent }
-    if let candidateContent, candidateContent.isHidden != hideCandidateContent {
-      candidateContent.isHidden = hideCandidateContent
-    }
+    topStripModeTransitionController.syncMode(
+      showsCandidates: stripShowsCandidates,
+      toolbarRowHidden: toolbarRowHidden,
+      container: compositionContainer,
+      shortcutBar: shortcutBar,
+      readingRow: readingRow,
+      candidateContent: candidateContent,
+      candidateScrollView: candidateScrollView,
+      previousStripSnapshot: previousStripSnapshot,
+      style: candidateTransitionStyle
+    )
   }
 
   /// 节流并自适应合并的滑行实时预览：
@@ -4926,6 +4937,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       updateNineKeyStripSpellingBar()
     }
     let inReadingRow = readingRowCarriesSpellings
+    candidatePanelTransitionController.syncSideSpellingRail(
+      carriesSpellings: sidebarCarriesSpellings,
+      scrollView: spellingScrollView
+    )
     let inputs = SpellingStripInputs(spellings: spellings, inReadingRow: inReadingRow)
     guard appliedSpellingStripInputs != inputs else { return }
     appliedSpellingStripInputs = inputs
@@ -8781,6 +8796,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     expandCandidatesButton.isHidden = true
     let side = Self.expandButtonSide
     expandCandidatesButton.widthAnchor.constraint(equalToConstant: side).isActive = true
+    topStripModeTransitionController.installExpandButtonHighlightIfNeeded(on: expandCandidatesButton)
     var closeConfiguration = configuration
     closeConfiguration.image = KeyboardIcon.candidateClose.image(pointSize: Self.expandIconSide)
     closePredictionButton.configuration = closeConfiguration
@@ -8811,7 +8827,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 候选栏下滑交互式渐显展开候选网格，已展开时上滑收起。
+  /// 候选栏下滑交互式渐显展开候选网格（含满行程后橡皮筋阻尼与释放初速度继承），已展开时上滑收起。
   @objc private func handleCandidateStripVerticalSwipe(_ recognizer: CandidateStripVerticalSwipeRecognizer) {
     switch recognizer.recognizedDirection {
     case .down:
@@ -8821,16 +8837,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         showCandidatePanel(interactive: true)
         if let panel = candidatePanel {
           let dragDistance = max(90, panel.bounds.height * 0.45)
-          let progress = min(1, max(0, recognizer.translationY / dragDistance))
-          panel.applyInteractiveExpandProgress(progress)
+          let progress = CandidatePanelTransitionController.applyInteractivePull(
+            to: panel,
+            translationY: recognizer.translationY,
+            dragDistance: dragDistance
+          )
           setKeyRowsInteractiveExpandProgress(progress)
           expandCandidatesButton.transform = CGAffineTransform(rotationAngle: .pi * progress)
         }
       case .changed:
         guard let panel = candidatePanel else { return }
         let dragDistance = max(90, panel.bounds.height * 0.45)
-        let progress = min(1, max(0, recognizer.translationY / dragDistance))
-        panel.applyInteractiveExpandProgress(progress)
+        let progress = CandidatePanelTransitionController.applyInteractivePull(
+          to: panel,
+          translationY: recognizer.translationY,
+          dragDistance: dragDistance
+        )
         setKeyRowsInteractiveExpandProgress(progress)
         expandCandidatesButton.transform = CGAffineTransform(rotationAngle: .pi * progress)
       case .ended, .cancelled:
@@ -8845,23 +8867,36 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         let progress = min(1, max(0, recognizer.translationY / dragDistance))
         let shouldOpen = recognizer.state == .ended && (progress >= 0.22 || recognizer.velocityY >= 200)
         if shouldOpen {
-          animateCandidatePanelTransition(animations: {
-            self.setKeyRowsExitState(hidden: true)
-            self.updateExpandRotation()
-            panel.commitExpandTransition()
-          }, completion: { _ in
-            panel.finishExpandTransition()
-          })
+          let remaining = max(0, dragDistance - recognizer.translationY)
+          CandidatePanelTransitionController.animateInteractiveRelease(
+            opening: true,
+            velocityY: recognizer.velocityY,
+            remainingDistance: remaining,
+            animations: {
+              self.setKeyRowsExitState(hidden: true)
+              self.updateExpandRotation()
+              panel.commitExpandTransition()
+            },
+            completion: { _ in
+              panel.finishExpandTransition()
+            }
+          )
         } else {
-          animateCandidatePanelTransition(animations: {
-            panel.applyInteractiveExpandProgress(0)
-            self.setKeyRowsExitState(hidden: false)
-            self.expandCandidatesButton.transform = .identity
-          }, completion: { _ in
-            guard self.candidatePanel === panel else { return }
-            self.closeCandidatePanel(animated: false)
-            self.setKeyRowsCovered(false)
-          })
+          CandidatePanelTransitionController.animateInteractiveRelease(
+            opening: false,
+            velocityY: 0,
+            remainingDistance: recognizer.translationY,
+            animations: {
+              panel.applyInteractiveExpandProgress(0)
+              self.setKeyRowsExitState(hidden: false)
+              self.expandCandidatesButton.transform = .identity
+            },
+            completion: { _ in
+              guard self.candidatePanel === panel else { return }
+              self.closeCandidatePanel(animated: false)
+              self.setKeyRowsCovered(false)
+            }
+          )
         }
       default:
         break
@@ -9335,35 +9370,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     render(session.setNineKeyFilter(singleCharacter: false, strokes: ""))
   }
 
-  private func clearClosingCandidatePanelSnapshot() {
-    guard let snapshot = closingCandidatePanelSnapshot else { return }
-    snapshot.layer.removeAllAnimations()
-    snapshot.removeFromSuperview()
-    closingCandidatePanelSnapshot = nil
-  }
-
-  /// 键区里的按键行由 `closeKeyboardPicker` 末尾随 `keyAreaPanel` 一起恢复，这里只收面板本身和九键面板的状态。
+  /// 键区里的按键行由 `closeKeyboardPicker` 末尾随 `keyAreaPanel` 一起恢复，这里以 `0.162s` 实景快收面板并同步驱动键区弹簧复位。
   private func closeCandidatePanel(clearingNineKeyFilter: Bool = true, animated: Bool = true) {
-    guard let panel = candidatePanel else { return }
-    let shouldAnimateClose = animated && shouldAnimateCandidatePanel && !panel.bounds.isEmpty
-    var snapshotContainer: UIView?
-    if shouldAnimateClose, let containerSuperview = panel.superview,
-       let snapshot = panel.snapshotView(afterScreenUpdates: false) {
-      clearClosingCandidatePanelSnapshot()
-      let wrapper = UIView(frame: panel.frame)
-      wrapper.clipsToBounds = false
-      wrapper.backgroundColor = .clear
-      wrapper.isUserInteractionEnabled = false
-      wrapper.accessibilityElementsHidden = true
-      snapshot.frame = wrapper.bounds
-      wrapper.addSubview(snapshot)
-      containerSuperview.insertSubview(wrapper, aboveSubview: panel)
-      closingCandidatePanelSnapshot = wrapper
-      snapshotContainer = wrapper
-    } else if !animated {
-      clearClosingCandidatePanelSnapshot()
+    guard let panel = candidatePanel else {
+      if !animated { candidatePanelTransitionController.cancelActiveClose() }
+      return
     }
-    panel.removeFromSuperview()
+    let shouldAnimateClose = animated && shouldAnimateCandidatePanel && !panel.bounds.isEmpty
     candidatePanel = nil
     candidatePanelFullSnapshot = nil
     candidatePanelSnapshot = nil
@@ -9379,30 +9392,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     } else {
       updateNineKeyStripSpellingBar()
     }
-    if shouldAnimateClose {
-      let exitTransform = KeyboardCandidatePanelView.hiddenPanelTransform(
-        reduceMotion: UIAccessibility.isReduceMotionEnabled
-      )
-      animateCandidatePanelTransition(animations: {
-        self.setKeyRowsExitState(hidden: false)
-        self.updateExpandRotation()
-        if let snapshot = snapshotContainer?.subviews.first {
-          snapshot.alpha = 0
-          snapshot.transform = exitTransform
+    candidatePanelTransitionController.closeLivePanel(
+      panel,
+      animated: shouldAnimateClose,
+      alongsideKeyRestore: {
+        if shouldAnimateClose {
+          self.animateCandidatePanelTransition(animations: {
+            self.setKeyRowsExitState(hidden: false)
+            self.updateExpandRotation()
+          })
+        } else {
+          self.updateExpandRotation()
         }
-      }, completion: { [weak self, weak snapshotContainer] _ in
-        snapshotContainer?.removeFromSuperview()
-        if self?.closingCandidatePanelSnapshot === snapshotContainer {
-          self?.closingCandidatePanelSnapshot = nil
-        }
-      })
-    } else {
-      updateExpandRotation()
-      snapshotContainer?.removeFromSuperview()
-      if closingCandidatePanelSnapshot === snapshotContainer {
-        closingCandidatePanelSnapshot = nil
       }
-    }
+    )
     UIAccessibility.post(notification: .layoutChanged, argument: expandCandidatesButton)
     if wasNineKeyPanel && clearingNineKeyFilter { clearNineKeyFilter() }
   }
@@ -9412,6 +9415,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       expandCandidatesButton.isHidden = true
       closePredictionButton.isHidden = true
       expandDivider.isHidden = true
+      topStripModeTransitionController.animateExpandControlsVisibilityIfNeeded(
+        expandButton: expandCandidatesButton,
+        closeButton: closePredictionButton,
+        divider: expandDivider,
+        style: candidateTransitionStyle
+      )
       return
     }
     // 只要组字有候选就提供，与设计稿一致。网格列出会话的完整结果，所以会话不持有的列表不提供这个控件：英文联想和手写识别结果。
@@ -9424,6 +9433,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     expandCandidatesButton.isHidden = expandHidden
     closePredictionButton.isHidden = closeHidden
     expandDivider.isHidden = expandHidden && closeHidden
+    let skin = KeyboardTheme.current
+    topStripModeTransitionController.syncExpandButtonHighlightGeometry(
+      on: expandCandidatesButton,
+      tintColor: candidatePalette?.secondary ?? skin.secondary
+    )
+    topStripModeTransitionController.animateExpandControlsVisibilityIfNeeded(
+      expandButton: expandCandidatesButton,
+      closeButton: closePredictionButton,
+      divider: expandDivider,
+      style: candidateTransitionStyle
+    )
   }
 
   /// 联想候选栏上的关闭键：送取消清掉上屏后联想。引擎对联想的取消报已处理，不上屏、不往文档写任何字符（空格会选中高亮的一条），已上屏的词序照旧保留；候选清空后候选条换回工具栏。候选网格开着时先收起，再取消。
@@ -12007,6 +12027,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if visibleCandidates != candidates {
       candidateGlossRequestedGeneration = nil
     }
+    let hasOnlineSourceChange = candidateSources != visibleCandidateSources && (
+      candidateSources.contains(CandidateMarker.cloudSource)
+      || candidateSources.contains(CandidateMarker.aiSource)
+      || visibleCandidateSources.contains(CandidateMarker.cloudPendingSource)
+      || visibleCandidateSources.contains(CandidateMarker.aiPendingSource)
+    )
+    pendingLateCandidateRefresh = !showsEmailSuffixes
+      && !preedit.isEmpty
+      && preedit == visiblePreedit
+      && !visibleCandidates.isEmpty
+      && !candidates.isEmpty
+      && hasOnlineSourceChange
     visiblePreedit = preedit
     visibleCandidates = candidates
     visibleCandidateCodes = showsEmailSuffixes ? [] : candidateCodes
@@ -12105,6 +12137,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         in: candidateScrollView
       )
     pendingPreviousStripSnapshot = nil
+    let isLateRefresh = pendingLateCandidateRefresh
+    pendingLateCandidateRefresh = false
     let previewWords = activeGlidePreviewWords
     let showsGlidePreview = !previewWords.isEmpty
     exitLocalModeButton.isHidden = showsGlidePreview || !isInLocalMode
@@ -12114,7 +12148,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     stripShowsCandidates = showsCandidates
     compositionContainer?.backgroundColor = currentStripBackground(skin)
     compositionContainer?.canvasVisible = showsCandidates && candidateCanvasActive
-    syncTopStripVisibility()
+    syncTopStripVisibility(previousStripSnapshot: previousStripSnapshot)
     updatePreeditButton()
     // 先同步原生九键顶栏拼音行显隐/高度与紧凑顶栏光学样式，再更新词块与选中胶囊，避免词块内边距与胶囊几何滞后一帧。
     let topRowHeightChanged = updateNineKeyStripSpellingBar()
@@ -12264,6 +12298,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       stripVisible: stripVisibleForTransition,
       suppressed: transitionSuppressed,
       isGlidePreview: showsGlidePreview,
+      isLateRefresh: !showsGlidePreview && isLateRefresh,
       selectionPill: candidateSelectionPill,
       selectedIndex: selectedOffset,
       previousStripSnapshot: previousStripSnapshot,
@@ -14236,7 +14271,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 在键区显示 `panel`：位于顶栏之下、按键之上，面板打开期间按键隐藏，透明面板就不会透出它们。工具栏留在上方且可操作，因为关面板靠的就是它的按钮。
   /// `keepsKeyTouches` 为真时键区只是看不见，按着的手指（按住空格说话）照常收到松开和移动；新的触摸落在面板上。
   private func installPanel(_ panel: UIView, keepsKeyTouches: Bool = false, animated: Bool = false) {
-    clearClosingCandidatePanelSnapshot()
+    candidatePanelTransitionController.cancelActiveClose()
     guard let root = keyboardRoot, let topRow = compositionContainer else { return }
     // 面板替换回复面板的方式与替换按键相同。
     if replyKeyboardShown { closeReplyKeyboard() }
@@ -14754,7 +14789,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if keyAreaPanel != nil {
       keyAreaPanel = nil
       keyboardRootMaxHeightConstraint?.isActive = true
-      let fadeKeysIn = animateCandidatePanel && closingCandidatePanelSnapshot != nil
+      let fadeKeysIn = animateCandidatePanel && candidatePanelTransitionController.isClosingPanel
       setKeyRowsCovered(false, hidesImmediately: !fadeKeysIn)
     }
     updateToolbarActiveState()

@@ -170,6 +170,7 @@ final class NineKeyStripSpellingBar: UIView {
   private let itemIdentifierPrefix: String
   private let showsSeparators: Bool
   private let stack = UIStackView()
+  private let selectionCapsuleView = UIView()
   private let readingPrefixLabel = UILabel()
   private let readingPrefixDivider = UIView()
   private let previewLabel = UILabel()
@@ -177,6 +178,7 @@ final class NineKeyStripSpellingBar: UIView {
   private var separators: [UIView] = []
   private var appliedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = []
   private(set) var appliedSelectedIndex: Int?
+  private var capsuleAnimationGeneration: UInt64 = 0
   private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
   private var scrollLeadingAfterPrefixConstraint: NSLayoutConstraint?
 
@@ -196,12 +198,20 @@ final class NineKeyStripSpellingBar: UIView {
 
     scrollView.showsHorizontalScrollIndicator = false
     scrollView.disableEdgeEffects()
+    scrollView.edgeFadePreset = .compactSyllable
     scrollView.backgroundColor = .clear
     if showsSeparators {
       scrollView.contentInset = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: 6)
     }
     scrollView.translatesAutoresizingMaskIntoConstraints = false
     addSubview(scrollView)
+
+    selectionCapsuleView.isHidden = true
+    selectionCapsuleView.isUserInteractionEnabled = false
+    selectionCapsuleView.isAccessibilityElement = false
+    selectionCapsuleView.accessibilityIdentifier = "\(accessibilityIdentifier)_selectionCapsule"
+    selectionCapsuleView.layer.cornerCurve = .continuous
+    scrollView.addSubview(selectionCapsuleView)
 
     stack.axis = .horizontal
     stack.alignment = .center
@@ -286,6 +296,7 @@ final class NineKeyStripSpellingBar: UIView {
     skin: KeyboardTheme,
     palette: CandidatePalette?
   ) {
+    cancelSelectionCapsuleAnimation()
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
     readingPrefixLabel.text = nil
     setReadingPrefixVisible(false)
@@ -299,6 +310,7 @@ final class NineKeyStripSpellingBar: UIView {
 
   /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条。
   func clearPreviewReading() {
+    cancelSelectionCapsuleAnimation()
     readingPrefixLabel.text = nil
     setReadingPrefixVisible(false)
     previewLabel.text = nil
@@ -306,7 +318,15 @@ final class NineKeyStripSpellingBar: UIView {
     if scrollView.isHidden { scrollView.isHidden = false }
   }
 
-  /// 更新横向拼音按钮列表并同步当前皮肤/候选配色：仅 `selectedIndex` 显示胶囊容器，其余项仅展示文字；切换时自动滚动保证选中项可见。
+  private func cancelSelectionCapsuleAnimation() {
+    capsuleAnimationGeneration &+= 1
+    selectionCapsuleView.layer.removeAllAnimations()
+    selectionCapsuleView.alpha = 1
+    selectionCapsuleView.transform = .identity
+    selectionCapsuleView.isHidden = true
+  }
+
+  /// 更新横向拼音按钮列表并同步当前皮肤/候选配色：仅 `selectedIndex` 显示胶囊容器，其余项仅展示文字；切换时胶囊平滑弹簧跟随并自动滚入视口。
   func update(
     items: [NineKeySpellingCyclePolicy.DisplayedItem],
     selectedIndex: Int? = nil,
@@ -333,8 +353,20 @@ final class NineKeyStripSpellingBar: UIView {
       setReadingPrefixVisible(false)
     }
     let listChanged = appliedItems != items
+    let previousSelected = appliedSelectedIndex
     let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
-    let selectionChanged = appliedSelectedIndex != validSelected
+    let selectionChanged = previousSelected != validSelected
+    let previousCapsuleFrame: CGRect? = {
+      if !selectionCapsuleView.isHidden {
+        let liveFrame = selectionCapsuleView.layer.presentation()?.frame ?? selectionCapsuleView.frame
+        if liveFrame.width > 1, liveFrame.height > 1 { return liveFrame }
+      }
+      guard let prev = previousSelected,
+            buttons.indices.contains(prev),
+            !buttons[prev].isHidden else { return nil }
+      let frame = buttons[prev].convert(buttons[prev].bounds, to: scrollView)
+      return (frame.width > 1 && frame.height > 1) ? frame : nil
+    }()
     appliedItems = items
     appliedSelectedIndex = validSelected
 
@@ -355,6 +387,27 @@ final class NineKeyStripSpellingBar: UIView {
     let insets = showsSeparators
       ? NSDirectionalEdgeInsets(top: 2, leading: 13, bottom: 2, trailing: 13)
       : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
+
+    let selectedFill: UIColor
+    let selectedRadius: CGFloat
+    let selectedStrokeWidth: CGFloat
+    let selectedStrokeColor: UIColor?
+    if usesDesktopPalette, let palette {
+      selectedFill = palette.selected
+      selectedRadius = palette.layout?.itemRadius ?? 9
+      selectedStrokeWidth = palette.layout?.borderWidth ?? 1
+      selectedStrokeColor = palette.border
+    } else {
+      selectedFill = skin.keyBackground
+      selectedRadius = showsSeparators ? (skin.isNative ? 11 : 8) : (skin.isNative ? 14 : 9)
+      selectedStrokeWidth = skin.isNative ? 0.5 : 0
+      selectedStrokeColor = skin.isNative ? skin.calloutBorder : nil
+    }
+
+    let canAnimateCapsule = window != nil
+      && !UIAccessibility.isReduceMotionEnabled
+      && selectionChanged
+      && (!listChanged || previousCapsuleFrame != nil)
 
     UIView.performWithoutAnimation {
       for (index, button) in buttons.enumerated() {
@@ -377,17 +430,16 @@ final class NineKeyStripSpellingBar: UIView {
         }
         config.background.customView = nil
         if isSelected {
+          // 浮层胶囊在途动画期间将按钮自身底色压至近透明（仍非 `.clear` 以兼容选中态语义检查），落稳后恢复原底色。
+          config.background.backgroundColor = canAnimateCapsule
+            ? selectedFill.withAlphaComponent(0.001)
+            : selectedFill
+          config.background.cornerRadius = selectedRadius
+          config.background.strokeWidth = canAnimateCapsule ? 0 : selectedStrokeWidth
+          config.background.strokeColor = canAnimateCapsule ? nil : selectedStrokeColor
           if usesDesktopPalette, let palette {
-            config.background.backgroundColor = palette.selected
-            config.background.cornerRadius = palette.layout?.itemRadius ?? 9
-            config.background.strokeWidth = palette.layout?.borderWidth ?? 1
-            config.background.strokeColor = palette.border
             config.baseForegroundColor = palette.selectedText ?? palette.accent
           } else {
-            config.background.backgroundColor = skin.keyBackground
-            config.background.cornerRadius = showsSeparators ? (skin.isNative ? 11 : 8) : (skin.isNative ? 14 : 9)
-            config.background.strokeWidth = skin.isNative ? 0.5 : 0
-            config.background.strokeColor = skin.isNative ? skin.calloutBorder : nil
             config.baseForegroundColor = skin.keyForeground
           }
         } else {
@@ -411,14 +463,26 @@ final class NineKeyStripSpellingBar: UIView {
           if separator.isHidden == visible { separator.isHidden = !visible }
           if visible {
             separator.backgroundColor = separatorColor
-            let adjacentToSelected = validSelected.map { $0 == sepIndex || $0 == sepIndex + 1 } ?? false
-            separator.alpha = adjacentToSelected ? 0 : 1
+            if !canAnimateCapsule {
+              let adjacentToSelected = validSelected.map { $0 == sepIndex || $0 == sepIndex + 1 } ?? false
+              separator.alpha = adjacentToSelected ? 0 : 1
+            }
           }
         }
       }
       stack.layoutIfNeeded()
       scrollView.layoutIfNeeded()
     }
+
+    animateSelectionCapsuleIfNeeded(
+      canAnimate: canAnimateCapsule,
+      validSelected: validSelected,
+      previousFrame: previousCapsuleFrame,
+      fill: selectedFill,
+      cornerRadius: selectedRadius,
+      strokeWidth: selectedStrokeWidth,
+      strokeColor: selectedStrokeColor
+    )
 
     if listChanged, scrollView.contentOffset != .zero {
       scrollView.setContentOffset(.zero, animated: false)
@@ -432,6 +496,148 @@ final class NineKeyStripSpellingBar: UIView {
       let targetRect = buttons[validSelected].convert(buttons[validSelected].bounds, to: scrollView)
         .insetBy(dx: -8, dy: 0)
       scrollView.scrollRectToVisible(targetRect, animated: !listChanged)
+    }
+  }
+
+  /// 驱动顶栏选拼音高亮胶囊在选中项变化时的弹簧平移与显隐动画（对齐 Y 键盘 `SyllableBarView` 浮层胶囊）。
+  private func animateSelectionCapsuleIfNeeded(
+    canAnimate: Bool,
+    validSelected: Int?,
+    previousFrame: CGRect?,
+    fill: UIColor,
+    cornerRadius: CGFloat,
+    strokeWidth: CGFloat,
+    strokeColor: UIColor?
+  ) {
+    guard canAnimate else {
+      cancelSelectionCapsuleAnimation()
+      return
+    }
+    capsuleAnimationGeneration &+= 1
+    let generation = capsuleAnimationGeneration
+    let applySeparatorAlphas = { [weak self] in
+      guard let self, self.showsSeparators else { return }
+      for (sepIndex, separator) in self.separators.enumerated() where !separator.isHidden {
+        let adjacent = validSelected.map { $0 == sepIndex || $0 == sepIndex + 1 } ?? false
+        separator.alpha = adjacent ? 0 : 1
+      }
+    }
+
+    guard let validSelected,
+          buttons.indices.contains(validSelected),
+          !buttons[validSelected].isHidden else {
+      guard let previousFrame else {
+        cancelSelectionCapsuleAnimation()
+        applySeparatorAlphas()
+        return
+      }
+      UIView.performWithoutAnimation {
+        selectionCapsuleView.transform = .identity
+        selectionCapsuleView.frame = previousFrame
+        selectionCapsuleView.alpha = 1
+        selectionCapsuleView.isHidden = false
+      }
+      UIView.animate(
+        withDuration: 0.14,
+        delay: 0,
+        options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut],
+        animations: {
+          self.selectionCapsuleView.alpha = 0
+          applySeparatorAlphas()
+        },
+        completion: { [weak self] _ in
+          guard let self, self.capsuleAnimationGeneration == generation else { return }
+          self.selectionCapsuleView.isHidden = true
+          self.selectionCapsuleView.alpha = 1
+        }
+      )
+      return
+    }
+
+    let targetButton = buttons[validSelected]
+    let targetFrame = targetButton.convert(targetButton.bounds, to: scrollView)
+    guard targetFrame.width > 1, targetFrame.height > 1 else {
+      restoreStaticSelectedBackground(
+        on: targetButton,
+        fill: fill,
+        cornerRadius: cornerRadius,
+        strokeWidth: strokeWidth,
+        strokeColor: strokeColor
+      )
+      cancelSelectionCapsuleAnimation()
+      applySeparatorAlphas()
+      return
+    }
+
+    let resolvedCornerRadius = min(cornerRadius, min(targetFrame.width, targetFrame.height) * 0.5)
+    UIView.performWithoutAnimation {
+      selectionCapsuleView.backgroundColor = fill
+      selectionCapsuleView.layer.cornerRadius = resolvedCornerRadius
+      selectionCapsuleView.layer.borderWidth = strokeWidth
+      selectionCapsuleView.layer.borderColor = strokeColor?.resolvedColor(with: traitCollection).cgColor
+      if let previousFrame {
+        selectionCapsuleView.transform = .identity
+        selectionCapsuleView.alpha = 1
+        if selectionCapsuleView.isHidden {
+          selectionCapsuleView.frame = previousFrame
+        }
+      } else {
+        selectionCapsuleView.transform = .identity
+        selectionCapsuleView.frame = targetFrame
+        selectionCapsuleView.alpha = 0
+        selectionCapsuleView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+      }
+      selectionCapsuleView.isHidden = false
+    }
+
+    let duration: TimeInterval = previousFrame != nil ? 0.26 : 0.22
+    let damping: CGFloat = previousFrame != nil ? 0.86 : 0.88
+    UIView.animate(
+      withDuration: duration,
+      delay: 0,
+      usingSpringWithDamping: damping,
+      initialSpringVelocity: 0,
+      options: [.beginFromCurrentState, .allowUserInteraction],
+      animations: {
+        self.selectionCapsuleView.alpha = 1
+        self.selectionCapsuleView.transform = .identity
+        if previousFrame != nil {
+          self.selectionCapsuleView.frame = targetFrame
+          self.selectionCapsuleView.layer.cornerRadius = resolvedCornerRadius
+        }
+        applySeparatorAlphas()
+      },
+      completion: { [weak self, weak targetButton] _ in
+        guard let self, self.capsuleAnimationGeneration == generation else { return }
+        if let targetButton, self.appliedSelectedIndex == validSelected {
+          self.restoreStaticSelectedBackground(
+            on: targetButton,
+            fill: fill,
+            cornerRadius: cornerRadius,
+            strokeWidth: strokeWidth,
+            strokeColor: strokeColor
+          )
+        }
+        self.selectionCapsuleView.isHidden = true
+      }
+    )
+  }
+
+  private func restoreStaticSelectedBackground(
+    on button: UIButton,
+    fill: UIColor,
+    cornerRadius: CGFloat,
+    strokeWidth: CGFloat,
+    strokeColor: UIColor?
+  ) {
+    UIView.performWithoutAnimation {
+      guard var config = button.configuration else { return }
+      config.background.backgroundColor = fill
+      config.background.cornerRadius = cornerRadius
+      config.background.strokeWidth = strokeWidth
+      config.background.strokeColor = strokeColor
+      button.configuration = config
+      button.layoutIfNeeded()
     }
   }
 

@@ -213,20 +213,22 @@ final class CandidateTransitionTests: XCTestCase {
       }
     }
 
-    // 上升动画：首次出现时所有可见词块整块图层（选中气泡与文字同步）都带 opacity + transform.translation.y(>0)，且 titleLabel 不叠加二次动画。
+    // 上升动画：首次出现时所有可见词块整块图层（选中气泡与文字同步）按属性分别挂载 candidate.opacity + candidate.transform.translation.y(>0)，且 titleLabel 不叠加二次动画。
     animator.animateIfNeeded(
       words: ["你", "年", "能"], buttons: buttons, scrollView: scrollView,
       style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 1.0
     )
-    XCTAssertNil(buttons[0].titleLabel?.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey), "文字图层不应叠加重复动画")
-    let riseGroup = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let riseMotion = try XCTUnwrap(riseGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
-    let riseOpacity = try XCTUnwrap(riseGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "opacity" } as? CABasicAnimation)
+    XCTAssertFalse(
+      buttons[0].titleLabel.map { CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer) } ?? false,
+      "文字图层不应叠加重复动画"
+    )
+    let riseMotion = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
+    let riseOpacity = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey) as? CASpringAnimation)
     let riseFromY = try XCTUnwrap(riseMotion.fromValue as? CGFloat)
     XCTAssertGreaterThan(riseFromY, 0)
     XCTAssertEqual(buttons[0].alpha, 1, "纯表现层动画不得修改模型层 alpha")
     XCTAssertEqual(buttons[0].transform, .identity, "纯表现层动画不得修改模型层 transform")
-    XCTAssertNil(targetLayer(buttons[3]).animation(forKey: CandidateStripTransitionAnimator.animationKey), "超出词数的槽位不应挂动画")
+    XCTAssertFalse(CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: targetLayer(buttons[3])), "超出词数的槽位不应挂动画")
 
     // 清掉旧动画，验证仅发生变化的槽位才触发动画（槽位 0 保持 "你" 不动），且下落弹簧与上升严格镜像对等。
     clearAll()
@@ -234,10 +236,9 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["你", "拟", "泥"], buttons: buttons, scrollView: scrollView,
       style: .drop, stripVisible: true, suppressed: false, reduceMotion: false, now: 2.0
     )
-    XCTAssertNil(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.animationKey), "词面未变的槽位 0 不应重播动画")
-    let dropGroup = try XCTUnwrap(targetLayer(buttons[1]).animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let dropMotion = try XCTUnwrap(dropGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
-    let dropOpacity = try XCTUnwrap(dropGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "opacity" } as? CABasicAnimation)
+    XCTAssertFalse(CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: targetLayer(buttons[0])), "词面未变的槽位 0 不应重播动画")
+    let dropMotion = try XCTUnwrap(targetLayer(buttons[1]).animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
+    let dropOpacity = try XCTUnwrap(targetLayer(buttons[1]).animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey) as? CASpringAnimation)
     let dropFromY = try XCTUnwrap(dropMotion.fromValue as? CGFloat)
     XCTAssertEqual(dropFromY, -riseFromY, accuracy: 0.001, "下落位移起点应与上升镜像")
     XCTAssertEqual((dropMotion.toValue as? CGFloat) ?? 1, 0, accuracy: 0.001)
@@ -248,14 +249,13 @@ final class CandidateTransitionTests: XCTestCase {
     XCTAssertEqual(dropMotion.duration, riseMotion.duration, accuracy: 0.001)
     XCTAssertEqual(dropOpacity.duration, riseOpacity.duration, accuracy: 0.001)
 
-    // 横移与弹出动画分别使用 transform.translation.x 与 transform.scale。
+    // 横移与弹出动画分别使用 candidate.transform.translation.x 与 candidate.transform.scale。
     clearAll()
     animator.animateIfNeeded(
       words: ["明", "天", "见"], buttons: buttons, scrollView: scrollView,
       style: .slide, stripVisible: true, suppressed: false, reduceMotion: false
     )
-    let slideGroup = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let slideMotion = try XCTUnwrap(slideGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.x" } as? CABasicAnimation)
+    let slideMotion = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey) as? CASpringAnimation)
     XCTAssertGreaterThan((slideMotion.fromValue as? CGFloat) ?? 0, 0)
 
     clearAll()
@@ -263,18 +263,19 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["好", "的", "呀"], buttons: buttons, scrollView: scrollView,
       style: .scale, stripVisible: true, suppressed: false, reduceMotion: false
     )
-    let scaleGroup = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let scaleMotion = try XCTUnwrap(scaleGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.scale" } as? CABasicAnimation)
+    let scaleMotion = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.scaleAnimationKey) as? CASpringAnimation)
     XCTAssertLessThan((scaleMotion.fromValue as? CGFloat) ?? 1, 1)
 
-    // 淡入动画只含 opacity。
+    // 淡入动画只含 candidate.opacity。
     clearAll()
     animator.animateIfNeeded(
       words: ["谢", "谢"], buttons: buttons, scrollView: scrollView,
       style: .fade, stripVisible: true, suppressed: false, reduceMotion: false
     )
-    let fadeGroup = try XCTUnwrap(targetLayer(buttons[0]).animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    XCTAssertEqual(fadeGroup.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath }, ["opacity"])
+    let fadeCandidateKeys = (targetLayer(buttons[0]).animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
+    XCTAssertEqual(fadeCandidateKeys, [CandidateStripTransitionAnimator.opacityAnimationKey])
 
     // 关闭样式清除残留动画且不添加新动画。
     animator.animateIfNeeded(
@@ -282,8 +283,8 @@ final class CandidateTransitionTests: XCTestCase {
       style: .none, stripVisible: true, suppressed: false, reduceMotion: false
     )
     XCTAssertTrue(buttons.allSatisfy {
-      $0.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) == nil
-        && $0.titleLabel?.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) == nil
+      !CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer)
+        && !($0.titleLabel.map { CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer) } ?? false)
     })
 
     // 展开面板抑制态不添加动画。
@@ -292,8 +293,8 @@ final class CandidateTransitionTests: XCTestCase {
       style: .rise, stripVisible: true, suppressed: true, reduceMotion: false
     )
     XCTAssertTrue(buttons.allSatisfy {
-      $0.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) == nil
-        && $0.titleLabel?.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) == nil
+      !CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer)
+        && !($0.titleLabel.map { CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer) } ?? false)
     })
   }
 
@@ -315,8 +316,7 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["甲", "乙", "丙"], buttons: buttons, scrollView: scrollView,
       style: .zoom, stripVisible: true, suppressed: false, reduceMotion: false, now: 10.0
     )
-    let zoomGroup = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let zoomScale = try XCTUnwrap(zoomGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.scale" } as? CASpringAnimation)
+    let zoomScale = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.scaleAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((zoomScale.fromValue as? CGFloat) ?? 0, 1.30, accuracy: 0.001)
     XCTAssertEqual((zoomScale.toValue as? CGFloat) ?? 0, 1.0, accuracy: 0.001)
 
@@ -326,8 +326,7 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["丁", "戊", "己"], buttons: buttons, scrollView: scrollView,
       style: .flip, stripVisible: true, suppressed: false, reduceMotion: false, now: 11.0
     )
-    let flipGroup = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let flipTransform = try XCTUnwrap(flipGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform" } as? CASpringAnimation)
+    let flipTransform = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.transformAnimationKey) as? CASpringAnimation)
     let flipStart = try XCTUnwrap((flipTransform.fromValue as? NSValue)?.caTransform3DValue)
     let expectedFlip = CandidateStripTransitionAnimator.flipStartTransform(angleX: 1.427996660722633, perspectiveM34: -1.0 / 140.0)
     XCTAssertEqual(flipStart.m22, expectedFlip.m22, accuracy: 0.0001)
@@ -341,12 +340,11 @@ final class CandidateTransitionTests: XCTestCase {
       buttons: buttons, scrollView: scrollView,
       style: .wave, stripVisible: true, suppressed: false, reduceMotion: false, now: 12.0
     )
-    let wave0 = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let waveY = try XCTUnwrap(wave0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
+    let waveY = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((waveY.fromValue as? CGFloat) ?? 0, 40 * 0.55, accuracy: 0.001)
-    let wave1 = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let wave6 = try XCTUnwrap(buttons[6].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let wave8 = try XCTUnwrap(buttons[8].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
+    let wave1 = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    let wave6 = try XCTUnwrap(buttons[6].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    let wave8 = try XCTUnwrap(buttons[8].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
     XCTAssertEqual(wave6.beginTime - wave1.beginTime, 5 * 0.045, accuracy: 0.01)
     XCTAssertEqual(wave8.beginTime, wave6.beginTime, accuracy: 0.01, "级联步数应封顶在 maxStaggerStep = 6")
 
@@ -356,8 +354,7 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["风", "云", "雨"], buttons: buttons, scrollView: scrollView,
       style: .sweep, stripVisible: true, suppressed: false, reduceMotion: false, now: 13.0
     )
-    let sweepGroup = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let sweepX = try XCTUnwrap(sweepGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.x" } as? CASpringAnimation)
+    let sweepX = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((sweepX.fromValue as? CGFloat) ?? 0, -8.0, accuracy: 0.001)
 
     // 5. 形变（morph）：前后帧尺寸/位置变化触发 FLIP transform；宽度比下限 0.2；同词仅发生横向位移时不淡出闪动。
@@ -369,9 +366,11 @@ final class CandidateTransitionTests: XCTestCase {
       style: .morph, stripVisible: true, suppressed: false, reduceMotion: false, now: 14.0
     )
     // 首次出现无上一帧记录，应安全退化为 0 -> 1 弹簧淡入。
-    let firstMorphGroup = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    XCTAssertEqual(firstMorphGroup.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath }, ["opacity"])
-    let firstMorphOpacity = try XCTUnwrap(firstMorphGroup.animations?.first as? CASpringAnimation)
+    let firstMorphKeys = (buttons[0].layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
+    XCTAssertEqual(firstMorphKeys, [CandidateStripTransitionAnimator.opacityAnimationKey])
+    let firstMorphOpacity = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((firstMorphOpacity.fromValue as? Float) ?? -1, 0.0, accuracy: 0.001)
 
     clearAll()
@@ -382,29 +381,36 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["你好世界非常长", "好"], buttons: buttons, scrollView: scrollView,
       style: .morph, stripVisible: true, suppressed: false, reduceMotion: false, now: 15.0
     )
-    let morph0 = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let morph0Keys = Set(morph0.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath } ?? [])
-    XCTAssertEqual(morph0Keys, ["opacity", "transform"])
-    let morph0Opacity = try XCTUnwrap(morph0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "opacity" } as? CASpringAnimation)
+    let morph0Keys = Set((buttons[0].layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    })
+    XCTAssertEqual(
+      morph0Keys,
+      [CandidateStripTransitionAnimator.opacityAnimationKey, CandidateStripTransitionAnimator.transformAnimationKey]
+    )
+    let morph0Opacity = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((morph0Opacity.fromValue as? Float) ?? -1, 0.35, accuracy: 0.001, "形变存在旧槽位时应从 0.35 起透避免发暗闪烁")
-    let morph0TransformAnim = try XCTUnwrap(morph0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform" } as? CASpringAnimation)
+    let morph0TransformAnim = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.transformAnimationKey) as? CASpringAnimation)
     let morph0Start = try XCTUnwrap((morph0TransformAnim.fromValue as? NSValue)?.caTransform3DValue)
     // 旧内宽 = 40 - 18 = 22，新内宽 = 200 - 18 = 182，比值 ≈ 0.12 < 0.2，应钳位到 0.2；中心差 = 20 - 100 = -80。
     XCTAssertEqual(morph0Start.m11, 0.2, accuracy: 0.001, "形变 scaleX 应钳位到不低于 0.2")
     XCTAssertEqual(morph0Start.m41, -80, accuracy: 0.001, "形变 dx 应等于旧中心减去新中心")
 
-    let morph1 = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let morph1Keys = morph1.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath } ?? []
-    XCTAssertEqual(morph1Keys, ["transform"], "同词槽位仅水平平移时应只播形变位移而不闪黑淡入")
+    let morph1Keys = (buttons[1].layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
+    XCTAssertEqual(morph1Keys, [CandidateStripTransitionAnimator.transformAnimationKey], "同词槽位仅水平平移时应只播形变位移而不闪黑淡入")
 
-    // 6. 低电量模式自动将动画帧率封顶至 15–30fps。
+    // 6. 低电量模式自动将动画帧率封顶至 15–30fps（正常模式保持全帧率）。
+    clearAll()
     let lowPowerSpec = try XCTUnwrap(CandidateStripTransitionAnimator.spec(for: .rise, reduceMotion: false))
-    let lowPowerGroup = CandidateStripTransitionAnimator.makeAnimationGroup(
+    CandidateStripTransitionAnimator.attachPropertyAnimations(
       spec: lowPowerSpec, delay: 0, layer: buttons[0].layer, lowPowerMode: true
     )
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.minimum, 15)
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.maximum, 30)
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.preferred, 30)
+    let lowPowerOpacity = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    XCTAssertEqual(lowPowerOpacity.preferredFrameRateRange.minimum, 15)
+    XCTAssertEqual(lowPowerOpacity.preferredFrameRateRange.maximum, 30)
+    XCTAssertEqual(lowPowerOpacity.preferredFrameRateRange.preferred, 30)
   }
 
   /// 连续快速输入时，按 `clamp(dt / 0.30, 0.55, 1.0)` 动态加快 `response` 与 `stagger`，同时保留 100% 完整上升行程、`0 → 1` 淡入与从左到右级联波次。
@@ -427,8 +433,7 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["你", "年", "能", "内"], buttons: buttons, scrollView: scrollView,
       style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 100.0
     )
-    let slow0 = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let slowY = try XCTUnwrap(slow0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
+    let slowY = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
 
     // 快速连打（t = 100.10，dt = 0.10s → cadenceScale = 0.55）：
     // 位移保持完整 +18pt（40 * 0.45），透明度保持 0 -> 1，stiffness 按 response*0.55 提高，且保留缩放后的级联延迟（22ms * 0.55 = 12.1ms）。
@@ -436,11 +441,10 @@ final class CandidateTransitionTests: XCTestCase {
       words: ["你好", "年轻", "能力", "内容"], buttons: buttons, scrollView: scrollView,
       style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 100.10
     )
-    let fast0 = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let fast1 = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let fast3 = try XCTUnwrap(buttons[3].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let fastY = try XCTUnwrap(fast0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
-    let fastOpacity = try XCTUnwrap(fast0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "opacity" } as? CASpringAnimation)
+    let fast1 = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    let fast3 = try XCTUnwrap(buttons[3].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    let fastY = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
+    let fastOpacity = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey) as? CASpringAnimation)
 
     XCTAssertEqual((fastY.fromValue as? CGFloat) ?? 0, 40 * 0.45, accuracy: 0.001, "连打时上升行程不得砍半")
     XCTAssertEqual((fastOpacity.fromValue as? Float) ?? 1, 0.0, accuracy: 0.001, "连打时透明度仍应从 0 淡入")
@@ -622,8 +626,10 @@ final class CandidateTransitionTests: XCTestCase {
       style: .morph, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousPillSnapshot: nil, reduceMotion: false, now: 1.0
     )
-    let morphFirstPill = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    XCTAssertEqual(morphFirstPill.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath }, ["opacity"], "形变首次出现选中框应弹簧淡入")
+    let morphFirstPillKeys = (pill.layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
+    XCTAssertEqual(morphFirstPillKeys, [CandidateStripTransitionAnimator.opacityAnimationKey], "形变首次出现选中框应弹簧淡入")
     XCTAssertTrue(animator.activeExitGhosts.isEmpty, "形变模式绝不应生成旧选中框退场替身")
 
     let prevMorphSnapshot = animator.captureSelectionPillSnapshot(pill: pill, in: scrollView)
@@ -635,7 +641,7 @@ final class CandidateTransitionTests: XCTestCase {
       style: .morph, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousPillSnapshot: prevMorphSnapshot, reduceMotion: false, now: 2.0
     )
-    XCTAssertNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey), "形变更新选中框不得重新淡入闪烁或缩放压扁圆角")
+    XCTAssertNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey), "形变更新选中框不得重新淡入闪烁或缩放压扁圆角")
     XCTAssertTrue(animator.activeSelectionPillExitGhosts.isEmpty, "形变更新选中框不生成旧框退场替身")
     XCTAssertEqual(animator.activeWordExitGhosts.count, 1, "形变更新时被替换的旧首词应生成 0.12s 淡出残影")
     XCTAssertEqual(pill.frame, CGRect(x: 0, y: 0, width: 136, height: 40), "形变后模型层应落在新词宽")
@@ -650,7 +656,7 @@ final class CandidateTransitionTests: XCTestCase {
       style: .fade, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousPillSnapshot: nil, reduceMotion: false, now: 3.0
     )
-    XCTAssertNotNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey), "淡入首次出现选中框应随候选栏淡入")
+    XCTAssertNotNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey), "淡入首次出现选中框应随候选栏淡入")
 
     // 首词更换（同宽）：旧选中框与旧首词各生成 1 个淡出残影，新选中框与新首词同步弹簧淡入。
     let prevFadeSameWidth = animator.captureStripSnapshot(buttons: buttons, pill: pill, selectedIndex: 0, in: scrollView)
@@ -660,8 +666,10 @@ final class CandidateTransitionTests: XCTestCase {
       style: .fade, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousStripSnapshot: prevFadeSameWidth, reduceMotion: false, now: 4.0
     )
-    let fadePillAnim = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    XCTAssertEqual(fadePillAnim.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath }, ["opacity"])
+    let fadePillKeys = (pill.layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
+    XCTAssertEqual(fadePillKeys, [CandidateStripTransitionAnimator.opacityAnimationKey])
     XCTAssertEqual(animator.activeSelectionPillExitGhosts.count, 1, "淡入首词切换时旧选中框应淡出")
     XCTAssertEqual(animator.activeWordExitGhosts.count, 1, "淡入首词切换时被替换旧词应生成淡出残影")
 
@@ -674,7 +682,7 @@ final class CandidateTransitionTests: XCTestCase {
       style: .fade, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousStripSnapshot: prevFadeDiffWidth, reduceMotion: false, now: 5.0
     )
-    XCTAssertNotNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey), "淡入异宽切换时新选中框应随首词弹簧淡入")
+    XCTAssertNotNil(pill.layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey), "淡入异宽切换时新选中框应随首词弹簧淡入")
     XCTAssertEqual(animator.activeSelectionPillExitGhosts.count, 1, "淡入异宽切换时应生成旧选中框淡出替身")
     XCTAssertEqual(animator.activeWordExitGhosts.count, 1, "淡入异宽切换时仅被替换的首词应生成淡出残影")
 
@@ -689,8 +697,7 @@ final class CandidateTransitionTests: XCTestCase {
       style: .rise, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, previousPillSnapshot: nil, reduceMotion: false, now: 6.0
     )
-    let risePill0 = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let risePillY = try XCTUnwrap(risePill0.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
+    let risePillY = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((risePillY.fromValue as? CGFloat) ?? 0, 40 * 0.45, accuracy: 0.001, "新选中框应与首词同步自下而上入场")
 
     let prevRiseSnapshot = animator.captureStripSnapshot(buttons: buttons, pill: pill, selectedIndex: 0, in: scrollView)
@@ -793,18 +800,16 @@ final class CandidateTransitionTests: XCTestCase {
       style: .rise, stripVisible: true, suppressed: false,
       selectionPill: pill, selectedIndex: 0, reduceMotion: false, now: 20.0
     )
-    let chip0Group = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let pillGroup = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
-    let chip0Y = try XCTUnwrap(chip0Group.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
-    let pillY = try XCTUnwrap(pillGroup.animations?.first { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } as? CASpringAnimation)
+    let chip0Y = try XCTUnwrap(buttons[0].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
+    let pillY = try XCTUnwrap(pill.layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey) as? CASpringAnimation)
     XCTAssertEqual((chip0Y.fromValue as? CGFloat) ?? 0, 42 * 0.45, accuracy: 0.001)
     XCTAssertEqual((pillY.fromValue as? CGFloat) ?? 0, 42 * 0.45, accuracy: 0.001, "光学收窄胶囊必须与 42pt 首词按钮锁定相同纵向行程")
-    XCTAssertEqual(pillGroup.beginTime, chip0Group.beginTime, accuracy: 0.001, "选中框与首词必须共享同一基准时钟")
+    XCTAssertEqual(pillY.beginTime, chip0Y.beginTime, accuracy: 0.001, "选中框与首词必须共享同一基准时钟")
 
     // 2. 列表由 5 词缩短为 2 词，且首词变宽挤开未变的次词 "拟"：
     //    - 旧选中框生成 1 个退场替身；
     //    - 变化的首词 "你" + 被裁掉的 3 个尾词 "泥/逆/尼" 共生成 4 个旧词 UILabel 残影（未变的 "拟" 不生成残影）；
-    //    - 未变但被右挤的次词 "拟" 仅播水平弹簧平移（transform.translation.x），不闪黑淡入。
+    //    - 未变但被右挤的次词 "拟" 仅播水平弹簧平移（candidate.transform.translation.x），不闪黑淡入。
     let prevSnapshot = animator.captureStripSnapshot(buttons: buttons, pill: pill, selectedIndex: 0, in: scrollView)
     buttons.forEach { $0.layer.removeAllAnimations() }
     pill.layer.removeAllAnimations()
@@ -825,13 +830,15 @@ final class CandidateTransitionTests: XCTestCase {
     let ghostTexts = Set(animator.activeWordExitGhosts.compactMap { ($0 as? UILabel)?.text })
     XCTAssertEqual(ghostTexts, ["词0", "词2", "词3", "词4"])
 
-    let shifted1Group = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.animationKey) as? CAAnimationGroup)
+    let shifted1Keys = (buttons[1].layer.animationKeys() ?? []).filter {
+      $0.hasPrefix(CandidateStripTransitionAnimator.animationKeyPrefix)
+    }
     XCTAssertEqual(
-      shifted1Group.animations?.compactMap { ($0 as? CAPropertyAnimation)?.keyPath },
-      ["transform.translation.x"],
+      shifted1Keys,
+      [CandidateStripTransitionAnimator.translationXAnimationKey],
       "非形变样式中词面未变但被挤开位置的词块应平滑水平平移而非瞬移或闪烁"
     )
-    let shifted1X = try XCTUnwrap(shifted1Group.animations?.first as? CASpringAnimation)
+    let shifted1X = try XCTUnwrap(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey) as? CASpringAnimation)
     // 旧 midX = 62 + 28 = 90，新 midX = 102 + 28 = 130，dx = -40。
     XCTAssertEqual((shifted1X.fromValue as? CGFloat) ?? 0, -40, accuracy: 0.001)
 
@@ -1140,6 +1147,305 @@ final class CandidateTransitionTests: XCTestCase {
     let renderedAttr = try XCTUnwrap(ghost.attributedText)
     let glossColor = renderedAttr.attribute(.foregroundColor, at: 3, effectiveRange: nil) as? UIColor
     XCTAssertEqual(glossColor, UIColor.systemGray, "富文本残影中的释义分段颜色不应被全局 textColor 覆写")
+  }
+
+  // MARK: - Build 25 全链路对齐新增断言
+
+  /// 验证连续高速输入中首词变宽挤开未变后排词时，后排词上尚未播完的 `"candidate.opacity"` 与 `"candidate.transform.translation.y"` 不会被横向平移冲掉。
+  func testHorizontalShiftPreservesInFlightVerticalAndOpacitySprings() throws {
+    let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 42))
+    let buttons = (0..<3).map { index -> UIButton in
+      let button = UIButton(frame: CGRect(x: CGFloat(index) * 64, y: 0, width: 58, height: 42))
+      button.setTitle("词\(index)", for: .normal)
+      scrollView.addSubview(button)
+      return button
+    }
+    let animator = CandidateStripTransitionAnimator()
+
+    // 第一拍：全排上升入场，槽位 1（"年"）挂上 candidate.opacity 与 candidate.transform.translation.y。
+    animator.animateIfNeeded(
+      words: ["你", "年", "能"], buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 50.0
+    )
+    XCTAssertNotNil(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+    XCTAssertNotNil(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey))
+
+    // 第二拍（50ms 后，槽位 1 动画仍在途，不调 removeAllAnimations）：槽位 0 变宽为 "你好"，槽位 1 仍为 "年" 但被向右挤开 36pt。
+    buttons[0].frame = CGRect(x: 0, y: 0, width: 94, height: 42)
+    buttons[1].frame = CGRect(x: 100, y: 0, width: 58, height: 42)
+    buttons[2].frame = CGRect(x: 164, y: 0, width: 58, height: 42)
+    animator.animateIfNeeded(
+      words: ["你好", "年", "能"], buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 50.05
+    )
+
+    XCTAssertNotNil(
+      buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey),
+      "横向挤移不得取消未变词上正在进行的透明度入场弹簧"
+    )
+    XCTAssertNotNil(
+      buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey),
+      "横向挤移不得取消未变词上正在进行的纵向入场弹簧"
+    )
+    let shiftX = try XCTUnwrap(
+      buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey) as? CASpringAnimation,
+      "未变词被挤开时应独立挂载水平平移弹簧"
+    )
+    XCTAssertEqual((shiftX.fromValue as? CGFloat) ?? 0, -36, accuracy: 0.001)
+  }
+
+  /// 验证同一组字下晚到异步候选（`isLateRefresh: true`）走柔和透明度淡入，不触发突兀的纵向或 3D 翻牌重跳。
+  func testLateAsyncCandidateRefreshFadesSmoothlyWithoutVerticalRebounce() throws {
+    let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 42))
+    let buttons = (0..<4).map { index -> UIButton in
+      let button = UIButton(frame: CGRect(x: CGFloat(index) * 66, y: 0, width: 60, height: 42))
+      button.setTitle("词\(index)", for: .normal)
+      scrollView.addSubview(button)
+      return button
+    }
+    let animator = CandidateStripTransitionAnimator()
+
+    animator.animateIfNeeded(
+      words: ["你好", "☁", "年轻"], buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false, reduceMotion: false, now: 60.0
+    )
+    buttons.forEach { $0.layer.removeAllAnimations() }
+
+    // 云候选晚到：槽位 1 由占位符 "☁" 替换为 "你好呀" 并撑宽挤开槽位 2（"年轻"）。
+    buttons[1].frame = CGRect(x: 66, y: 0, width: 88, height: 42)
+    buttons[2].frame = CGRect(x: 160, y: 0, width: 60, height: 42)
+    animator.animateIfNeeded(
+      words: ["你好", "你好呀", "年轻"], buttons: buttons, scrollView: scrollView,
+      style: .rise, stripVisible: true, suppressed: false,
+      isLateRefresh: true, reduceMotion: false, now: 60.15
+    )
+
+    XCTAssertFalse(CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: buttons[0].layer), "未变首词保持静止")
+    XCTAssertNotNil(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey), "晚到云候选应柔和淡入")
+    XCTAssertNil(buttons[1].layer.animation(forKey: CandidateStripTransitionAnimator.translationYAnimationKey), "晚到云候选不应再次纵向跳动")
+    XCTAssertNotNil(buttons[2].layer.animation(forKey: CandidateStripTransitionAnimator.translationXAnimationKey), "被晚到云候选挤开的邻词平滑横移")
+    XCTAssertNil(buttons[2].layer.animation(forKey: CandidateStripTransitionAnimator.opacityAnimationKey))
+  }
+
+  /// 验证顶栏工具栏 ↔ 候选栏双向过渡控制器以及展开箭头 `"candidateToggle"` 弹簧高亮。
+  func testTopStripModeTransitionControllerBidirectionalAndExpandHighlight() throws {
+    let container = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+    let shortcutBar = UIStackView(frame: CGRect(x: 2, y: 0, width: 386, height: 44))
+    shortcutBar.axis = .horizontal
+    let toolButtons = (0..<3).map { idx -> UIButton in
+      var config = UIButton.Configuration.plain()
+      config.title = "T\(idx)"
+      let btn = UIButton(configuration: config)
+      btn.frame = CGRect(x: CGFloat(idx) * 44, y: 0, width: 40, height: 44)
+      shortcutBar.addArrangedSubview(btn)
+      return btn
+    }
+    let readingRow = UIView(frame: CGRect(x: 0, y: 0, width: 80, height: 44))
+    let candidateContent = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+    let candidateScrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 340, height: 44))
+    candidateContent.addSubview(candidateScrollView)
+    container.addSubview(shortcutBar)
+    container.addSubview(readingRow)
+    container.addSubview(candidateContent)
+    shortcutBar.layoutIfNeeded()
+
+    let controller = TopStripModeTransitionController()
+
+    // 初始空闲态：工具栏可见，候选区隐藏。
+    controller.syncMode(
+      showsCandidates: false,
+      toolbarRowHidden: false,
+      container: container,
+      shortcutBar: shortcutBar,
+      readingRow: readingRow,
+      candidateContent: candidateContent,
+      candidateScrollView: candidateScrollView,
+      previousStripSnapshot: nil,
+      style: .rise,
+      reduceMotion: false,
+      forceAnimate: true
+    )
+    XCTAssertFalse(shortcutBar.isHidden)
+    XCTAssertTrue(candidateContent.isHidden)
+
+    // 1. 工具栏 → 候选栏：模型显隐立即到位，且生成工具栏退场替身。
+    controller.syncMode(
+      showsCandidates: true,
+      toolbarRowHidden: false,
+      container: container,
+      shortcutBar: shortcutBar,
+      readingRow: readingRow,
+      candidateContent: candidateContent,
+      candidateScrollView: candidateScrollView,
+      previousStripSnapshot: nil,
+      style: .rise,
+      reduceMotion: false,
+      forceAnimate: true
+    )
+    XCTAssertTrue(shortcutBar.isHidden, "进入组字时工具栏模型态应立即隐藏不拦截点击")
+    XCTAssertFalse(candidateContent.isHidden)
+    XCTAssertEqual(controller.activeTransientGhosts.count, 3, "三个可见工具栏按钮应生成平滑退场替身")
+
+    // 2. 候选栏 → 工具栏：旧候选词生成退场残影，工具栏按钮级联挂载 candidate.* 入场弹簧。
+    let outgoingWord = CandidateWordSnapshot(
+      index: 0,
+      frameInScrollView: CGRect(x: 8, y: 4, width: 52, height: 36),
+      referenceWidth: 52,
+      referenceHeight: 42,
+      visibleInViewport: true,
+      scrollOffsetX: 0,
+      opacity: 1,
+      transform: CATransform3DIdentity,
+      attributedText: nil,
+      text: "你好",
+      font: .systemFont(ofSize: 18),
+      textColor: .label,
+      textAlignment: .center,
+      numberOfLines: 1,
+      lineBreakMode: .byTruncatingTail,
+      adjustsFontSizeToFitWidth: false,
+      minimumScaleFactor: 0,
+      baselineAdjustment: .alignBaselines
+    )
+    let outgoingSnapshot = CandidateStripSnapshot(pill: nil, words: [outgoingWord])
+    controller.syncMode(
+      showsCandidates: false,
+      toolbarRowHidden: false,
+      container: container,
+      shortcutBar: shortcutBar,
+      readingRow: readingRow,
+      candidateContent: candidateContent,
+      candidateScrollView: candidateScrollView,
+      previousStripSnapshot: outgoingSnapshot,
+      style: .rise,
+      reduceMotion: false,
+      forceAnimate: true
+    )
+    XCTAssertFalse(shortcutBar.isHidden)
+    XCTAssertTrue(candidateContent.isHidden)
+    XCTAssertEqual(controller.activeTransientGhosts.count, 1, "退出组字时旧候选词应在顶栏播退场残影")
+    XCTAssertTrue(
+      toolButtons.allSatisfy { CandidateStripTransitionAnimator.hasActiveCandidateAnimation(on: $0.layer) },
+      "回到工具栏时各可见图标应挂载 candidate.* 入场弹簧"
+    )
+
+    // 3. 展开按钮按压高亮层挂载 `"candidateToggle"` 弹簧。
+    let expandButton = UIButton(frame: CGRect(x: 0, y: 0, width: 40, height: 44))
+    controller.installExpandButtonHighlightIfNeeded(on: expandButton)
+    controller.setExpandButtonHighlighted(true, on: expandButton, tintColor: .secondaryLabel, animated: true, reduceMotion: false)
+    let highlightLayer = try XCTUnwrap(expandButton.layer.sublayers?.first as? CAShapeLayer)
+    XCTAssertNotNil(highlightLayer.animation(forKey: TopStripModeTransitionController.toggleHighlightAnimationKey))
+  }
+
+  /// 验证展开面板 `0.162s` 实景快收与代际守卫、过拉橡皮筋阻尼公式及九键左侧拼音栏浮现弹簧。
+  func testCandidatePanelLiveCloseGenerationGuardRubberBandAndSideRail() throws {
+    let host = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+    let panel = KeyboardCandidatePanelView(
+      candidates: ["你", "好", "世", "界"],
+      preedit: "ni'hao",
+      showsHeader: false,
+      display: { $0 },
+      onSelect: { _ in },
+      onClose: {}
+    )
+    panel.frame = host.bounds
+    host.addSubview(panel)
+    panel.layoutIfNeeded()
+
+    let panelController = CandidatePanelTransitionController()
+    var keyRestoreCalled = false
+    panelController.closeLivePanel(panel, animated: true, reduceMotion: false) {
+      keyRestoreCalled = true
+    }
+    XCTAssertTrue(keyRestoreCalled)
+    XCTAssertTrue(panelController.isClosingPanel)
+    XCTAssertFalse(panel.isUserInteractionEnabled, "实景收起期间面板立即停止拦截底层按键触摸")
+    XCTAssertEqual(panel.accessibilityIdentifier, "closingCandidatePanel", "退场中面板改用 closing 标识以免阻塞同步查找")
+
+    // 中途取消（例如立即重新展开另一面板）：代际递增并立即摘除正在退场的旧面板。
+    let firstGen = panelController.closeGeneration
+    panelController.cancelActiveClose()
+    XCTAssertGreaterThan(panelController.closeGeneration, firstGen)
+    XCTAssertFalse(panelController.isClosingPanel)
+    XCTAssertNil(panel.superview)
+
+    // 下拉过界橡皮筋阻尼验证：行程内线性 0...1，超出行程后按 20*d/(20 + 0.55*d) 收敛且不超上限。
+    let mid = CandidatePanelTransitionController.interactivePullMetrics(translationY: 50, dragDistance: 100)
+    XCTAssertEqual(mid.progress, 0.5, accuracy: 0.0001)
+    XCTAssertEqual(mid.overdragOffsetY, 0, accuracy: 0.0001)
+
+    let over = CandidatePanelTransitionController.interactivePullMetrics(translationY: 110, dragDistance: 100)
+    XCTAssertEqual(over.progress, 1.0, accuracy: 0.0001)
+    let expectedRubber: CGFloat = (20.0 * 10.0) / (20.0 + 0.55 * 10.0)
+    XCTAssertEqual(over.overdragOffsetY, expectedRubber, accuracy: 0.001)
+
+    // 九键左侧竖向拼音栏首次出现时挂载 +0.6h 上浮弹簧。
+    let rail = UIScrollView(frame: CGRect(x: 0, y: 0, width: 58, height: 180))
+    panelController.syncSideSpellingRail(carriesSpellings: true, scrollView: rail, reduceMotion: false, forceAnimate: true)
+    let railY = try XCTUnwrap(rail.layer.animation(forKey: CandidatePanelTransitionController.sideRailTranslationYKey) as? CASpringAnimation)
+    XCTAssertEqual((railY.fromValue as? CGFloat) ?? 0, 180 * 0.60, accuracy: 0.001)
+    XCTAssertNotNil(rail.layer.animation(forKey: CandidatePanelTransitionController.sideRailOpacityKey))
+  }
+
+  /// 验证水平/垂直滚动边缘渐变遮罩阈值以及顶栏选拼音胶囊在窗口内的平滑弹簧跟随。
+  func testScrollEdgeFadeMaskAndSpellingCapsuleTransition() throws {
+    let scrollView = CandidateScrollView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+
+    // 1. 内容未超出视口时卸载 mask，零离屏合成开销。
+    scrollView.contentSize = CGSize(width: 180, height: 40)
+    scrollView.layoutSubviews()
+    XCTAssertFalse(scrollView.edgeFadeMask.isAttached(to: scrollView))
+    XCTAssertNil(scrollView.layer.mask)
+
+    // 2. 内容超出视口且位于起点：仅右侧羽化（20pt / 200pt = 0.10）。
+    scrollView.contentSize = CGSize(width: 420, height: 40)
+    scrollView.contentOffset = .zero
+    scrollView.layoutSubviews()
+    XCTAssertTrue(scrollView.edgeFadeMask.isAttached(to: scrollView))
+    XCTAssertFalse(scrollView.edgeFadeMask.showsStartFade)
+    XCTAssertTrue(scrollView.edgeFadeMask.showsEndFade)
+    XCTAssertEqual(scrollView.edgeFadeMask.appliedLocations, [0, 0, 0.9, 1.0])
+
+    // 3. 滚至中段：左右双侧同时羽化。
+    scrollView.contentOffset = CGPoint(x: 80, y: 0)
+    scrollView.layoutSubviews()
+    XCTAssertTrue(scrollView.edgeFadeMask.showsStartFade)
+    XCTAssertTrue(scrollView.edgeFadeMask.showsEndFade)
+    XCTAssertEqual(scrollView.edgeFadeMask.appliedLocations, [0, 0.1, 0.9, 1.0])
+
+    // 4. 滚至末尾：仅左侧羽化。
+    scrollView.contentOffset = CGPoint(x: 220, y: 0)
+    scrollView.layoutSubviews()
+    XCTAssertTrue(scrollView.edgeFadeMask.showsStartFade)
+    XCTAssertFalse(scrollView.edgeFadeMask.showsEndFade)
+    XCTAssertEqual(scrollView.edgeFadeMask.appliedLocations, [0, 0.1, 1.0, 1.0])
+
+    // 5. 顶栏选拼音条在真实窗口中切换选中项时，浮层胶囊显形并平滑弹簧位移，同时选中按钮保持非 `.clear` 选中语义。
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 100))
+    let spellingBar = NineKeyStripSpellingBar(showsSeparators: true)
+    spellingBar.frame = CGRect(x: 0, y: 0, width: 300, height: 32)
+    window.addSubview(spellingBar)
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+
+    let items: [NineKeySpellingCyclePolicy.DisplayedItem] = [
+      .init(title: "lo", raw: "lo", engineIndex: 0),
+      .init(title: "kou", raw: "kou", engineIndex: 1),
+      .init(title: "kong", raw: "kong", engineIndex: 2),
+    ]
+    spellingBar.update(items: items, selectedIndex: 0, skin: .current, palette: nil, canvasLoaded: false)
+    spellingBar.layoutIfNeeded()
+    spellingBar.update(items: items, selectedIndex: 1, skin: .current, palette: nil, canvasLoaded: false)
+
+    let capsule = try XCTUnwrap(
+      descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_selectionCapsule" }
+    )
+    XCTAssertFalse(capsule.isHidden, "在窗口中切换选拼音时浮层胶囊应启动弹簧位移过渡")
+    let kouButton = try XCTUnwrap(
+      descendants(spellingBar).compactMap { $0 as? UIButton }.first { $0.configuration?.title == "kou" }
+    )
+    XCTAssertTrue(kouButton.isSelected)
+    XCTAssertNotEqual(kouButton.configuration?.background.backgroundColor, .clear)
   }
 
   private func descendants(_ view: UIView) -> [UIView] {

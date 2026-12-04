@@ -1976,6 +1976,18 @@ enum KeyPressMotion {
 final class CandidateScrollView: UIScrollView {
   /// 每次布局结束后通知外部同步独立选中框几何（如屏幕旋转、候选栏高度缩放等场景）。
   var onLayoutSubviews: (() -> Void)?
+  /// 边缘柔化遮罩配置（设为 `nil` 时禁用遮罩）。
+  var edgeFadePreset: CandidateScrollEdgeFadeMask.Preset? = .standard {
+    didSet {
+      if let preset = edgeFadePreset {
+        edgeFadeMask.preset = preset
+        setNeedsLayout()
+      } else {
+        edgeFadeMask.detach(from: self)
+      }
+    }
+  }
+  private(set) lazy var edgeFadeMask = CandidateScrollEdgeFadeMask(axis: .horizontal, preset: .standard)
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -1995,6 +2007,10 @@ final class CandidateScrollView: UIScrollView {
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    if let preset = edgeFadePreset {
+      edgeFadeMask.preset = preset
+      edgeFadeMask.update(for: self)
+    }
     onLayoutSubviews?()
   }
 
@@ -2008,6 +2024,7 @@ final class CandidateScrollView: UIScrollView {
 /// 九键拼音列只在固定宽度内竖排按钮；内容变化不向整套键盘传播排列约束。
 final class KeyboardSpellingScrollView: UIScrollView {
   var buttons: [UIButton] = [] { didSet { setNeedsLayout() } }
+  private let edgeFadeMask = CandidateScrollEdgeFadeMask(axis: .vertical, preset: .standard)
 
   override func layoutSubviews() {
     super.layoutSubviews()
@@ -2020,6 +2037,7 @@ final class KeyboardSpellingScrollView: UIScrollView {
     }
     let size = CGSize(width: bounds.width, height: max(0, y - 6))
     if contentSize != size { contentSize = size }
+    edgeFadeMask.update(for: self)
   }
 }
 

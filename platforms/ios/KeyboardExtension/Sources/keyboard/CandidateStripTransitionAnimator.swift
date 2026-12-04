@@ -272,17 +272,28 @@ struct CandidateTransitionSpec: Equatable {
   }
 }
 
-/// 候选栏词语与独立选中框切换动画器（与 Y 键盘 `CandidateStripView` 全链路对齐）。
+/// 候选栏词语与独立选中框切换动画器（与 Y 键盘 Build 25 `CandidateStripView` 全链路对齐）。
 ///
 /// - 每次候选刷新前采集旧选中框与可见旧候选词的 `presentationLayer` 快照；刷新时以轻量 `UILabel` 与选中框替身按样式方向同步退场（列表缩短时被裁掉的尾词以 `0.24s` 向右轻扫淡出）；
-/// - 候选词文字按钮通过纯 `CALayer` 表现层 `CAAnimationGroup` 驱动入场，模型层始终处于最终落位，快速打字中途点击不丢命中；
+/// - 候选词文字按钮通过按属性拆分的 `"candidate.*"` `CASpringAnimation` 驱动表现层入场，横向挤移仅更新 `"candidate.transform.translation.x"` 而不打断在途的透明度或纵向入场弹簧；模型层始终处于最终落位，快速打字中途点击不丢命中；
+/// - 同一组字下晚到异步候选（如云候选、AI 占位替换或异步重排）走柔和透明度淡入（`CandidateLateRefresh`），避免打字停手后整排词块再次跳动；
 /// - 独立选中框（`CandidateSelectionPillView`）与 Y 键盘逐项对齐：
 ///   - `.morph`：首次出现弹簧淡入，后续通过 `UIView.animate(usingSpringWithDamping:)` 平滑伸缩 `frame`，连打不打断已有弹簧速度、圆角不压扁；
 ///   - 其余样式（含 `.fade` 及全部动态样式）：旧选中框替身按样式退场，新选中框与首词共享同一 `baseTime` 与纵向参考高度，做到严格锁步入退场；
 /// - 连续输入时按两次候选刷新间隔 `dt` 动态计算速度系数 `cadenceScale = clamp(dt / 0.30, 0.55, 1.0)`，同比加快 `response`、`stagger` 与退场时长。
 @MainActor
 final class CandidateStripTransitionAnimator {
-  static let animationKey = "msime.candidateWordTransition"
+  static let animationKeyPrefix = "candidate."
+  static let opacityAnimationKey = "candidate.opacity"
+  static let transformAnimationKey = "candidate.transform"
+  static let scaleAnimationKey = "candidate.transform.scale"
+  static let translationXAnimationKey = "candidate.transform.translation.x"
+  static let translationYAnimationKey = "candidate.transform.translation.y"
+  /// 主入场动画键别名（与 `opacityAnimationKey` 一致，所有非关闭入场均挂载该键）。
+  static let animationKey = opacityAnimationKey
+  /// 晚到异步候选平滑淡入的弹簧响应与阻尼（对齐 Y 键盘 `CandidateLateRefresh`：`0.28s / 0.86`）。
+  static let lateRefreshResponse: CFTimeInterval = 0.28
+  static let lateRefreshDampingFraction: CGFloat = 0.86
   /// 连续打字节奏自适应的参考间隔（秒）：间隔小于该值时按比例加速 `response` 与 `stagger`。
   static let cadenceReferenceInterval: CFTimeInterval = 0.30
   /// 连续高速打字时 `response` 与 `stagger` 的最低缩放下限。
@@ -626,6 +637,33 @@ final class CandidateStripTransitionAnimator {
     )
   }
 
+  /// 检查指定图层是否挂有任意 `"candidate."` 前缀的表现层动画。
+  static func hasActiveCandidateAnimation(on layer: CALayer) -> Bool {
+    guard let keys = layer.animationKeys() else { return false }
+    return keys.contains { $0.hasPrefix(animationKeyPrefix) }
+  }
+
+  /// 移除指定图层上所有 `"candidate."` 前缀动画。
+  static func removeCandidateAnimations(from layer: CALayer) {
+    guard let keys = layer.animationKeys() else { return }
+    for key in keys where key.hasPrefix(animationKeyPrefix) {
+      layer.removeAnimation(forKey: key)
+    }
+  }
+
+  /// 移除指定图层上的 `"candidate.transform*"` 变换动画（保留正在进行的透明度或其他指定键）。
+  private static func removeCandidateTransformAnimations(from layer: CALayer, keeping preservedKey: String? = nil) {
+    let transformKeys = [
+      transformAnimationKey,
+      scaleAnimationKey,
+      translationXAnimationKey,
+      translationYAnimationKey,
+    ]
+    for key in transformKeys where key != preservedKey {
+      layer.removeAnimation(forKey: key)
+    }
+  }
+
   /// 候选栏收起、键盘消失或内存告警时重置追踪态并清理残留动画与退场替身。
   func reset(buttons: [UIView], selectionPill: UIView? = nil) {
     lastDisplayedWords = []
@@ -638,9 +676,9 @@ final class CandidateStripTransitionAnimator {
     wasShowingStrip = false
     clearActiveExitGhosts()
     for view in buttons {
-      view.layer.removeAnimation(forKey: Self.animationKey)
-      if let button = view as? UIButton {
-        button.titleLabel?.layer.removeAnimation(forKey: Self.animationKey)
+      Self.removeCandidateAnimations(from: view.layer)
+      if let button = view as? UIButton, let titleLayer = button.titleLabel?.layer {
+        Self.removeCandidateAnimations(from: titleLayer)
       }
     }
     selectionPill?.layer.removeAllAnimations()
@@ -696,6 +734,7 @@ final class CandidateStripTransitionAnimator {
     stripVisible: Bool,
     suppressed: Bool,
     isGlidePreview: Bool = false,
+    isLateRefresh: Bool = false,
     selectionPill: CandidateSelectionPillView? = nil,
     selectedIndex: Int? = 0,
     previousPillSnapshot: CandidateSelectionPillSnapshot? = nil,
@@ -744,6 +783,7 @@ final class CandidateStripTransitionAnimator {
             above: pillExitGhostAnchor ?? selectionPill,
             in: scrollView,
             spec: spec,
+            overrideExitSpec: nil,
             cadenceScale: cadenceScale,
             lowPowerMode: lowPowerMode
           )
@@ -756,8 +796,10 @@ final class CandidateStripTransitionAnimator {
         activePillMorphTargetFrame = nil
         wasShowingStrip = false
         for button in buttons {
-          button.layer.removeAnimation(forKey: Self.animationKey)
-          button.titleLabel?.layer.removeAnimation(forKey: Self.animationKey)
+          Self.removeCandidateAnimations(from: button.layer)
+          if let titleLayer = button.titleLabel?.layer {
+            Self.removeCandidateAnimations(from: titleLayer)
+          }
         }
         selectionPill?.layer.removeAllAnimations()
         if !activeExitGhosts.isEmpty {
@@ -833,8 +875,10 @@ final class CandidateStripTransitionAnimator {
       activePillMorphTargetFrame = nil
       settleDeferredPillFrameIfNeeded(pill: selectionPill, targetFrame: currentPillFrame)
       for button in buttons {
-        button.layer.removeAnimation(forKey: Self.animationKey)
-        button.titleLabel?.layer.removeAnimation(forKey: Self.animationKey)
+        Self.removeCandidateAnimations(from: button.layer)
+        if let titleLayer = button.titleLabel?.layer {
+          Self.removeCandidateAnimations(from: titleLayer)
+        }
       }
       selectionPill?.layer.removeAllAnimations()
       return
@@ -855,7 +899,9 @@ final class CandidateStripTransitionAnimator {
         let prev = previousFrames[offset]
         let curr = currentFrames[offset]
         guard prev.width > 1, curr.width > 1 else { continue }
-        if abs(prev.midX - curr.midX) >= 0.5 || (spec.usesMorph && abs(prev.width - curr.width) >= 0.5) {
+        if abs(prev.midX - curr.midX) >= 0.5
+          || abs(prev.minX - curr.minX) >= 0.5
+          || (spec.usesMorph && abs(prev.width - curr.width) >= 0.5) {
           shifted.append(offset)
         }
       }
@@ -875,6 +921,7 @@ final class CandidateStripTransitionAnimator {
       return
     }
 
+    let effectiveLateRefresh = isLateRefresh && !stripWasHidden && !previousWords.isEmpty
     let elapsed = lastAnimationTimestamp.map { max(0, now - $0) }
     let cadenceScale = Self.cadenceScale(elapsed: elapsed)
     let scaledStagger = spec.stagger * CFTimeInterval(cadenceScale)
@@ -882,18 +929,20 @@ final class CandidateStripTransitionAnimator {
     let orderedOffsets = shiftedUnchangedOffsets.isEmpty
       ? changed
       : (changed + shiftedUnchangedOffsets).sorted()
-    // 单次采样公共起始时钟，与 Y 键盘 `0x1004cb778` 对齐：确保首词、选中框及后续级联波次严格锁定在同一帧时间基准。
+    // 单次采样公共起始时钟，与 Y 键盘对齐：确保首词、选中框及后续级联波次严格锁定在同一帧时间基准。
     let baseTime = CACurrentMediaTime()
 
-    // 发生词面变化或列表缩短、进入新一轮退场时清理旧残影并生成新一轮退场替身，滑行实时预览与常规候选保持一致；
-    // 纯布局或注释微调（词数与词面均未变）不清理正在播放的退场替身，避免打断动画。
+    // 发生词面变化或列表缩短、进入新一轮退场时清理旧残影并生成新一轮退场替身；
+    // 晚到异步候选采用纯淡出退场避免突兀弹跳，纯布局或注释微调（词数与词面均未变）不清理正在播放的退场替身。
     let hasWordExitRound = !stripWasHidden && (!changed.isEmpty || listShrank)
     var pillExitGhostAnchor: UIView?
     if hasWordExitRound {
       clearActiveExitGhosts()
       let selectedWordChanged = resolvedSelectedIndex.map { changedSet.contains($0) } ?? false
+      let exitSpecForRound = effectiveLateRefresh ? CandidateTransitionExitSpec.fadeOnly : spec.exit
       if spec.selectionPillBehavior == .syncWithSelectedWord,
          selectedWordChanged,
+         !effectiveLateRefresh,
          let previousPill = resolvedPreviousPill,
          previousPill.visibleInViewport {
         let pillOffsetDeltaX = scrollView.contentOffset.x - previousPill.scrollOffsetX
@@ -902,7 +951,7 @@ final class CandidateStripTransitionAnimator {
           above: selectionPill,
           in: scrollView,
           contentOffsetDeltaX: pillOffsetDeltaX,
-          exit: spec.exit,
+          exit: exitSpecForRound,
           cadenceScale: cadenceScale,
           lowPowerMode: lowPowerMode
         )
@@ -916,6 +965,7 @@ final class CandidateStripTransitionAnimator {
           above: pillExitGhostAnchor ?? selectionPill,
           in: scrollView,
           spec: spec,
+          overrideExitSpec: effectiveLateRefresh ? .fadeOnly : nil,
           cadenceScale: cadenceScale,
           lowPowerMode: lowPowerMode
         )
@@ -931,14 +981,39 @@ final class CandidateStripTransitionAnimator {
       let button = buttons[offset]
       guard !button.isHidden else { continue }
       let targetLayer = Self.animationTargetLayer(for: button)
-      button.titleLabel?.layer.removeAnimation(forKey: Self.animationKey)
+      if let titleLayer = button.titleLabel?.layer {
+        Self.removeCandidateAnimations(from: titleLayer)
+      }
       let delay = CFTimeInterval(min(animatedIndex, spec.maxStaggerStep)) * scaledStagger
       let previousFrame = previousFrames.indices.contains(offset) ? previousFrames[offset] : nil
       let currentFrame = currentFrames.indices.contains(offset) ? currentFrames[offset] : targetLayer.bounds
       let isChanged = changedSet.contains(offset)
-      let group: CAAnimationGroup
-      if isChanged || spec.usesMorph {
-        group = Self.makeAnimationGroup(
+      if effectiveLateRefresh {
+        if isChanged {
+          Self.attachLateRefreshAnimations(
+            layer: targetLayer,
+            previousFrame: previousFrame,
+            currentFrame: currentFrame,
+            delay: delay,
+            cadenceScale: cadenceScale,
+            lowPowerMode: lowPowerMode,
+            baseTime: baseTime
+          )
+        } else if let previousFrame {
+          Self.attachHorizontalShiftAnimation(
+            dx: previousFrame.midX - currentFrame.midX,
+            spec: spec,
+            delay: delay,
+            layer: targetLayer,
+            cadenceScale: cadenceScale,
+            lowPowerMode: lowPowerMode,
+            baseTime: baseTime
+          )
+        } else {
+          continue
+        }
+      } else if isChanged || spec.usesMorph {
+        Self.attachPropertyAnimations(
           spec: spec,
           delay: delay,
           layer: targetLayer,
@@ -951,8 +1026,9 @@ final class CandidateStripTransitionAnimator {
           baseTime: baseTime
         )
       } else if let previousFrame {
-        // 非形变样式中词面未变但被相邻词宽挤压发生横向平移：做轻量水平弹簧平移，避免未变词瞬间瞬移。
-        group = Self.makeHorizontalShiftAnimationGroup(
+        // 非形变样式中词面未变但被相邻词宽挤压发生横向平移：仅挂载 `"candidate.transform.translation.x"`，
+        // 完整保留同一词块上正在进行的 `"candidate.opacity"` 与纵向/缩放弹簧，消除快速连打半途跳帧。
+        Self.attachHorizontalShiftAnimation(
           dx: previousFrame.midX - currentFrame.midX,
           spec: spec,
           delay: delay,
@@ -964,7 +1040,6 @@ final class CandidateStripTransitionAnimator {
       } else {
         continue
       }
-      targetLayer.add(group, forKey: Self.animationKey)
       if resolvedSelectedIndex == offset {
         selectedChipDelay = delay
       }
@@ -981,6 +1056,7 @@ final class CandidateStripTransitionAnimator {
       selectedIndex: resolvedSelectedIndex,
       selectedWordChanged: resolvedSelectedIndex.map { changedSet.contains($0) } ?? false,
       selectionIndexChanged: selectionIndexChanged,
+      isLateRefresh: effectiveLateRefresh,
       selectedChipDelay: selectedChipDelay ?? 0,
       cadenceScale: cadenceScale,
       lowPowerMode: lowPowerMode,
@@ -1004,6 +1080,7 @@ final class CandidateStripTransitionAnimator {
     selectedIndex: Int?,
     selectedWordChanged: Bool,
     selectionIndexChanged: Bool,
+    isLateRefresh: Bool,
     selectedChipDelay: CFTimeInterval,
     cadenceScale: CGFloat,
     lowPowerMode: Bool,
@@ -1022,11 +1099,11 @@ final class CandidateStripTransitionAnimator {
     switch spec.selectionPillBehavior {
     case .morphFrame:
       guard let adjustedPreviousFrame else {
-        // 形变模式首次出现（无旧框）：用弹簧 opacity 0 -> 1 淡入，与 Y 键盘 `0x1004ce3a4..0x1004ce72c` 对齐。
+        // 形变模式首次出现（无旧框）：用弹簧 opacity 0 -> 1 淡入，与 Y 键盘对齐。
         activePillMorphTargetFrame = nil
         settleDeferredPillFrameIfNeeded(pill: pill, targetFrame: targetFrame)
-        pill.layer.removeAnimation(forKey: Self.animationKey)
-        let fadeOnlyGroup = Self.makeOpacityOnlyAnimationGroup(
+        Self.removeCandidateAnimations(from: pill.layer)
+        Self.attachOpacityOnlyAnimation(
           spec: spec,
           delay: selectedChipDelay,
           layer: pill.layer,
@@ -1034,7 +1111,6 @@ final class CandidateStripTransitionAnimator {
           lowPowerMode: lowPowerMode,
           baseTime: baseTime
         )
-        pill.layer.add(fadeOnlyGroup, forKey: Self.animationKey)
         return true
       }
       guard frameChanged else {
@@ -1054,8 +1130,19 @@ final class CandidateStripTransitionAnimator {
     case .syncWithSelectedWord:
       activePillMorphTargetFrame = nil
       settleDeferredPillFrameIfNeeded(pill: pill, targetFrame: targetFrame)
-      if selectedWordChanged || previousSnapshot == nil {
-        let group = Self.makeAnimationGroup(
+      if isLateRefresh, let adjustedPreviousFrame, frameChanged {
+        animateSelectionPillMorphFrame(
+          pill: pill,
+          from: adjustedPreviousFrame,
+          to: targetFrame,
+          spec: spec,
+          responseScale: responseScale,
+          lowPowerMode: lowPowerMode
+        )
+        return true
+      }
+      if (selectedWordChanged && !isLateRefresh) || previousSnapshot == nil {
+        Self.attachPropertyAnimations(
           spec: spec,
           delay: selectedChipDelay,
           layer: pill.layer,
@@ -1067,7 +1154,6 @@ final class CandidateStripTransitionAnimator {
           lowPowerMode: lowPowerMode,
           baseTime: baseTime
         )
-        pill.layer.add(group, forKey: Self.animationKey)
         return true
       }
       // 词面未变，仅选中下标切换（如九键常用符号连按切换）或晚到注释撑宽首词：平滑形变跟随而非重播整套入场。
@@ -1086,7 +1172,7 @@ final class CandidateStripTransitionAnimator {
     }
   }
 
-  /// 通过 `UIView.animate(usingSpringWithDamping:)` 将选中框 `frame` 从旧框平滑弹簧形变到新框（与 Y 键盘 `0x1004ce4a4..0x1004ce888` 对齐，连打保留在途弹簧速度）。
+  /// 通过 `UIView.animate(usingSpringWithDamping:)` 将选中框 `frame` 从旧框平滑弹簧形变到新框（连打保留在途弹簧速度）。
   private func animateSelectionPillMorphFrame(
     pill: CandidateSelectionPillView,
     from previousFrame: CGRect,
@@ -1097,7 +1183,7 @@ final class CandidateStripTransitionAnimator {
   ) {
     let continuingActiveMorph = Self.hasActiveMorphAnimation(pill) && !Self.rectsApproximatelyEqual(pill.frame, targetFrame)
     activePillMorphTargetFrame = targetFrame
-    pill.layer.removeAnimation(forKey: Self.animationKey)
+    Self.removeCandidateAnimations(from: pill.layer)
     if !continuingActiveMorph {
       UIView.performWithoutAnimation {
         pill.frame = previousFrame
@@ -1128,7 +1214,7 @@ final class CandidateStripTransitionAnimator {
     )
   }
 
-  /// 生成旧选中框退场替身并按样式对应方向淡出（与 Y 键盘 `0x1004ca87c` + `0x1004d2708` 对齐）。
+  /// 生成旧选中框退场替身并按样式对应方向淡出。
   @discardableResult
   private func spawnAndAnimateSelectionPillExitGhost(
     from snapshot: CandidateSelectionPillSnapshot,
@@ -1160,7 +1246,7 @@ final class CandidateStripTransitionAnimator {
     return ghost
   }
 
-  /// 为发生变化或因列表缩短而消失的旧候选词生成轻量 `UILabel` 退场残影并播放退场动画（与 Y 键盘 `0x1004cab48..0x1004cb560` 对齐）。
+  /// 为发生变化或因列表缩短而消失的旧候选词生成轻量 `UILabel` 退场残影并播放退场动画。
   private func spawnAndAnimateWordExitGhosts(
     from snapshots: [CandidateWordSnapshot],
     previousWordCount: Int,
@@ -1169,6 +1255,7 @@ final class CandidateStripTransitionAnimator {
     above anchorView: UIView?,
     in scrollView: UIScrollView,
     spec: CandidateTransitionSpec,
+    overrideExitSpec: CandidateTransitionExitSpec? = nil,
     cadenceScale: CGFloat,
     lowPowerMode: Bool
   ) {
@@ -1184,7 +1271,9 @@ final class CandidateStripTransitionAnimator {
         scrollView.insertSubview(ghost, at: 0)
       }
       topAnchor = ghost
-      let exitSpec = isDroppedTrailing ? CandidateTransitionExitSpec.droppedTrailing : spec.exit
+      let exitSpec = isDroppedTrailing
+        ? CandidateTransitionExitSpec.droppedTrailing
+        : (overrideExitSpec ?? spec.exit)
       animateExitGhost(
         ghost,
         exit: exitSpec,
@@ -1235,15 +1324,39 @@ final class CandidateStripTransitionAnimator {
     )
   }
 
-  /// 构造仅含弹簧 `opacity: 0 -> 1` 的动画组（供 `.morph` 首次出现时的选中框淡入）。
-  static func makeOpacityOnlyAnimationGroup(
+  /// 供工具栏按钮等外部视图复用：按当前 `CandidateTransitionSpec` 的级联波次挂载按属性拆分的 `"candidate.*"` 弹簧入场动画。
+  static func applyEntryAnimations(
+    to view: UIView,
+    index: Int,
+    spec: CandidateTransitionSpec,
+    cadenceScale: CGFloat = 1.0,
+    lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled,
+    baseTime: CFTimeInterval = CACurrentMediaTime()
+  ) {
+    let delay = CFTimeInterval(min(max(0, index), spec.maxStaggerStep)) * spec.stagger * CFTimeInterval(cadenceScale)
+    attachPropertyAnimations(
+      spec: spec,
+      delay: delay,
+      layer: view.layer,
+      previousFrame: nil,
+      currentFrame: view.bounds,
+      verticalReferenceHeight: view.bounds.height > 1 ? view.bounds.height : nil,
+      fadeIn: true,
+      cadenceScale: cadenceScale,
+      lowPowerMode: lowPowerMode,
+      baseTime: baseTime
+    )
+  }
+
+  /// 挂载仅含 `"candidate.opacity"` 的弹簧淡入动画（供 `.morph` 首次出现时的选中框淡入）。
+  static func attachOpacityOnlyAnimation(
     spec: CandidateTransitionSpec,
     delay: CFTimeInterval,
     layer: CALayer,
     cadenceScale: CGFloat = 1.0,
     lowPowerMode: Bool = false,
     baseTime: CFTimeInterval? = nil
-  ) -> CAAnimationGroup {
+  ) {
     let responseScale = CFTimeInterval(min(max(cadenceScale, minimumCadenceScale), 1.0))
     let opacity = makeSpringAnimation(
       keyPath: "opacity",
@@ -1251,21 +1364,61 @@ final class CandidateStripTransitionAnimator {
       toValue: Float(1.0),
       spec: spec,
       responseScale: responseScale,
-      lowPowerMode: lowPowerMode
+      lowPowerMode: lowPowerMode,
+      delay: delay,
+      layer: layer,
+      baseTime: baseTime
     )
-    let group = CAAnimationGroup()
-    group.animations = [opacity]
-    group.duration = opacity.duration
-    group.isRemovedOnCompletion = true
-    if lowPowerMode {
-      group.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-    }
-    applyTiming(to: group, delay: delay, layer: layer, baseTime: baseTime)
-    return group
+    layer.add(opacity, forKey: opacityAnimationKey)
   }
 
-  /// 构造仅含水平平移弹簧的动画组（供非形变样式中词面未变但被挤开位置的候选词平滑归位，不触发闪烁淡入）。
-  private static func makeHorizontalShiftAnimationGroup(
+  /// 挂载晚到异步候选的柔和透明度弹簧淡入（若同时发生横向挤压则附带 `"candidate.transform.translation.x"`，不触发纵向/3D 重跳）。
+  static func attachLateRefreshAnimations(
+    layer: CALayer,
+    previousFrame: CGRect?,
+    currentFrame: CGRect,
+    delay: CFTimeInterval,
+    cadenceScale: CGFloat = 1.0,
+    lowPowerMode: Bool = false,
+    baseTime: CFTimeInterval? = nil
+  ) {
+    let responseScale = CFTimeInterval(min(max(cadenceScale, minimumCadenceScale), 1.0))
+    let effectiveResponse = max(lateRefreshResponse * responseScale, CandidateTransitionPhysics.minimumResponse)
+    let opacity = makeCustomSpringAnimation(
+      keyPath: "opacity",
+      fromValue: Float(0.0),
+      toValue: Float(1.0),
+      response: effectiveResponse,
+      dampingFraction: lateRefreshDampingFraction,
+      initialVelocity: 0,
+      lowPowerMode: lowPowerMode,
+      delay: delay,
+      layer: layer,
+      baseTime: baseTime
+    )
+    layer.add(opacity, forKey: opacityAnimationKey)
+    if let previousFrame, previousFrame.width > 1, currentFrame.width > 1 {
+      let dx = previousFrame.midX - currentFrame.midX
+      if abs(dx) >= 0.5 {
+        let shift = makeCustomSpringAnimation(
+          keyPath: "transform.translation.x",
+          fromValue: dx,
+          toValue: CGFloat(0),
+          response: effectiveResponse,
+          dampingFraction: lateRefreshDampingFraction,
+          initialVelocity: 0,
+          lowPowerMode: lowPowerMode,
+          delay: delay,
+          layer: layer,
+          baseTime: baseTime
+        )
+        layer.add(shift, forKey: translationXAnimationKey)
+      }
+    }
+  }
+
+  /// 挂载仅含 `"candidate.transform.translation.x"` 的水平平移弹簧（保留图层上正在进行的 `"candidate.opacity"` 或纵向/缩放弹簧）。
+  static func attachHorizontalShiftAnimation(
     dx: CGFloat,
     spec: CandidateTransitionSpec,
     delay: CFTimeInterval,
@@ -1273,29 +1426,25 @@ final class CandidateStripTransitionAnimator {
     cadenceScale: CGFloat,
     lowPowerMode: Bool,
     baseTime: CFTimeInterval
-  ) -> CAAnimationGroup {
+  ) {
     let responseScale = CFTimeInterval(min(max(cadenceScale, minimumCadenceScale), 1.0))
+    layer.removeAnimation(forKey: transformAnimationKey)
     let shift = makeSpringAnimation(
       keyPath: "transform.translation.x",
       fromValue: dx,
       toValue: CGFloat(0),
       spec: spec,
       responseScale: responseScale,
-      lowPowerMode: lowPowerMode
+      lowPowerMode: lowPowerMode,
+      delay: delay,
+      layer: layer,
+      baseTime: baseTime
     )
-    let group = CAAnimationGroup()
-    group.animations = [shift]
-    group.duration = shift.duration
-    group.isRemovedOnCompletion = true
-    if lowPowerMode {
-      group.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-    }
-    applyTiming(to: group, delay: delay, layer: layer, baseTime: baseTime)
-    return group
+    layer.add(shift, forKey: translationXAnimationKey)
   }
 
-  /// 为指定图层构造表现层 `CAAnimationGroup`。
-  static func makeAnimationGroup(
+  /// 按属性拆分挂载 `"candidate.*"` 独立 `CASpringAnimation`（对齐 Y 键盘 Build 25 `CandidateStripView`）。
+  static func attachPropertyAnimations(
     spec: CandidateTransitionSpec,
     delay: CFTimeInterval,
     layer: CALayer,
@@ -1306,8 +1455,7 @@ final class CandidateStripTransitionAnimator {
     cadenceScale: CGFloat = 1.0,
     lowPowerMode: Bool = false,
     baseTime: CFTimeInterval? = nil
-  ) -> CAAnimationGroup {
-    var animations: [CAAnimation] = []
+  ) {
     let responseScale = CFTimeInterval(min(max(cadenceScale, minimumCadenceScale), 1.0))
 
     let morphTransform: CATransform3D? = {
@@ -1321,42 +1469,57 @@ final class CandidateStripTransitionAnimator {
       )
     }()
 
-    if fadeIn {
+    removeCandidateTransformAnimations(from: layer)
+    if !fadeIn {
+      // 同词形变平移时不碰正在进行的透明度动画，也不重新从 0 闪烁淡入。
+    } else {
       let startOpacity = spec.entryFromOpacity(hasPreviousFrame: morphTransform != nil)
-      animations.append(makeSpringAnimation(
+      let opacity = makeSpringAnimation(
         keyPath: "opacity",
         fromValue: startOpacity,
         toValue: Float(1.0),
         spec: spec,
         responseScale: responseScale,
-        lowPowerMode: lowPowerMode
-      ))
+        lowPowerMode: lowPowerMode,
+        delay: delay,
+        layer: layer,
+        baseTime: baseTime
+      )
+      layer.add(opacity, forKey: opacityAnimationKey)
     }
 
     if spec.usesMorph {
       if let startTransform = morphTransform {
-        animations.append(makeSpringAnimation(
+        let transformAnim = makeSpringAnimation(
           keyPath: "transform",
           fromValue: NSValue(caTransform3D: startTransform),
           toValue: NSValue(caTransform3D: CATransform3DIdentity),
           spec: spec,
           responseScale: responseScale,
-          lowPowerMode: lowPowerMode
-        ))
+          lowPowerMode: lowPowerMode,
+          delay: delay,
+          layer: layer,
+          baseTime: baseTime
+        )
+        layer.add(transformAnim, forKey: transformAnimationKey)
       }
     } else if spec.flipAngleX != 0 {
       let startTransform = flipStartTransform(
         angleX: spec.flipAngleX,
         perspectiveM34: spec.flipPerspectiveM34
       )
-      animations.append(makeSpringAnimation(
+      let transformAnim = makeSpringAnimation(
         keyPath: "transform",
         fromValue: NSValue(caTransform3D: startTransform),
         toValue: NSValue(caTransform3D: CATransform3DIdentity),
         spec: spec,
         responseScale: responseScale,
-        lowPowerMode: lowPowerMode
-      ))
+        lowPowerMode: lowPowerMode,
+        delay: delay,
+        layer: layer,
+        baseTime: baseTime
+      )
+      layer.add(transformAnim, forKey: transformAnimationKey)
     } else {
       if spec.verticalHeightFactor != 0 {
         let height: CGFloat
@@ -1368,60 +1531,65 @@ final class CandidateStripTransitionAnimator {
           height = layer.bounds.height
         }
         let translationY = spec.resolvedTranslationY(forHeight: height)
-        animations.append(makeSpringAnimation(
+        let yAnim = makeSpringAnimation(
           keyPath: "transform.translation.y",
           fromValue: translationY,
           toValue: CGFloat(0),
           spec: spec,
           responseScale: responseScale,
-          lowPowerMode: lowPowerMode
-        ))
+          lowPowerMode: lowPowerMode,
+          delay: delay,
+          layer: layer,
+          baseTime: baseTime
+        )
+        layer.add(yAnim, forKey: translationYAnimationKey)
       }
       if spec.translationX != 0 {
-        animations.append(makeSpringAnimation(
+        let xAnim = makeSpringAnimation(
           keyPath: "transform.translation.x",
           fromValue: spec.translationX,
           toValue: CGFloat(0),
           spec: spec,
           responseScale: responseScale,
-          lowPowerMode: lowPowerMode
-        ))
+          lowPowerMode: lowPowerMode,
+          delay: delay,
+          layer: layer,
+          baseTime: baseTime
+        )
+        layer.add(xAnim, forKey: translationXAnimationKey)
       }
       if spec.fromScale != 1 {
-        animations.append(makeSpringAnimation(
+        let scaleAnim = makeSpringAnimation(
           keyPath: "transform.scale",
           fromValue: spec.fromScale,
           toValue: CGFloat(1.0),
           spec: spec,
           responseScale: responseScale,
-          lowPowerMode: lowPowerMode
-        ))
+          lowPowerMode: lowPowerMode,
+          delay: delay,
+          layer: layer,
+          baseTime: baseTime
+        )
+        layer.add(scaleAnim, forKey: scaleAnimationKey)
       }
     }
-
-    let group = CAAnimationGroup()
-    group.animations = animations
-    group.duration = animations.map(\.duration).max() ?? max(spec.response * responseScale, CandidateTransitionPhysics.minimumResponse)
-    group.isRemovedOnCompletion = true
-    if lowPowerMode {
-      group.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-    }
-    applyTiming(to: group, delay: delay, layer: layer, baseTime: baseTime)
-    return group
   }
 
-  private static func applyTiming(
-    to group: CAAnimationGroup,
+  private static func applySpringTiming(
+    to animation: CAAnimation,
     delay: CFTimeInterval,
     layer: CALayer,
     baseTime: CFTimeInterval?
   ) {
+    animation.isRemovedOnCompletion = true
     if let baseTime {
-      group.beginTime = layer.convertTime(baseTime + delay, from: nil)
-      group.fillMode = .backwards
+      animation.beginTime = layer.convertTime(baseTime + delay, from: nil)
+      animation.fillMode = .backwards
     } else if delay > 0 {
-      group.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
-      group.fillMode = .backwards
+      animation.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
+      animation.fillMode = .backwards
+    } else {
+      animation.fillMode = .backwards
     }
   }
 
@@ -1431,22 +1599,57 @@ final class CandidateStripTransitionAnimator {
     toValue: Any,
     spec: CandidateTransitionSpec,
     responseScale: CFTimeInterval,
-    lowPowerMode: Bool
+    lowPowerMode: Bool,
+    delay: CFTimeInterval = 0,
+    layer: CALayer? = nil,
+    baseTime: CFTimeInterval? = nil
   ) -> CASpringAnimation {
     let effectiveResponse = max(spec.response * responseScale, CandidateTransitionPhysics.minimumResponse)
+    return makeCustomSpringAnimation(
+      keyPath: keyPath,
+      fromValue: fromValue,
+      toValue: toValue,
+      response: effectiveResponse,
+      dampingFraction: spec.dampingFraction,
+      initialVelocity: spec.springInitialVelocity,
+      lowPowerMode: lowPowerMode,
+      delay: delay,
+      layer: layer,
+      baseTime: baseTime
+    )
+  }
+
+  private static func makeCustomSpringAnimation(
+    keyPath: String,
+    fromValue: Any,
+    toValue: Any,
+    response: CFTimeInterval,
+    dampingFraction: CGFloat,
+    initialVelocity: CGFloat,
+    lowPowerMode: Bool,
+    delay: CFTimeInterval = 0,
+    layer: CALayer? = nil,
+    baseTime: CFTimeInterval? = nil
+  ) -> CASpringAnimation {
+    let effectiveResponse = max(response, CandidateTransitionPhysics.minimumResponse)
     let omega = (2 * CGFloat.pi) / CGFloat(effectiveResponse)
     let spring = CASpringAnimation(keyPath: keyPath)
     spring.fromValue = fromValue
     spring.toValue = toValue
     spring.mass = 1.0
     spring.stiffness = omega * omega
-    spring.damping = (4 * CGFloat.pi * spec.dampingFraction) / CGFloat(effectiveResponse)
-    spring.initialVelocity = spec.springInitialVelocity
+    spring.damping = (4 * CGFloat.pi * dampingFraction) / CGFloat(effectiveResponse)
+    spring.initialVelocity = initialVelocity
     spring.duration = min(
       max(spring.settlingDuration, effectiveResponse),
       CandidateTransitionPhysics.maximumSettlingDuration
     )
-    spring.fillMode = .both
+    if let layer {
+      applySpringTiming(to: spring, delay: delay, layer: layer, baseTime: baseTime)
+    } else {
+      spring.fillMode = .backwards
+      spring.isRemovedOnCompletion = true
+    }
     if lowPowerMode {
       spring.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
     }
