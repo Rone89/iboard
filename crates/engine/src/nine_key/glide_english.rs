@@ -82,6 +82,14 @@ pub(super) struct NineKeyEnglishCache {
 }
 
 impl NineKeyEnglishCache {
+    /// 内存紧缩时清空九键英文折叠路径缓存，下一次九键英文滑行按需重建。
+    pub(super) fn clear(&mut self) {
+        self.initialized = false;
+        self.built_from_bin = false;
+        self.buckets.clear();
+        self.buckets.shrink_to_fit();
+    }
+
     fn ensure_built(
         &mut self,
         bin: Option<&GlideLexiconBin>,

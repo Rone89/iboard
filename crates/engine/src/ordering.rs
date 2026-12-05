@@ -87,6 +87,10 @@ pub trait CandidateScorer: Send {
         Vec::new()
     }
 
+    /// 内存吃紧时按等级裁剪运行时临时缓存（level 1 释放评分备忘；level ≥ 2 释放 KV-Cache 与前缀缓存）。
+    /// 模型权重本身保持不动，不打断正在进行的组字，默认无操作。
+    fn trim_memory(&mut self, _level: u8) {}
+
     /// 模型认为应当提到首位的候选下标，`None` 为不动；规则同 [`Reranker::best_where`]：首行是可信的词典命中或首行不回答按键时不比较，只比较前 [`COMPARED_LIMIT`] 条回答按键的候选，少于两条不比较。
     fn best_where(
         &mut self,

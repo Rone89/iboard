@@ -160,6 +160,20 @@ impl CandidateScorer for SharedOnnxScorer {
         self.lock().propose_next_tokens(context, limit)
     }
 
+    fn trim_memory(&mut self, level: u8) {
+        if level >= 1 {
+            let mut memo = lock(&self.memo);
+            memo.context.clear();
+            memo.by_text.clear();
+            memo.by_text.shrink_to_fit();
+            memo.uncond_by_text.clear();
+            memo.uncond_by_text.shrink_to_fit();
+        }
+        if level >= 2 {
+            self.lock().trim_memory(level);
+        }
+    }
+
     fn context_changed(&mut self, context: &str) {
         if self.primer.is_none() {
             self.primer = spawn_context_primer(Arc::clone(&self.scorer));

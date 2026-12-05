@@ -674,6 +674,26 @@ impl NineKeySession {
         }
     }
 
+    /// 按内存压力等级裁剪九键会话的可重建缓存，不打断正在进行的组字。
+    pub fn trim_memory(&mut self, level: u8) {
+        if level >= 1 {
+            self.glide_preview_cache.clear();
+            self.glide_lm_uncond_cache.clear();
+            self.glide_lm_uncond_cache.shrink_to_fit();
+            self.glide_english_cache.clear();
+            self.rerank_cache.clear();
+            self.rerank_cache.shrink_to_fit();
+            self.english_rows = None;
+        }
+        if level >= 2 && !self.active() {
+            self.keyboard = None;
+            self.english = None;
+            self.stroke = None;
+            self.path_scratch.pages.clear();
+            self.path_scratch.pages.shrink_to_fit();
+        }
+    }
+
     /// 笔画筛选读的 `msime-stroke.db`；空路径表示没有，`set_filter` 带笔画时报 `LANGUAGE_DICTIONARY_UNAVAILABLE`。
     pub fn set_stroke_dictionary(&mut self, path: PathBuf) {
         if self.stroke_dictionary != path {

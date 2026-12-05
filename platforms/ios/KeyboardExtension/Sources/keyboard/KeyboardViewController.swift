@@ -55,6 +55,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var englishSuggestionIsNextWord = false
   /// 当前正在输入的英文词逐键归一化触点偏移缓冲。
   private var englishTouchBuffer = EnglishTouchBuffer()
+  /// 分层 Jetsam 主动内存防护控制器（基于 `phys_footprint` 与系统余量节流裁剪）。
+  private let memoryPressureManager = MemoryPressureManager()
   /// 引擎选项准备好时的内存读数，`keyboard_loaded` 记成 `session=`：先让 `session` 准备好再读数。会话本身在第一次出现时才建，它的内存算进 `keyboard_shown`。
   private lazy var sessionMemory: DiagnosticLog.MemorySample = {
     _ = self.session
@@ -1569,6 +1571,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       _ = session.resetCache()
       engineCache = "reset"
     }
+    let trimLevel: MemoryPressureLevel = hasComposition ? .moderate : .critical
+    session.trimMemory(level: trimLevel.rawValue)
+    memoryPressureManager.noteExternalTrim(level: trimLevel, now: ProcessInfo.processInfo.systemUptime)
     ResolvedTheme.clearCacheForMemoryPressure()
     candidateCanvasEpoch &+= 1
     candidateCanvasRequestKey = nil
@@ -1580,10 +1585,32 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 补上组字中那次内存警告没清的引擎缓存。只在组字刚结束时由 `render` 调用：引擎这时没有候选，清缓存返回的快照没有要画的东西，丢掉它和空闲时的警告是同一个道理。
   private func releaseDeferredEngineCache() {
-    guard engineCacheResetPending, !hasComposition else { return }
-    engineCacheResetPending = false
-    _ = session.resetCache()
-    DiagnosticLog.shared.write("engine_cache_reset \(DiagnosticLog.MemorySample.current().fields)")
+    guard !hasComposition else { return }
+    if engineCacheResetPending {
+      engineCacheResetPending = false
+      _ = session.resetCache()
+      DiagnosticLog.shared.write("engine_cache_reset \(DiagnosticLog.MemorySample.current().fields)")
+      return
+    }
+    guard sessionPrepared else { return }
+    let sample = DiagnosticLog.MemorySample.current()
+    guard let level = memoryPressureManager.recommendedProactiveLevel(
+      footprintBytes: sample.footprint,
+      availableBytes: sample.available,
+      now: ProcessInfo.processInfo.systemUptime
+    ) else { return }
+    session.trimMemory(level: level.rawValue)
+    if level >= .moderate {
+      KeyboardKeyButton.clearCachesForMemoryPressure()
+      keySounds.trimVoicesForMemoryPressure()
+    }
+    if level >= .critical {
+      #if GLIDE_ENGINE_LINKED
+      if !glideActive {
+        GlideBeamEngine.shared.releaseForMemoryPressure()
+      }
+      #endif
+    }
   }
 
   /// `diagnostic_log.server` 开着时让诊断日志写到共享目录，关掉后停写；隐私模式和凭据输入框里同样停写（`KeyboardPrivacyGate` 的 `diagnosticLog`）。
@@ -1774,6 +1801,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     englishCorrectionRejectedPrefix = ""
     resetLetterCaseState()
     touchOffsetTrainer.flush()
+    if sessionPrepared {
+      session.trimMemory(level: MemoryPressureLevel.light.rawValue)
+      memoryPressureManager.noteExternalTrim(level: .light, now: ProcessInfo.processInfo.systemUptime)
+    }
     DiagnosticLog.shared.write("focus_out")
     KeyboardUsageReporting.dismissed()
     replyModel.setText("")
@@ -3321,7 +3352,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       cachedKeyLayout = nil
       return nil
     }
-    if inputScheme == .nineKey && isChineseMode && !showsSymbols {
+    if inputScheme == .nineKey && isChineseMode && !showsSymbols && !isInLocalMode {
       var digitFrames: [Int: CGRect] = [:]
       if let native = iosNativeNineKeyView, !native.isHidden {
         for digit in 2...9 {
@@ -6553,7 +6584,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
         if TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
                                        quanpinLetters: typesQuanpinLetters,
-                                       nineKeyDigits: inputScheme == .nineKey && isChineseMode && !showsSymbols,
+                                       nineKeyDigits: inputScheme == .nineKey && isChineseMode && !showsSymbols && !isInLocalMode,
                                        hasTouchDown: true,
                                        voiceOver: isVoiceOverRunning()),
            let geometryID = registeredKeyGeometryID() {

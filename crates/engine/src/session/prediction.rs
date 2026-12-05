@@ -65,6 +65,13 @@ impl Prediction {
         self.pending = None;
     }
 
+    /// 联想空闲时释放惰性打开的拼音词库句柄，下一次联想按需重新打开。
+    pub fn drop_idle_database(&mut self) {
+        if self.rows.is_empty() {
+            self.database = None;
+        }
+    }
+
     pub fn set_allowed(&mut self, allowed: bool) {
         self.allowed = allowed;
         if !allowed {

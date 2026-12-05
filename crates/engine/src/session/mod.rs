@@ -895,6 +895,30 @@ impl Session {
         crate::release_idle_personal_models();
     }
 
+    /// 按压力等级主动释放本会话可重建的缓存（不打断正在进行的组字或丢失候选）：
+    /// - level 1：清空 26/9 键滑行预览缓存、PMI 无条件缓存与九键英文滑行缓存；
+    /// - level 2：同步释放惰性内置键盘模型与空闲词库句柄；
+    /// - level 3：同步释放进程级日文词典与闲置个人上下文模型。
+    pub fn trim_memory(&mut self, level: u8) {
+        if level >= 1 {
+            self.input.glide_preview_cache.clear();
+            self.input.glide_lm_uncond_cache.clear();
+            self.input.glide_lm_uncond_cache.shrink_to_fit();
+            self.nine_key.trim_memory(level);
+        }
+        if level >= 2 {
+            self.input.glide_lm_keyboard = None;
+            self.prediction.drop_idle_database();
+            if !self.input.has_composition() && !self.nine_key.active() {
+                self.input.canonical_phrase_engine = None;
+            }
+        }
+        if level >= 3 {
+            crate::japanese::decoder::JapaneseDictionary::release_shared();
+            crate::release_idle_personal_models();
+        }
+    }
+
     /// Replace the `/` mode's command table; rows it cannot use are dropped. A diagnostic only if the open command list could not be refreshed.
     pub fn set_command_table(&mut self, table: &[CommandTableEntry]) -> Option<String> {
         self.candidates_may_change();

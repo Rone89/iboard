@@ -103,6 +103,8 @@ pub trait InputEngine {
             "Engine cache reset is unsupported".into(),
         ))
     }
+    /// 按内存压力等级主动裁剪可重建缓存（不打断正在进行的组字），默认无操作。
+    fn trim_memory(&mut self, _level: u8) {}
     /// 按现在的整句池和整句打分器重解当前组字，见 [`crate::Runtime::settle_deferred_scorer`]。
     fn recompute_candidates(&mut self) -> Result<(), RuntimeError> {
         Err(RuntimeError::Engine(
@@ -518,6 +520,9 @@ impl InputEngine for Session {
     fn reset_cache(&mut self) -> Result<(), RuntimeError> {
         Session::reset_cache(self);
         Ok(())
+    }
+    fn trim_memory(&mut self, level: u8) {
+        Session::trim_memory(self, level);
     }
     fn recompute_candidates(&mut self) -> Result<(), RuntimeError> {
         Session::recompute_candidates(self);

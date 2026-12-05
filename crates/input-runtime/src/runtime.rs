@@ -1684,6 +1684,20 @@ impl<E: InputEngine> Runtime<E> {
         self.engine.set_rescoring_context("");
     }
 
+    /// 按压力等级主动裁剪引擎与打分器的可重建临时缓存（level 1: 预览/评分备忘/九键英文缓存；level ≥ 2: 释放 ONNX KV-Cache 与空闲词库句柄；level ≥ 3: 释放进程级闲置模型），绝不破坏当前活跃组字。
+    pub fn trim_memory(&mut self, level: u8) {
+        if level == 0 {
+            return;
+        }
+        self.engine.trim_memory(level);
+        if let Some(scorer) = self.reranker.as_mut() {
+            scorer.trim_memory(level);
+        }
+        if let Some(scorer) = self.settled_reranker.as_mut() {
+            scorer.trim_memory(level);
+        }
+    }
+
     /// 注册或清除触屏宿主的字母键几何（`None` 清除），见 [`msime_engine::touch::KeyGeometry`]。只在布局变化时调用；引擎被替换后由 runtime 重新下发。不刷新候选。
     pub fn set_key_geometry(&mut self, geometry: Option<KeyGeometry>) {
         self.key_geometry = geometry.map(Arc::new);

@@ -35,6 +35,8 @@ private func msimeClientPunctuationWithContextRaw(
 private func msimeClientCommandRaw(_ session: UInt64, _ command: UInt32) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_reset_cache")
 private func msimeClientResetCacheRaw(_ session: UInt64) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("msime_client_trim_memory")
+private func msimeClientTrimMemoryRaw(_ session: UInt64, _ level: UInt8)
 @_silgen_name("msime_client_select")
 private func msimeClientSelectRaw(_ session: UInt64, _ generation: UInt64, _ index: UInt) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_select_any_candidate")
@@ -1762,6 +1764,18 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   func convertHanja() -> MetasequoiaInputSnapshot { command(16) }
   /// Drops the Engine's cached candidate lookups, which Windows does on Ctrl+Shift+Alt+C.
   func resetCache() -> MetasequoiaInputSnapshot { dispatch { msimeClientResetCache(handle) } }
+
+  /// 按压力等级主动裁剪运行时与 ONNX KV-Cache 可重建缓存，绝不破坏正在进行的组字或候选状态。
+  func trimMemory(level: UInt8) {
+    guard level > 0 else { return }
+    let sessionHandle = handle
+    let work = englishCorrectionWork
+    MSIMEInputThread.shared.sync {
+      work.memo = nil
+      work.suggestionMemo = nil
+      msimeClientTrimMemoryRaw(sessionHandle, level)
+    }
+  }
 
   func selectCandidate(at index: UInt) -> MetasequoiaInputSnapshot {
     guard let rows = try? currentCandidates(), rows.indices.contains(Int(index)),

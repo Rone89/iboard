@@ -382,6 +382,28 @@ pub extern "C" fn msime_client_release_gloss_caches() {
     release_gloss_caches();
 }
 
+/// 按内存压力等级（1=轻度/收起、2=中度/告警、3=紧急防 Jetsam）主动裁剪可重建缓存，不打断正在进行的组字。
+/// 会话句柄为 0 或失效时仍会释放调用线程的释义与英文纠错缓存（level ≥ 3 时同步释放进程级闲置模型）。
+#[no_mangle]
+pub extern "C" fn msime_client_trim_memory(handle: u64, level: u8) {
+    if level == 0 {
+        return;
+    }
+    release_gloss_caches();
+    msime_engine::host::release_english_correction_cache();
+    if handle != 0 {
+        let _ = with_session(handle, |session| {
+            session.runtime.trim_memory(level);
+            Ok(())
+        });
+    }
+    if level >= 3 {
+        release_japanese_dictionary_cache();
+        release_idle_personal_models();
+        crate::plugin_tables::release_cached_tables();
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn msime_client_voice_start(handle: u64) -> *mut c_char {
     response(|| {

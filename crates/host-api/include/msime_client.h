@@ -614,6 +614,8 @@ char *msime_client_reset_cache(uint64_t session);
 void msime_client_release_process_cache(void);
 /* 关掉调用线程缓存的候选释义词库连接（发布词库、学到的释义库、离线释义库），丢掉读好的自定义译文；下一次查询重新打开，结果不变。不动日文词典这类重新加载很贵的模型，宿主可以在每次键盘收起时调用。只清调用线程自己的那份，要在查询释义的那个线程上调。 */
 void msime_client_release_gloss_caches(void);
+/* 按内存压力等级（1=轻度/收起、2=中度/告警、3=紧急防 Jetsam）主动裁剪可重建的运行时与 ONNX KV-Cache 缓存，绝不打断正在进行的组字；session 为 0 时只释放调用线程及进程级缓存。 */
+void msime_client_trim_memory(uint64_t session, uint8_t level);
 /* 语音设置服务目录。纯函数，无文件、网络或设备访问；响应 value 为 {asr:[preset],polish:[preset],doubao_stream_endpoints:[{id,label,title,endpoint}]}。
  * preset 为 {id,title,endpoint,model,models:[string],documentation}，仅含公开预设。
  * 数组顺序即设置页顺序；不含平台特有的 system/local，宿主按能力追加。

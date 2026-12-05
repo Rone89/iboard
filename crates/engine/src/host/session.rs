@@ -450,6 +450,11 @@ impl Session {
         self.inner.reset_cache();
     }
 
+    /// 按压力等级主动裁剪可重建缓存（不打断正在进行的组字），同 [`crate::Session::trim_memory`]。
+    pub fn trim_memory(&mut self, level: u8) {
+        self.inner.trim_memory(level);
+    }
+
     /// 按现在的整句池和整句打分器重解当前组字，同 [`crate::Session::recompute_candidates`]。
     pub fn recompute_candidates(&mut self) {
         self.inner.recompute_candidates();

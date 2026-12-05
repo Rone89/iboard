@@ -86,6 +86,11 @@ pub fn release_gloss_caches() {
     TARGET_GLOSS_CONNECTIONS.with_borrow_mut(Vec::clear);
 }
 
+/// 关掉调用线程留着的英文纠错词典连接与页缓存，供内存紧缩或键盘收起时调用；下一次英文查询按需重新打开。
+pub fn release_english_correction_cache() {
+    ENGLISH_CORRECTION.with_borrow_mut(|slot| *slot = None);
+}
+
 /// 手机英文始终以原始按键为第一行，仅在需要时附加唯一纠错；不创建或改变输入会话。
 pub fn english_corrections(resources: &str, raw: &str) -> Result<Vec<String>> {
     english_corrections_with_context(resources, raw, None, None, &[])
