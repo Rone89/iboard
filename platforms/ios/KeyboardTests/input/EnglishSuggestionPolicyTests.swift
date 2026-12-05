@@ -129,4 +129,59 @@ final class EnglishSuggestionPolicyTests: XCTestCase {
       typed: "imchinese", candidate: "I'm Chinese", startedCapitalized: false),
       .init(deleteCount: 9, insert: "I'm Chinese"))
   }
+
+  func testPrecedingWordsAndNextWordBoundaryDetection() {
+    let single = EnglishSuggestionPolicy.precedingWords(before: "thank ")
+    XCTAssertEqual(single.prev, "thank")
+    XCTAssertNil(single.prev2)
+    XCTAssertTrue(EnglishSuggestionPolicy.isAtNextWordBoundary(before: "thank "))
+
+    let pair = EnglishSuggestionPolicy.precedingWords(before: "thank you ")
+    XCTAssertEqual(pair.prev, "you")
+    XCTAssertEqual(pair.prev2, "thank")
+    XCTAssertTrue(EnglishSuggestionPolicy.isAtNextWordBoundary(before: "thank you "))
+
+    let midWord = EnglishSuggestionPolicy.precedingWords(before: "thank you s")
+    XCTAssertEqual(midWord.prev, "you")
+    XCTAssertEqual(midWord.prev2, "thank")
+    XCTAssertFalse(EnglishSuggestionPolicy.isAtNextWordBoundary(before: "thank you s"))
+
+    let afterComma = EnglishSuggestionPolicy.precedingWords(before: "hello, thank ")
+    XCTAssertEqual(afterComma.prev, "thank")
+    XCTAssertNil(afterComma.prev2)
+
+    XCTAssertFalse(EnglishSuggestionPolicy.isAtNextWordBoundary(before: "done. "))
+    XCTAssertFalse(EnglishSuggestionPolicy.isAtNextWordBoundary(before: "hello  "))
+  }
+
+  func testEnglishTouchBufferTracksAndInvalidatesOnMismatch() {
+    var buffer = EnglishTouchBuffer()
+    buffer.append(character: "w", normalizedOffset: (0.0, 0.0))
+    buffer.append(character: "i", normalizedOffset: (0.42, 0.0))
+    buffer.append(character: "r", normalizedOffset: nil)
+    buffer.append(character: "d", normalizedOffset: (0.0, 0.0))
+    XCTAssertEqual(buffer.touchesMatching(word: "wird").count, 4)
+    XCTAssertEqual(buffer.touchesMatching(word: "Wird").count, 4)
+    XCTAssertTrue(buffer.touchesMatching(word: "word").isEmpty)
+    buffer.popLast()
+    XCTAssertEqual(buffer.touchesMatching(word: "wir").count, 3)
+  }
+
+  @MainActor
+  func testBridgeEnglishNextWordsAndContextAwareSuggestions() {
+    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+
+    let nextAfterThank = bridge.englishNextWords(prevWord: "thank", limit: 4)
+    XCTAssertEqual(nextAfterThank.first, "you")
+
+    let nextAfterThankYou = bridge.englishNextWords(prevWord: "you", prev2Word: "thank", limit: 4)
+    XCTAssertEqual(nextAfterThankYou.first, "so")
+
+    let completions = bridge.englishSuggestions(forPrefix: "y", prevWord: "thank")
+    XCTAssertFalse(completions.corrected)
+    XCTAssertEqual(completions.items.first, "y")
+    XCTAssertEqual(completions.items.dropFirst().first, "you")
+  }
 }

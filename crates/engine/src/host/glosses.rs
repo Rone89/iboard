@@ -8,7 +8,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use crate::assets;
 use crate::diagnostics;
 use crate::dictionary::english::{
-    load_custom_translations, upsert_gloss, CustomTranslations, EnglishDictionary,
+    context_lm, load_custom_translations, upsert_gloss, CustomTranslations,
+    EnglishCorrectionContext, EnglishDictionary,
 };
 use crate::error::{EngineError, Result};
 use crate::japanese::decoder::FileIdentity;
@@ -87,10 +88,26 @@ pub fn release_gloss_caches() {
 
 /// 手机英文始终以原始按键为第一行，仅在需要时附加唯一纠错；不创建或改变输入会话。
 pub fn english_corrections(resources: &str, raw: &str) -> Result<Vec<String>> {
+    english_corrections_with_context(resources, raw, None, None, &[])
+}
+
+/// 结合前序英文上下文与键内归一化触点偏移的手机英文纠错；不创建或改变输入会话。
+pub fn english_corrections_with_context(
+    resources: &str,
+    raw: &str,
+    prev_word: Option<&str>,
+    prev2_word: Option<&str>,
+    touches: &[Option<(f32, f32)>],
+) -> Result<Vec<String>> {
     validate_mobile_english(raw)?;
     let mut candidates = vec![raw.to_owned()];
+    let context = EnglishCorrectionContext {
+        prev_word,
+        prev2_word,
+        touches,
+    };
     with_correction_dictionary(resources, |dictionary| {
-        if let Some(correction) = dictionary.correct_mobile_english(raw) {
+        if let Some(correction) = dictionary.correct_mobile_english_with_context(raw, context) {
             candidates.push(correction);
         }
     });
@@ -103,18 +120,53 @@ pub fn english_correction_display(
     raw: &str,
     limit: usize,
 ) -> Result<(Vec<String>, bool)> {
+    english_correction_display_with_context(resources, raw, limit, None, None, &[])
+}
+
+/// 结合前序英文上下文与键内归一化触点偏移的手机英文候选栏合并展示。
+pub fn english_correction_display_with_context(
+    resources: &str,
+    raw: &str,
+    limit: usize,
+    prev_word: Option<&str>,
+    prev2_word: Option<&str>,
+    touches: &[Option<(f32, f32)>],
+) -> Result<(Vec<String>, bool)> {
     if limit == 0 || limit > MAXIMUM_ENGLISH_COMPLETIONS {
         return Err(EngineError::invalid(
             diagnostics::INVALID_ENGLISH_COMPLETION_LIMIT,
         ));
     }
     validate_mobile_english(raw)?;
+    let context = EnglishCorrectionContext {
+        prev_word,
+        prev2_word,
+        touches,
+    };
     // 缺词库时与纠错查询一样：固定词形照常恢复，其余只有原文。
     let mut display = (vec![raw.to_owned()], false);
     with_correction_dictionary(resources, |dictionary| {
-        display = dictionary.mobile_english_display(raw, limit);
+        display = dictionary.mobile_english_display_with_context(raw, limit, context);
     });
     Ok(display)
+}
+
+/// 空格后的英文下一词预测（基于高频对话二元/三元语言模型），不依赖外部词库即可工作。
+pub fn english_next_words(
+    prev_word: &str,
+    prev2_word: Option<&str>,
+    limit: usize,
+) -> Result<Vec<String>> {
+    if limit == 0 || limit > MAXIMUM_ENGLISH_COMPLETIONS {
+        return Err(EngineError::invalid(
+            diagnostics::INVALID_ENGLISH_COMPLETION_LIMIT,
+        ));
+    }
+    validate_mobile_english(prev_word)?;
+    Ok(context_lm::english_next_words(prev_word, prev2_word, limit)
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
 }
 
 fn validate_mobile_english(raw: &str) -> Result<()> {

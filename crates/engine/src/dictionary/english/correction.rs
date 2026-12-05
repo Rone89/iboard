@@ -5,7 +5,17 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
+use super::context_lm::{english_context_bonus, english_next_words, english_touch_sub_cost};
 use super::EnglishDictionary;
+
+/// 移动端英文纠错与补全的上下文与触点信息；缺省时行为与无上下文旧路径完全一致。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EnglishCorrectionContext<'a> {
+    pub(crate) prev_word: Option<&'a str>,
+    pub(crate) prev2_word: Option<&'a str>,
+    /// 与输入字符串等长的逐字符键内归一化触点偏移 `(dx, dy)`；某位缺触点时为 `None`。
+    pub(crate) touches: &'a [Option<(f32, f32)>],
+}
 
 #[derive(Clone)]
 struct Lexeme {
@@ -83,7 +93,17 @@ struct Choice {
 
 impl EnglishDictionary {
     /// 返回与原文不同的唯一建议；未知词、标识符、超长输入和缺失词库都允许原样输入。
+    #[cfg(test)]
     pub(crate) fn correct_mobile_english(&self, raw: &str) -> Option<String> {
+        self.correct_mobile_english_with_context(raw, EnglishCorrectionContext::default())
+    }
+
+    /// 结合键内归一化触点落点与前序英文上下文进行整词纠错与连写分词。
+    pub(crate) fn correct_mobile_english_with_context(
+        &self,
+        raw: &str,
+        context: EnglishCorrectionContext<'_>,
+    ) -> Option<String> {
         if raw.is_empty()
             || raw.len() > MAX_INPUT
             || !raw
@@ -117,6 +137,8 @@ impl EnglishDictionary {
         if let Some(item) = self.exact_correction_word(&input) {
             return capitalize(item.display);
         }
+        // 仅当触点切片与输入字节等长时启用逐键空间偏移，避免长度错位时错配字符。
+        let touches = (context.touches.len() == input.len()).then_some(context.touches);
         let mut paths =
             vec![vec![None::<Path>; (MAX_EDITS + 1) * (MAX_WORDS + 1)]; input.len() + 1];
         paths[0][0] = Some(Path::default());
@@ -125,6 +147,7 @@ impl EnglishDictionary {
                 continue;
             }
             let remaining = &input[start..];
+            let remaining_touches = touches.map(|slice| &slice[start..]).unwrap_or(&[]);
             // 整串只有一个词时不是分词，罕见词与专名照常可以作为整词纠错结果。
             let eligible = |choice: &Choice| {
                 (start == 0 && choice.consumed == input.len()) || split_piece(choice)
@@ -158,11 +181,18 @@ impl EnglishDictionary {
                     .flatten()
                     .any(|path| path.edits < MAX_EDITS && path.words < MAX_WORDS)
             {
-                let mut matches = self.correction_matches(remaining, &standard_prefixes(remaining));
+                let mut matches = self.correction_matches(
+                    remaining,
+                    &standard_prefixes(remaining),
+                    remaining_touches,
+                );
                 matches.retain(eligible);
                 if matches.is_empty() {
-                    matches = self
-                        .correction_matches(remaining, &alternate_prefixes(remaining, start == 0));
+                    matches = self.correction_matches(
+                        remaining,
+                        &alternate_prefixes(remaining, start == 0),
+                        remaining_touches,
+                    );
                     matches.retain(eligible);
                 }
                 choices.extend(matches);
@@ -174,7 +204,10 @@ impl EnglishDictionary {
                 .flatten()
                 .filter(|path| path.words < MAX_WORDS)
             {
+                // 连写分词路径内同样享受前后词的二元/三元上下文加权。
+                let (pred1, pred2) = path_context_words(&path.text, context.prev_word, context.prev2_word);
                 for choice in &choices {
+                    let context_bonus = english_context_bonus(pred1, pred2, &choice.display);
                     let next = Path {
                         text: if path.text.is_empty() {
                             choice.display.clone()
@@ -185,7 +218,8 @@ impl EnglishDictionary {
                         words: path.words + 1,
                         cost: path.cost + WORD_COST
                             - (choice.weight.max(0) as f64 + 1.0).ln().min(22.0)
-                            + choice.edit_cost,
+                            + choice.edit_cost
+                            - context_bonus,
                     };
                     if next.edits > MAX_EDITS {
                         continue;
@@ -212,12 +246,23 @@ impl EnglishDictionary {
     }
 
     /// 手机候选栏的合并展示：有纠错时只给原文与纠错；原文本身是完整的词时只给原文；否则原文后接前缀补全。第二项是不是纠错由返回的布尔值说明。
+    #[cfg(test)]
     pub(crate) fn mobile_english_display(&self, raw: &str, limit: usize) -> (Vec<String>, bool) {
+        self.mobile_english_display_with_context(raw, limit, EnglishCorrectionContext::default())
+    }
+
+    /// 带触点与前序上下文的手机候选栏合并展示：纠错时融合空间与上下文打分；前缀补全时将命中上下文预测的词前置。
+    pub(crate) fn mobile_english_display_with_context(
+        &self,
+        raw: &str,
+        limit: usize,
+        context: EnglishCorrectionContext<'_>,
+    ) -> (Vec<String>, bool) {
         let mut items = vec![raw.to_owned()];
         if limit <= 1 {
             return (items, false);
         }
-        if let Some(correction) = self.correct_mobile_english(raw) {
+        if let Some(correction) = self.correct_mobile_english_with_context(raw, context) {
             items.push(correction);
             return (items, true);
         }
@@ -225,8 +270,29 @@ impl EnglishDictionary {
             return (items, false);
         }
         let key = raw.replace('\'', "").to_ascii_lowercase();
+        let raw_lower = raw.to_ascii_lowercase();
         let capitalize = raw.as_bytes()[0].is_ascii_uppercase();
-        let mut seen = HashSet::from([raw.to_ascii_lowercase()]);
+        let mut seen = HashSet::from([raw_lower.clone()]);
+        // 上下文高概率后续词若以前缀开头，优先置顶展示（如 `thank y` -> `you`、`looking f` -> `forward`）。
+        if let Some(prev) = context.prev_word.filter(|s| !s.is_empty()) {
+            for predicted in english_next_words(prev, context.prev2_word, 8) {
+                if items.len() == limit {
+                    break;
+                }
+                if !predicted.to_ascii_lowercase().starts_with(&raw_lower) {
+                    continue;
+                }
+                let mut word = predicted.to_owned();
+                if capitalize {
+                    if let Some(first) = word.get_mut(..1) {
+                        first.make_ascii_uppercase();
+                    }
+                }
+                if seen.insert(word.to_ascii_lowercase()) {
+                    items.push(word);
+                }
+            }
+        }
         // 去重会丢掉一部分行（Go 与 go），多取一些再截到上限。
         for item in self.query_prefix(&key, limit.saturating_mul(2)) {
             if items.len() == limit {
@@ -234,11 +300,7 @@ impl EnglishDictionary {
             }
             let mut word = item.word.into_string();
             // 输入里已有撇号时，补全必须延续用户写下的拼法。
-            if raw.contains('\'')
-                && !word
-                    .to_ascii_lowercase()
-                    .starts_with(&raw.to_ascii_lowercase())
-            {
+            if raw.contains('\'') && !word.to_ascii_lowercase().starts_with(&raw_lower) {
                 continue;
             }
             if capitalize {
@@ -336,7 +398,12 @@ impl EnglishDictionary {
         page
     }
 
-    fn correction_matches(&self, remaining: &str, prefixes: &[String]) -> Vec<Choice> {
+    fn correction_matches(
+        &self,
+        remaining: &str,
+        prefixes: &[String],
+        touches: &[Option<(f32, f32)>],
+    ) -> Vec<Choice> {
         let mut matches = Vec::new();
         for prefix in prefixes {
             for item in self.correction_page(prefix).iter() {
@@ -344,7 +411,7 @@ impl EnglishDictionary {
                     continue;
                 }
                 for (consumed, edits, edit_cost) in
-                    edit_matches(remaining.as_bytes(), item.key.as_bytes())
+                    edit_matches_with_touches(remaining.as_bytes(), item.key.as_bytes(), touches)
                 {
                     let display = canonical(&item.key).unwrap_or(&item.display).to_owned();
                     matches.push(Choice {
@@ -360,6 +427,21 @@ impl EnglishDictionary {
         }
         matches
     }
+}
+
+/// 从已拼接的前缀路径与外部前文提取当前候选词的前 1、2 个英文词。
+fn path_context_words<'a>(
+    path_text: &'a str,
+    prev_word: Option<&'a str>,
+    prev2_word: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if path_text.is_empty() {
+        return (prev_word, prev2_word);
+    }
+    let mut parts = path_text.rsplit(' ');
+    let last = parts.next();
+    let second_last = parts.next().or(prev_word);
+    (last, second_last)
 }
 
 fn valid_display(display: &str) -> bool {
@@ -544,8 +626,12 @@ fn vowel(byte: u8) -> bool {
     matches!(byte, b'a' | b'e' | b'i' | b'o' | b'u')
 }
 
-/// `input` 的各个前缀与 `word` 的受限编辑距离：邻键替换（目标够长时也允许元音互换）、多键、少键与相邻对调各算一次，短词最多一次、长词最多两次。返回 `(消耗字节, 编辑次数, 编辑代价)`，只含至少三字节且确有编辑的前缀。
-fn edit_matches(input: &[u8], word: &[u8]) -> Vec<(usize, usize, f64)> {
+/// `input` 的各个前缀与 `word` 的受限编辑距离：邻键替换（结合键内归一化触点落点缩放代价，目标够长时也允许元音互换）、多键、少键与相邻对调各算一次，短词最多一次、长词最多两次。返回 `(消耗字节, 编辑次数, 编辑代价)`，只含至少三字节且确有编辑的前缀。
+fn edit_matches_with_touches(
+    input: &[u8],
+    word: &[u8],
+    touches: &[Option<(f32, f32)>],
+) -> Vec<(usize, usize, f64)> {
     let limit = if word.len() >= TWO_EDIT_MIN_LENGTH {
         2
     } else {
@@ -584,7 +670,13 @@ fn edit_matches(input: &[u8], word: &[u8]) -> Vec<(usize, usize, f64)> {
                 if a == b {
                     consider(table[index(i - 1, j - 1)], 0.0, 0);
                 } else if substitutable(a, b) {
-                    consider(table[index(i - 1, j - 1)], SUBSTITUTE_COST, 1);
+                    let touch = touches.get(i - 1).copied().flatten();
+                    let sub_cost = if neighbors(a, b) {
+                        english_touch_sub_cost(a, b, touch, SUBSTITUTE_COST)
+                    } else {
+                        SUBSTITUTE_COST
+                    };
+                    consider(table[index(i - 1, j - 1)], sub_cost, 1);
                 }
                 if i > 1 && j > 1 && a == word[j - 2] && input[i - 2] == b && a != b {
                     consider(table[index(i - 2, j - 2)], SUBSTITUTE_COST, 1);
@@ -1228,5 +1320,93 @@ mod tests {
             typed_total / f64::from(typed_calls),
         );
         assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn touch_offset_disambiguates_neighbor_substitutions() {
+        let (_root, dictionary) = weighted(&[
+            ("word", "word", 200_000_000),
+            ("weird", "weird", 210_000_000),
+            ("for", "for", 250_000_000),
+            ("far", "far", 260_000_000),
+        ]);
+        // 按 `wird` 时 `i` 键偏向右侧 `o`，空间模型优先纠成 `word`。
+        let toward_o = EnglishCorrectionContext {
+            touches: &[Some((0.0, 0.0)), Some((0.45, 0.0)), Some((0.0, 0.0)), Some((0.0, 0.0))],
+            ..Default::default()
+        };
+        assert_eq!(
+            dictionary
+                .correct_mobile_english_with_context("wird", toward_o)
+                .as_deref(),
+            Some("word")
+        );
+        // 按 `fdr` 时 `d` 偏向 `f`/`r` 与偏向下侧区分：`fkr` 中 `k` 偏向 `o` vs `a`（用 `fer` 测试 `e` 偏向 `r` 附近邻键，用 `fwr` 测试 `w` 偏向 `e` vs `a`）。
+        let (_root2, dict2) = weighted(&[
+            ("for", "for", 300_000_000),
+            ("fur", "fur", 300_000_000),
+        ]);
+        // `fir` 中 `i` 偏右贴近 `o` -> `for`，偏左贴近 `u` -> `fur`。
+        let toward_o_3 = EnglishCorrectionContext {
+            touches: &[Some((0.0, 0.0)), Some((0.45, 0.0)), Some((0.0, 0.0))],
+            ..Default::default()
+        };
+        let toward_u_3 = EnglishCorrectionContext {
+            touches: &[Some((0.0, 0.0)), Some((-0.45, 0.0)), Some((0.0, 0.0))],
+            ..Default::default()
+        };
+        assert_eq!(
+            dict2
+                .correct_mobile_english_with_context("fir", toward_o_3)
+                .as_deref(),
+            Some("for")
+        );
+        assert_eq!(
+            dict2
+                .correct_mobile_english_with_context("fir", toward_u_3)
+                .as_deref(),
+            Some("fur")
+        );
+    }
+
+    #[test]
+    fn context_bigram_disambiguates_correction_and_promotes_completions() {
+        let (_root, dictionary) = weighted(&[
+            ("there", "there", 400_000_000),
+            ("their", "their", 400_000_000),
+            ("your", "your", 3_000_000_000),
+            ("you", "you", 2_000_000_000),
+            ("yes", "yes", 1_000_000_000),
+        ]);
+        // 同词频与同编辑距离（`ther` 距 `there` 和 `their` 均仅缺一字母）时，上下文 `go` 偏向 `there`，`use` 偏向 `their`。
+        let after_go = EnglishCorrectionContext {
+            prev_word: Some("go"),
+            ..Default::default()
+        };
+        let after_use = EnglishCorrectionContext {
+            prev_word: Some("use"),
+            ..Default::default()
+        };
+        assert_eq!(
+            dictionary
+                .correct_mobile_english_with_context("ther", after_go)
+                .as_deref(),
+            Some("there")
+        );
+        assert_eq!(
+            dictionary
+                .correct_mobile_english_with_context("ther", after_use)
+                .as_deref(),
+            Some("their")
+        );
+        // 前缀补全时即使 `your` 频次更高，在 `thank` 之后输入 `y` 仍把 `you` 提到首位。
+        let after_thank = EnglishCorrectionContext {
+            prev_word: Some("thank"),
+            ..Default::default()
+        };
+        let (items, corrected) = dictionary.mobile_english_display_with_context("y", 4, after_thank);
+        assert!(!corrected);
+        assert_eq!(items.first().map(String::as_str), Some("y"));
+        assert_eq!(items.get(1).map(String::as_str), Some("you"));
     }
 }

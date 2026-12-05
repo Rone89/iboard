@@ -51,6 +51,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var englishSuggestionDocument: UUID?
   /// 候选栏当前的英文建议第二行是否为纠错；只有补全时点原文不算拒绝纠错。
   private var englishSuggestionCorrected = false
+  /// 候选栏当前展示的是否为空格后的英文下一词预测（点击直接插入词与尾随空格）。
+  private var englishSuggestionIsNextWord = false
+  /// 当前正在输入的英文词逐键归一化触点偏移缓冲。
+  private var englishTouchBuffer = EnglishTouchBuffer()
   /// 引擎选项准备好时的内存读数，`keyboard_loaded` 记成 `session=`：先让 `session` 准备好再读数。会话本身在第一次出现时才建，它的内存算进 `keyboard_shown`。
   private lazy var sessionMemory: DiagnosticLog.MemorySample = {
     _ = self.session
@@ -6541,13 +6545,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       render(session.handleCharacter(character))
     } else {
       englishTypingAssist.clearAutocorrectUndo()
+      var normalizedTouch: (Float, Float)? = nil
       if let touchDown {
-        _ = recordAndCompensateTouchOffset(character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+        let adjusted = recordAndCompensateTouchOffset(character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+        normalizedTouch = normalizedEnglishKeyTouchOffset(character: character, touchDown: adjusted)
       }
       if let scalar = character.lowercased().unicodeScalars.first, scalar.value >= 97, scalar.value <= 122 {
         dynamicHitboxRevertTracker.noteTypedKey(Int(scalar.value - 97), now: ProcessInfo.processInfo.systemUptime)
       }
       let output = letterCaseState == .lowercase ? character : character.uppercased()
+      englishTouchBuffer.append(character: output, normalizedOffset: normalizedTouch)
       insertDirectText(output)
       refreshEnglishSuggestions()
       consumeOneShotShiftAfterCharacter()
@@ -6583,17 +6590,38 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func refreshEnglishSuggestions() {
+    let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
     let prefix = englishWordBeforeCursor
+    let contextWords = EnglishSuggestionPolicy.precedingWords(before: beforeCursor)
     if prefix != englishCorrectionRejectedPrefix {
       englishCorrectionRejectedPrefix = ""
       englishCorrectionRejectedDocument = nil
     }
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     guard !prefix.isEmpty else {
+      englishTouchBuffer.clear()
       englishSuggestionCorrected = false
-      updateCandidateStrip(preedit: "", candidates: [])
+      if englishCorrectionsEnabled,
+         !isCredentialField,
+         EnglishSuggestionPolicy.isAtNextWordBoundary(before: beforeCursor),
+         let prevWord = contextWords.prev {
+        englishSuggestionStripGeneration &+= 1
+        let generation = englishSuggestionStripGeneration
+        session.englishNextWords(prevWord: prevWord, prev2Word: contextWords.prev2, limit: 5) { [weak self] items in
+          guard let self, generation == englishSuggestionStripGeneration,
+                document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+                englishWordBeforeCursor.isEmpty else { return }
+          updateCandidateStrip(preedit: "", candidates: items, prediction: true)
+          if visibleEmailSuffixes.isEmpty && !items.isEmpty {
+            englishSuggestionIsNextWord = true
+            englishSuggestionDocument = document
+          }
+        }
+      } else {
+        updateCandidateStrip(preedit: "", candidates: [])
+      }
       return
     }
-    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     // 新词先显示自己的原文，避免异步查询期间留下上一词的可点纠错或旧邮箱后缀；同一词已有的答案可以保留。
     if englishSuggestionPrefix != prefix || englishSuggestionDocument != document {
       englishSuggestionCorrected = false
@@ -6606,7 +6634,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 纠错在输入线程上算。回来时候选条已被别的路径改过、换了输入框或光标前的词已变，这次结果就作废。
     englishSuggestionStripGeneration &+= 1
     let generation = englishSuggestionStripGeneration
-    session.englishSuggestions(forPrefix: prefix) { [weak self] suggestions in
+    let touches = englishTouchBuffer.touchesMatching(word: prefix)
+    session.englishSuggestions(
+      forPrefix: prefix,
+      prevWord: contextWords.prev,
+      prev2Word: contextWords.prev2,
+      touches: touches
+    ) { [weak self] suggestions in
       guard let self, generation == englishSuggestionStripGeneration,
             document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
             prefix == englishWordBeforeCursor else { return }
@@ -6642,13 +6676,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   @discardableResult
   private func commitEnglishBoundary(_ boundary: String) -> Bool {
     guard englishCorrectionsEnabled, " ,.!?:;".contains(boundary), boundary.count == 1 else { return false }
+    let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
     let typed = englishWordBeforeCursor
     guard !typed.isEmpty else { return false }
     let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let contextWords = EnglishSuggestionPolicy.precedingWords(before: beforeCursor)
+    let touches = englishTouchBuffer.touchesMatching(word: typed)
     let rejected = (typed == englishCorrectionRejectedPrefix
       && englishCorrectionRejectedDocument == document)
       || englishTypingAssist.isAutocorrectSuppressed(typed)
-    let items = rejected ? [typed] : session.englishCorrections(forPrefix: typed)
+    let items = rejected ? [typed] : session.englishCorrections(
+      forPrefix: typed, prevWord: contextWords.prev, prev2Word: contextWords.prev2, touches: touches)
     let lexiconMatch = boundary == " " ? systemLexicon.matches(forInput: typed).first : nil
     let engineCandidate = items.first == typed && items.count == 2 ? items[1] : nil
     let contractionCandidate = (!rejected && engineCandidate == nil)
@@ -6664,6 +6702,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let word = FullWidthInputPolicy.output(replacement?.insert ?? "",
       enabled: fullWidthInput && !typesKorean && !typesCasedLetters)
     insertOwnText(word + suffix)
+    englishTouchBuffer.clear()
     if let replacement, !replacement.insert.isEmpty, replacement.insert != typed, !isCredentialField {
       englishTypingAssist.recordAutocorrectApplied(
         typedRaw: typed,
@@ -6676,14 +6715,34 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     englishCorrectionRejectedPrefix = ""
     updateCandidateStrip(preedit: "", candidates: [])
+    if boundary == " " {
+      refreshEnglishSuggestions()
+    }
     return true
   }
 
   private func useEnglishSuggestion(at index: Int) {
     guard visibleCandidates.indices.contains(index) else { return }
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    if englishSuggestionIsNextWord {
+      guard englishWordBeforeCursor.isEmpty, englishSuggestionDocument == document else {
+        updateCandidateStrip(preedit: "", candidates: [])
+        return
+      }
+      let predicted = visibleCandidates[index]
+      let output = FullWidthInputPolicy.output(predicted,
+        enabled: fullWidthInput && !typesKorean && !typesCasedLetters)
+      insertOwnText(output + " ")
+      englishTouchBuffer.clear()
+      englishTypingAssist.recordSingleSpace(
+        now: ProcessInfo.processInfo.systemUptime, document: document, autoInserted: true)
+      updateAutomaticCapitalization()
+      refreshEnglishSuggestions()
+      return
+    }
     let typed = englishWordBeforeCursor
     guard !typed.isEmpty, typed == englishSuggestionPrefix,
-          englishSuggestionDocument == KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
+          englishSuggestionDocument == document else {
       updateCandidateStrip(preedit: "", candidates: [])
       return
     }
@@ -6694,7 +6753,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 只有展示了纠错时点原文才是拒绝纠错；只有补全时点原文仅收起候选。
       if englishSuggestionCorrected {
         englishCorrectionRejectedPrefix = typed
-        englishCorrectionRejectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+        englishCorrectionRejectedDocument = document
         englishTypingAssist.markAutocorrectSuppressed(typed)
       }
       englishSuggestionCorrected = false
@@ -6703,6 +6762,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     for _ in 0..<replacement.deleteCount { deleteOwnBackward() }
     insertDirectText(replacement.insert)
+    englishTouchBuffer.clear()
     updateCandidateStrip(preedit: "", candidates: [])
   }
 
@@ -10835,6 +10895,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         refreshEnglishSuggestions()
         return
       }
+      englishTouchBuffer.popLast()
       deleteOwnBackward()
       refreshEnglishSuggestions()
       return
@@ -11460,6 +11521,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       touchOffsetTrainer.record(key: character, touchPoint: touchDown, keyFrame: keyFrame, landscape: landscape)
     }
     return compensated
+  }
+
+  /// 计算落点相对于所按英文键中心的归一化偏移 `(dx, dy)`，供引擎英文邻键空间纠错使用。
+  private func normalizedEnglishKeyTouchOffset(character: String, touchDown: CGPoint) -> (Float, Float)? {
+    let lower = character.lowercased()
+    guard let root = keyboardRoot as? KeyAreaStackView,
+          let keyButton = letterButtons.first(where: { $0.lowercase == lower })?.button else {
+      return nil
+    }
+    let keyFrame = KeyAreaStackView.layoutFrame(of: keyButton, in: root)
+    guard keyFrame.width > 1, keyFrame.height > 1 else { return nil }
+    let dx = max(-0.75, min(0.75, Float((touchDown.x - keyFrame.midX) / keyFrame.width)))
+    let dy = max(-0.75, min(0.75, Float((touchDown.y - keyFrame.midY) / keyFrame.height)))
+    return (dx, dy)
   }
 
   /// 键盘区快速下滑收起键盘手势回调。
@@ -12167,6 +12242,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     englishSuggestionStripGeneration &+= 1
     englishSuggestionPrefix = ""
     englishSuggestionDocument = nil
+    englishSuggestionIsNextWord = false
     let emailSuffixes = emailSuffixesForStrip(preedit: preedit)
     visibleEmailSuffixes = emailSuffixes
     let showsEmailSuffixes = !emailSuffixes.isEmpty

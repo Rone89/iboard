@@ -1890,8 +1890,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var latestRequest: UInt64 = 0
     /// 只在输入线程上读写：最近一次算出的结果。打完一个词按空格或标点时，同一个词刚在最后一个字母上算过，这里直接取用，不再算第二遍。
-    var memo: (resources: String, prefix: String, items: [String])?
-    var suggestionMemo: (resources: String, prefix: String, items: [String], corrected: Bool)?
+    var memo: (resources: String, prefix: String, contextKey: String, items: [String])?
+    var suggestionMemo: (resources: String, prefix: String, contextKey: String, items: [String], corrected: Bool)?
 
     func begin() -> UInt64 {
       lock.lock()
@@ -1908,15 +1908,39 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   }
   private let englishCorrectionWork = EnglishCorrectionWork()
 
+  private static func englishContextKey(prevWord: String?, prev2Word: String?,
+                                        touches: [(Float, Float)?]) -> String {
+    guard prevWord != nil || prev2Word != nil || !touches.isEmpty else { return "" }
+    var parts: [String] = [prev2Word?.lowercased() ?? "", prevWord?.lowercased() ?? ""]
+    if !touches.isEmpty {
+      let encoded = touches.map { point -> String in
+        guard let point else { return "_" }
+        return "\(Int((point.0 * 100).rounded())),\(Int((point.1 * 100).rounded()))"
+      }.joined(separator: ";")
+      parts.append(encoded)
+    }
+    return parts.joined(separator: "|")
+  }
+
   /// 从共享引擎读取原文和唯一纠错；查询不改变键盘组字，也不学习当前词。同步版本，在输入线程上算完再返回，空格、标点自动纠错要在上屏前拿到结果。
-  func englishCorrections(forPrefix prefix: String) -> [String] {
+  func englishCorrections(forPrefix prefix: String,
+                          prevWord: String? = nil,
+                          prev2Word: String? = nil,
+                          touches: [(Float, Float)?] = []) -> [String] {
     guard let resources = englishCorrectionResources(forPrefix: prefix) else { return [] }
     let work = englishCorrectionWork
-    return MSIMEInputThread.shared.sync { Self.englishCorrections(prefix: prefix, resources: resources, work: work) }
+    return MSIMEInputThread.shared.sync {
+      Self.englishCorrections(prefix: prefix, resources: resources, prevWord: prevWord,
+                              prev2Word: prev2Word, touches: touches, work: work)
+    }
   }
 
   /// 异步版本：在输入线程上算，结果回到主线程交给 `completion`。快速连打时排在队里、已被更新请求取代的查询直接跳过、不回调，只有最后一次请求的结果会送回；调用方仍要在回调里核对当前的词。
-  func englishCorrections(forPrefix prefix: String, completion: @escaping ([String]) -> Void) {
+  func englishCorrections(forPrefix prefix: String,
+                          prevWord: String? = nil,
+                          prev2Word: String? = nil,
+                          touches: [(Float, Float)?] = [],
+                          completion: @escaping ([String]) -> Void) {
     precondition(Thread.isMainThread)
     let work = englishCorrectionWork
     let request = work.begin()
@@ -1926,7 +1950,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     }
     MSIMEInputThread.shared.async {
       guard work.isLatest(request) else { return }
-      let items = Self.englishCorrections(prefix: prefix, resources: resources, work: work)
+      let items = Self.englishCorrections(prefix: prefix, resources: resources, prevWord: prevWord,
+                                          prev2Word: prev2Word, touches: touches, work: work)
       DispatchQueue.main.async {
         guard work.isLatest(request) else { return }
         completion(items)
@@ -1941,31 +1966,50 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     return resources
   }
 
-  /// 只在输入线程上调用。
-  private static func englishCorrections(prefix: String, resources: String,
-                                         work: EnglishCorrectionWork) -> [String] {
-    if let memo = work.memo, memo.resources == resources, memo.prefix == prefix { return memo.items }
-    let items = englishCorrections(prefix: prefix, resources: resources)
-    work.memo = (resources, prefix, items)
-    return items
+  private func englishResourcesPath() -> String? {
+    guard handle != 0,
+          let resources = options["resources"] as? String,
+          NSString(string: resources).isAbsolutePath else { return nil }
+    return resources
   }
 
-  private static func englishCorrections(prefix: String, resources: String) -> [String] {
-    englishSuggestionRequest(prefix: prefix, resources: resources, completions: false)?.items ?? []
+  /// 只在输入线程上调用。
+  private static func englishCorrections(prefix: String, resources: String,
+                                         prevWord: String?, prev2Word: String?,
+                                         touches: [(Float, Float)?],
+                                         work: EnglishCorrectionWork) -> [String] {
+    let key = englishContextKey(prevWord: prevWord, prev2Word: prev2Word, touches: touches)
+    if let memo = work.memo, memo.resources == resources, memo.prefix == prefix, memo.contextKey == key {
+      return memo.items
+    }
+    let items = englishSuggestionRequest(prefix: prefix, resources: resources, completions: false,
+                                         prevWord: prevWord, prev2Word: prev2Word,
+                                         touches: touches)?.items ?? []
+    work.memo = (resources, prefix, key, items)
+    return items
   }
 
   /// 候选栏的合并展示上限：原文加至多十一个前缀补全，与 Android、HarmonyOS 相同。
   static let englishSuggestionDisplayLimit = 12
 
   /// 完整展示仍在同一输入线程上计算，保持共享引擎的纠错与补全规则。
-  func englishSuggestions(forPrefix prefix: String) -> (items: [String], corrected: Bool) {
+  func englishSuggestions(forPrefix prefix: String,
+                          prevWord: String? = nil,
+                          prev2Word: String? = nil,
+                          touches: [(Float, Float)?] = []) -> (items: [String], corrected: Bool) {
     guard let resources = englishCorrectionResources(forPrefix: prefix) else { return ([], false) }
     let work = englishCorrectionWork
-    return MSIMEInputThread.shared.sync { Self.englishSuggestions(prefix: prefix, resources: resources, work: work) }
+    return MSIMEInputThread.shared.sync {
+      Self.englishSuggestions(prefix: prefix, resources: resources, prevWord: prevWord,
+                              prev2Word: prev2Word, touches: touches, work: work)
+    }
   }
 
   /// 异步候选展示保留纠错标记；过期请求在计算前和回主线程后均丢弃。
   func englishSuggestions(forPrefix prefix: String,
+                          prevWord: String? = nil,
+                          prev2Word: String? = nil,
+                          touches: [(Float, Float)?] = [],
                           completion: @escaping ((items: [String], corrected: Bool)) -> Void) {
     precondition(Thread.isMainThread)
     let work = englishCorrectionWork
@@ -1976,7 +2020,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     }
     MSIMEInputThread.shared.async {
       guard work.isLatest(request) else { return }
-      let result = Self.englishSuggestions(prefix: prefix, resources: resources, work: work)
+      let result = Self.englishSuggestions(prefix: prefix, resources: resources, prevWord: prevWord,
+                                           prev2Word: prev2Word, touches: touches, work: work)
       DispatchQueue.main.async {
         guard work.isLatest(request) else { return }
         completion(result)
@@ -1984,23 +2029,70 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     }
   }
 
+  /// 空格后的英文下一词预测（同步版，供测试和即时调用）。
+  func englishNextWords(prevWord: String, prev2Word: String? = nil, limit: Int = 5) -> [String] {
+    guard !prevWord.isEmpty, let resources = englishResourcesPath() else { return [] }
+    return MSIMEInputThread.shared.sync {
+      Self.englishNextWordRequest(prevWord: prevWord, prev2Word: prev2Word,
+                                  limit: limit, resources: resources)
+    }
+  }
+
+  /// 空格后的英文下一词预测（异步版，过期请求自动丢弃）。
+  func englishNextWords(prevWord: String, prev2Word: String? = nil, limit: Int = 5,
+                        completion: @escaping ([String]) -> Void) {
+    precondition(Thread.isMainThread)
+    let work = englishCorrectionWork
+    let request = work.begin()
+    guard !prevWord.isEmpty, let resources = englishResourcesPath() else {
+      completion([])
+      return
+    }
+    MSIMEInputThread.shared.async {
+      guard work.isLatest(request) else { return }
+      let items = Self.englishNextWordRequest(prevWord: prevWord, prev2Word: prev2Word,
+                                              limit: limit, resources: resources)
+      DispatchQueue.main.async {
+        guard work.isLatest(request) else { return }
+        completion(items)
+      }
+    }
+  }
+
   /// 仅输入线程访问缓存；候选展示的唯一纠错也供随后的空格、标点边界复用。
   private static func englishSuggestions(prefix: String, resources: String,
+                                        prevWord: String?, prev2Word: String?,
+                                        touches: [(Float, Float)?],
                                         work: EnglishCorrectionWork) -> (items: [String], corrected: Bool) {
-    if let memo = work.suggestionMemo, memo.resources == resources, memo.prefix == prefix {
+    let key = englishContextKey(prevWord: prevWord, prev2Word: prev2Word, touches: touches)
+    if let memo = work.suggestionMemo, memo.resources == resources,
+       memo.prefix == prefix, memo.contextKey == key {
       return (memo.items, memo.corrected)
     }
-    let result = englishSuggestionRequest(prefix: prefix, resources: resources, completions: true) ?? ([], false)
-    work.suggestionMemo = (resources, prefix, result.0, result.1)
-    work.memo = (resources, prefix, result.0.isEmpty ? [] : (result.1 ? result.0 : [prefix]))
+    let result = englishSuggestionRequest(prefix: prefix, resources: resources, completions: true,
+                                          prevWord: prevWord, prev2Word: prev2Word,
+                                          touches: touches) ?? ([], false)
+    work.suggestionMemo = (resources, prefix, key, result.0, result.1)
+    work.memo = (resources, prefix, key, result.0.isEmpty ? [] : (result.1 ? result.0 : [prefix]))
     return result
   }
 
   private static func englishSuggestionRequest(prefix: String, resources: String,
-                                              completions: Bool) -> (items: [String], corrected: Bool)? {
+                                              completions: Bool,
+                                              prevWord: String? = nil,
+                                              prev2Word: String? = nil,
+                                              touches: [(Float, Float)?] = []) -> (items: [String], corrected: Bool)? {
     let limit = completions ? englishSuggestionDisplayLimit : 2
     var fields: [String: Any] = ["prefix": prefix, "limit": limit, "correction": true]
     if completions { fields["completions"] = true }
+    if let prevWord, !prevWord.isEmpty { fields["prev_word"] = prevWord }
+    if let prev2Word, !prev2Word.isEmpty { fields["prev2_word"] = prev2Word }
+    if touches.count == prefix.count, !touches.isEmpty {
+      fields["touches"] = touches.map { point -> Any in
+        guard let point, point.0.isFinite, point.1.isFinite else { return NSNull() }
+        return [Double(point.0), Double(point.1)]
+      }
+    }
     do {
       let request = try JSONSerialization.data(withJSONObject: fields)
       let resourceData = Data(resources.utf8)
@@ -2017,6 +2109,32 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       if corrected && items.count != 2 { return nil }
       return (items, corrected)
     } catch { return nil }
+  }
+
+  private static func englishNextWordRequest(prevWord: String, prev2Word: String?,
+                                             limit: Int, resources: String) -> [String] {
+    let clampedLimit = max(1, min(32, limit))
+    var fields: [String: Any] = [
+      "prefix": "",
+      "limit": clampedLimit,
+      "next_word": true,
+      "prev_word": prevWord,
+    ]
+    if let prev2Word, !prev2Word.isEmpty { fields["prev2_word"] = prev2Word }
+    do {
+      let request = try JSONSerialization.data(withJSONObject: fields)
+      let resourceData = Data(resources.utf8)
+      let response = try request.withUnsafeBytes { requestBytes in
+        try resourceData.withUnsafeBytes { resourceBytes in
+          try Self.decode(msimeClientEnglishCompletionsRequest(
+            requestBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(request.count),
+            resourceBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(resourceData.count)))
+        }
+      }
+      guard let value = response as? [String: Any],
+            let items = value["items"] as? [String] else { return [] }
+      return items
+    } catch { return [] }
   }
 
   func candidateGlossResources() -> String? {

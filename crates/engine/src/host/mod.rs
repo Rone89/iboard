@@ -45,7 +45,8 @@ pub use dictionary::{
 };
 pub use glosses::{
     candidate_glosses, candidate_glosses_with_user, candidate_target_glosses, english_completions,
-    english_correction_display, english_corrections, english_phonetics, phonetics,
+    english_correction_display, english_correction_display_with_context, english_corrections,
+    english_corrections_with_context, english_next_words, english_phonetics, phonetics,
     release_gloss_caches, save_candidate_gloss, PHONETIC_LANGUAGES,
 };
 pub use options::{

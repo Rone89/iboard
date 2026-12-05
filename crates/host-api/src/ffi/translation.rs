@@ -1036,12 +1036,21 @@ pub unsafe extern "C" fn msime_client_english_completions_request(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
+        #[serde(default)]
         prefix: String,
         limit: u8,
         #[serde(default)]
         correction: bool,
         #[serde(default)]
         completions: bool,
+        #[serde(default)]
+        next_word: bool,
+        #[serde(default)]
+        prev_word: Option<String>,
+        #[serde(default)]
+        prev2_word: Option<String>,
+        #[serde(default)]
+        touches: Vec<Option<[f32; 2]>>,
     }
     response(|| {
         if request.is_null()
@@ -1054,17 +1063,10 @@ pub unsafe extern "C" fn msime_client_english_completions_request(
         let request: Request =
             serde_json::from_slice(unsafe { std::slice::from_raw_parts(request, request_length) })
                 .map_err(|_| "invalid English completion request")?;
-        if request.completions && !request.correction {
+        if !request.next_word && request.completions && !request.correction {
             return Err("invalid English completion request".into());
         }
-        if !(1..=32).contains(&request.limit)
-            || request.prefix.is_empty()
-            || request.prefix.len() > 128
-            || !request
-                .prefix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphabetic() || (request.correction && byte == b'\''))
-        {
+        if !(1..=32).contains(&request.limit) {
             return Err("invalid English completion prefix".into());
         }
         let resources =
@@ -1073,18 +1075,66 @@ pub unsafe extern "C" fn msime_client_english_completions_request(
         if !Path::new(resources).is_absolute() {
             return Err("resources path must be absolute".into());
         }
+        fn sanitize_context_word(word: Option<&str>) -> Option<&str> {
+            word.filter(|w| {
+                !w.is_empty()
+                    && w.len() <= 64
+                    && w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'')
+            })
+        }
+        let prev_word = sanitize_context_word(request.prev_word.as_deref());
+        let prev2_word = sanitize_context_word(request.prev2_word.as_deref());
+        if request.next_word {
+            let Some(prev) = prev_word else {
+                return Ok(json!({"prefix": "", "items": Vec::<String>::new(), "next_word": true}));
+            };
+            let items = msime_engine::host::english_next_words(
+                prev,
+                prev2_word,
+                usize::from(request.limit),
+            )
+            .map_err(|_| "English completion dictionary unavailable")?;
+            return Ok(json!({"prefix": "", "items": items, "next_word": true}));
+        }
+        if request.prefix.is_empty()
+            || request.prefix.len() > 128
+            || !request
+                .prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphabetic() || (request.correction && byte == b'\''))
+        {
+            return Err("invalid English completion prefix".into());
+        }
+        let touches: Vec<Option<(f32, f32)>> = if request.touches.len() == request.prefix.len() {
+            request
+                .touches
+                .iter()
+                .map(|item| item.map(|pair| (pair[0], pair[1])))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if request.completions {
-            let (items, corrected) = msime_engine::host::english_correction_display(
+            let (items, corrected) = msime_engine::host::english_correction_display_with_context(
                 resources,
                 &request.prefix,
                 usize::from(request.limit),
+                prev_word,
+                prev2_word,
+                &touches,
             )
             .map_err(|_| "English completion dictionary unavailable")?;
             return Ok(json!({"prefix": request.prefix, "items": items, "corrected": corrected}));
         }
         let items = if request.correction {
-            msime_engine::host::english_corrections(resources, &request.prefix)
-                .map(|items| items.into_iter().take(usize::from(request.limit)).collect())
+            msime_engine::host::english_corrections_with_context(
+                resources,
+                &request.prefix,
+                prev_word,
+                prev2_word,
+                &touches,
+            )
+            .map(|items| items.into_iter().take(usize::from(request.limit)).collect())
         } else {
             msime_engine::host::english_completions(
                 resources,
