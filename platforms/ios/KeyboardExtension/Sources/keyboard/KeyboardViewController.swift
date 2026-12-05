@@ -2010,6 +2010,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         button.addGestureRecognizer(hold)
         button.accessibilityHint = letters.map { "长按输入 \(digit) 或 \($0)" } ?? "长按输入 1"
         if let key = button as? KeyboardKeyButton {
+          key.recordsTouchDown = (2...9).contains(digit)
           key.nineKeySwipeDigit = digit
           key.nineKeySwipeHasLetters = letters != nil
           key.nineKeySwipeMode = { [weak self] in self?.activeNineKeySwipeDigits ?? .off }
@@ -2030,7 +2031,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       onDigitTap: { [weak self] digit in
         guard let self else { return }
         self.countKeyPress(self.numberPadKeyID(digit))
-        self.handleCharacter(String(digit))
+        let record = (self.iosNativeNineKeyView?.digitButtons[digit] as? KeyboardKeyButton)?.takeTouchDownRecord()
+        self.handleCharacter(String(digit), touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
       },
       onPunctuationOrSeparatorTap: { [weak self] in
         guard let self else { return }
@@ -3312,9 +3314,34 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var cachedKeyLayoutKey: KeyLayoutCacheKey?
   private var cachedKeyLayout: TouchPointPolicy.Layout?
 
-  /// 键区里此刻 26 个字母键和显示中的 `;` 键（微软双拼、粤语双拼）的布局矩形，坐标系与按键记下的按下点相同；字母行没在显示时为 nil。
+  /// 键区里此刻 26 个字母键（及微软双拼 `;` 键）或九宫格 `2..9` 键的布局矩形，坐标系与按键记下的按下点相同。
   private var currentKeyLayout: TouchPointPolicy.Layout? {
-    guard let root = keyboardRoot as? KeyAreaStackView, glideLetterKeys.count == GlideTyping.letters.count,
+    guard let root = keyboardRoot as? KeyAreaStackView else {
+      cachedKeyLayoutKey = nil
+      cachedKeyLayout = nil
+      return nil
+    }
+    if inputScheme == .nineKey && isChineseMode && !showsSymbols {
+      var digitFrames: [Int: CGRect] = [:]
+      if let native = iosNativeNineKeyView, !native.isHidden {
+        for digit in 2...9 {
+          if let btn = native.digitButtons[digit] {
+            digitFrames[digit] = KeyAreaStackView.layoutFrame(of: btn, in: root)
+          }
+        }
+      } else {
+        for entry in nineKeyGridKeys where (2...9).contains(entry.digit) {
+          digitFrames[entry.digit] = KeyAreaStackView.layoutFrame(of: entry.button, in: root)
+        }
+      }
+      guard let layout = TouchPointPolicy.nineKeyLayout(digitFrames: digitFrames) else {
+        cachedKeyLayoutKey = nil
+        cachedKeyLayout = nil
+        return nil
+      }
+      return layout
+    }
+    guard glideLetterKeys.count == GlideTyping.letters.count,
           !letterRowViews.isEmpty, letterRowViews.allSatisfy({ !$0.isHidden }) else {
       cachedKeyLayoutKey = nil
       cachedKeyLayout = nil
@@ -3563,10 +3590,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             self.typeNumberPadText(String(digit))
           }
           else if letters == nil && self.inputScheme != .nineKeyShuangpin { self.showNineKeyQuickSymbols() }
-          else { self.handleCharacter(String(digit)) }
+          else {
+            let record = (self.nineKeyGridKeys.first(where: { $0.digit == digit })?.button as? KeyboardKeyButton)?.takeTouchDownRecord()
+            self.handleCharacter(String(digit), touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
+          }
         }
         // 连续输入时，按压状态直接跟随手指，不在抬指后继续缩放。
-        (button as? KeyboardKeyButton)?.animatesPressFeedback = false
+        if let keyButton = button as? KeyboardKeyButton {
+          keyButton.animatesPressFeedback = false
+          keyButton.recordsTouchDown = (2...9).contains(digit)
+        }
         button.accessibilityIdentifier = "nineKey\(digit)"
         if var configuration = button.configuration {
           configuration.contentInsets = .zero
@@ -3602,6 +3635,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         button.addGestureRecognizer(hold)
         button.accessibilityHint = letters.map { "长按输入 \(digit) 或 \($0)" } ?? "长按输入 1"
         if let key = button as? KeyboardKeyButton {
+          key.recordsTouchDown = (2...9).contains(digit)
           key.nineKeySwipeDigit = digit
           key.nineKeySwipeHasLetters = letters != nil
           key.nineKeySwipeHint = number
@@ -6518,7 +6552,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           dynamicHitboxRevertTracker.noteTypedKey(Int(scalar.value - 97), now: ProcessInfo.processInfo.systemUptime)
         }
         if TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
-                                       quanpinLetters: typesQuanpinLetters, hasTouchDown: true,
+                                       quanpinLetters: typesQuanpinLetters,
+                                       nineKeyDigits: inputScheme == .nineKey && isChineseMode && !showsSymbols,
+                                       hasTouchDown: true,
                                        voiceOver: isVoiceOverRunning()),
            let geometryID = registeredKeyGeometryID() {
           touch = .init(geometryID: geometryID, x: Float(adjustedTouchDown.x), y: Float(adjustedTouchDown.y))

@@ -159,6 +159,8 @@ pub(super) struct InputSession {
     pub glide_lm_keyboard: Option<Option<crate::lattice::neural::NeuralReranker>>,
     /// 26 键滑行贝叶斯 PMI 无条件对数概率会话缓存（上限 512 槽，避免重复推理空上文 `log P(w|"")`）。
     pub glide_lm_uncond_cache: std::collections::HashMap<String, f32>,
+    /// 26 键拖动实时预览单槽停顿缓存（手指停顿/微抖 < 0.12 键时直接命中，降低拖动 CPU）。
+    pub glide_preview_cache: crate::pinyin::glide::stream_cache::GlidePreviewCache,
     /// Caret-prefix decoding (overlays.md §7.6).
     pub prefix_active: bool,
     pub prefix_query_input: String,
@@ -299,6 +301,7 @@ impl InputSession {
             rejected_glide_readings: None,
             glide_lm_keyboard: None,
             glide_lm_uncond_cache: std::collections::HashMap::new(),
+            glide_preview_cache: crate::pinyin::glide::stream_cache::GlidePreviewCache::default(),
             prefix_active: false,
             prefix_query_input: String::new(),
             prefix_candidates: Vec::new(),

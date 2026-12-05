@@ -183,7 +183,11 @@ impl Session {
             && self.input.local_mode == LocalInputMode::None
             && self.input.preedit().is_empty()
         {
-            let result = self.nine_key.character(value);
+            let result = if self.key_grid == Some(KeyGrid::NineKey) {
+                self.nine_key.character_with_touch(value, touch)
+            } else {
+                self.nine_key.character(value)
+            };
             return self.after_nine_key(result);
         }
         if self.nine_key.active() {

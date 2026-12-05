@@ -21,6 +21,7 @@ mod geometry;
 mod lexicon;
 mod nine_key_index;
 mod shuangpin;
+pub(crate) mod stream_cache;
 mod word_trie;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::GlideKeyCalibrator;
@@ -849,6 +850,11 @@ impl Decoder {
                         start_limit
                     } else if j == last {
                         end_limit
+                    } else if samples[j].turn >= 0.45 {
+                        // 跨键盘急转弯（如 `a→o→s`、`u→a→i`）在自然圆角切弯时拐点可退缩至 1.7–2.0 键；
+                        // 仅在急转弯采样点按曲率动态放宽可达半径，直线段保持 1.65 不增加束搜索扇出。
+                        let r = NEAR_DISTANCE + 0.45 * samples[j].turn;
+                        r * r
                     } else {
                         near
                     };
@@ -1342,13 +1348,26 @@ pub enum GlideRankSource {
     ExternalScored,
 }
 
-/// 全拼滑行词典重排的附加选项（连滑前文音节、模糊音开关、个人滑行词频加分回调与假设来源）。
-#[derive(Default)]
+/// 全拼滑行词典重排的附加选项（连滑前文音节、模糊音开关、个人滑行词频加分回调、假设来源与自适应语言权重）。
 pub struct GlideRankOptions<'a> {
     pub prefix_syllables: Option<&'a str>,
     pub fuzzy: crate::types::FuzzyPinyinOptions,
     pub word_bonus: Option<&'a dyn Fn(&str) -> f32>,
     pub source: GlideRankSource,
+    /// 自适应语言模型倍率（冷启动 1.0，成熟期 `[0.82, 1.20]`；<= 0 时按 1.0 兜底）。
+    pub lm_scale: f32,
+}
+
+impl Default for GlideRankOptions<'_> {
+    fn default() -> Self {
+        Self {
+            prefix_syllables: None,
+            fuzzy: crate::types::FuzzyPinyinOptions::default(),
+            word_bonus: None,
+            source: GlideRankSource::Geometric,
+            lm_scale: 1.0,
+        }
+    }
 }
 
 /// 同 [`rank_by_dictionary`]，并在连续滑行（已有未上屏组字前缀 `prefix_syllables`，如 `"wo"` 或 `"jin'tian"`）时
@@ -1361,9 +1380,7 @@ pub fn rank_by_dictionary_with_prefix(
 ) -> Vec<GlideHypothesis> {
     let options = GlideRankOptions {
         prefix_syllables,
-        fuzzy: crate::types::FuzzyPinyinOptions::default(),
-        word_bonus: None,
-        source: GlideRankSource::Geometric,
+        ..Default::default()
     };
     rank_by_dictionary_with_options(hypotheses, &options, weights)
 }
@@ -1507,11 +1524,16 @@ pub fn rank_by_dictionary_with_options(
     // 避免单字 `jian`/`mian` 借量级差反超双字 `jidan`/`mifan`；跨笔拼接词是外部引擎不可见的增量信号，维持全权重 `DICTIONARY_WEIGHT`。
     const EXTERNAL_DICTIONARY_WEIGHT: f32 = 0.18;
     const EXTERNAL_UNKNOWN_COST_PENALTY: f32 = 2.5;
-    let dict_weight = if external_scored {
+    let lm_scale = if options.lm_scale > 0.0 && options.lm_scale.is_finite() {
+        options.lm_scale.clamp(0.82, 1.20)
+    } else {
+        1.0
+    };
+    let dict_weight = (if external_scored {
         EXTERNAL_DICTIONARY_WEIGHT
     } else {
         DICTIONARY_WEIGHT
-    };
+    }) * lm_scale;
     let syllable_bonus = WORD_SYLLABLE_BONUS;
     let scored: Vec<(f32, f32)> = splits
         .iter()

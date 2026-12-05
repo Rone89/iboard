@@ -37,6 +37,55 @@ const LEARNED_WORD_BONUS_MAX: f32 = 1.85;
 const SAVE_BATCH_SIZE: u16 = 4;
 /// 单次重试尝试中最多记住的被拒词/读音条数。
 const MAX_REJECTED_ITEMS: usize = 6;
+/// 九键单键方差初始值与裁剪区间（σ ∈ [0.11, 0.55] 键宽）。
+const DEFAULT_KEY_VARIANCE: f32 = 0.06;
+const MIN_KEY_VARIANCE: f32 = 0.012;
+const MAX_KEY_VARIANCE: f32 = 0.30;
+const MIN_LM_SCALE_OBSERVATIONS: u32 = 6;
+const LM_SCALE_MIN: f32 = 0.82;
+const LM_SCALE_MAX: f32 = 1.20;
+
+fn default_variances() -> [(f32, f32); 8] {
+    [(DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE); 8]
+}
+
+fn default_lm_scale() -> f32 {
+    1.0
+}
+
+fn update_nine_key_lm_scale(
+    lm_scale: &mut f32,
+    revert_ewma: &mut f32,
+    key_variances: &[(f32, f32); 8],
+    key_counts: &[u16; 8],
+    reverted: bool,
+    step: f32,
+) {
+    if !reverted {
+        *revert_ewma *= 0.92;
+        *lm_scale = (*lm_scale + (1.0 - *lm_scale) * 0.04).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+        return;
+    }
+    *revert_ewma = (*revert_ewma * 0.82 + 0.18).clamp(0.0, 1.0);
+    let mut sum_var = 0.0f32;
+    let mut observed = 0u32;
+    for (var, &cnt) in key_variances.iter().zip(key_counts) {
+        if cnt > 0 && var.0.is_finite() && var.1.is_finite() {
+            sum_var += 0.5 * (var.0 + var.1);
+            observed += 1;
+        }
+    }
+    let avg_sigma = if observed > 0 {
+        (sum_var / observed as f32).sqrt()
+    } else {
+        DEFAULT_KEY_VARIANCE.sqrt()
+    };
+    if avg_sigma > 0.28 {
+        *lm_scale = (*lm_scale + step).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+    } else if avg_sigma < 0.20 {
+        *lm_scale = (*lm_scale - step).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+    }
+}
 
 /// 最近一笔活跃九键滑行的轻量快照，供取消/退格记录拒绝词及确认选词后反算键心偏移。
 #[derive(Debug, Clone)]
@@ -88,17 +137,23 @@ impl NineKeyRejectedGlide {
     }
 }
 
-/// 单一姿态（竖屏或横屏）下的 8 键拇指落点偏移状态。
+/// 单一姿态（竖屏或横屏）下的 8 键拇指落点偏移、逐键方差与自适应 `LM_SCALE` 状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NineKeyOrientationCalibration {
     #[serde(default = "default_offsets")]
     key_offsets: [(f32, f32); 8],
     #[serde(default = "default_counts")]
     key_counts: [u16; 8],
+    #[serde(default = "default_variances")]
+    key_variances: [(f32, f32); 8],
     #[serde(default)]
     global_offset: (f32, f32),
     #[serde(default)]
     total_observations: u32,
+    #[serde(default = "default_lm_scale")]
+    lm_scale: f32,
+    #[serde(default)]
+    revert_ewma: f32,
 }
 
 impl Default for NineKeyOrientationCalibration {
@@ -106,8 +161,11 @@ impl Default for NineKeyOrientationCalibration {
         Self {
             key_offsets: default_offsets(),
             key_counts: default_counts(),
+            key_variances: default_variances(),
             global_offset: (0.0, 0.0),
             total_observations: 0,
+            lm_scale: default_lm_scale(),
+            revert_ewma: 0.0,
         }
     }
 }
@@ -178,11 +236,23 @@ impl NineKeyOrientationCalibration {
             let count = self.key_counts[idx];
             if count == 0 {
                 self.key_offsets[idx] = (cdx * 0.5, cdy * 0.5);
+                self.key_variances[idx] = (
+                    (cdx * cdx).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                    (cdy * cdy).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                );
             } else {
+                let dx_dev = cdx - self.key_offsets[idx].0;
+                let dy_dev = cdy - self.key_offsets[idx].1;
                 self.key_offsets[idx].0 =
                     self.key_offsets[idx].0 * (1.0 - KEY_ALPHA) + cdx * KEY_ALPHA;
                 self.key_offsets[idx].1 =
                     self.key_offsets[idx].1 * (1.0 - KEY_ALPHA) + cdy * KEY_ALPHA;
+                self.key_variances[idx].0 = (self.key_variances[idx].0 * (1.0 - KEY_ALPHA)
+                    + dx_dev * dx_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                self.key_variances[idx].1 = (self.key_variances[idx].1 * (1.0 - KEY_ALPHA)
+                    + dy_dev * dy_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
             }
             self.key_counts[idx] = count.saturating_add(1);
         }
@@ -205,20 +275,44 @@ impl NineKeyOrientationCalibration {
                 offset.1 = offset.1.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
             }
         }
+        for var in &mut self.key_variances {
+            if !var.0.is_finite() || !var.1.is_finite() {
+                *var = (DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE);
+            } else {
+                var.0 = var.0.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                var.1 = var.1.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+            }
+        }
+        if !self.lm_scale.is_finite() {
+            self.lm_scale = default_lm_scale();
+        } else {
+            self.lm_scale = self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+        }
+        if !self.revert_ewma.is_finite() {
+            self.revert_ewma = 0.0;
+        } else {
+            self.revert_ewma = self.revert_ewma.clamp(0.0, 1.0);
+        }
     }
 }
 
-/// 九键 8 键分横竖屏拇指偏移自适应校准器与个人滑行词频表。
+/// 九键 8 键分横竖屏拇指偏移、逐键方差、自适应 `LM_SCALE` 与个人滑行词频表。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct NineKeyGlideCalibrator {
     #[serde(default = "default_offsets")]
     key_offsets: [(f32, f32); 8],
     #[serde(default = "default_counts")]
     key_counts: [u16; 8],
+    #[serde(default = "default_variances")]
+    key_variances: [(f32, f32); 8],
     #[serde(default)]
     global_offset: (f32, f32),
     #[serde(default)]
     total_observations: u32,
+    #[serde(default = "default_lm_scale")]
+    lm_scale: f32,
+    #[serde(default)]
+    revert_ewma: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landscape: Option<Box<NineKeyOrientationCalibration>>,
     /// 个人已确认九键滑行词计数（按中文词面记录，如 `"地址"`、`"草莓"`、`"医院"`）。
@@ -241,8 +335,11 @@ impl Default for NineKeyGlideCalibrator {
         Self {
             key_offsets: default_offsets(),
             key_counts: default_counts(),
+            key_variances: default_variances(),
             global_offset: (0.0, 0.0),
             total_observations: 0,
+            lm_scale: default_lm_scale(),
+            revert_ewma: 0.0,
             landscape: None,
             word_counts: HashMap::new(),
             dirty_updates: 0,
@@ -351,13 +448,17 @@ impl NineKeyGlideCalibrator {
                     let mut bucket = NineKeyOrientationCalibration {
                         key_offsets: self.key_offsets,
                         key_counts: self.key_counts,
+                        key_variances: self.key_variances,
                         global_offset: self.global_offset,
                         total_observations: self.total_observations,
+                        lm_scale: self.lm_scale,
+                        revert_ewma: self.revert_ewma,
                     };
                     let ok = bucket.observe_alignment(&aligned, &stroke.raw_centers);
                     if ok {
                         self.key_offsets = bucket.key_offsets;
                         self.key_counts = bucket.key_counts;
+                        self.key_variances = bucket.key_variances;
                         self.global_offset = bucket.global_offset;
                         self.total_observations = bucket.total_observations;
                     }
@@ -386,22 +487,73 @@ impl NineKeyGlideCalibrator {
             }
             changed = true;
         }
+        self.observe_outcome(stroke.landscape, false);
         if changed {
             self.dirty_updates = self.dirty_updates.saturating_add(1);
         }
         changed
     }
 
+    /// 返回当前姿态下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
+    pub fn adaptive_lm_scale(&self, landscape: bool) -> f32 {
+        if landscape {
+            self.landscape
+                .as_deref()
+                .filter(|l| l.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
+                .map_or(1.0, |l| l.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
+        } else if self.total_observations >= MIN_LM_SCALE_OBSERVATIONS {
+            self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX)
+        } else {
+            1.0
+        }
+    }
+
+    /// 记录一次九键滑行确认或撤回结果，结合空间方差动态回调 `LM_SCALE`。
+    pub fn observe_outcome(&mut self, landscape: bool, reverted: bool) {
+        let step = if reverted { 0.025 } else { 0.0 };
+        if landscape {
+            let bucket = self
+                .landscape
+                .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default()));
+            update_nine_key_lm_scale(
+                &mut bucket.lm_scale,
+                &mut bucket.revert_ewma,
+                &bucket.key_variances,
+                &bucket.key_counts,
+                reverted,
+                step,
+            );
+        } else {
+            update_nine_key_lm_scale(
+                &mut self.lm_scale,
+                &mut self.revert_ewma,
+                &self.key_variances,
+                &self.key_counts,
+                reverted,
+                step,
+            );
+        }
+        if reverted {
+            self.dirty_updates = self.dirty_updates.saturating_add(1);
+        }
+    }
+
     fn sanitize(&mut self) {
         let mut bucket = NineKeyOrientationCalibration {
             key_offsets: self.key_offsets,
             key_counts: self.key_counts,
+            key_variances: self.key_variances,
             global_offset: self.global_offset,
             total_observations: self.total_observations,
+            lm_scale: self.lm_scale,
+            revert_ewma: self.revert_ewma,
         };
         bucket.sanitize();
         self.key_offsets = bucket.key_offsets;
+        self.key_variances = bucket.key_variances;
         self.global_offset = bucket.global_offset;
+        self.lm_scale = bucket.lm_scale;
+        self.revert_ewma = bucket.revert_ewma;
         if let Some(l) = self.landscape.as_deref_mut() {
             l.sanitize();
         }

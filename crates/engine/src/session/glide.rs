@@ -292,6 +292,7 @@ impl InputSession {
         let Some(last) = lattice.last_stroke() else {
             return;
         };
+        let landscape = last.raw_keyboard.landscape;
         let last_spelling = last.chosen_spelling.clone();
         let pair_spelling = lattice
             .prev_spelling_before_last()
@@ -300,6 +301,7 @@ impl InputSession {
         if let Some(pair) = pair_spelling {
             self.push_rejected_reading(pair);
         }
+        self.glide_calibrator.observe_outcome(landscape, true);
     }
 
     /// 用户手动键入或退格后同步校验点按 + 滑行混合网格：
@@ -1169,6 +1171,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
+                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                 };
                 rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1696,13 +1699,64 @@ impl InputSession {
         if self.local_mode != LocalInputMode::None {
             return None;
         }
+        let scheme = self.scheme();
+        if !self.dedicated_english && !matches!(scheme, SchemeType::Quanpin | SchemeType::Shuangpin)
+        {
+            return None;
+        }
+        let use_cache = external_readings.is_empty();
+        let ctx_fp = if use_cache {
+            let (extra_context, prefix_syllables) = self.active_glide_context();
+            let rejected_len = self.rejected_glide_readings.as_deref().map_or(0, Vec::len);
+            crate::pinyin::glide::stream_cache::preview_context_fingerprint(
+                self.engine.rescoring_context(),
+                extra_context.as_deref(),
+                prefix_syllables.as_deref(),
+                self.engine.fuzzy_pinyin_options().rules,
+                rejected_len,
+            )
+        } else {
+            0
+        };
+        if use_cache {
+            if let Some(hit) = self.glide_preview_cache.lookup(
+                keyboard,
+                points,
+                scheme,
+                self.dedicated_english,
+                ctx_fp,
+            ) {
+                return Some(hit);
+            }
+        }
+        let computed =
+            self.preview_glide_uncached(keyboard, points, external_readings, external_scores);
+        if use_cache {
+            if let Some(ref ans) = computed {
+                self.glide_preview_cache.store(
+                    keyboard,
+                    points,
+                    scheme,
+                    self.dedicated_english,
+                    ctx_fp,
+                    ans,
+                );
+            }
+        }
+        computed
+    }
+
+    fn preview_glide_uncached(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        external_readings: &[String],
+        external_scores: &[f32],
+    ) -> Option<(String, Vec<String>)> {
         if self.dedicated_english {
             return self.decode_standalone_english_glide(keyboard, points, GlideDecodeMode::Preview);
         }
         let scheme = self.scheme();
-        if !matches!(scheme, SchemeType::Quanpin | SchemeType::Shuangpin) {
-            return None;
-        }
         let fuzzy = self.engine.fuzzy_pinyin_options();
         let calibrated = self.glide_calibrator.apply(keyboard);
         let (extra_context, prefix_syllables) = self.active_glide_context();
@@ -1754,6 +1808,7 @@ impl InputSession {
                     } else {
                         GlideRankSource::Geometric
                     },
+                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                 };
                 let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1781,6 +1836,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
+                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                 };
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1869,6 +1925,7 @@ impl InputSession {
         external_readings: &[String],
         external_scores: &[f32],
     ) -> KeyResult {
+        self.glide_preview_cache.clear();
         self.exit_date_time_menu();
         if self.local_mode != LocalInputMode::None {
             return KeyResult::unhandled();
@@ -1971,6 +2028,7 @@ impl InputSession {
                         } else {
                             GlideRankSource::Geometric
                         },
+                        lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                     };
                     rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                         let weights = engine
@@ -2011,6 +2069,7 @@ impl InputSession {
                         fuzzy,
                         word_bonus: Some(&bonus_fn),
                         source: GlideRankSource::Geometric,
+                        lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                     };
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                         engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2040,6 +2099,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
+                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
                 };
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())

@@ -2536,6 +2536,10 @@ impl NineKeySession {
                 geom_cost: *geom_cost,
             })
             .collect();
+        let lm_scale = self
+            .glide_calibrator
+            .as_ref()
+            .map_or(1.0, |c| c.adaptive_lm_scale(batch.landscape));
         let extras = JointRankingExtras {
             rejected_words: &self.rejected_glide.words,
             rejected_readings: &self.rejected_glide.readings,
@@ -2543,6 +2547,7 @@ impl NineKeySession {
             glide_trie_costs: &glide_trie_costs,
             combo_stitches: &[],
             fuzzy_flags: &fuzzy_flags,
+            lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
 
@@ -2882,6 +2887,10 @@ impl NineKeySession {
                 },
             )
             .collect();
+        let lm_scale = self
+            .glide_calibrator
+            .as_ref()
+            .map_or(1.0, |c| c.adaptive_lm_scale(batch.landscape));
         let extras = JointRankingExtras {
             rejected_words: &self.rejected_glide.words,
             rejected_readings: &self.rejected_glide.readings,
@@ -2889,6 +2898,7 @@ impl NineKeySession {
             glide_trie_costs: &glide_trie_costs,
             combo_stitches: &combo_stitches,
             fuzzy_flags: &[],
+            lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
         let has_lm =
@@ -3080,6 +3090,7 @@ impl NineKeySession {
                         glide_trie_costs: &glide_trie_costs,
                         combo_stitches: &[],
                         fuzzy_flags: &[],
+                        lm_scale: 1.0,
                     };
                     let ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, 24);
                     if let Some(leader) = ranked.first() {
@@ -3364,6 +3375,29 @@ impl NineKeySession {
         if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return None;
         }
+        let ctx_fp = super::glide_stream::context_fingerprint(
+            &self.digits,
+            &self.rescoring_context,
+            bilingual,
+            self.english_only || !self.pinyin,
+            &self.rejected_glide.words,
+        );
+        if let Some(hit) = self.glide_preview_cache.lookup(keyboard, points, ctx_fp) {
+            return Some(hit);
+        }
+        let computed = self.preview_glide_with_bilingual_uncached(keyboard, points, bilingual);
+        if let Some(ref ans) = computed {
+            self.glide_preview_cache.store(keyboard, points, ctx_fp, ans);
+        }
+        computed
+    }
+
+    fn preview_glide_with_bilingual_uncached(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        bilingual: bool,
+    ) -> Option<(String, Vec<String>)> {
         if self.english_only || !self.pinyin {
             return self.english_glide(keyboard, points, true);
         }
@@ -3629,6 +3663,8 @@ impl NineKeySession {
         points: &[GlidePoint],
         bilingual: bool,
     ) -> KeyResult {
+        self.glide_preview_cache.clear();
+        self.tap_neighbors.clear();
         if self.grid != KeyGrid::NineKey || self.helpcode.is_some() {
             return KeyResult::unhandled();
         }

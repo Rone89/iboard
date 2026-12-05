@@ -1698,6 +1698,8 @@ pub(super) struct JointRankingExtras<'a> {
     pub combo_stitches: &'a [bool],
     /// 与 `inputs` 同长的模糊音标记：`true` 表示由模糊音规则展开的候选。
     pub fuzzy_flags: &'a [bool],
+    /// 自适应语言模型倍率（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
+    pub lm_scale: f32,
 }
 
 impl Default for JointRankingExtras<'static> {
@@ -1709,6 +1711,7 @@ impl Default for JointRankingExtras<'static> {
             glide_trie_costs: &[],
             combo_stitches: &[],
             fuzzy_flags: &[],
+            lm_scale: 1.0,
         }
     }
 }
@@ -1859,10 +1862,13 @@ pub(super) fn rank_joint_nine_key_candidates(
             0.0
         };
         let is_fuzzy = extras.fuzzy_flags.get(idx).copied().unwrap_or(false);
+        let lm_scale = if extras.lm_scale > 0.0 && extras.lm_scale.is_finite() {
+            extras.lm_scale.clamp(0.82, 1.20)
+        } else {
+            1.0
+        };
         let joint_score = item.geom_cost
-            + rel_freq
-            - phrase_bonus
-            - ctx_bonus
+            + (rel_freq - phrase_bonus - ctx_bonus) * lm_scale
             - personal_bonus
             + rejected_pen;
         let replace = match best_by_word.get(item.word) {

@@ -1648,6 +1648,7 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
         },
         word_bonus: None,
         source: GlideRankSource::Geometric,
+        lm_scale: 1.0,
     };
     let ranked_fuzzy = rank_by_dictionary_with_options(hyps.clone(), &fuzzy_opts, weights);
     assert_eq!(ranked_fuzzy[0].letters, "zongguo");
@@ -1708,10 +1709,54 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
             fuzzy: FuzzyPinyinOptions::default(),
             word_bonus: Some(&bonus_fn),
             source: GlideRankSource::Geometric,
+            lm_scale: 1.0,
         },
         equal_weights,
     );
     assert_eq!(with_bonus[0].letters, "women");
+}
+
+#[test]
+fn glide_calibrator_tracks_key_variance_and_adapts_lm_scale_within_bounds() {
+    let mut cal = GlideKeyCalibrator::default();
+    let mut centers = [(0.0f32, 0.0f32); 26];
+    for (i, c) in centers.iter_mut().enumerate() {
+        *c = ((i % 10) as f32, (i / 10) as f32);
+    }
+    // 冷启动期恒为 1.0。
+    assert_eq!(cal.adaptive_lm_scale(false), 1.0);
+    // 连续喂入大离散残差样本（模拟随手快速滑行，σ > 0.27）。
+    for step in 0..8 {
+        let sign = if step % 2 == 0 { 1.0 } else { -1.0 };
+        let aligned = vec![
+            (0usize, centers[0].0 + 0.38 * sign, centers[0].1 + 0.35 * sign),
+            (1usize, centers[1].0 - 0.36 * sign, centers[1].1 + 0.34 * sign),
+        ];
+        assert!(cal.observe_alignment_for(&aligned, &centers, false));
+    }
+    let var0 = cal.key_variance_for(0, false);
+    assert!(var0.0 > 0.08 && var0.1 > 0.08, "var0={var0:?}");
+    // 随手滑遇撤回时温和提高 LM 权重，且严格受 `[0.82, 1.20]` 钳位。
+    for _ in 0..20 {
+        cal.observe_outcome(false, true);
+    }
+    let high_lm = cal.adaptive_lm_scale(false);
+    assert!(high_lm > 1.05 && high_lm <= 1.20, "high_lm={high_lm}");
+
+    // 精准低方差用户遇撤回时温和降低 LM 权重，下限不低于 0.82。
+    let mut crisp = GlideKeyCalibrator::default();
+    for _ in 0..8 {
+        let aligned = vec![
+            (0usize, centers[0].0 + 0.05, centers[0].1 + 0.04),
+            (1usize, centers[1].0 + 0.04, centers[1].1 - 0.05),
+        ];
+        assert!(crisp.observe_alignment_for(&aligned, &centers, false));
+    }
+    for _ in 0..20 {
+        crisp.observe_outcome(false, true);
+    }
+    let low_lm = crisp.adaptive_lm_scale(false);
+    assert!(low_lm < 0.95 && low_lm >= 0.82, "low_lm={low_lm}");
 }
 
 #[test]

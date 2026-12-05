@@ -193,13 +193,36 @@ impl KeyGeometry {
         })
     }
 
-    /// 宿主坐标里的按下点 (x, y) 落在 `key` 上的触点：取 `key` 离它最近的那个实例，偏移量化到 1/20 键并钳到 ±1.5 键。`key` 不在几何里（没有 `;` 键时的 `;`、不是字母）、坐标不是有限数或归一后超出 `COORDINATE_LIMIT` 时为 `None`，这一键按没有触点处理。大写字母按小写算。
+    /// 是否为九宫格展开的 26 字母几何（同数字键上所有字母共享同一键心），防止 26 键布局误把数字键映射到字母。
+    fn is_nine_key_layout(&self) -> bool {
+        const GROUPS: &[&[u8]] = &[
+            b"abc", b"def", b"ghi", b"jkl", b"mno", b"pqrs", b"tuv", b"wxyz",
+        ];
+        if self.keys.len() < 26 {
+            return false;
+        }
+        GROUPS.iter().all(|group| {
+            let first = usize::from(group[0] - b'a');
+            let (_, rx, ry) = self.keys[first];
+            group[1..].iter().all(|&b| {
+                let (_, x, y) = self.keys[usize::from(b - b'a')];
+                (x - rx).abs() <= 0.05 && (y - ry).abs() <= 0.05
+            })
+        })
+    }
+
+    /// 宿主坐标里的按下点 (x, y) 落在 `key` 上的触点：取 `key` 离它最近的那个实例，偏移量化到 1/20 键并钳到 ±1.5 键。`key` 不在几何里（没有 `;` 键时的 `;`、不是字母）、坐标不是有限数或归一后超出 `COORDINATE_LIMIT` 时为 `None`，这一键按没有触点处理。大写字母按小写算；九宫格几何下的 `2..=9` 映射到对应数字键的代表字母槽。
     pub fn touch(&self, key: u8, x: f32, y: f32) -> Option<KeyTouch> {
         let point = (x / self.unit.0, y / self.unit.1);
         if !within_limit(point.0) || !within_limit(point.1) {
             return None;
         }
-        let key = key.to_ascii_lowercase();
+        let key = if (b'2'..=b'9').contains(&key) && self.is_nine_key_layout() {
+            const DIGIT_REPS: [u8; 8] = [b'a', b'd', b'g', b'j', b'm', b'p', b't', b'w'];
+            DIGIT_REPS[usize::from(key - b'2')]
+        } else {
+            key.to_ascii_lowercase()
+        };
         let (copy, center) = self
             .copies(key)
             .enumerate()

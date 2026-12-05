@@ -9,9 +9,11 @@ mod glide_lattice;
 mod glide_lexicon;
 mod glide_lm;
 mod glide_prune;
+mod glide_stream;
 mod glide_user_words;
 mod grid_helpcode;
 mod syllable_edit;
+mod tap_touch;
 
 pub(crate) use glide::is_nine_key_geometry;
 
@@ -498,6 +500,10 @@ pub struct NineKeySession {
     last_learning: Option<LastNineKeyLearning>,
     /// iOS 原生九键开启：2 键及以上未锁定数字优先展示完整覆盖当前按键的精确读音，避免未按完的超长补全（如 `746` 出 `手`）抢占首页。
     prefer_exact_readings: bool,
+    /// 九键滑行拖动实时预览单槽停顿缓存。
+    glide_preview_cache: glide_stream::NineKeyPreviewCache,
+    /// 与 `digits` 等长的九键点按外圈擦边邻键记录（用于 `tap_touch` 软纠错，无触点时恒为 `None`）。
+    tap_neighbors: Vec<Option<tap_touch::TapNeighbor>>,
 }
 
 impl Drop for NineKeySession {
@@ -653,6 +659,8 @@ impl NineKeySession {
             rejected_glide: glide_adapt::NineKeyRejectedGlide::default(),
             last_learning: None,
             prefer_exact_readings: false,
+            glide_preview_cache: glide_stream::NineKeyPreviewCache::default(),
+            tap_neighbors: Vec::new(),
         }
     }
 
@@ -820,6 +828,15 @@ impl NineKeySession {
 
     /// `2`..=`9`；到 `DIGIT_LIMIT` 个数字时按 `NINE_KEY_DIGIT_LIMIT` 处理（运行时会先用 `limit_pick_ready` 判断能不能替用户选掉首选再接着打）。组字中按 `'` 在光标处切开音节；在同一处再切一次，或者紧跟在锁定的拼写之后切，都没有作用。光标在数字中间时数字插在光标处，光标落在锁定的拼写里时从那个音节起解除锁定。
     pub fn character(&mut self, digit: u8) -> KeyResult {
+        self.character_with_touch(digit, None)
+    }
+
+    /// 携带触屏落点偏移的九键点按输入；无触点时与 [`Self::character`] 逐字节一致。
+    pub fn character_with_touch(
+        &mut self,
+        digit: u8,
+        touch: Option<crate::touch::KeyTouch>,
+    ) -> KeyResult {
         if digit == b'\'' {
             // 分词键先清掉网格辅助码，再照旧切分。
             let constrained = self.drop_grid_helpcode();
@@ -881,6 +898,17 @@ impl NineKeySession {
             self.auto_glide_split = prev_auto_split;
         }
         self.digits.insert(caret, char::from(digit));
+        let grazed = (self.grid == KeyGrid::NineKey)
+            .then(|| touch.and_then(|t| tap_touch::detect_grazed_neighbor(digit, t)))
+            .flatten();
+        if self.tap_neighbors.len() + 1 == self.digits.len() && caret <= self.tap_neighbors.len() {
+            self.tap_neighbors.insert(caret, grazed);
+        } else {
+            self.tap_neighbors = vec![None; self.digits.len()];
+            if caret < self.tap_neighbors.len() {
+                self.tap_neighbors[caret] = grazed;
+            }
+        }
         // 光标前紧挨着的切分留在新数字前面（`94'|26` 打 5 是 `94'5|26`），光标后的切分随数字后移。
         for split in &mut self.splits {
             if *split > caret {
@@ -1917,6 +1945,7 @@ impl NineKeySession {
             self.initial = None;
             self.single_character = false;
             self.strokes.clear();
+            self.tap_neighbors.clear();
             return;
         }
         if self.english_only || !self.pinyin {
@@ -2431,6 +2460,7 @@ impl NineKeySession {
                 confident_correction: false,
             });
         }
+        self.merge_soft_tap_neighbor_candidates();
         let remaining = remaining_digits(&self.digits, locked_length);
         match &self.browse_spelling {
             Some(BrowseSpelling::Syllable) => {

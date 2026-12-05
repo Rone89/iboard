@@ -32,18 +32,40 @@ const LEARNED_WORD_BONUS_SCALE: f32 = 0.40;
 const LEARNED_WORD_BONUS_MAX: f32 = 1.20;
 /// 每隔多少次有效确认自动落盘一次，避免每次上屏都触发文件写入。
 const SAVE_BATCH_SIZE: u16 = 4;
+/// 单键落点方差初始值与裁剪上下界（对应标准差 σ ∈ [0.11, 0.53] 键宽）。
+const DEFAULT_KEY_VARIANCE: f32 = 0.06;
+const MIN_KEY_VARIANCE: f32 = 0.012;
+const MAX_KEY_VARIANCE: f32 = 0.28;
+/// 至少累积多少笔有效确认后才启用自适应 `LM_SCALE`，保证冷启动期恒为 1.0。
+const MIN_LM_SCALE_OBSERVATIONS: u32 = 6;
+const LM_SCALE_MIN: f32 = 0.82;
+const LM_SCALE_MAX: f32 = 1.20;
 
-/// 单一姿态（竖屏或横屏）下的 26 键拇指落点偏移状态。
+fn default_variances() -> [(f32, f32); 26] {
+    [(DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE); 26]
+}
+
+fn default_lm_scale() -> f32 {
+    1.0
+}
+
+/// 单一姿态（竖屏或横屏）下的 26 键拇指落点偏移、逐键方差与自适应语言权重状态。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OrientationCalibration {
     #[serde(default = "default_offsets")]
     key_offsets: [(f32, f32); 26],
     #[serde(default = "default_counts")]
     key_counts: [u16; 26],
+    #[serde(default = "default_variances")]
+    key_variances: [(f32, f32); 26],
     #[serde(default)]
     global_offset: (f32, f32),
     #[serde(default)]
     total_observations: u32,
+    #[serde(default = "default_lm_scale")]
+    lm_scale: f32,
+    #[serde(default)]
+    revert_ewma: f32,
 }
 
 impl Default for OrientationCalibration {
@@ -51,9 +73,48 @@ impl Default for OrientationCalibration {
         Self {
             key_offsets: default_offsets(),
             key_counts: default_counts(),
+            key_variances: default_variances(),
             global_offset: (0.0, 0.0),
             total_observations: 0,
+            lm_scale: default_lm_scale(),
+            revert_ewma: 0.0,
         }
+    }
+}
+
+fn update_adaptive_lm_scale(
+    lm_scale: &mut f32,
+    revert_ewma: &mut f32,
+    key_variances: &[(f32, f32)],
+    key_counts: &[u16],
+    reverted: bool,
+    step: f32,
+) {
+    if !reverted {
+        *revert_ewma *= 0.92;
+        *lm_scale = (*lm_scale + (1.0 - *lm_scale) * 0.04).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+        return;
+    }
+    *revert_ewma = (*revert_ewma * 0.82 + 0.18).clamp(0.0, 1.0);
+    // 计算已观测键位的平均空间离散度 σ：
+    // 离散度大（快速随手滑）遇撤回时温和提高 LM 权重；离散度小（精准用户）遇撤回时温和降低 LM 权重让几何占优。
+    let mut sum_var = 0.0f32;
+    let mut observed = 0u32;
+    for (var, &cnt) in key_variances.iter().zip(key_counts) {
+        if cnt > 0 && var.0.is_finite() && var.1.is_finite() {
+            sum_var += 0.5 * (var.0 + var.1);
+            observed += 1;
+        }
+    }
+    let avg_sigma = if observed > 0 {
+        (sum_var / observed as f32).sqrt()
+    } else {
+        DEFAULT_KEY_VARIANCE.sqrt()
+    };
+    if avg_sigma > 0.27 {
+        *lm_scale = (*lm_scale + step).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+    } else if avg_sigma < 0.20 {
+        *lm_scale = (*lm_scale - step).clamp(LM_SCALE_MIN, LM_SCALE_MAX);
     }
 }
 
@@ -123,11 +184,23 @@ impl OrientationCalibration {
             let count = self.key_counts[idx];
             if count == 0 {
                 self.key_offsets[idx] = (cdx * 0.5, cdy * 0.5);
+                self.key_variances[idx] = (
+                    (cdx * cdx).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                    (cdy * cdy).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                );
             } else {
+                let dx_dev = cdx - self.key_offsets[idx].0;
+                let dy_dev = cdy - self.key_offsets[idx].1;
                 self.key_offsets[idx].0 =
                     self.key_offsets[idx].0 * (1.0 - KEY_ALPHA) + cdx * KEY_ALPHA;
                 self.key_offsets[idx].1 =
                     self.key_offsets[idx].1 * (1.0 - KEY_ALPHA) + cdy * KEY_ALPHA;
+                self.key_variances[idx].0 = (self.key_variances[idx].0 * (1.0 - KEY_ALPHA)
+                    + dx_dev * dx_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                self.key_variances[idx].1 = (self.key_variances[idx].1 * (1.0 - KEY_ALPHA)
+                    + dy_dev * dy_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
             }
             self.key_counts[idx] = count.saturating_add(1);
         }
@@ -150,20 +223,44 @@ impl OrientationCalibration {
                 offset.1 = offset.1.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
             }
         }
+        for var in &mut self.key_variances {
+            if !var.0.is_finite() || !var.1.is_finite() {
+                *var = (DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE);
+            } else {
+                var.0 = var.0.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                var.1 = var.1.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+            }
+        }
+        if !self.lm_scale.is_finite() {
+            self.lm_scale = default_lm_scale();
+        } else {
+            self.lm_scale = self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+        }
+        if !self.revert_ewma.is_finite() {
+            self.revert_ewma = 0.0;
+        } else {
+            self.revert_ewma = self.revert_ewma.clamp(0.0, 1.0);
+        }
     }
 }
 
-/// 26 键拇指落点偏移与个人滑行词频状态（按竖屏/横屏独立分桶、归一化键宽/键高存储，向后兼容旧版单桶 JSON）。
+/// 26 键拇指落点偏移、逐键方差、撤回自适应 `LM_SCALE` 与个人滑行词频状态（按竖屏/横屏独立分桶，向后兼容旧版 JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlideKeyCalibrator {
     #[serde(default = "default_offsets")]
     key_offsets: [(f32, f32); 26],
     #[serde(default = "default_counts")]
     key_counts: [u16; 26],
+    #[serde(default = "default_variances")]
+    key_variances: [(f32, f32); 26],
     #[serde(default)]
     global_offset: (f32, f32),
     #[serde(default)]
     total_observations: u32,
+    #[serde(default = "default_lm_scale")]
+    lm_scale: f32,
+    #[serde(default)]
+    revert_ewma: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landscape: Option<Box<OrientationCalibration>>,
     /// 个人滑行已确认读音计数（规范 `'` 分隔小写全拼，如 `"wo'men"`、`"ni'hao"`），用于在重排阶段给常用滑行词温和加分。
@@ -186,8 +283,11 @@ impl Default for GlideKeyCalibrator {
         Self {
             key_offsets: default_offsets(),
             key_counts: default_counts(),
+            key_variances: default_variances(),
             global_offset: (0.0, 0.0),
             total_observations: 0,
+            lm_scale: default_lm_scale(),
+            revert_ewma: 0.0,
             landscape: None,
             word_counts: HashMap::new(),
             dirty_updates: 0,
@@ -362,17 +462,88 @@ impl GlideKeyCalibrator {
             let count = self.key_counts[idx];
             if count == 0 {
                 self.key_offsets[idx] = (cdx * 0.5, cdy * 0.5);
+                self.key_variances[idx] = (
+                    (cdx * cdx).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                    (cdy * cdy).clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE),
+                );
             } else {
+                let dx_dev = cdx - self.key_offsets[idx].0;
+                let dy_dev = cdy - self.key_offsets[idx].1;
                 self.key_offsets[idx].0 =
                     self.key_offsets[idx].0 * (1.0 - KEY_ALPHA) + cdx * KEY_ALPHA;
                 self.key_offsets[idx].1 =
                     self.key_offsets[idx].1 * (1.0 - KEY_ALPHA) + cdy * KEY_ALPHA;
+                self.key_variances[idx].0 = (self.key_variances[idx].0 * (1.0 - KEY_ALPHA)
+                    + dx_dev * dx_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                self.key_variances[idx].1 = (self.key_variances[idx].1 * (1.0 - KEY_ALPHA)
+                    + dy_dev * dy_dev * KEY_ALPHA)
+                    .clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
             }
             self.key_counts[idx] = count.saturating_add(1);
         }
         self.total_observations = self.total_observations.saturating_add(1);
         self.dirty_updates = self.dirty_updates.saturating_add(1);
         true
+    }
+
+    /// 返回当前姿态下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期严格收敛在 `[0.82, 1.20]`）。
+    pub fn adaptive_lm_scale(&self, landscape: bool) -> f32 {
+        if landscape {
+            self.landscape
+                .as_deref()
+                .filter(|l| l.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
+                .map_or(1.0, |l| l.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
+        } else if self.total_observations >= MIN_LM_SCALE_OBSERVATIONS {
+            self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX)
+        } else {
+            1.0
+        }
+    }
+
+    /// 返回某键位在当前姿态下学到的落点方差 `(σx², σy²)`。
+    #[cfg(test)]
+    pub fn key_variance_for(&self, letter_idx: usize, landscape: bool) -> (f32, f32) {
+        if letter_idx >= 26 {
+            return (DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE);
+        }
+        if landscape {
+            self.landscape
+                .as_deref()
+                .map_or((DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE), |l| {
+                    l.key_variances[letter_idx]
+                })
+        } else {
+            self.key_variances[letter_idx]
+        }
+    }
+
+    /// 记录一次 26 键滑行确认结果（首位确认 vs 改选次选），按空间离散度与撤回率温和回调 `LM_SCALE`。
+    pub fn observe_outcome(&mut self, landscape: bool, reverted: bool) {
+        let step = if reverted { 0.025 } else { 0.0 };
+        if landscape {
+            let bucket = self
+                .landscape
+                .get_or_insert_with(|| Box::new(OrientationCalibration::default()));
+            update_adaptive_lm_scale(
+                &mut bucket.lm_scale,
+                &mut bucket.revert_ewma,
+                &bucket.key_variances,
+                &bucket.key_counts,
+                reverted,
+                step,
+            );
+        } else {
+            update_adaptive_lm_scale(
+                &mut self.lm_scale,
+                &mut self.revert_ewma,
+                &self.key_variances,
+                &self.key_counts,
+                reverted,
+                step,
+            );
+        }
+        self.dirty_updates = self.dirty_updates.saturating_add(1);
     }
 
     /// 记录一条用户通过滑行确认上屏的规范拼音读音（如 `"wo'men"`、`"ni'hao"`），累计个人滑行词频。
@@ -481,6 +652,24 @@ impl GlideKeyCalibrator {
                 offset.0 = offset.0.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
                 offset.1 = offset.1.clamp(-MAX_RESIDUAL, MAX_RESIDUAL);
             }
+        }
+        for var in &mut self.key_variances {
+            if !var.0.is_finite() || !var.1.is_finite() {
+                *var = (DEFAULT_KEY_VARIANCE, DEFAULT_KEY_VARIANCE);
+            } else {
+                var.0 = var.0.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+                var.1 = var.1.clamp(MIN_KEY_VARIANCE, MAX_KEY_VARIANCE);
+            }
+        }
+        if !self.lm_scale.is_finite() {
+            self.lm_scale = default_lm_scale();
+        } else {
+            self.lm_scale = self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX);
+        }
+        if !self.revert_ewma.is_finite() {
+            self.revert_ewma = 0.0;
+        } else {
+            self.revert_ewma = self.revert_ewma.clamp(0.0, 1.0);
         }
         if let Some(landscape) = self.landscape.as_mut() {
             landscape.sanitize();
