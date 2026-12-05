@@ -53,7 +53,26 @@ struct AboutView: View {
   @State private var updateTask: Task<Void, Never>?
   /// lookup 返回商店在本地区没有这个应用的条目，TestFlight 构建就是这样，它的更新走 TestFlight。此时「检查更新」没有可比较的对象，所以和「给我们评分」一样隐藏。
   @State private var unlisted = false
+  @State private var showsAppTheme = false
   private let noticeCount = LicenseNotice.bundled.count
+  private var appThemeCatalog: [AppThemePalette.CatalogEntry] { AppThemePalette.catalog() }
+
+  private var appThemeValue: String? {
+    let resolved = AppThemePalette.resolved(dark: false)
+    let id = resolved?.id ?? AppThemePalette.selectedID
+    let entry = appThemeCatalog.first { $0.id == id }
+    if entry?.seasonal ?? (id == AppThemePalette.defaultID), let season = resolved?.season {
+      return "四季 · " + AppThemePalette.seasonTitle(season)
+    }
+    return entry?.title
+  }
+
+  private var appThemeOptions: [DesignOption<String>] {
+    appThemeCatalog.map { entry in
+      DesignOption(title: entry.seasonal ? entry.title + "（自动）" : entry.title, value: entry.id,
+                   identifier: "appTheme_\(entry.id)")
+    }
+  }
 
   private var version: String {
     let info = Bundle.main.infoDictionary ?? [:]
@@ -71,6 +90,21 @@ struct AboutView: View {
     ScrollView {
       VStack(spacing: 24) {
         hero
+        DesignCard(radius: MetasequoiaTheme.tabCardRadius) {
+          if !appThemeCatalog.isEmpty {
+            Button { showsAppTheme = true } label: {
+              SettingsNavigationLabel(title: "应用主题", value: appThemeValue)
+            }
+            .buttonStyle(PressFillButtonStyle())
+            .accessibilityIdentifier("accountAppTheme")
+            DesignDivider()
+          }
+          NavigationLink(destination: AppIconSettingsView()) {
+            SettingsNavigationLabel(title: "App 图标")
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("accountAppIcon")
+        }
         DesignCard(radius: MetasequoiaTheme.tabCardRadius) {
           Link(destination: URL(string: "https://msime.app/privacy/")!) {
             SettingsNavigationLabel(title: "隐私政策")
@@ -107,6 +141,10 @@ struct AboutView: View {
     }
     .designCanvasBackground()
     .navigationTitle("关于").navigationBarTitleDisplayMode(.inline)
+    .designOptionSheet(isPresented: $showsAppTheme, title: "应用主题", message: "四季会随季节自动更换配色",
+                       options: appThemeOptions, selected: AppThemePalette.selectedID) { id in
+      AppThemePalette.select(id)
+    }
     .task {
       // 「给我们评分」要用的商店 id，以及到底有没有条目；lookup 失败时只是不显示这一行，并保留「检查更新」以便重试。
       guard listing == nil else { return }

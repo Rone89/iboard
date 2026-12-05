@@ -33,7 +33,7 @@ struct TabletSettingsView: View {
       NavigationStack {
         Group {
           if navigation.settingsChat {
-            KeyboardTryoutView(title: "AI 对话", focusRequest: navigation.chatFocusRequest)
+            KeyboardSandboxView(focusRequest: navigation.chatFocusRequest)
               .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                   Button("返回") { navigation.settingsChat = false }

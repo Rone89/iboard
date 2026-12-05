@@ -47,23 +47,8 @@ struct DictionarySettingsView: View {
           .accessibilityIdentifier("importDictionaryAction")
         }
         grammarModelSection
-        DesignGroup(title: "同步", info: "把「我的词条」经你自己的 WebDAV 网盘（坚果云、Nextcloud 等）在设备之间同步，包括删除；不需要登录云账号，网盘只保存密文。") {
-          NavigationLink(destination: DictionarySyncView()) {
-            DesignNavRowLabel(title: "词库同步", value: syncConfigured ? "WebDAV" : "未开启")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("dictionarySyncLink")
-        }
-        updateSection
-        DesignGroup(title: "发现词库") { discoverRows }
         DesignGroup(title: "学习", info: learningInfo) { learningRows }
         DesignGroup(title: "更多") {
-          NavigationLink(destination: VocabularyReviewSettingsView()) {
-            DesignNavRowLabel(title: "背单词")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("vocabularyReviewSettingsLink")
-          DesignDivider(leading: 20)
           NavigationLink(destination: DictionaryInfoView()) {
             DesignNavRowLabel(title: "词库信息")
           }
@@ -81,26 +66,11 @@ struct DictionarySettingsView: View {
     .reloadOnAppearAndActive(reload)
     // 自造词数量取自键盘上次列出的那一页；打开页面时请键盘下次出现时重新列一次。
     .task { try? store.requestRefresh() }
-    .task { await loadDiscover() }
-    .task {
-      while !Task.isCancelled {
-        await updateDictionary("status")
-        do { try await Task.sleep(for: .seconds(2)) } catch { return }
-      }
-    }
-    .refreshable { await loadDiscover() }
     .sheet(isPresented: $importing, onDismiss: reload) {
       PersonalDictionaryImportView { words in
         try store.enqueueImport(words)
         ToastCenter.shared.show("已加入导入队列")
       }
-    }
-    .alert("导入这版词库到本机？", isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-           presenting: confirming) { item in
-      Button("取消", role: .cancel) {}
-      Button("导入") { add(item) }
-    } message: { item in
-      Text("「\(item.name)」的 \(item.content.entries?.count ?? 0) 条词条会加入本机个人词库，开启完全访问后由iBoard 键盘在空闲时导入。")
     }
     .confirmationDialog(ClearLearningCopy.confirmTitle, isPresented: $confirmsClearLearning, titleVisibility: .visible) {
       Button(ClearLearningCopy.action, role: .destructive) { Task { await clearLearning() } }
@@ -511,11 +481,11 @@ private struct DictionaryInfoView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: 28) {
         DesignGroup(title: "已安装词库") {
-          DictionaryInfoText("内置离线多方案词库", detail: "支持全拼 26 键、全拼 9 键、86／98／新世纪五笔、日语罗马字、韩语两套式、粤拼、大千注音（繁体输出）、越南语 Telex／VNI、藏文威利转写（EWTS）和笔画（横竖撇点折五键加通配）；粤拼、注音和笔画需要安装包里带有对应的语言词库，默认不启用，可在方案设置里打开；提供英文补全、快捷短语、表情及颜文字。")
+          DictionaryInfoText("内置离线拼音与滑行词库", detail: "支持全拼 26 键、全拼 9 键、手写输入以及英文补全、快捷短语、Emoji 与颜文字，全程离线运行。")
           DesignDivider(leading: 20)
           DesignValueRow(title: "更新方式", value: "随 App 更新")
         }
-        DesignGroup(title: "词库信息", info: "词库保存在设备上，日常输入不需要联网。已启用日语整句转换，支持罗马字输入、假名及汉字混合候选。") {
+        DesignGroup(title: "词库信息", info: "词库保存在设备上，日常输入不需要联网。") {
           let profile = manifest["profile"] as? String
           let commit = (manifest["source"] as? [String: Any])?["commit"] as? String
           if let profile {
@@ -539,9 +509,9 @@ private struct DictionaryInfoView: View {
           }
         }
         DesignGroup(title: "候选词管理") {
-          DictionaryInfoText("长按候选词", detail: "全拼 26 键、九键和五笔支持长按候选词：优先显示、固定到前五位中的某一位、取消固定或删除词条。删除需要再次确认，单个汉字由引擎保护。")
+          DictionaryInfoText("长按候选词", detail: "全拼 26 键与全拼 9 键支持长按候选词：优先显示、固定到前五位中的某一位、取消固定或删除词条。删除需要再次确认，单个汉字由引擎保护。")
           DesignDivider(leading: 20)
-          DictionaryInfoText(nil, detail: "日语、韩语、粤拼、注音、越南语、藏文、笔画和本地工具暂不支持候选词管理。第三方词库文件（词在前、编码在前或 Rime 格式）在词库页的「导入词库」里导入。")
+          DictionaryInfoText(nil, detail: "第三方词库文件（词在前、编码在前或 Rime 格式）可在词库页的「导入词库」中导入。")
         }
       }
       .padding(.horizontal, 16)

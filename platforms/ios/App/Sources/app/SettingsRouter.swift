@@ -29,15 +29,12 @@ final class SettingsRouter: ObservableObject {
   func handle(_ url: URL) -> AppNavigation.Tab? {
     switch url.host {
     case "settings":
-      if let page = Self.settingsPage(in: url) { settingsPage = page }
+      if let page = Self.settingsPage(in: url) {
+        if page != .plugins && page != .voice { settingsPage = page }
+      }
       return .settings
-    case "feedback":
-      accountRoute = .feedback
-      return .account
     case "about":
-      accountRoute = .about
-      return .account
-    case "voice", "voice-session":
+      settingsPage = .about
       return .settings
     default:
       return nil

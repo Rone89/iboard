@@ -5,13 +5,12 @@ import UIKit
 /// 皮肤：与 Android `SkinsPage` 一样，标题下固定一排「内置 / 我的 / 社区」分类，页面打开期间记住所选分类。「内置」是设计稿里键盘缩略图的两列网格（dc.html 主题页），每个目录主题一格，下面是外观页入口；「我的」先是 AI 设计皮肤一格，再是本机皮肤库里保存的设计，下面是自定义设计器入口；「社区」直接嵌入完整的皮肤社区列表（搜索、分类、详情、评分、举报和发布）。
 struct SkinSettingsView: View {
   private enum Tab: CaseIterable {
-    case builtin, mine, community
+    case builtin, mine
 
     var title: String {
       switch self {
       case .builtin: "内置"
       case .mine: "我的"
-      case .community: "社区"
       }
     }
   }
@@ -45,8 +44,6 @@ struct SkinSettingsView: View {
       switch tab {
       case .builtin: builtinTab
       case .mine: mineTab
-      // 社区列表自带滚动、刷新、搜索和右上角的发布按钮，只是不改本页标题。
-      case .community: SkinCommunityView(embedded: true)
       }
     }
     .designPinnedSegments {
@@ -120,7 +117,7 @@ struct SkinSettingsView: View {
             }
             .padding(4)
           } else {
-            Text("还没有保存的皮肤。可基于原生皮肤定制，或到社区获取、自由设计皮肤。")
+            Text("还没有保存的皮肤。可基于原生皮肤定制，或自由设计我的皮肤。")
               .font(.system(size: 14)).foregroundStyle(MetasequoiaTheme.sub)
               .padding(.horizontal, 20)
               .accessibilityIdentifier("savedSkinsEmpty")
@@ -178,8 +175,6 @@ struct SkinSettingsView: View {
       guard !selected else { return }
       skinSaveFailed = !GlobalThemePreference.apply(item.design)
       if !skinSaveFailed {
-        // 换装达人：按皮肤库槽位 id 计数，与编辑器、皮肤社区的「使用」和 Android 我的设计卡片一致。
-        TypingStatisticsExtras.recordSkin(item.id.uuidString)
         reloadThemes()
       }
     } label: {
@@ -261,8 +256,6 @@ struct SkinSettingsView: View {
     return Button {
       skinSaveFailed = !GlobalThemePreference.save(option.id)
       if !skinSaveFailed {
-        // 换装达人：每个换上的主题只计一次，与 Android SkinsPage 记录卡片的方式相同。
-        TypingStatisticsExtras.recordSkin(option.id)
         reloadThemes()
       }
     } label: {

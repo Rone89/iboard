@@ -10,16 +10,16 @@ struct GreenSwitchToggleStyle: ToggleStyle {
 
 /// The settings pages the 设置 tab opens, in the order and grouping of the mobile design. Phone and iPad read the same list, so a page added here shows up on both.
 enum SettingsPage: String, CaseIterable, Identifiable {
-  case skin, candidate, toolbar, input, ai, phrases, dictionary, plugins, layout, voice, handwriting, developer
+  case skin, candidate, toolbar, input, ai, phrases, dictionary, plugins, layout, voice, handwriting, developer, about
 
   var id: Self { self }
 
-  /// 根页面的各分组，对应 Android 的 `KeyboardFragment.buildRows`。移动端设计稿去掉了 键盘，但它仍留在根页面，因为布局、高度、反馈、候选栏 和 键盘工具栏 都在那里；后两个页面从 键盘 和搜索进入，不从根页面进入。
+  /// 根页面的各分组：仅保留核心输入、皮肤、词库、手写、开发者与关于入口，移除插件与语音。
   static let groups: [[SettingsPage]] = [
     [.skin, .layout],
-    [.input, .ai, .dictionary, .plugins],
+    [.input, .ai, .dictionary],
     [.handwriting],
-    [.developer],
+    [.developer, .about],
   ]
 
   var title: String {
@@ -36,6 +36,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .voice: return "语音输入"
     case .handwriting: return "手写输入"
     case .developer: return "开发者选项"
+    case .about: return "关于"
     }
   }
 
@@ -53,28 +54,30 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .voice: return "mic.fill"
     case .handwriting: return "pencil"
     case .developer: return "wrench.and.screwdriver.fill"
+    case .about: return "info.circle.fill"
     }
   }
 
   /// 除标题外搜索还会匹配的词，这样搜某个设置项就能找到包含它的页面。
   var keywords: [String] {
     switch self {
-    case .skin: return ["主题", "配色", "外观"]
+    case .skin: return ["主题", "配色", "外观", "原生"]
     case .candidate: return ["候选", "字号", "候选栏大小", "候选混输", "中英混输", "首页英文候选数", "动效", "候选动效", "首位候选标识", "选中效果", "下划线", "绞绳", "圆角底色", "描边", "隔断"]
     case .toolbar: return ["工具栏", "按钮"]
-    case .input: return ["方案", "拼音", "五笔", "模糊音", "简繁", "辅助码", "翻译"]
+    case .input: return ["方案", "拼音", "九键", "模糊音", "简繁", "剪贴板"]
     case .ai: return ["标点", "联想", "整句联想", "语法", "语法模型", "万象", "八股文", "英文", "空格"]
     case .phrases: return ["短语", "快捷回复"]
     case .dictionary: return ["词库", "自造词", "学习", "语法", "语法模型", "万象", "八股文"]
-    case .plugins: return ["短语表", "指令表", "符号集", "单词本", "音效包", "辅助码表", "社区插件"]
+    case .plugins: return []
     case .layout: return ["键盘", "高度", "键盘调整", "底部高度", "键盘宽度", "间距", "按键布局", "数字行", "长空格", "表情键", "中/英键放在空格左边", NineKeySidebar.letterTitle, NineKeySidebar.digitTitle, "按键音", "按键预览", "按键动效", "按压动效", "动效", "果冻", "玻璃微光", "邻键微推", "振动", "触控", "命中容差", "触点学习", "手势", "滑行", "中英混合滑行", "光标灵敏度", "下滑收起"]
-    case .voice: return ["语音", "识别", "语音标点"]
+    case .voice: return []
     case .handwriting: return ["手写"]
     case .developer: return ["日志", "诊断", "重置", "九键滑行轨迹", "轨迹"]
+    case .about: return ["版本", "许可", "开源", "应用主题", "图标"]
     }
   }
 
-  /// 手机上的各行沿用旧卡片面板的标识符，UI 测试和其他按 id 查找页面的地方仍能找到它。表达 行现在打开 表达 页，所以有自己的 id；`aiSettingsLink` 属于 键盘 页上的 AI 行。
+  /// 手机上的各行沿用旧卡片面板的标识符，UI 测试和其他按 id 查找页面的地方仍能找到它。
   var linkIdentifier: String {
     switch self {
     case .skin: return "skinSettingsLink"
@@ -89,6 +92,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .voice: return "voiceSettingsLink"
     case .handwriting: return "handwritingSettingsLink"
     case .developer: return "developerOptionsLink"
+    case .about: return "aboutSettingsLink"
     }
   }
 
@@ -97,7 +101,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     SettingsSearchAnchor.target(title: title, keywords: keywords, query: query)
   }
 
-  /// 这一页的视图；`searchAnchor` 来自搜索结果时，带分段的页面从命中的那一段开始（目前是插件页的「社区插件」）。
+  /// 这一页的视图。
   @ViewBuilder func destination(searchAnchor: String? = nil) -> some View {
     switch self {
     case .skin: SkinSettingsView()
@@ -107,20 +111,22 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .ai: ExpressionSettingsView()
     case .phrases: CommonPhrasesSettingsView()
     case .dictionary: DictionarySettingsView()
-    case .plugins: PluginsSettingsView(searchAnchor: searchAnchor)
+    case .plugins: EmptyView()
     case .layout: KeyboardLayoutSettingsView()
-    case .voice: VoiceSettingsView()
+    case .voice: EmptyView()
     case .handwriting: HandwritingSettingsView()
     case .developer: DeveloperOptionsView()
+    case .about: AboutView()
     }
   }
 
-  /// 某个查询要显示的分组：查询为空时显示全部分组，否则每个标题或关键词包含它的页面各占一组。不在根页面上的页面（候选栏、键盘工具栏、常用语）也会被搜索，排在根页面之后；已移除的 `.voice` 不参与展示与搜索。
+  /// 某个查询要显示的分组：查询为空时显示全部分组，否则每个标题或关键词包含它的页面各占一组；已精简移除的 `.voice` 与 `.plugins` 不参与展示与搜索。
   static func matching(_ query: String) -> [[SettingsPage]] {
     let query = query.trimmingCharacters(in: .whitespaces)
     guard !query.isEmpty else { return groups }
     let rootPages = Array(groups.joined())
-    let ordered = (rootPages + allCases.filter { !rootPages.contains($0) }).filter { $0 != .voice }
+    let ordered = (rootPages + allCases.filter { !rootPages.contains($0) })
+      .filter { $0 != .voice && $0 != .plugins }
     let found = ordered.filter { page in
       page.title.localizedCaseInsensitiveContains(query) || page.keywords.contains { $0.localizedCaseInsensitiveContains(query) }
     }
@@ -248,7 +254,7 @@ struct KeyboardStatusCard: View {
         .accessibilityIdentifier("keyboardStatusManualCheckNotice")
       VStack(alignment: .leading, spacing: 8) {
         setupRow(1, "添加到键盘列表", identifier: "openKeyboardSettingsButton", hint: "设置 → 通用 → 键盘 → 键盘 → 添加新键盘")
-        setupRow(2, "允许完全访问", identifier: "openFullAccessSettingsButton", hint: "云候选、云剪贴板和同步需要它，日常输入不联网")
+        setupRow(2, "允许完全访问", identifier: "openFullAccessSettingsButton", hint: "按键音效、振动与剪贴板历史需要它，全程离线运行")
       }
       tryoutButton.padding(.top, 4)
       if resourcesReady == false {

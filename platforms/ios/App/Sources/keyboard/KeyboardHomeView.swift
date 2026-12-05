@@ -38,12 +38,6 @@ struct SettingsView: View {
       VStack(spacing: 20) {
         SettingsSearchPill(query: $query)
         if query.isEmpty {
-          if let notice = notices.first {
-            NoticeBanner(notice: notice) {
-              notices.removeFirst()
-              Task.detached(priority: .utility) { AppNotices.dismiss(notice.id) }
-            }
-          }
           KeyboardStatusCard(scheme: scheme, tryout: navigation.openChat)
         }
         ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
@@ -72,8 +66,7 @@ struct SettingsView: View {
     .onChange(of: router.settingsPage) { _, _ in consumeRequestedPage() }
     // 重选「首页」：收起根页面推入的页面，它上面更深的页面随之一起弹出。
     .onChange(of: navigation.settingsReselection) { _, _ in selectedPage = nil }
-    .onChange(of: scenePhase) { _, phase in if phase == .active { refresh(); Task { await loadNotices() } } }
-    .task { await loadNotices() }
+    .onChange(of: scenePhase) { _, phase in if phase == .active { refresh() } }
     .tint(MetasequoiaTheme.accent)
   }
 

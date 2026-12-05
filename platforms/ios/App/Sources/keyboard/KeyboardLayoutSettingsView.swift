@@ -116,14 +116,12 @@ struct KeyboardLayoutSettingsView: View {
     .reloadOnAppearAndActive(readPreferences)
     .onAppear {
       if hapticsEnabled { previewHapticsEngine.warmUp(profile: currentHapticProfile) }
-      if soundEnabled { previewSoundPlayer.want(keySoundPack) }
+      if soundEnabled { previewSoundPlayer.want(KeySoundPackPolicy.defaultPack) }
     }
     .onDisappear {
       previewHapticsEngine.stop()
       previewSoundPlayer.release()
     }
-    // 目录要读每个包的清单，放到主线程之外；页面消失时任务随之取消。
-    .task { keySoundPacks = await Task.detached(priority: .userInitiated) { Self.installedKeySoundPacks() }.value }
   }
 
   // MARK: - 预览
@@ -332,27 +330,18 @@ struct KeyboardLayoutSettingsView: View {
         .accessibilityIdentifier("keyboardSoundToggle")
         .onChange(of: soundEnabled) { _, enabled in
           if enabled {
-            previewSoundPlayer.want(keySoundPack) {
+            previewSoundPlayer.want(KeySoundPackPolicy.defaultPack) {
               previewSound(keyClass: .standard, throttle: false)
             }
           } else {
             previewSoundPlayer.release()
           }
         }
-      DesignDivider()
-      DesignSelectRow(
-        title: "音效",
-        options: keySoundPackOptions,
-        selection: Binding(get: { keySoundPack }, set: { _ in }),
-        sheetTitle: "按键音效", sheetMessage: "支持分键音与旋律包，选中后即刻试听", identifier: "keyboardSoundPackPicker",
-        onSelect: selectKeySoundPack)
-      .disabled(!soundEnabled)
-      .opacity(soundEnabled ? 1 : 0.45)
       if soundEnabled {
         DesignDivider()
         DesignSliderRow(
           title: "按键音量",
-          info: "0%–200%；超过 100% 时启用软件增益放大（最高 +6dB），让柔和或机械轴音色在嘈杂环境下也清晰可闻。",
+          info: "0%–200%；超过 100% 时启用软件增益放大（最高 +6dB），让按键声在嘈杂环境下也清晰可闻。",
           value: soundVolumeSlider,
           range: Double(KeyboardSoundTuning.minVolumePercent)...Double(KeyboardSoundTuning.maxVolumePercent),
           step: 5,
@@ -361,7 +350,7 @@ struct KeyboardLayoutSettingsView: View {
         DesignDivider()
         DesignSliderRow(
           title: "按键音调",
-          info: "以半音为单位整体升高或降低音调（-12 到 +12 半音）；对旋律包会自动整首移调。",
+          info: "以半音为单位整体升高或降低音调（-12 到 +12 半音）。",
           value: soundPitchSlider,
           range: KeyboardSoundTuning.minPitchSemitones...KeyboardSoundTuning.maxPitchSemitones,
           step: 1,
@@ -373,20 +362,16 @@ struct KeyboardLayoutSettingsView: View {
         DesignDivider()
         DesignSliderRow(
           title: "音高随机变化",
-          info: currentSoundPackIsMelody
-            ? "当前为旋律包：演奏时保持原调准确，不叠加随机偏音。"
-            : "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
+          info: "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
           value: soundPitchSpreadSlider,
           range: 0...100,
           step: 5,
           identifier: "keyboardSoundPitchSpreadSlider"
         ) { "\(Int($0.rounded()))%" }
-        .disabled(currentSoundPackIsMelody)
-        .opacity(currentSoundPackIsMelody ? 0.45 : 1)
         DesignDivider()
         DesignInlineButtonRow(
-          title: currentSoundPackIsMelody ? "试弹旋律" : "音效预览",
-          buttonTitle: currentSoundPackIsMelody ? "弹下一个音" : "试听按键音",
+          title: "音效预览",
+          buttonTitle: "试听按键音",
           identifier: "previewKeyboardSound",
           action: { previewNextSoundSample() }
         )
@@ -506,7 +491,6 @@ struct KeyboardLayoutSettingsView: View {
                     customHapticsEnabled = true
                   }
                   hapticDualPulseEnabled = enabled
-                  CloudSyncState.shared.markDirty(.settings)
                   previewHaptics(event: .key(.standard), isPreview: true)
                 }
               )
@@ -588,20 +572,6 @@ struct KeyboardLayoutSettingsView: View {
                       }))
       .accessibilityIdentifier("appGlideTypingSwitch")
       DesignDivider()
-      // GlideBeam 词典未随扩展暂存（stage-glide-engine.sh 没跑）时不显示这一行：只列水杉引擎的选择没有意义。
-      if GlideEngineChoice.glidebeamAvailable {
-        DesignSelectRow(title: "滑行引擎", info: "全拼 26 键滑行时把轨迹交给哪个解码器。GlideBeam 来自开源项目 GlideKeyboard（MIT），把轨迹解成拼音读音，之后照常由 iBoard 组字。",
-                        enabled: glideTyping,
-                        options: GlideEngineChoice.allCases.map {
-                          DesignOption(title: $0.title, value: $0, identifier: "glideEngine-\($0.rawValue)")
-                        },
-                        selection: Binding(get: { glideEngine }, set: { choice in
-                          glideEngine = choice
-                          GlideEnginePreference.choice = choice
-                        }),
-                        sheetTitle: "滑行引擎", identifier: "appGlideEnginePicker")
-        DesignDivider()
-      }
       DesignToggleRow(title: "中英混合滑行", info: "在全拼 26 键或拼音九键上滑行，同时提供中文和英文候选，无需切换中英文。",
                       enabled: glideTyping,
                       isOn: Binding(get: { bilingualGlide }, set: { enabled in
@@ -867,9 +837,6 @@ struct KeyboardLayoutSettingsView: View {
     customHapticsEnabled = true
     customHapticIntensity = intensity
     customHapticSharpness = sharpness
-    if commit {
-      CloudSyncState.shared.markDirty(.settings)
-    }
   }
 
   private func previewHaptics(
@@ -1110,7 +1077,7 @@ struct KeyboardLayoutSettingsView: View {
     boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
     spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
-    keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
+    keySoundPack = KeySoundPackPolicy.defaultPack
     if soundEnabled { previewSoundPlayer.want(keySoundPack) }
     // The document is what the keyboard will use, including a value synced from another device that no keyboard has mirrored into the App Group yet.
     guard let preferences else { return }
