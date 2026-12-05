@@ -204,13 +204,9 @@ private struct LicenseNotice: Identifiable {
   private static let all = [
     // 本应用和键盘扩展里拼音词库的 rime-ice 数据都按 GPL-3.0 分发，排在第一项。
     LicenseNotice(file: "LICENSE", title: "iBoard", detail: "基于开源输入法 msime 与拼音词库 · GPL-3.0", fileExtension: ""),
-    LicenseNotice(file: "GlideEngine-LICENSE", title: "GlideBeam 滑行引擎", detail: "来自 GlideKeyboard · MIT", fileExtension: ".txt"),
-    LicenseNotice(file: "GlideEngine-NOTICE", title: "GlideBeam 词典数据", detail: "滑行与拼音词库来源 · CC BY-SA 4.0 等", fileExtension: ".txt"),
     LicenseNotice(file: "MLKit-NOTICES", title: "Google ML Kit", detail: "手写识别 · 第三方声明"),
     LicenseNotice(file: "MLKit-Dependencies", title: "ML Kit 依赖组件", detail: "手写识别 · 依赖清单"),
-    LicenseNotice(file: "GoogleSignIn-Dependencies", title: "Google Sign-In", detail: "Google 登录 · Apache-2.0"),
-    LicenseNotice(file: "VoiceRuntime-NOTICES", title: "sherpa-onnx", detail: "语音识别 · Apache-2.0 与 MIT"),
-    LicenseNotice(file: "onnxruntime-ThirdPartyNotices", title: "ONNX Runtime", detail: "语音识别 · 第三方声明"),
+    LicenseNotice(file: "onnxruntime-ThirdPartyNotices", title: "ONNX Runtime", detail: "逐键重排 · 第三方声明"),
     LicenseNotice(file: "rerank-model-Apache-2.0", title: "chinese-ime-lm 逐键重排模型", detail: "整句联想「增强」 · Apache-2.0 与语料署名"),
     LicenseNotice(file: "libhangul-hanja-BSD-3-Clause", title: "libhangul 汉字表", detail: "韩文 · BSD-3-Clause"),
     LicenseNotice(file: "rime-cantonese-CC-BY-4.0", title: "rime-cantonese", detail: "粤语 · CC BY 4.0"),
@@ -232,7 +228,6 @@ private struct LicenseNotice: Identifiable {
     LicenseNotice(file: "python-pinyin-MIT", title: "python-pinyin", detail: "表情与颜文字关键词读音 · MIT"),
     LicenseNotice(file: "rime-wubi86-jidian-Apache-2.0", title: "rime-wubi86-jidian", detail: "五笔 86 码表 · Apache-2.0"),
     LicenseNotice(file: "rime-wanxiang-CC-BY-4.0", title: "rime-wanxiang", detail: "拼音与笔画词库的词频 · CC BY 4.0"),
-    LicenseNotice(file: "sentence-model-Apache-2.0", title: "chinese-ime-lm 整句重排模型", detail: "整句联想 · Apache-2.0 与语料署名"),
     LicenseNotice(file: "msime-engine-dictionary-NOTICE", title: "词库数据来源", detail: "各词库与整句上下文表的来源与条款", fileExtension: "md")
   ]
 

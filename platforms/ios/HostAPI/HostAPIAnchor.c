@@ -1,0 +1,294 @@
+// 自动生成：锚定 iOS 主应用与键盘扩展共享的 Rust 宿主 C ABI 符号，供链接器按需提取并剥离未引用代码。
+#include <stddef.h>
+
+extern void msime_client_account(void);
+extern void msime_client_account_chat_cancel(void);
+extern void msime_client_account_chat_stream(void);
+extern void msime_client_account_cloud_clipboard(void);
+extern void msime_client_account_gloss(void);
+extern void msime_client_account_ios_settings_apply(void);
+extern void msime_client_account_ios_settings_export(void);
+extern void msime_client_account_name(void);
+extern void msime_client_account_settings_apply(void);
+extern void msime_client_account_settings_export(void);
+extern void msime_client_ai_endpoint_check(void);
+extern void msime_client_ai_request_for_query(void);
+extern void msime_client_ai_skin_cancel(void);
+extern void msime_client_ai_skin_generate(void);
+extern void msime_client_ai_skin_job(void);
+extern void msime_client_ai_translation_http_request(void);
+extern void msime_client_all_candidates(void);
+extern void msime_client_app_theme_catalog(void);
+extern void msime_client_apply_cloud_response(void);
+extern void msime_client_apply_online_candidates(void);
+extern void msime_client_apply_translations(void);
+extern void msime_client_balance_paired_punctuation_after_auto_close(void);
+extern void msime_client_browse_nine_key_spelling(void);
+extern void msime_client_candidate_gloss_request(void);
+extern void msime_client_character(void);
+extern void msime_client_choose_nine_key_spelling(void);
+extern void msime_client_clear_candidate_position(void);
+extern void msime_client_client_agent(void);
+extern void msime_client_cloud_clipboard_e2e(void);
+extern void msime_client_cloud_clipboard_source(void);
+extern void msime_client_cloud_clipboard_webdav_probe(void);
+extern void msime_client_cloud_dictionary(void);
+extern void msime_client_cloud_request_url(void);
+extern void msime_client_cloud_sync(void);
+extern void msime_client_command(void);
+extern void msime_client_common_phrases(void);
+extern void msime_client_community(void);
+extern void msime_client_create(void);
+extern void msime_client_custom_translation_http_request(void);
+extern void msime_client_destroy(void);
+extern void msime_client_diagnostic_bundle(void);
+extern void msime_client_dictionary(void);
+extern void msime_client_dictionary_hans_entries(void);
+extern void msime_client_dictionary_import_entries(void);
+extern void msime_client_dictionary_scel_text(void);
+extern void msime_client_dictionary_sync(void);
+extern void msime_client_dictionary_validate(void);
+extern void msime_client_doubao_audio_frame(void);
+extern void msime_client_doubao_decode_frame(void);
+extern void msime_client_doubao_start_frame(void);
+extern void msime_client_emoji_catalog_request(void);
+extern void msime_client_english_completions(void);
+extern void msime_client_english_completions_request(void);
+extern void msime_client_fix_candidate_position(void);
+extern void msime_client_focus(void);
+extern void msime_client_glide(void);
+extern void msime_client_glide_calibration_offsets(void);
+extern void msime_client_grid_key(void);
+extern void msime_client_key_sound_pack(void);
+extern void msime_client_load_preferences(void);
+extern void msime_client_mobile_clipboard_history(void);
+extern void msime_client_nine_key_shuangpin_layout(void);
+extern void msime_client_niutrans_translation_http_request(void);
+extern void msime_client_notice_dismiss(void);
+extern void msime_client_notices(void);
+extern void msime_client_online_query(void);
+extern void msime_client_parse_ai_response(void);
+extern void msime_client_parse_ai_translation_response(void);
+extern void msime_client_parse_custom_translation_response(void);
+extern void msime_client_parse_niutrans_translation_response(void);
+extern void msime_client_parse_tencent_translation_response(void);
+extern void msime_client_personal_wordbook_add(void);
+extern void msime_client_pin_candidate(void);
+extern void msime_client_plugins(void);
+extern void msime_client_prepare_host(void);
+extern void msime_client_pronunciation_request(void);
+extern void msime_client_punctuation(void);
+extern void msime_client_punctuation_with_context(void);
+extern void msime_client_read_aloud_text(void);
+extern void msime_client_relay_cloud_clipboard(void);
+extern void msime_client_relay_cloud_clipboard_exchange(void);
+extern void msime_client_remove_candidate(void);
+extern void msime_client_reset_cache(void);
+extern void msime_client_resolve_app_theme(void);
+extern void msime_client_resolve_online_candidates(void);
+extern void msime_client_resolve_theme(void);
+extern void msime_client_resource_pack_cancel(void);
+extern void msime_client_resource_pack_install(void);
+extern void msime_client_resource_pack_remove(void);
+extern void msime_client_resource_packs(void);
+extern void msime_client_restore_default_preferences(void);
+extern void msime_client_save_preferences(void);
+extern void msime_client_select(void);
+extern void msime_client_select_any_candidate(void);
+extern void msime_client_select_edge(void);
+extern void msime_client_session_store_register(void);
+extern void msime_client_session_store_unregister(void);
+extern void msime_client_set_ai_credential(void);
+extern void msime_client_set_character_width(void);
+extern void msime_client_set_chinese_punctuation(void);
+extern void msime_client_set_diagnostic_sink(void);
+extern void msime_client_set_key_geometry(void);
+extern void msime_client_set_key_grid(void);
+extern void msime_client_set_nine_key_filter(void);
+extern void msime_client_set_private_session(void);
+extern void msime_client_set_surrounding_context(void);
+extern void msime_client_shuangpin_key_hints(void);
+extern void msime_client_simplified_to_traditional(void);
+extern void msime_client_skin_catalog(void);
+extern void msime_client_skin_import(void);
+extern void msime_client_skin_package(void);
+extern void msime_client_skin_resource(void);
+extern void msime_client_smart_punctuation_arm(void);
+extern void msime_client_smart_punctuation_decide(void);
+extern void msime_client_snapshot_activate(void);
+extern void msime_client_snapshot_discard(void);
+extern void msime_client_snapshot_prepare(void);
+extern void msime_client_snapshot_version(void);
+extern void msime_client_string_free(void);
+extern void msime_client_telemetry_begin(void);
+extern void msime_client_telemetry_clear(void);
+extern void msime_client_telemetry_consent(void);
+extern void msime_client_telemetry_end(void);
+extern void msime_client_telemetry_flush(void);
+extern void msime_client_telemetry_record_crash(void);
+extern void msime_client_tencent_translation_http_request(void);
+extern void msime_client_theme_catalog(void);
+extern void msime_client_touch_character(void);
+extern void msime_client_touch_quick_symbols(void);
+extern void msime_client_trim_memory(void);
+extern void msime_client_typing_statistics(void);
+extern void msime_client_undo_last_learning(void);
+extern void msime_client_update_preferences(void);
+extern void msime_client_view(void);
+extern void msime_client_vocabulary_review(void);
+extern void msime_client_voice_hotword_correct(void);
+extern void msime_client_voice_hotwords(void);
+extern void msime_client_voice_local_model_cancel(void);
+extern void msime_client_voice_local_model_install(void);
+extern void msime_client_voice_local_model_remove(void);
+extern void msime_client_voice_local_models(void);
+extern void msime_client_voice_normalize_numbers(void);
+extern void msime_client_voice_provider_catalog(void);
+extern void msime_client_voice_punctuation(void);
+
+__attribute__((used)) static const void * const msime_host_api_anchor[] = {
+  (const void *)&msime_client_account,
+  (const void *)&msime_client_account_chat_cancel,
+  (const void *)&msime_client_account_chat_stream,
+  (const void *)&msime_client_account_cloud_clipboard,
+  (const void *)&msime_client_account_gloss,
+  (const void *)&msime_client_account_ios_settings_apply,
+  (const void *)&msime_client_account_ios_settings_export,
+  (const void *)&msime_client_account_name,
+  (const void *)&msime_client_account_settings_apply,
+  (const void *)&msime_client_account_settings_export,
+  (const void *)&msime_client_ai_endpoint_check,
+  (const void *)&msime_client_ai_request_for_query,
+  (const void *)&msime_client_ai_skin_cancel,
+  (const void *)&msime_client_ai_skin_generate,
+  (const void *)&msime_client_ai_skin_job,
+  (const void *)&msime_client_ai_translation_http_request,
+  (const void *)&msime_client_all_candidates,
+  (const void *)&msime_client_app_theme_catalog,
+  (const void *)&msime_client_apply_cloud_response,
+  (const void *)&msime_client_apply_online_candidates,
+  (const void *)&msime_client_apply_translations,
+  (const void *)&msime_client_balance_paired_punctuation_after_auto_close,
+  (const void *)&msime_client_browse_nine_key_spelling,
+  (const void *)&msime_client_candidate_gloss_request,
+  (const void *)&msime_client_character,
+  (const void *)&msime_client_choose_nine_key_spelling,
+  (const void *)&msime_client_clear_candidate_position,
+  (const void *)&msime_client_client_agent,
+  (const void *)&msime_client_cloud_clipboard_e2e,
+  (const void *)&msime_client_cloud_clipboard_source,
+  (const void *)&msime_client_cloud_clipboard_webdav_probe,
+  (const void *)&msime_client_cloud_dictionary,
+  (const void *)&msime_client_cloud_request_url,
+  (const void *)&msime_client_cloud_sync,
+  (const void *)&msime_client_command,
+  (const void *)&msime_client_common_phrases,
+  (const void *)&msime_client_community,
+  (const void *)&msime_client_create,
+  (const void *)&msime_client_custom_translation_http_request,
+  (const void *)&msime_client_destroy,
+  (const void *)&msime_client_diagnostic_bundle,
+  (const void *)&msime_client_dictionary,
+  (const void *)&msime_client_dictionary_hans_entries,
+  (const void *)&msime_client_dictionary_import_entries,
+  (const void *)&msime_client_dictionary_scel_text,
+  (const void *)&msime_client_dictionary_sync,
+  (const void *)&msime_client_dictionary_validate,
+  (const void *)&msime_client_doubao_audio_frame,
+  (const void *)&msime_client_doubao_decode_frame,
+  (const void *)&msime_client_doubao_start_frame,
+  (const void *)&msime_client_emoji_catalog_request,
+  (const void *)&msime_client_english_completions,
+  (const void *)&msime_client_english_completions_request,
+  (const void *)&msime_client_fix_candidate_position,
+  (const void *)&msime_client_focus,
+  (const void *)&msime_client_glide,
+  (const void *)&msime_client_glide_calibration_offsets,
+  (const void *)&msime_client_grid_key,
+  (const void *)&msime_client_key_sound_pack,
+  (const void *)&msime_client_load_preferences,
+  (const void *)&msime_client_mobile_clipboard_history,
+  (const void *)&msime_client_nine_key_shuangpin_layout,
+  (const void *)&msime_client_niutrans_translation_http_request,
+  (const void *)&msime_client_notice_dismiss,
+  (const void *)&msime_client_notices,
+  (const void *)&msime_client_online_query,
+  (const void *)&msime_client_parse_ai_response,
+  (const void *)&msime_client_parse_ai_translation_response,
+  (const void *)&msime_client_parse_custom_translation_response,
+  (const void *)&msime_client_parse_niutrans_translation_response,
+  (const void *)&msime_client_parse_tencent_translation_response,
+  (const void *)&msime_client_personal_wordbook_add,
+  (const void *)&msime_client_pin_candidate,
+  (const void *)&msime_client_plugins,
+  (const void *)&msime_client_prepare_host,
+  (const void *)&msime_client_pronunciation_request,
+  (const void *)&msime_client_punctuation,
+  (const void *)&msime_client_punctuation_with_context,
+  (const void *)&msime_client_read_aloud_text,
+  (const void *)&msime_client_relay_cloud_clipboard,
+  (const void *)&msime_client_relay_cloud_clipboard_exchange,
+  (const void *)&msime_client_remove_candidate,
+  (const void *)&msime_client_reset_cache,
+  (const void *)&msime_client_resolve_app_theme,
+  (const void *)&msime_client_resolve_online_candidates,
+  (const void *)&msime_client_resolve_theme,
+  (const void *)&msime_client_resource_pack_cancel,
+  (const void *)&msime_client_resource_pack_install,
+  (const void *)&msime_client_resource_pack_remove,
+  (const void *)&msime_client_resource_packs,
+  (const void *)&msime_client_restore_default_preferences,
+  (const void *)&msime_client_save_preferences,
+  (const void *)&msime_client_select,
+  (const void *)&msime_client_select_any_candidate,
+  (const void *)&msime_client_select_edge,
+  (const void *)&msime_client_session_store_register,
+  (const void *)&msime_client_session_store_unregister,
+  (const void *)&msime_client_set_ai_credential,
+  (const void *)&msime_client_set_character_width,
+  (const void *)&msime_client_set_chinese_punctuation,
+  (const void *)&msime_client_set_diagnostic_sink,
+  (const void *)&msime_client_set_key_geometry,
+  (const void *)&msime_client_set_key_grid,
+  (const void *)&msime_client_set_nine_key_filter,
+  (const void *)&msime_client_set_private_session,
+  (const void *)&msime_client_set_surrounding_context,
+  (const void *)&msime_client_shuangpin_key_hints,
+  (const void *)&msime_client_simplified_to_traditional,
+  (const void *)&msime_client_skin_catalog,
+  (const void *)&msime_client_skin_import,
+  (const void *)&msime_client_skin_package,
+  (const void *)&msime_client_skin_resource,
+  (const void *)&msime_client_smart_punctuation_arm,
+  (const void *)&msime_client_smart_punctuation_decide,
+  (const void *)&msime_client_snapshot_activate,
+  (const void *)&msime_client_snapshot_discard,
+  (const void *)&msime_client_snapshot_prepare,
+  (const void *)&msime_client_snapshot_version,
+  (const void *)&msime_client_string_free,
+  (const void *)&msime_client_telemetry_begin,
+  (const void *)&msime_client_telemetry_clear,
+  (const void *)&msime_client_telemetry_consent,
+  (const void *)&msime_client_telemetry_end,
+  (const void *)&msime_client_telemetry_flush,
+  (const void *)&msime_client_telemetry_record_crash,
+  (const void *)&msime_client_tencent_translation_http_request,
+  (const void *)&msime_client_theme_catalog,
+  (const void *)&msime_client_touch_character,
+  (const void *)&msime_client_touch_quick_symbols,
+  (const void *)&msime_client_trim_memory,
+  (const void *)&msime_client_typing_statistics,
+  (const void *)&msime_client_undo_last_learning,
+  (const void *)&msime_client_update_preferences,
+  (const void *)&msime_client_view,
+  (const void *)&msime_client_vocabulary_review,
+  (const void *)&msime_client_voice_hotword_correct,
+  (const void *)&msime_client_voice_hotwords,
+  (const void *)&msime_client_voice_local_model_cancel,
+  (const void *)&msime_client_voice_local_model_install,
+  (const void *)&msime_client_voice_local_model_remove,
+  (const void *)&msime_client_voice_local_models,
+  (const void *)&msime_client_voice_normalize_numbers,
+  (const void *)&msime_client_voice_provider_catalog,
+  (const void *)&msime_client_voice_punctuation,
+};

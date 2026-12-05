@@ -64,15 +64,18 @@ class ProjectConfigurationTests(unittest.TestCase):
         service = dict(target_blocks(project))["MSIMEServiceTests"]
         self.assertIn("- path: App/Sources/community/CommunityUnseenItems.swift", service)
 
-    def test_app_explains_microphone_access_for_voice_input(self):
-        explanation = "仅在你开始语音输入时录音：本地模型在本机识别，系统语音识别交由 iOS 处理，其他识别服务会把录音发送到你配置的服务。"
+    def test_app_prunes_unused_microphone_speech_and_local_network_permissions(self):
         project = (IOS_ROOT / "project.yml").read_text()
         generated = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
-        self.assertIn(f'INFOPLIST_KEY_NSMicrophoneUsageDescription: "{explanation}"', project)
-        self.assertEqual(
-            generated.count(f'INFOPLIST_KEY_NSMicrophoneUsageDescription = "{explanation}";'),
-            2,
-        )
+        for key in (
+            "INFOPLIST_KEY_NSMicrophoneUsageDescription",
+            "INFOPLIST_KEY_NSSpeechRecognitionUsageDescription",
+            "INFOPLIST_KEY_NSLocalNetworkUsageDescription",
+            "NSFaceIDUsageDescription",
+            "UIBackgroundModes",
+        ):
+            self.assertNotIn(key, project)
+            self.assertNotIn(key, generated)
 
     def test_privacy_manifest_is_valid_and_packaged_by_app_and_keyboard(self):
         privacy_path = IOS_ROOT / "SharedResources/PrivacyInfo.xcprivacy"
@@ -102,14 +105,11 @@ class ProjectConfigurationTests(unittest.TestCase):
         self.assertIn("path = PrivacyInfo.xcprivacy", generated)
         self.assertEqual(generated.count("PrivacyInfo.xcprivacy in Resources"), 4)
 
-    def test_app_ships_the_licences_of_the_embedded_speech_runtime(self):
+    def test_app_ships_onnxruntime_notice_without_unbundled_speech_runtime(self):
         generated = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
-        notices = (IOS_ROOT / "SharedResources/VoiceRuntime-NOTICES.txt").read_text()
-        self.assertIn("Apache License", notices)
-        self.assertIn("MIT License", notices)
-        for resource in ("VoiceRuntime-NOTICES.txt", "onnxruntime-ThirdPartyNotices.txt"):
-            self.assertTrue(any((IOS_ROOT / path).is_file() for path in (f"SharedResources/{resource}", f"../linux/data/licenses/{resource}")))
-            self.assertEqual(generated.count(f"{resource} in Resources"), 2)
+        self.assertTrue((IOS_ROOT / "../linux/data/licenses/onnxruntime-ThirdPartyNotices.txt").is_file())
+        self.assertEqual(generated.count("onnxruntime-ThirdPartyNotices.txt in Resources"), 2)
+        self.assertEqual(generated.count("VoiceRuntime-NOTICES.txt in Resources"), 0)
 
     def test_app_ships_the_licence_of_the_embedded_hanja_table(self):
         # The engine linked into the app and its keyboard extension embeds libhangul's Hanja table, which is BSD-3-Clause.
@@ -200,23 +200,14 @@ class ProjectConfigurationTests(unittest.TestCase):
         self.assertIn('LicenseNotice(file: "msime-engine-dictionary-NOTICE"', about)
         self.assertIn('fileExtension: "md")', about)
 
-    def test_app_ships_the_licence_and_attribution_of_the_sentence_model(self):
-        # 键盘扩展 EngineResources 里的 sentence-model.safetensors 是 chinese-ime-lm 的 model-v1（Apache-2.0）。Apache-2.0 第 4(a)、4(d) 条要求随副本附上许可证全文和上游 NOTICE，训练语料要求署名随权重传播；共用的 sentence-model-Apache-2.0.txt 三样都有。键盘扩展只随 App 一起安装，所以它作为 App 的资源分发，关于页列出；键盘扩展不带第二份。
+    def test_app_prunes_fallback_sentence_model_notice(self):
         project = (IOS_ROOT / "project.yml").read_text()
-        targets = dict(target_blocks(project))
         generated = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
         about = (IOS_ROOT / "App/Sources/settings/AboutAndDownloadViews.swift").read_text()
         licence = "sentence-model-Apache-2.0.txt"
-        path = f"../../resources/licenses/{licence}"
-        blocks = source_path_blocks(targets["MSIMEApp"], path)
-        self.assertEqual(len(blocks), 1)
-        self.assertIn("buildPhase: resources", blocks[0])
-        text = (IOS_ROOT / path).read_text()
-        for phrase in ("releases/tag/model-v1", "Copyright 2026 chinese-ime-lm contributors", "LCCC (MIT, https://github.com/thu-coai/CDial-GPT)", "Version 2.0, January 2004", "END OF TERMS AND CONDITIONS"):
-            self.assertIn(phrase, text)
-        self.assertEqual(generated.count(f"{licence} in Resources"), 2)
-        self.assertIn(f'LicenseNotice(file: "{licence.removesuffix(".txt")}"', about)
-        self.assertEqual(source_path_blocks(targets["MSIMEKeyboardExtension"], path), [])
+        self.assertNotIn(licence, project)
+        self.assertEqual(generated.count(f"{licence} in Resources"), 0)
+        self.assertNotIn('LicenseNotice(file: "sentence-model-Apache-2.0"', about)
 
     def test_app_ships_the_licence_of_the_component_lookup_table(self):
         # 链接进 App 和键盘扩展的 Engine 编入了拆字反查的部件拼音表，它改编自開放詞典的漢語拆字字典（CC BY 3.0），署名、固定提交和改动说明都在这份许可证文件里。
@@ -449,21 +440,15 @@ class ProjectConfigurationTests(unittest.TestCase):
         source = (IOS_ROOT / importers[0]).read_text()
         self.assertRegex(source, r"final class HandwritingRecognizer \{\n  init\(\) \{\n    MLKitStatsOptOut\.apply\(\)\n")
 
-    def test_google_sign_in_is_linked_into_the_app_only(self):
+    def test_google_sign_in_is_removed_and_mlkit_remains_keyboard_only(self):
         podfile = (IOS_ROOT / "Podfile").read_text()
-        app, extension = podfile.split("target 'MSIMEKeyboardExtension' do", 1)
-        self.assertIn("pod 'GoogleSignIn', '10.0.0'", app)
-        # 键盘扩展不登录。它要是嵌套在 MSIMEApp 里就会继承 GoogleSignIn，所以必须是顶层 target，MSIMEApp 的块在它之前结束。
-        self.assertRegex(app, r"target 'MSIMEApp' do\n(?:  [^\n]*\n|\n)*end\n")
-        self.assertNotIn("GoogleSignIn", extension)
-        self.assertIn("pod 'MLKitDigitalInkRecognition', '8.0.0'", extension)
-        # 回调 scheme 必须是 GIDClientID 倒过来写，否则 Google 登录页回不到 App。
+        self.assertNotIn("GoogleSignIn", podfile)
+        self.assertIn("target 'MSIMEKeyboardExtension' do", podfile)
+        self.assertIn("pod 'MLKitDigitalInkRecognition', '8.0.0'", podfile)
         project = (IOS_ROOT / "project.yml").read_text()
-        client = re.search(r"GIDClientID: (\S+)\.apps\.googleusercontent\.com\n", project).group(1)
-        self.assertIn(f"CFBundleURLSchemes: [com.googleusercontent.apps.{client}]", project)
-        self.assertIn("GIDServerClientID: 237074057301-q5av9h30kspkqnjat4i9hn9oer9ogfpp.apps.googleusercontent.com", project)
-        android = (IOS_ROOT / "../android/res/values/strings.xml").read_text()
-        self.assertIn("237074057301-q5av9h30kspkqnjat4i9hn9oer9ogfpp.apps.googleusercontent.com", android)
+        self.assertNotIn("GIDClientID", project)
+        self.assertNotIn("GIDServerClientID", project)
+        self.assertNotIn("com.googleusercontent.apps.", project)
 
     def test_every_keyboard_scroll_view_turns_off_the_ios26_edge_effect(self):
         roots = [IOS_ROOT / "SharedUI", IOS_ROOT / "KeyboardExtension/Sources"]
@@ -496,8 +481,8 @@ class ProjectConfigurationTests(unittest.TestCase):
         self.assertIn("path = HelpAndFeedbackViews.swift", project)
         self.assertEqual(project.count("HelpAndFeedbackViews.swift in Sources"), 2)
 
-    def test_keyboard_ships_the_onnx_rerank_backend_and_both_models(self):
-        # 整句联想「增强」的逐键重排：host 库打开 onnx-rerank、链接按锁下载的精简 ONNX Runtime，两档模型暂存在 EngineResources 旁边（资源目录本身要与词库锁逐项相符），键盘扩展把它们作为文件夹打包，build-app.sh 核对它们真的进了扩展。
+    def test_keyboard_ships_the_onnx_rerank_backend_and_compact_model(self):
+        # 精简构建保留 onnx-rerank 与紧凑版 rerank-model-small，剔除体积更大的 rerank-model。
         native = (IOS_ROOT / "build-native.sh").read_text()
         self.assertIn('scripts/fetch_onnxruntime.py" --target "$rust_target"', native)
         self.assertIn('ORT_LIB_LOCATION="$ort_location"', native)
@@ -506,24 +491,24 @@ class ProjectConfigurationTests(unittest.TestCase):
         self.assertIn('scripts/fetch_rerank_model.py', staging)
         project = (IOS_ROOT / "project.yml").read_text()
         keyboard = dict(target_blocks(project))["MSIMEKeyboardExtension"]
-        app = (IOS_ROOT / "build-app.sh").read_text()
-        for directory in ("rerank-model", "rerank-model-small"):
-            blocks = source_path_blocks(keyboard, f"../../target/ios/{directory}")
-            self.assertEqual(len(blocks), 1, directory)
-            self.assertIn("buildPhase: resources", blocks[0])
-            self.assertIn("type: folder", blocks[0])
-            self.assertIn(f'"$repo_root/target/ios/{directory}"', staging.replace("$directory", directory))
-        self.assertIn("for directory in rerank-model rerank-model-small; do", app)
-        self.assertIn('[ -s "$keyboard_bundle/$directory/$name" ]', app)
+        blocks = source_path_blocks(keyboard, "../../target/ios/rerank-model-small")
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("buildPhase: resources", blocks[0])
+        self.assertIn("type: folder", blocks[0])
+        self.assertEqual(source_path_blocks(keyboard, "../../target/ios/rerank-model"), [])
 
     def test_host_library_links_before_the_system_sqlite(self):
-        # The host library carries rusqlite's bundled SQLite. Linked after $(inherited) (MLKit's -l"sqlite3") or -lsqlite3, the Xcode 27 SDK binds every sqlite3_* to /usr/lib/libsqlite3.dylib, and sqlite3_set_errmsg does not exist there before iOS 27.
+        # 主应用与键盘扩展共用动态框架 MSIMEHostAPI，由 MSIMEHostAPI 与单测 target 静态链接 libmsime_host_api.a 且排在 -lsqlite3 之前。
         project = (IOS_ROOT / "project.yml").read_text()
         pbxproj = (IOS_ROOT / "MSIMEClient.xcodeproj" / "project.pbxproj").read_text()
-        linked = [name for name, body in target_blocks(project) if '"-lmsime_host_api"' in body]
-        self.assertIn("MSIMEApp", linked)
-        self.assertIn("MSIMEKeyboardExtension", linked)
-        for name, body in target_blocks(project):
+        blocks = dict(target_blocks(project))
+        linked = [name for name, body in blocks.items() if '"-lmsime_host_api"' in body]
+        self.assertIn("MSIMEHostAPI", linked)
+        self.assertNotIn("MSIMEApp", linked)
+        self.assertNotIn("MSIMEKeyboardExtension", linked)
+        self.assertIn("target: MSIMEHostAPI\n        embed: true", blocks["MSIMEApp"])
+        self.assertIn("target: MSIMEHostAPI\n        embed: false", blocks["MSIMEKeyboardExtension"])
+        for name, body in blocks.items():
             if name not in linked:
                 continue
             flags = re.findall(r'^ +- "?([^"\n]+)"?$', body.split("OTHER_LDFLAGS:", 1)[1].split("\n        L", 1)[0], re.M)
@@ -560,13 +545,13 @@ class ProjectConfigurationTests(unittest.TestCase):
         }
         self.assertEqual([name for name, body in non_comment.items() if "SherpaOnnxC" in body], [])
         app = blocks["MSIMEApp"]
-        self.assertIn("INFOPLIST_KEY_NSSpeechRecognitionUsageDescription:", app)
+        self.assertNotIn("INFOPLIST_KEY_NSSpeechRecognitionUsageDescription:", app)
         importers = sorted(path.name for path in (IOS_ROOT / "App").rglob("*.swift") if "import SherpaOnnxC" in path.read_text())
         self.assertEqual(importers, ["LocalSpeechRecognizer.swift"])
         self.assertIn("#if canImport(SherpaOnnxC)", (IOS_ROOT / "App/Services/LocalSpeechRecognizer.swift").read_text())
         generated = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
         self.assertNotIn("SherpaOnnxC.xcframework in Embed Frameworks", generated)
-        self.assertEqual(generated.count("INFOPLIST_KEY_NSSpeechRecognitionUsageDescription"), 2)
+        self.assertEqual(generated.count("INFOPLIST_KEY_NSSpeechRecognitionUsageDescription"), 0)
 
     def test_release_date_is_stamped_into_the_app_info_plist_only(self):
         project = (IOS_ROOT / "project.yml").read_text()

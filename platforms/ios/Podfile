@@ -4,12 +4,11 @@ project 'MSIMEClient.xcodeproj'
 workspace 'MSIMEClient.xcworkspace'
 use_frameworks! :linkage => :static
 
+# CocoaPods 要求应用扩展所在宿主在 Podfile 中声明顶层 target；主应用自身不链接任何第三方 Pod。
 target 'MSIMEApp' do
-  # 通过 Google 登录，只在主 App 里用：拿到 ID token 交给后端换会话，键盘扩展不登录。
-  pod 'GoogleSignIn', '10.0.0'
 end
 
-# 键盘扩展不嵌套在 MSIMEApp 里：嵌套 target 默认继承上一层的 pod，会把 GoogleSignIn 也链进扩展；写成嵌套加 `inherit! :none` 时，CocoaPods 又会把 ML Kit 的预编译框架从扩展的链接参数里漏掉。
+# 仅键盘扩展链接 Google ML Kit 手写识别。
 target 'MSIMEKeyboardExtension' do
   pod 'MLKitDigitalInkRecognition', '8.0.0'
 end
