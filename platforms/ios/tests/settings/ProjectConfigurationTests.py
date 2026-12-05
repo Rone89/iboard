@@ -200,14 +200,19 @@ class ProjectConfigurationTests(unittest.TestCase):
         self.assertIn('LicenseNotice(file: "msime-engine-dictionary-NOTICE"', about)
         self.assertIn('fileExtension: "md")', about)
 
-    def test_app_prunes_fallback_sentence_model_notice(self):
+    def test_app_ships_the_licence_and_attribution_of_the_sentence_model(self):
         project = (IOS_ROOT / "project.yml").read_text()
+        targets = dict(target_blocks(project))
         generated = (IOS_ROOT / "MSIMEClient.xcodeproj/project.pbxproj").read_text()
         about = (IOS_ROOT / "App/Sources/settings/AboutAndDownloadViews.swift").read_text()
         licence = "sentence-model-Apache-2.0.txt"
-        self.assertNotIn(licence, project)
-        self.assertEqual(generated.count(f"{licence} in Resources"), 0)
-        self.assertNotIn('LicenseNotice(file: "sentence-model-Apache-2.0"', about)
+        path = f"../../resources/licenses/{licence}"
+        blocks = source_path_blocks(targets["MSIMEApp"], path)
+        self.assertEqual(len(blocks), 1)
+        self.assertIn("buildPhase: resources", blocks[0])
+        self.assertEqual(generated.count(f"{licence} in Resources"), 2)
+        self.assertIn(f'LicenseNotice(file: "{licence.removesuffix(".txt")}"', about)
+        self.assertEqual(source_path_blocks(targets["MSIMEKeyboardExtension"], path), [])
 
     def test_app_ships_the_licence_of_the_component_lookup_table(self):
         # 链接进 App 和键盘扩展的 Engine 编入了拆字反查的部件拼音表，它改编自開放詞典的漢語拆字字典（CC BY 3.0），署名、固定提交和改动说明都在这份许可证文件里。

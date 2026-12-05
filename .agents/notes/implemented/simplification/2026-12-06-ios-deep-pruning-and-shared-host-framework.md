@@ -7,7 +7,7 @@ Status: implemented
 在完成 [2026-12-04-ios-native-streamline-and-nine-key-separator](../feature/2026-12-04-ios-native-streamline-and-nine-key-separator.md) 的首轮界面收口后，iOS 真机产物（`MSIMEApp.app` 解包 `290 MB`、IPA `159 MB`）仍存在显著的二进制重复链接、闲置引擎与非核心外围功能开销：
 
 1. **双份静态链接与闲置滑行桥接库**：`MSIMEApp`（`39.26 MB`）与 `MSIMEKeyboardExtension`（`55.14 MB`）各自静态链接一份完整的 `libmsime_host_api.a`（含 SQLite、ONNX Runtime 与输入引擎），机器码重复占用超 `30 MB`；同时 `MSIMEKeyboardExtension` 仍链接 `libglide_ios_bridge.a`（`30 MB`）并打开 `GLIDE_ENGINE_LINKED`，而真机实际仅使用引擎内置的零拷贝 `msime-glide.bin`。
-2. **第三方登录依赖与冗余包内资源**：主应用仍通过 CocoaPods 链接 `GoogleSignIn`（连带拉入 `AppAuth`、`GTMAppAuth`、`AppCheckCore`、`RecaptchaInterop` 等 6 个库），并携带未被 `msime-dictionary-manifest.json` 锁定的旧版兜底模型 `sentence-model.safetensors`（`4.28 MB`）、大重排模型目录、水杉娘贴纸包（`1.90 MB`）及多套旋律音效包。
+2. **第三方登录依赖与冗余包内资源**：主应用仍通过 CocoaPods 链接 `GoogleSignIn`（连带拉入 `AppAuth`、`GTMAppAuth`、`AppCheckCore`、`RecaptchaInterop` 等 6 个库），并携带大重排模型目录、水杉娘贴纸包（`1.90 MB`）及多套旋律音效包。
 3. **输入方案表面过宽**：设置与底层方案开关仍暴露五笔（86/98/新世纪、混拼、查码）、14 键/18 键、笔画、注音、粤拼、日韩越藏及辅助码方案，而日常仅需全拼 26 键、全拼 9 键、手写（保留 `MLKitDigitalInkRecognition`）与英文 26 键。
 4. **主应用多标签与联网外围负担**：主应用底栏保留「首页 / 社区 / 统计 / 我的」四栏，启动与前后台切换时触发匿名账号初始化、云同步、WebDAV 词库同步、词库自动轮询更新、使用遥测与打字统计上传；皮肤社区、词库社区、插件市场、背单词、候选词英文释义/读音/在线翻译亦散落在设置与键盘扩展运行时钩子中。
 
@@ -33,6 +33,7 @@ Status: implemented
 ## Alternatives considered
 
 - **在 `MSIMEHostAPI` 中使用 `-Wl,-all_load` 或 `-force_load` 全量导出 `libmsime_host_api.a`**：全量加载会把 iOS 从未调用的 154 个桌面/Android/语音/世界时钟 FFI 入口及其闭包依赖一并打入动态库，且容易暴露内部 C++/SQLite 符号；采用 `HostAPIAnchor.c` 显式引用所需符号配合 `-dead_strip` 与 `-exported_symbols_list` 可按需剥离死代码并严格隔离符号表。
+- **剔除 `EngineResources/sentence-model.safetensors`（`4.28 MB`）**：虽然 `msime-dictionary-manifest.json` 未列出该文件，但 `crates/client-core/src/resources.rs` 编译进 `libmsime_host_api.a` 的 `ResourceSet` 锁对其执行长度与 SHA-256 强制校验（`on_demand_artifacts("ios")` 仅豁免日文词典与五笔码表），且九键滑行整句神经重排（`glide_lm.rs`）直接加载它；剔除会导致 `msime_client_prepare_host` 报错「运行资源准备失败」，因此必须保留。
 - **连同 `MLKitDigitalInkRecognition` 手写模块一并移除**：手写包虽占约 `13–15 MB` 二进制体积，但属于用户明确指定保留的核心输入方式，因此完整保留手写识别、设置页与键盘内切换入口。
 - **物理删除所有未展示页面的 Swift 源文件**：`MSIMEKeyboardTests`、`MSIMEServiceTests` 与 `MSIMESharedTests` 单测 target 仍直接编译部分策略与模型文件；保持源文件留存而在产品入口、配置与运行时层彻底断链，既达成完整瘦身与零运行时开销，又不破坏现有单测工程结构。
 
