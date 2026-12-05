@@ -79,8 +79,6 @@ struct InputSettingsView: View {
           languageCard
         }
         chineseGroup
-        helpcodeGroup
-        translationGroup
       }
       .padding(.horizontal, 16)
       .padding(.top, 16)
@@ -92,7 +90,6 @@ struct InputSettingsView: View {
     .reloadOnAppearAndActive({
       resourcePacks.reload()
       reloadPreferences()
-      reloadHelpcodePacks()
     }, onAppear: {
       // 真机下载验收期间仅保持当前设置页面亮屏。
       if ProcessInfo.processInfo.arguments.contains("--resource-pack-ui-test") { UIApplication.shared.isIdleTimerDisabled = true }
@@ -477,6 +474,7 @@ struct InputSettingsView: View {
 
   private var additionalChineseRows: some View {
     Group {
+      DesignDivider()
       DesignToggleRow(title: "退格键回退已选候选词",
                       info: "关闭后，退格只删除剩余拼写，保留已选文字；拼写删空时上屏已选文字",
                       isOn: Binding(get: { backspaceRevertsSelection }, set: { enabled in
@@ -488,44 +486,6 @@ struct InputSettingsView: View {
                       }))
         .accessibilityIdentifier("backspaceRevertsSelection")
       DesignDivider()
-      if enabledSchemes.contains(.wubi) {
-        DesignToggleRow(title: "五笔拼音混输", info: "五笔候选之后接着列出同一串字母的全拼候选，五笔编码打不出时直接出拼音候选",
-                        isOn: Binding(get: { wubiMixedPinyin }, set: { enabled in
-                          wubiMixedPinyin = enabled
-                          record(MetasequoiaInputSessionBridge.updateSharedPreferences {
-                            $0["wubi_mixed_pinyin"] = enabled
-                          }, .chinese)
-                          reloadPreferences()
-                        }))
-          .accessibilityIdentifier("wubiMixedPinyin")
-        DesignDivider()
-        DesignToggleRow(title: "候选显示剩余编码", info: "在候选后标出还要输入的字母",
-                        isOn: Binding(get: { wubiCodeHint }, set: { enabled in
-                          wubiCodeHint = enabled
-                          record(MetasequoiaInputSessionBridge.updateSharedPreferences {
-                            $0["wubi_code_hint"] = enabled
-                          }, .chinese)
-                          reloadPreferences()
-                        }))
-          .accessibilityIdentifier("wubiCodeHint")
-        DesignDivider()
-        DesignToggleRow(title: "四码唯一候选自动上屏",
-                        info: "五笔四码且只有一个候选时自动上屏，关闭后用空格或数字键选它",
-                        isOn: Binding(get: { wubiAutoCommitUnique }, set: { enabled in
-                          wubiAutoCommitUnique = enabled
-                          record(MetasequoiaInputSessionBridge.updateSharedPreferences {
-                            $0["wubi_auto_commit_unique"] = enabled
-                          }, .chinese)
-                          reloadPreferences()
-                        }))
-          .accessibilityIdentifier("wubiAutoCommitUnique")
-        DesignDivider()
-        // 五笔查码（#6789）：与三个五笔开关一样，只在启用了五笔时列出。
-        navRow("五笔查码", info: "查汉字的 86、98 和新世纪五笔编码", identifier: "wubiCodeLookupLink") {
-          WubiCodeLookupView(profile: wubiProfile)
-        }
-        DesignDivider()
-      }
       DesignSelectRow(title: "默认中英文", info: "新打开的键盘从这里开始",
                       options: [DesignOption(title: "中文", value: false), DesignOption(title: "英文", value: true)],
                       selection: Binding(get: { startsInEnglish }, set: { english in
@@ -544,8 +504,6 @@ struct InputSettingsView: View {
                         ImeModeMemoryPreference.setEnabled(enabled)
                       }))
         .accessibilityIdentifier("remembersImeModeToggle")
-      DesignDivider()
-      navRow("快捷模式", identifier: "localModeSettingsLink") { LocalModeSettingsView() }
       DesignDivider()
       navRow("剪贴板历史", identifier: "clipboardHistorySettingsLink") { ClipboardHistorySettingsView() }
     }
@@ -713,7 +671,7 @@ struct OnboardingView: View {
             .accessibilityIdentifier("finishOnboardingButton")
         }
 
-        Text("键盘默认离线。打字统计需开启“允许完全访问”以保存本机字数。")
+        Text("键盘完全离线运行，不上传任何输入内容。")
           .font(.footnote)
           .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .center)

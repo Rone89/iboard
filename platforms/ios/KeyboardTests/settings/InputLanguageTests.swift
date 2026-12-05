@@ -11,6 +11,7 @@ final class InputLanguageTests: XCTestCase {
 
   /// 每个启用的触屏方案恰好属于一门语言，且 iOS 端不提供任何双拼方案。
   func testEveryOfferedSchemeBelongsToExactlyOneLanguage() {
+    XCTAssertEqual(ChineseInputScheme.allCases.filter(\.isOfferedByEdition), [.quanpin, .nineKey, .handwriting])
     for scheme in ChineseInputScheme.allCases where scheme.isOfferedByEdition {
       let owners = InputLanguage.allCases.filter { $0.schemes.contains(scheme) }
       XCTAssertEqual(owners.count, 1, "\(scheme) belongs to \(owners)")

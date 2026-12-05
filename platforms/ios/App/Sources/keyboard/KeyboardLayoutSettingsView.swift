@@ -240,18 +240,6 @@ struct KeyboardLayoutSettingsView: View {
   private var layoutGroup: some View {
     DesignGroup(title: "布局", footer: saveFailed ? SettingsSaveFailure.message : nil) {
       chineseKeyboardRow
-      if scheme == .wubi {
-        DesignDivider()
-        DesignSelectRow(
-          title: "五笔键盘",
-          info: "五笔使用的字母键布局，86、98 和新世纪五笔共用",
-          options: TouchWubiLayoutPreference.Layout.allCases.map {
-            DesignOption(title: $0.title, value: $0, identifier: "wubiKeyboard\($0.rawValue)")
-          },
-          selection: Binding(get: { wubiLayout }, set: { _ in }),
-          sheetTitle: "五笔键盘", identifier: "wubiKeyboardPicker",
-          onSelect: selectWubiLayout)
-      }
       // 本版本一组都不提供时（`TouchKeyLayoutOffering.offersAnyGroup`）不列这一行，免得点进去是空页。
       if TouchKeyLayoutOffering.edition.offersAnyGroup {
         DesignDivider()

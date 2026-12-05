@@ -88,11 +88,14 @@ enum ChineseInputScheme: String, CaseIterable {
     shuangpinProfile != nil || self == .nineKeyShuangpin || self == .cantoneseShuangpin
   }
 
-  /// 本版本是否提供这个入口：iOS 端不提供任何双拼方案，其余入口按版本表提供。手写面板写出的是汉字，只在提供中文方案的版本里有。
+  /// 本精简版仅提供全拼 26 键、全拼 9 键与手写三种中文输入入口（英文由键盘内中/英切换提供），其余历史持久化值自动安全回退至全拼。
   var isOfferedByEdition: Bool {
-    if isShuangpinFamily { return false }
-    guard self == .handwriting else { return MSIMEAppEdition.offers(engineScheme) }
-    return Self.chineseEngineSchemes.contains(where: MSIMEAppEdition.offers)
+    switch self {
+    case .quanpin, .nineKey, .handwriting:
+      return MSIMEAppEdition.offers("quanpin")
+    default:
+      return false
+    }
   }
 
   /// 写中文的方案（版本表里的方案名），提供其中任何一个的版本才有手写。

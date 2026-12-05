@@ -15588,10 +15588,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         if isChineseMode { toggleInputMode() }
       }, onSettings: { [weak self] in
         self?.showMorePicker()
-      }, onAddLanguage: { [weak self] in
-        // 语言在 app 的输入页面里添加，词库也在那里安装。
-        self?.openApp(KeyboardAppLauncher.inputSettingsURL)
-      }, onClose: { [weak self] in self?.closeKeyboardPicker() })
+      }, onAddLanguage: nil, onClose: { [weak self] in self?.closeKeyboardPicker() })
     schemePicker = picker
     installPanel(picker)
   }

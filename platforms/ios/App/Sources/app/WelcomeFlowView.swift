@@ -18,7 +18,7 @@ struct WelcomeFlowView: View {
   @State private var signedIn = false
   @State private var showsLogin = false
 
-  private static let pageCount = 4
+  private static let pageCount = 2
 
   private struct Step {
     let symbol: String
@@ -29,13 +29,9 @@ struct WelcomeFlowView: View {
 
   private let steps = [
     Step(symbol: "keyboard.fill", kicker: "第一步 · 约 30 秒", title: "把 iBoard 加进键盘",
-         body: "在系统设置里添加iBoard 键盘，再打开「允许完全访问」，云候选、云剪贴板和同步才能工作。"),
+         body: "在系统设置里添加 iBoard 键盘；开启「允许完全访问」后即可启用按键音效、振动与剪贴板历史，输入全程离线。"),
     Step(symbol: "textformat", kicker: "第二步 · 随时可以改", title: "选一套输入方案",
          body: WelcomeFlowView.schemeStepBody),
-    Step(symbol: "translate", kicker: "第三步 · iBoard 的特点", title: "候选下方就是译文",
-         body: "每个候选词下面那行小字是英文释义，本地词库优先，没命中时才联网查询。"),
-    Step(symbol: "arrow.triangle.2.circlepath.circle.fill", kicker: "最后一步", title: "登录后多端同步",
-         body: "登录后词库、自造词、皮肤和云剪贴板会在手机、平板和电脑之间同步。"),
   ]
 
   var body: some View {
@@ -61,9 +57,7 @@ struct WelcomeFlowView: View {
     .tint(MetasequoiaTheme.accent)
     .task {
       prepareResources()
-      await refreshSignIn()
     }
-    .sheet(isPresented: $showsLogin, onDismiss: { Task { await refreshSignIn() } }) { AccountLoginSheet() }
   }
 
   private var topBar: some View {
@@ -95,9 +89,7 @@ struct WelcomeFlowView: View {
       Group {
         switch page {
         case 0: keyboardStep
-        case 1: schemeStep
-        case 2: translationStep
-        default: syncStep
+        default: schemeStep
         }
       }.padding(.top, 6)
       if choicesPending {
@@ -235,17 +227,8 @@ struct WelcomeFlowView: View {
       .accessibilityLabel("第 \(page + 1) 步，共 \(Self.pageCount) 步")
       if page < Self.pageCount - 1 {
         primaryButton("下一步", identifier: "nextOnboardingButton") { page += 1 }
-      } else if signedIn {
-        primaryButton("开始使用", identifier: "finishOnboardingButton") { finish() }
       } else {
-        primaryButton("登录", identifier: "onboardingSignInButton") { showsLogin = true }
-        // The whole row answers the tap, not only the two words drawn in it.
-        Button { finish() } label: {
-          Text("稍后再说").font(.system(size: 15)).foregroundStyle(MetasequoiaTheme.accent)
-            .frame(maxWidth: .infinity).frame(height: 36).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("finishOnboardingButton")
+        primaryButton("开始使用", identifier: "finishOnboardingButton") { finish() }
       }
     }
     .frame(maxWidth: 560)
@@ -309,18 +292,17 @@ struct WelcomeFlowView: View {
     }
   }
 
-  /// 只列本版本提供的入口：五笔版只剩五笔，拼音版没有五笔。五笔这一行的副标题写正在用的码表，画的时候按 `wubiProfile` 换掉这里的 86 版。
+  /// 只列本精简版提供的输入方案入口。
   private static let schemeChoices: [(scheme: ChineseInputScheme, title: String, detail: String)] = [
-    (.quanpin, "全拼 26 键", "最常用，完整拼音"),
+    (.quanpin, "全拼 26 键", "最常用，完整拼音与长词滑行"),
     (.nineKey, "全拼 9 键", "单手更顺手"),
-    (.wubi, "五笔", "形码 · 默认 86 版"),
+    (.handwriting, "手写", "直接在面板书写汉字"),
   ].filter { $0.scheme.isOfferedByEdition }
 
-  /// full 展示全拼、9 键和五笔；其他版本只说本版本提供的入口。
+  /// 展示当前提供的方案共用同一套引擎与词库。
   private static var schemeStepBody: String {
-    if MSIMEAppEdition.isFull { return "全拼、9 键和五笔用的是同一套引擎，词库和自造词通用。" }
     if schemeChoices.count > 1 {
-      return schemeChoices.map(\.title).joined(separator: "、") + "用的是同一套引擎，词库和自造词通用。"
+      return schemeChoices.map(\.title).joined(separator: "、") + "共用同一套词库与个人自造词。"
     }
     return "之后可以在设置里调整方案的细项。"
   }
