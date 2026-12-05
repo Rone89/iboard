@@ -107,7 +107,8 @@ final class IOSNativeNineKeyView: UIView {
   private let symbolsButton: UIButton
   private let abcButton: UIButton
   private let key1Button: UIButton
-  private let spellingToggleButton: UIButton
+  /// 供 `KeyboardViewController` 挂接左右滑动切换九键候选拼音手势。
+  let spellingToggleButton: UIButton
   private let deleteButton: UIButton
   private let kaomojiOrClearButton: UIButton
   private var allNativeKeys: [UIButton] = []
@@ -538,6 +539,24 @@ final class IOSNativeNineKeyView: UIView {
     }
     spaceButton.configuration = configuration
     spaceButton.accessibilityLabel = title ?? "空格"
+  }
+
+  /// 「选拼音」按钮左右滑动切换候选拼音期间显示临时标题；传入 `nil` 时按当前模式还原为「选拼音」或「.,:」。
+  func setSpellingSwipeTitle(_ title: String?) {
+    guard var configuration = spellingToggleButton.configuration else { return }
+    configuration.titleTextAttributesTransformer = nil
+    configuration.image = nil
+    if let title {
+      configuration.attributedTitle = Self.attributedTitle(title, font: keyFont(size: 14))
+      spellingToggleButton.accessibilityLabel = title
+    } else if isNumericMode {
+      configuration.attributedTitle = Self.attributedTitle(".,:", font: keyFont(size: 18), kern: Self.numericPunctuationKern)
+      spellingToggleButton.accessibilityLabel = "常用数字标点"
+    } else {
+      configuration.attributedTitle = Self.attributedTitle("选拼音", font: keyFont(size: 16), kern: Self.chineseLabelKern)
+      spellingToggleButton.accessibilityLabel = "选择拼音"
+    }
+    spellingToggleButton.configuration = configuration
   }
 
   /// 切换九键拼音模式与九键数字模式（保持 5×4 布局不变，仅切换按键符号、0 键显隐与无障碍提示）。

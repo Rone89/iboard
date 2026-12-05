@@ -32,6 +32,7 @@ final class KeyboardNineKeyPanelColumns {
   private var spellingButtons: [UIButton] = []
   private let strokeColumn = UIStackView()
   private let strokePrefix = UILabel()
+  private(set) var cycleSpellingButton: UIButton?
   private var strokeToggle: UIButton!
   private var singleToggle: UIButton!
 
@@ -110,6 +111,7 @@ final class KeyboardNineKeyPanelColumns {
       // 这个 ⌫ 和键区的删除键一样按下就响退格声，动作里删笔画、删拼音时的 `playInputClick(.backspace)` 在松手里不再出声（#10768）。
       if action == .delete { (button as? KeyboardKeyButton)?.pressSoundClass = .backspace }
       trailing.addArrangedSubview(button)
+      if action == .cycleSpelling { cycleSpellingButton = button }
       if action == .toggleStrokes { strokeToggle = button }
       if action == .toggleSingleCharacter { singleToggle = button }
     }

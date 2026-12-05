@@ -23,12 +23,14 @@ enum KeyboardLayoutPreference {
   static let adaptiveTouchOffsetKey = "keyboard.touch.adaptiveOffset"
   static let spaceCursorSensitivityKey = "keyboard.gesture.spaceCursorSensitivity"
   static let boardSwipeDismissKey = "keyboard.gesture.boardSwipeDismiss"
+  static let spaceSwipeCandidateKey = "keyboard.gesture.spaceSwipeCandidate"
   /// 新增本机触控增强项的偏好键列表，供「重置所有设置」一并清理。
   static let touchEnhancementLocalKeys = [
     touchTargetToleranceKey,
     adaptiveTouchOffsetKey,
     spaceCursorSensitivityKey,
     boardSwipeDismissKey,
+    spaceSwipeCandidateKey,
   ]
   enum SwipeDirection: String { case up, down }
   static let quickPunctuationSymbolsKey = "keyboard.quickPunctuationSymbols"
@@ -237,6 +239,11 @@ enum KeyboardLayoutPreference {
   static var boardSwipeDismiss: Bool {
     get { defaults.object(forKey: boardSwipeDismissKey) as? Bool ?? true }
     set { defaults.set(newValue, forKey: boardSwipeDismissKey) }
+  }
+  /// 「滑动切换候选与拼音」：26 键与九键有候选词时左右滑动空格切换候选词，九键有候选拼音时左右滑动「选拼音」切换候选拼音；默认开。
+  static var spaceSwipeCandidate: Bool {
+    get { defaults.object(forKey: spaceSwipeCandidateKey) as? Bool ?? true }
+    set { defaults.set(newValue, forKey: spaceSwipeCandidateKey) }
   }
   /// App Group 仅缓存共享文档的快捷符号，默认值和校验由 Rust 提供。
   static var quickPunctuationSymbols: [String] {

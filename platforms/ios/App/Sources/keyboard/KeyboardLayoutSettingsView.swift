@@ -38,6 +38,7 @@ struct KeyboardLayoutSettingsView: View {
   @State private var touchOffsetSamples = TouchOffsetTrainer.shared.totalSampleCount
   @State private var spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
   @State private var boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
+  @State private var spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
   @State private var quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
   @State private var tabOpensCandidates = true
   /// 「按键布局」里的顶部数字行决定手机键盘有几排，高度百分比按它算（`heightPercent`）。
@@ -635,6 +636,14 @@ struct KeyboardLayoutSettingsView: View {
                       }))
         .accessibilityIdentifier("appBackspaceBySyllableGlideOnlySwitch")
       DesignDivider()
+      DesignToggleRow(title: "滑动切换候选与拼音",
+                      info: "26 键或九键有候选词时左右滑动空格切换候选词，松手保持高亮并轻点空格上屏；九键有候选拼音时左右滑动「选拼音」切换候选拼音；无候选词时滑动空格仍移动光标",
+                      isOn: Binding(get: { spaceSwipeCandidate }, set: { enabled in
+                        spaceSwipeCandidate = enabled
+                        KeyboardLayoutPreference.spaceSwipeCandidate = enabled
+                      }))
+      .accessibilityIdentifier("appSpaceSwipeCandidateSwitch")
+      DesignDivider()
       DesignToggleRow(title: "横滑键盘移动光标", info: "无组字时从字符键左右滑动；开启滑行输入时，字母键优先输入拼音",
                       isOn: Binding(get: { cursorSwipe }, set: { enabled in
                         cursorSwipe = enabled
@@ -1111,6 +1120,7 @@ struct KeyboardLayoutSettingsView: View {
     touchOffsetSamples = TouchOffsetTrainer.shared.totalSampleCount
     spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
     boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
+    spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
     keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
     if soundEnabled { previewSoundPlayer.want(keySoundPack) }

@@ -419,6 +419,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var spaceCursorSensitivity: Double = 1.0
   private var boardSwipeDismissEnabled = true
   private var boardSwipeDismissTriggered = false
+  private var spaceSwipeCandidateEnabled = true
+  private var spaceCandidateSwipe = SpaceCandidateSwipeStepper(
+    baseStepDistance: SpaceCandidateSwipePolicy.candidateStepDistance,
+    minimumStepDistance: 16,
+    maximumStepDistance: 36
+  )
+  private weak var spaceCandidateSwipeButton: UIButton?
+  /// 用户通过左右滑动空格主动高亮的候选下标（松手保持高亮，轻点空格上屏；候选列表刷新时清零）。
+  private var spaceHighlightedCandidateIndex: Int?
+  private var nineKeySpellingSwipe = SpaceCandidateSwipeStepper(
+    baseStepDistance: SpaceCandidateSwipePolicy.spellingStepDistance,
+    minimumStepDistance: 14,
+    maximumStepDistance: 32
+  )
+  private weak var activeSpellingSwipeButton: UIButton?
   /// 个人触点偏移在线学习器；默认使用 App Group 共享单例，测试可注入隔离实例。
   var touchOffsetTrainer: TouchOffsetTrainer = .shared
   /// 26 键动态热区撤回反馈跟踪器：用户按 ⌫ 并重按原键时自动衰减该键对的边缘改判幅度。
@@ -1646,6 +1661,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     spaceCursorSensitivity = KeyboardLayoutPreference.spaceCursorSensitivity
     boardSwipeDismissEnabled = KeyboardLayoutPreference.boardSwipeDismiss
     boardSwipeDismissPan.isEnabled = boardSwipeDismissEnabled
+    spaceSwipeCandidateEnabled = KeyboardLayoutPreference.spaceSwipeCandidate
+    if !spaceSwipeCandidateEnabled {
+      cancelSpaceCandidateSwipe(clearSelection: true)
+      cancelNineKeySpellingSwipe()
+    }
     if touchOffsetTrainer === TouchOffsetTrainer.shared {
       touchOffsetTrainer.reload()
     }
@@ -1827,6 +1847,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     closeKeyboardAdjust()
     endKeyboardCursorSwipe()
     cursorMovement.cancel()
+    cancelSpaceCandidateSwipe(clearSelection: true)
+    cancelNineKeySpellingSwipe()
     spaceHoldMovesCursor = false
     endGlide()
     updateSpaceKeyTitle()
@@ -2150,6 +2172,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       nativeView.applySpacing(row: effectiveIOSNativeNineKeyRowSpacing, key: layout.keySpacing)
     }
     iosNativeNineKeyView = nativeView
+    installNineKeySpellingPan(on: nativeView.spellingToggleButton)
     updateReturnKey()
     styleReturnKey()
     nativeView.applyTheme(KeyboardTheme.current)
@@ -7700,7 +7723,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       space.accessibilityLabel = "空格"
     }
     japaneseKeys?.setComposing(hasComposition)
-    if !cursorMovement.isActive {
+    if !cursorMovement.isActive && !spaceCandidateSwipe.isActive {
       iosNativeNineKeyView?.setSpaceCursorTitle(nil)
     }
   }
@@ -9364,6 +9387,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         makeKey(title: title, accessibilityLabel: label, function: true, action: action)
       })
     columns.onAction = { [weak self] action in self?.handleNineKeyPanelAction(action) }
+    if let cycleButton = columns.cycleSpellingButton {
+      installNineKeySpellingPan(on: cycleButton)
+    }
     return columns
   }
 
@@ -10902,6 +10928,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     clearUndoDeleteShortcut()
     let hadBrowsedNineKeySpelling = lastChosenNineKeySpelling != nil
     lastChosenNineKeySpelling = nil
+    if !hasComposition { spaceHighlightedCandidateIndex = nil }
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     if hasHandwritingInk { handwritingView?.canvas.undo(); return }
@@ -11281,18 +11308,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    let anySwipeSelectionActive = spaceCandidateSwipe.isActive || nineKeySpellingSwipe.isActive
     if gestureRecognizer.name == "backspaceSwipeDelete", let pan = gestureRecognizer as? UIPanGestureRecognizer {
-      guard !cursorMovement.isActive, !didRepeatBackspace,
+      guard !cursorMovement.isActive, !anySwipeSelectionActive, !didRepeatBackspace,
             !hasHandwritingInk else { return false }
       return BackspaceSwipeDeletePolicy.shouldBegin(velocity: pan.velocity(in: view))
     }
     if gestureRecognizer.name == "keyboardCursorPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
       let velocity = pan.velocity(in: view)
-      return cursorSwipeAllowed && !cursorMovement.isActive
+      return cursorSwipeAllowed && !cursorMovement.isActive && !anySwipeSelectionActive
         && velocity.x.isFinite && velocity.y.isFinite && abs(velocity.x) > abs(velocity.y)
     }
     if gestureRecognizer.name == "boardSwipeDismissPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
-      guard nineKeyHoldPopup == nil, !shiftChordSession.isHeld, !symbolSlideSession.isTracking else { return false }
+      guard nineKeyHoldPopup == nil, !shiftChordSession.isHeld, !symbolSlideSession.isTracking,
+            !anySwipeSelectionActive else { return false }
       return BoardSwipeDismissPolicy.shouldBegin(
         velocity: pan.velocity(in: view),
         enabled: boardSwipeDismissEnabled,
@@ -11304,14 +11333,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       )
     }
     if gestureRecognizer.name == "spaceVoiceHold" {
-      return (spaceVoiceArmed || (!spaceVoiceEnabled && !hasHandwritingInk)) && !cursorMovement.isActive
+      return (spaceVoiceArmed || (!spaceVoiceEnabled && !hasHandwritingInk))
+        && !cursorMovement.isActive && !anySwipeSelectionActive
     }
     if gestureRecognizer.name == "layoutToggleSymbolsHold" { return !showsSymbols }
     if gestureRecognizer is EighteenKeySwipeGestureRecognizer { return typesEighteenKeyShuangpin && !showsSymbols }
-    if gestureRecognizer.name == "nineKeyDigitHold" { return !showsSymbols && !glideActive }
+    if gestureRecognizer.name == "nineKeyDigitHold" { return !showsSymbols && !glideActive && !anySwipeSelectionActive }
+    if gestureRecognizer.name == "nineKeySpellingPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
+      guard spaceSwipeCandidateEnabled, !cursorMovement.isActive, !anySwipeSelectionActive,
+            !glideActive, canSwipeNineKeySpelling else { return false }
+      let velocity = pan.velocity(in: view)
+      return velocity.x.isFinite && velocity.y.isFinite && abs(velocity.x) > abs(velocity.y)
+    }
     guard gestureRecognizer.name == "spaceCursorPan", let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
     let velocity = pan.velocity(in: view)
-    return !cursorMovement.isActive && abs(velocity.x) > abs(velocity.y)
+    return !cursorMovement.isActive && !anySwipeSelectionActive
+      && velocity.x.isFinite && velocity.y.isFinite && abs(velocity.x) > abs(velocity.y)
   }
 
   func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
@@ -11430,9 +11467,228 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     noteOwnEdit()
   }
 
+  /// 当前候选栏实际可见词数，与 `renderCandidateStrip` 展示切片保持一致。
+  private var activeStripCandidateCount: Int {
+    guard activeGlideLivePreview == nil else { return 0 }
+    if !visibleEmailSuffixes.isEmpty { return visibleEmailSuffixes.count }
+    if !nineKeyQuickSymbols.isEmpty { return nineKeyQuickSymbols.count }
+    return min(visibleCandidates.count, candidatePageSize)
+  }
+
+  /// 当前布局是否支持「左右滑动空格切换候选词」（覆盖 26 键中/英与九键，不含手写/日/韩/注音/14/18 键）。
+  private var supportsSpaceCandidateSwipeLayout: Bool {
+    guard !hasHandwritingInk, !replyKeyboardShown, !usesLetterGrid,
+          !typesZhuyin, !typesKorean, !inputScheme.isJapanese else { return false }
+    if !isChineseMode { return !showsSymbols }
+    if inputScheme.isMandarinNineKey {
+      if let native = iosNativeNineKeyView, !native.isHidden {
+        return !native.isNumericMode || !nineKeyQuickSymbols.isEmpty
+      }
+      return !showsSymbols || !nineKeyQuickSymbols.isEmpty
+    }
+    return !showsSymbols && inputScheme != .handwriting && inputScheme != .stroke
+  }
+
+  private var canStartSpaceCandidateSwipe: Bool {
+    SpaceCandidateSwipePolicy.canSwipeSpaceCandidates(
+      enabled: spaceSwipeCandidateEnabled,
+      supportsLayout: supportsSpaceCandidateSwipeLayout,
+      panelOpen: candidatePanel != nil,
+      candidateCount: activeStripCandidateCount
+    )
+  }
+
+  private var canSwipeNineKeySpelling: Bool {
+    if !nineKeyQuickSymbols.isEmpty { return nineKeyQuickSymbols.count >= 2 }
+    guard hasComposition, inputScheme.isMandarinNineKey, !nineKeyPanelStrokeMode else { return false }
+    if let native = iosNativeNineKeyView, !native.isHidden, native.isNumericMode { return false }
+    return visibleTopBarNineKeySpellings.count >= 2
+  }
+
+  private func installNineKeySpellingPan(on button: UIButton) {
+    let pan = UIPanGestureRecognizer(target: self, action: #selector(handleNineKeySpellingPan(_:)))
+    pan.name = "nineKeySpellingPan"
+    pan.maximumNumberOfTouches = 1
+    pan.cancelsTouchesInView = true
+    pan.delegate = self
+    button.addGestureRecognizer(pan)
+  }
+
+  private func scrollHighlightedCandidateIntoView(at index: Int) {
+    guard candidateStrip.buttons.indices.contains(index) else { return }
+    let targetButton = candidateStrip.buttons[index]
+    guard !targetButton.isHidden,
+          candidateScrollView.bounds.width > 0,
+          candidateScrollView.contentSize.width > candidateScrollView.bounds.width else { return }
+    let targetRect = targetButton.convert(targetButton.bounds, to: candidateScrollView)
+      .insetBy(dx: -16, dy: 0)
+    candidateScrollView.scrollRectToVisible(targetRect, animated: true)
+  }
+
+  private func setSpaceCandidateSwipeVisuals(active: Bool, space: UIButton?) {
+    if let native = iosNativeNineKeyView, space === native.spaceButton {
+      native.setSpaceCursorTitle(active ? "选候选词" : nil)
+    } else if active, let space, var configuration = space.configuration {
+      configuration.title = "选候选词"
+      configuration.image = nil
+      space.configuration = configuration
+    }
+    (space as? KeyboardKeyButton)?.isCursorTrackpadActive = active
+    if !active {
+      updateSpaceKeyTitle()
+    }
+  }
+
+  private func cancelSpaceCandidateSwipe(clearSelection: Bool) {
+    if spaceCandidateSwipe.isActive {
+      let button = spaceCandidateSwipeButton
+      spaceCandidateSwipe.cancel()
+      spaceCandidateSwipeButton = nil
+      setSpaceCandidateSwipeVisuals(active: false, space: button)
+    }
+    if clearSelection {
+      spaceHighlightedCandidateIndex = nil
+    }
+  }
+
+  private func cancelNineKeySpellingSwipe() {
+    guard nineKeySpellingSwipe.isActive else { return }
+    let button = activeSpellingSwipeButton
+    nineKeySpellingSwipe.cancel()
+    activeSpellingSwipeButton = nil
+    (button as? KeyboardKeyButton)?.isCursorTrackpadActive = false
+    if let native = iosNativeNineKeyView, button === native.spellingToggleButton {
+      native.setSpellingSwipeTitle(nil)
+    } else if let button, var configuration = button.configuration {
+      configuration.title = "选拼音"
+      button.configuration = configuration
+    }
+  }
+
+  private func triggerSwipeStepHaptic(isStart: Bool) {
+    guard hapticsEnabled else { return }
+    if isStart {
+      cursorSelectionFeedback.prepare()
+      let profile = hapticProfile
+      if !hapticsEngine.play(profile: profile, event: .glideStart) {
+        triggerFallbackImpact(profile: profile)
+      }
+    } else if !hapticsEngine.play(profile: hapticProfile, event: .cursorTick) {
+      cursorSelectionFeedback.selectionChanged()
+    }
+  }
+
   @objc private func handleSpacePan(_ pan: UIPanGestureRecognizer) {
-    handleSpaceCursorMovement(pan.state, at: pan.translation(in: view).x,
-                              velocity: pan.velocity(in: view).x, space: pan.view as? UIButton)
+    let position = pan.translation(in: view).x
+    let space = pan.view as? UIButton
+    if spaceCandidateSwipe.isActive || (pan.state == .began && canStartSpaceCandidateSwipe) {
+      handleSpaceCandidateSwipe(pan.state, at: position, space: space)
+      return
+    }
+    handleSpaceCursorMovement(pan.state, at: position, velocity: pan.velocity(in: view).x, space: space)
+  }
+
+  private func handleSpaceCandidateSwipe(_ state: UIGestureRecognizer.State, at position: CGFloat, space: UIButton?) {
+    switch state {
+    case .began:
+      spaceCandidateSwipe.begin(at: position, sensitivity: spaceCursorSensitivity)
+      spaceCandidateSwipeButton = space
+      setSpaceCandidateSwipeVisuals(active: true, space: space)
+      triggerSwipeStepHaptic(isStart: true)
+    case .changed:
+      let steps = spaceCandidateSwipe.advance(to: position)
+      guard steps != 0 else { return }
+      if !nineKeyQuickSymbols.isEmpty {
+        let current = nineKeyQuickSymbols.indices.contains(nineKeyQuickSymbolIndex) ? nineKeyQuickSymbolIndex : 0
+        guard let next = SpaceCandidateSwipePolicy.steppedCandidateIndex(
+          current: current, delta: steps, count: nineKeyQuickSymbols.count),
+          next != current else { return }
+        nineKeyQuickSymbolIndex = next
+        renderCandidateStrip()
+        scrollHighlightedCandidateIntoView(at: next)
+        triggerSwipeStepHaptic(isStart: false)
+        return
+      }
+      let count = activeStripCandidateCount
+      guard count > 0 else {
+        cancelSpaceCandidateSwipe(clearSelection: true)
+        return
+      }
+      let previous = spaceHighlightedCandidateIndex ?? 0
+      guard let next = SpaceCandidateSwipePolicy.steppedCandidateIndex(
+        current: spaceHighlightedCandidateIndex, delta: steps, count: count),
+        next != previous else { return }
+      spaceHighlightedCandidateIndex = next
+      renderCandidateStrip()
+      scrollHighlightedCandidateIntoView(at: next)
+      triggerSwipeStepHaptic(isStart: false)
+    case .ended, .cancelled, .failed:
+      // 松手保持当前高亮候选，等待用户轻点空格确认上屏。
+      cancelSpaceCandidateSwipe(clearSelection: false)
+    default: break
+    }
+  }
+
+  @objc private func handleNineKeySpellingPan(_ pan: UIPanGestureRecognizer) {
+    let position = pan.translation(in: view).x
+    let button = pan.view as? UIButton
+    switch pan.state {
+    case .began:
+      nineKeySpellingSwipe.begin(at: position, sensitivity: spaceCursorSensitivity)
+      activeSpellingSwipeButton = button
+      (button as? KeyboardKeyButton)?.isCursorTrackpadActive = true
+      triggerSwipeStepHaptic(isStart: true)
+    case .changed:
+      let steps = nineKeySpellingSwipe.advance(to: position)
+      guard steps != 0 else { return }
+      if !nineKeyQuickSymbols.isEmpty {
+        let current = nineKeyQuickSymbols.indices.contains(nineKeyQuickSymbolIndex) ? nineKeyQuickSymbolIndex : 0
+        guard let next = SpaceCandidateSwipePolicy.steppedCandidateIndex(
+          current: current, delta: steps, count: nineKeyQuickSymbols.count),
+          next != current else { return }
+        nineKeyQuickSymbolIndex = next
+        renderCandidateStrip()
+        scrollHighlightedCandidateIntoView(at: next)
+        triggerSwipeStepHaptic(isStart: false)
+        return
+      }
+      if let selectedTitle = stepNineKeySpelling(by: steps) {
+        if let native = iosNativeNineKeyView, button === native.spellingToggleButton {
+          native.setSpellingSwipeTitle(selectedTitle)
+        } else if let button, var configuration = button.configuration {
+          configuration.title = selectedTitle
+          button.configuration = configuration
+        }
+        triggerSwipeStepHaptic(isStart: false)
+      }
+    case .ended, .cancelled, .failed:
+      cancelNineKeySpellingSwipe()
+    default: break
+    }
+  }
+
+  /// 按横向步进在当前九键候选拼音列表里左右切换（原地浏览，不提前锁定跳段）；返回切换后的显示拼音文本。
+  @discardableResult
+  private func stepNineKeySpelling(by delta: Int) -> String? {
+    guard hasComposition, !currentNineKeySpellings.isEmpty, delta != 0 else { return nil }
+    let displayedItems = visibleTopBarNineKeySpellings
+    guard !displayedItems.isEmpty else { return nil }
+    let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }
+    let rawSelected = NineKeySpellingCyclePolicy.selectedIndex(
+      in: currentNineKeySpellings,
+      preedit: currentNineKeyPreedit,
+      reading: currentNineKeyReading,
+      lastChosen: lastChosen)
+    let currentDisplayed = NineKeySpellingCyclePolicy.displayedSelectedIndex(
+      in: displayedItems,
+      rawSelectedIndex: rawSelected,
+      rawSpellings: currentNineKeySpellings)
+    guard let nextDisplayed = SpaceCandidateSwipePolicy.steppedSpellingIndex(
+      current: currentDisplayed, delta: delta, count: displayedItems.count),
+      nextDisplayed != currentDisplayed,
+      displayedItems.indices.contains(nextDisplayed) else { return nil }
+    browseVisibleNineKeySpelling(at: UInt(displayedItems[nextDisplayed].engineIndex))
+    return displayedItems[nextDisplayed].title
   }
 
   /// 拖动和长按共用步进、文档身份检查与结束清理，慢速编辑始终按字母移动拼音光标。
@@ -11676,6 +11932,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     }
     clearSmartPunctuationArming()
+    // 用户刚通过左右滑空格主动选中某候选词（含组字候选、中/英联想候选、邮箱后缀）时，轻点空格即确认上屏该高亮项。
+    if let highlighted = spaceHighlightedCandidateIndex {
+      spaceHighlightedCandidateIndex = nil
+      if highlighted < activeStripCandidateCount, visibleCandidates.indices.contains(highlighted) {
+        selectCandidate(at: highlighted)
+        return
+      }
+    }
     if !isChineseMode {
       let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
       let now = ProcessInfo.processInfo.systemUptime
@@ -12373,6 +12637,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     visibleCandidatePageCount = showsEmailSuffixes ? 0 : candidatePageCount
     visibleCandidatesAnsweredByPinyinFallback = showsEmailSuffixes ? false : answeredByPinyinFallback
     visibleCandidatesArePrediction = prediction && !showsEmailSuffixes && !candidates.isEmpty
+    spaceHighlightedCandidateIndex = nil
+    if spaceCandidateSwipe.isActive && activeStripCandidateCount < 2 {
+      cancelSpaceCandidateSwipe(clearSelection: true)
+    }
     requestCandidateTranslations()
     // Any new candidate list is a different composition or a different set of matches, so the page
     // it was showing no longer describes anything.
@@ -12422,6 +12690,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let activeQuickSymbolIndex = (!showsGlidePreview && visibleEmailSuffixes.isEmpty && !nineKeyQuickSymbols.isEmpty)
       ? (nineKeyQuickSymbols.indices.contains(nineKeyQuickSymbolIndex) ? nineKeyQuickSymbolIndex : 0)
       : nil
+    let activeSpaceHighlightedIndex = (!showsGlidePreview && activeQuickSymbolIndex == nil)
+      ? spaceHighlightedCandidateIndex.flatMap { page.indices.contains($0) ? $0 : nil }
+      : nil
     let words: [ExternalCandidateSkin.Canvas.Word] = page.enumerated().map { index, text in
       if showsGlidePreview {
         return ExternalCandidateSkin.Canvas.Word(text: chineseOutput(text, source: -1), badge: "", highlighted: index == 0)
@@ -12429,6 +12700,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let source = visibleCandidateSources.indices.contains(index) ? visibleCandidateSources[index] : -1
       let badge = source == CandidateMarker.cloudSource ? "☁️" : source == CandidateMarker.aiSource ? "🤖" : ""
       let highlighted = activeQuickSymbolIndex.map { $0 == index }
+        ?? activeSpaceHighlightedIndex.map { $0 == index }
         ?? japaneseConversionIndex.map { $0 == index }
         ?? (visibleCandidateHighlighted.indices.contains(index) && visibleCandidateHighlighted[index])
       return ExternalCandidateSkin.Canvas.Word(text: chineseOutput(text, source: source), badge: badge, highlighted: highlighted)
@@ -12503,7 +12775,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let activeQuickSymbolIndex = (!showsGlidePreview && visibleEmailSuffixes.isEmpty && !nineKeyQuickSymbols.isEmpty)
       ? (nineKeyQuickSymbols.indices.contains(nineKeyQuickSymbolIndex) ? nineKeyQuickSymbolIndex : 0)
       : nil
-    let selectedOffset: Int? = page.isEmpty ? nil : (activeQuickSymbolIndex ?? 0)
+    let activeSpaceHighlightedIndex = (!showsGlidePreview && activeQuickSymbolIndex == nil)
+      ? spaceHighlightedCandidateIndex.flatMap { page.indices.contains($0) ? $0 : nil }
+      : nil
+    let selectedOffset: Int? = page.isEmpty ? nil : (activeQuickSymbolIndex ?? activeSpaceHighlightedIndex ?? 0)
     if showsGlidePreview, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
@@ -12552,12 +12827,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       if !visibleEmailSuffixes.isEmpty {
         // 样式与英文建议的词块相同，只是读作邮箱后缀。
+        let isSelectedEmail = (selectedOffset ?? 0) == offset
         let inputs = CandidateButtonInputs(
           candidate: page[offset], hint: "", hintSpoken: nil, reading: nil, glosses: [], pronunciation: nil, markers: [],
-          number: offset + 1, selected: offset == 0, converting: false, aiPlaceholder: false, source: -1, confidentCorrection: false,
+          number: offset + 1, selected: isSelectedEmail, converting: false, aiPlaceholder: false, source: -1, confidentCorrection: false,
           styleRevision: candidateButtonStyleRevision)
         if candidateButtonInputs[offset] != inputs {
-          updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: offset == 0, converting: false, source: -1, skin: skin)
+          updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: isSelectedEmail, converting: false, source: -1, skin: skin)
           chip.accessibilityLabel = "邮箱后缀 \(offset + 1)：\(page[offset])"
           candidateButtonInputs[offset] = inputs
           updatedAnyChip = true
@@ -12578,7 +12854,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let candidateSource = visibleCandidateSources.indices.contains(offset) ? visibleCandidateSources[offset] : -1
       let confidentCorrection = visibleCandidateConfidentCorrections.indices.contains(offset)
         && visibleCandidateConfidentCorrections[offset]
-      let isSelectedChip = activeQuickSymbolIndex.map { offset == $0 } ?? (offset == 0)
+      let isSelectedChip = (selectedOffset ?? 0) == offset
       let inputs = CandidateButtonInputs(
         candidate: page[offset], hint: hint, hintSpoken: hintSpoken, reading: reading, glosses: glosses,
         pronunciation: pronunciation,
@@ -13193,6 +13469,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func selectCandidate(at index: Int) {
     guard activeGlideLivePreview == nil else { return }
     guard visibleCandidates.indices.contains(index) else { return }
+    spaceHighlightedCandidateIndex = nil
     if visibleEmailSuffixes.indices.contains(index) {
       useEmailSuffix(at: index)
       return
@@ -13487,7 +13764,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       button.titleLineCount = 1 + lines.count
       pinCandidateWidth(of: button, contentWidth: contentWidth)
     }
-    button.accessibilityTraits = (primarySelected && !nineKeyQuickSymbols.isEmpty) ? [.button, .selected] : [.button]
+    button.accessibilityTraits = (primarySelected && (!nineKeyQuickSymbols.isEmpty || spaceHighlightedCandidateIndex != nil))
+      ? [.button, .selected]
+      : [.button]
     // `hintSpoken` 是注释另有读法时的朗读文字，比如拆字的读音不是还要输入的键。
     button.accessibilityLabel = annotation.isEmpty
       ? "候选词 \(number)：\(display)"
