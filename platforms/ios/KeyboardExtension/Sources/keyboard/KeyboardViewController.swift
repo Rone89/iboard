@@ -273,7 +273,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     KeyboardPrivacyGate(incognito: incognito, credentialField: isCredentialField)
   }
   /// 「长按空格语音输入」（`KeyboardLayoutPreference.spaceVoice`）的开关，每次键盘出现时读一次。
-  private var spaceVoiceEnabled = true
+  private var spaceVoiceEnabled = false
   /// 「滑动输入符号」（`KeyboardLayoutPreference.swipeSymbols`）的开关，每次键盘出现时读一次，再交给每个字母键。
   private var swipeSymbolsEnabled = true
   private var swipeSymbolsDirection: KeyboardLayoutPreference.SwipeDirection = .up
@@ -1412,7 +1412,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 隐私模式和输入框都可能在两次出现之间变了，日志开不开要重新判断。
     configureDiagnosticLog()
     DiagnosticLog.shared.write("focus_in \(DiagnosticLog.MemorySample.current().fields)")
-    KeyboardUsageReporting.presented(fullAccess: hasFullAccess)
     // 新的编辑会话不欠任何回调，上一次出现时留下的回声窗口不能延续到这里。
     ownEditEcho.reset()
     inlineMarkedText = ""
@@ -1649,7 +1648,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 读取本机手势开关；字母键和根手势使用缓存，按键时不再读 App Group。
   private func readGesturePreferences() {
-    let spaceVoice = KeyboardLayoutPreference.spaceVoice
+    // 读取本机手势开关；精简版已移除内置语音输入，长按空格始终用于移动光标。
+    let spaceVoice = false
     let spaceVoiceChanged = spaceVoice != spaceVoiceEnabled
     spaceVoiceEnabled = spaceVoice
     swipeSymbolsEnabled = KeyboardLayoutPreference.swipeSymbols
@@ -1830,7 +1830,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       memoryPressureManager.noteExternalTrim(level: .light, now: ProcessInfo.processInfo.systemUptime)
     }
     DiagnosticLog.shared.write("focus_out")
-    KeyboardUsageReporting.dismissed()
     replyModel.setText("")
     // 回复面板是工具，键盘收起时跟其他面板一起关掉，下次出现回到原来的键盘。
     closeReplyKeyboard()
@@ -5005,15 +5004,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         configureDiagnosticLog()
         updateShortcutButtons()
       },
-      KeyboardTool(id: "feedback", title: "反馈", face: .icon(.feedback)) { [weak self] in
-        self?.openApp(KeyboardAppLauncher.feedbackURL)
-      },
       KeyboardTool(id: "about", title: "关于", face: .icon(.about)) { [weak self] in
         self?.openApp(KeyboardAppLauncher.aboutURL)
-      },
-      KeyboardTool(id: "localInput", title: "本地输入", face: .icon(.localInput),
-                   enabled: supportsLocalTools && !enabledLocalInputModes.isEmpty) { [weak self] in
-        self?.showMoreToolsPage(.localInput)
       },
     ]
     if KeyboardFeedbackPreference.hapticsAvailable {
@@ -5038,14 +5030,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     tools += [
       KeyboardTool(id: "emoji", title: "表情", face: .icon(.toolbarEmoji)) { [weak self] in
-        self?.countKeyPress(TypingKeyID.emoji)
         self?.showEmojiPicker()
-      },
-      KeyboardTool(id: "promotion", title: "宣传", face: .glyph("吆")) { [weak self] in
-        guard let self else { return }
-        closeKeyboardPicker()
-        if hasComposition { render(session.finishComposition()) }
-        insertOwnText(PromotionText.text, source: .local)
       },
       KeyboardTool(id: "clipboardHistory", title: "剪贴板历史", face: .icon(.clipboardHistory)) { [weak self] in
         self?.showClipboardHistory()
@@ -8118,33 +8103,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     invalidateCandidatePronunciations()
   }
 
-  /// 热唤醒时在后台队列检查离线读音表是否存在，避免 `viewWillAppear` 在主线程做同步 `FileManager` 探测。
+  /// 精简版已移除候选读音标注，无需后台探测离线读音词典。
   private func refreshPronunciationTableAsync() {
-    let enabled = CandidatePronunciationPreference.enabled
-    let languageCode = CandidateTranslationPreference.primary.code.lowercased()
-    let key = PronunciationTableCheckKey(enabled: enabled, languageCode: languageCode)
-    guard enabled else {
-      checkedPronunciationTableKey = key
-      if candidatePronunciationTableInstalled {
-        candidatePronunciationTableInstalled = false
-        invalidateCandidatePronunciations()
-        applyCandidateGlossLayout()
-      }
-      return
-    }
-    let resources = session.candidateGlossResources()
-    let stateRoot = MetasequoiaInputSessionBridge.sharedStateDirectory
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let installed = CandidatePronunciationPreference.tableInstalled(
-        resources: resources, stateRoot: stateRoot, language: languageCode)
-      DispatchQueue.main.async {
-        guard let self, self.isPresented else { return }
-        self.checkedPronunciationTableKey = key
-        guard installed != self.candidatePronunciationTableInstalled else { return }
-        self.candidatePronunciationTableInstalled = installed
-        self.invalidateCandidatePronunciations()
-        self.applyCandidateGlossLayout()
-      }
+    if candidatePronunciationTableInstalled {
+      candidatePronunciationTableInstalled = false
+      invalidateCandidatePronunciations()
+      applyCandidateGlossLayout()
     }
   }
 
@@ -12304,11 +12268,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     session.setAICredential(nil)
   }
 
-  /// 在线候选仅保留云候选开关（iOS 端已移除 AI 候选）。
+  /// 精简版完全离线运行，不发起在线候选请求。
   private func synchronizeOnlineCandidatePreference() {
-    let enabled = CloudCandidatePreference.enabled
-    onlineCandidatesEnabled = enabled
-    if !enabled { onlineCandidates.cancel() }
+    onlineCandidatesEnabled = false
+    onlineCandidates.cancel()
   }
 
   /// A value changed in the settings app replaces the card's switch; a document that only changed something else leaves it.
@@ -12329,42 +12292,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   // Swallowing this left the settings screen showing zeros with nothing to explain them, which is how it reached a bug report rather than the person typing. The reason does not change between keystrokes and a banner on each one would bury the composition, so it is said once per session.
   // The shared store holds commits in this process and rewrites and fsyncs the file only once 30 seconds have passed since its last write (or on `flushTypingStatistics`), but that write, and the first read of the file, still happen inside a call, so it runs off main on a serial queue.
-  private func recordTypingStatistics(_ text: String, source: TypingSource) {
-    guard hasFullAccess, privacyGate.allows(.typing) else { return }
-    typingStatisticsUnflushed = true
-    let date = Date()
-    statisticsQueue.async { [weak self] in
-      do {
-        try TypingStatisticsStore().record(text, source: source, at: date)
-      } catch {
-        let message = error.localizedDescription
-        DispatchQueue.main.async { [weak self] in
-          guard let self, !self.reportedStatisticsFailure else { return }
-          self.reportedStatisticsFailure = true
-          self.showDiagnostic("统计未能写入：\(message)")
-        }
-      }
-    }
-  }
+  /// 精简版已移除打字统计与按键热力落盘。
+  private func recordTypingStatistics(_ text: String, source: TypingSource) {}
 
-  /// Ask the store whether statistics are on, then flush every 30 seconds while the keyboard is up. Presses before the answer arrives are not counted, which keeps a keyboard whose user turned statistics off from holding a single count.
   private func startCountingKeyPresses() {
     keyPressFlushTimer?.invalidate()
     keyPressFlushTimer = nil
     countsKeyPresses = false
     _ = keyPresses.drain()
-    guard hasFullAccess else { return }
-    statisticsQueue.async { [weak self] in
-      let enabled = (try? TypingStatisticsStore().isEnabled()) ?? false
-      DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
-        countsKeyPresses = enabled
-        if !enabled { _ = keyPresses.drain() }
-      }
-    }
-    let timer = Timer(timeInterval: 30, target: self, selector: #selector(flushStatistics), userInfo: nil, repeats: true)
-    RunLoop.main.add(timer, forMode: .common)
-    keyPressFlushTimer = timer
   }
 
   /// Fields that hold a password or a one-time code, whose key presses are never counted.
@@ -13370,18 +13305,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func requestCandidateTranslations() {
-    guard CandidateGlossPreference.enabled, CandidateTranslationPreference.onlineEnabled,
-          translationRoute != .none, hasFullAccess, glossesCandidates, !isInLocalMode,
-          translationRoute != .account || translationAccountScope != nil,
-          !visibleCandidates.isEmpty, visibleEmailSuffixes.isEmpty else { translations.cancel(); return }
-    var codes = [CandidateTranslationPreference.primary.code]
-    if let secondary = CandidateTranslationPreference.secondary { codes.append(secondary.code) }
-    // 「仅当前高亮」：在线、账号、AI 翻译只为视图里高亮的那一个候选请求；高亮换了候选就取消旧请求，缓存留着。离线释义（英文和已装的其他语言）不经这里，照旧整页查。
-    let scoped = CandidateTranslationPreference.scopedToHighlight
-    let page = CandidateTranslationStore.requestPage(
-      words: Array(visibleCandidates.prefix(candidatePageSize)), sources: visibleCandidateSources,
-      highlighted: visibleCandidateHighlighted, scoped: scoped)
-    translations.refresh(words: page.words, sources: page.sources, codes: codes, dropsStale: scoped)
+    translations.cancel()
   }
 
   private func wubiCodeHint(code: String, typed: String) -> String {
@@ -13441,37 +13365,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// the keyboard thread, then resolve it off-thread and apply only if the same composition is
   /// still visible. A failed or missing dictionary is intentionally silent.
   private func scheduleCandidateGlosses() {
-    guard CandidateGlossPreference.enabled, glossesCandidates,
-          !isInLocalMode, !visibleCandidates.isEmpty, visibleEmailSuffixes.isEmpty,
-          let resources = session.candidateGlossResources(), !resources.isEmpty else {
-      let hadVisibleGlosses = visibleCandidateGlosses.contains(where: { !$0.isEmpty }) || !candidateTargetGlosses.isEmpty
-      if candidateGlossRequestedGeneration != nil || hadVisibleGlosses {
-        candidateGlossEpoch &+= 1
-        candidateGlossRequestedGeneration = nil
-        visibleCandidateGlosses = []
-        candidateTargetGlosses = [:]
-        if hadVisibleGlosses { renderCandidateStrip() }
-      }
-      refreshCandidatePanelAnnotations()
-      candidateGlossTimer?.invalidate()
-      candidateGlossTimer = nil
-      return
+    let hadVisibleGlosses = visibleCandidateGlosses.contains(where: { !$0.isEmpty }) || !candidateTargetGlosses.isEmpty
+    if candidateGlossRequestedGeneration != nil || hadVisibleGlosses {
+      candidateGlossEpoch &+= 1
+      candidateGlossRequestedGeneration = nil
+      visibleCandidateGlosses = []
+      candidateTargetGlosses = [:]
+      if hadVisibleGlosses { renderCandidateStrip() }
     }
-    // Ask once the typing pauses, not once per key.
-    //
-    // The answer is applied asynchronously and guarded by generation, so the glosses for the compositions a fast typist passes through are fetched and then thrown away. Nobody ever saw them.
+    refreshCandidatePanelAnnotations()
     candidateGlossTimer?.invalidate()
     candidateGlossTimer = nil
-    // The render that applies an answer lands here again with the same generation; the strip's page was already asked for, so there is nothing to wait for.
-    if candidatePanel == nil, let visible = visibleInputGeneration, candidateGlossRequestedGeneration == visible { return }
-    let timer = Timer(timeInterval: 0.12, repeats: false) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.candidateGlossTimer = nil
-        self?.requestCandidateGlosses()
-      }
-    }
-    RunLoop.main.add(timer, forMode: .common)
-    candidateGlossTimer = timer
   }
 
   /// `allCandidates` is the whole list the candidate grid just read, so opening the grid does not read it a second time.
@@ -14340,32 +14244,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 长按菜单最后一组：「朗读」和「加入生词本」，和 Android、鸿蒙的长按菜单、桌面的候选右键菜单同一个位置。「朗读」在有能读的英文（显示着的英文释义，或候选本身是英文）、又开了完全访问时排在前面：没有完全访问时 iOS 不让键盘扩展播放自己的声音，这一项也就不出。「加入生词本」把候选和它显示着的释义（几种语言各一行）收进背单词的生词本，没有释义时没有这一项。两项都不经过 Engine，组字不变。
   private func personalWordbookElements(candidate: String, glosses: [String]) -> [UIMenuElement] {
-    let gloss = PersonalWordbookStore.menuGloss(glosses)
-    let spoken = hasFullAccess ? ReadAloudText.text(candidate: candidate, gloss: gloss ?? "") : nil
-    let children: [UIMenuElement] = ReadAloudText.lastGroup(hasFullAccess: hasFullAccess, spoken: spoken, gloss: gloss).map { item -> UIMenuElement in
-      switch item {
-      case .readAloud(let spoken):
-        return UIAction(title: ReadAloudText.menuTitle, image: UIImage(systemName: "speaker.wave.2")) { [weak self] _ in
-          guard let self else { return }
-          if let notice = readAloudSpeaker.speak(spoken) { showPersonalWordbookNotice(notice) }
-        }
-      case .addToPersonalWordbook(let gloss):
-        return UIAction(title: PersonalWordbookStore.menuTitle, image: UIImage(systemName: "text.book.closed")) { [weak self] _ in
-          guard let self else { return }
-          playInputClick()
-          // 没有完全访问时键盘写不进 App Group，背单词也就读不到。
-          guard hasFullAccess else {
-            showPersonalWordbookNotice("开启「允许完全访问」后才能加入生词本")
-            return
-          }
-          DispatchQueue.global(qos: .userInitiated).async {
-            let notice = PersonalWordbookStore.add(candidate: candidate, gloss: gloss)
-            DispatchQueue.main.async { [weak self] in self?.showPersonalWordbookNotice(notice) }
-          }
-        }
-      }
-    }
-    return children.isEmpty ? [] : [UIMenu(title: "", options: .displayInline, children: children)]
+    []
   }
 
   private func showPersonalWordbookNotice(_ notice: String) {
@@ -15107,11 +14986,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func showClipboardHistory() {
     closeKeyboardService()
     closeKeyboardPicker()
-    // 密码、验证码这类输入框和隐私模式下根本没有「云端」页，也就什么都不去取（`KeyboardPrivacyGate` 的 `cloudClipboard`，与 Android 的 `cloudClipboardAllowed` 一致）；本机历史照常可插入，只是不保存新的剪贴板。
-    let cloud = privacyGate.allows(.cloudClipboard) ? KeyboardCloudClipboard(hasFullAccess: hasFullAccess) : nil
-    cloud?.fieldAllowsCloud = { [weak self] in self?.privacyGate.allows(.cloudClipboard) ?? false }
     let panel = KeyboardClipboardView(
-      hasFullAccess: hasFullAccess, cloud: cloud,
+      hasFullAccess: hasFullAccess, cloud: nil,
       capturesHistory: { [weak self] in self?.privacyGate.allows(.clipboardHistory) ?? false },
       showsHeader: false, onInsert: { [weak self] text in
       guard let self else { return }
@@ -15469,7 +15345,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       onABC: { [weak self] in self?.closeKeyboardPicker() },
       // iBoard 不挂载水杉娘贴纸包，打开表情面板直接展示原生 Emoji 与颜文字分类。
       onSticker: nil,
-      pluginKaomoji: pluginsDirectory.map { KeyboardEmojiCatalog.pluginSymbolGroups(resources: resources, plugins: $0) } ?? [])
+      pluginKaomoji: [])
     applyEmojiPickerAppearance(picker)
     emojiPicker = picker
     installPanel(picker)
@@ -15615,7 +15491,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func selectTheme(_ mapping: @escaping (inout [String: Any]) -> Void, statisticsID: String) {
     if session.updateTheme(mapping) {
       if let document = session.sharedPreferences { GlobalThemePreference.mirror(document) }
-      if hasFullAccess && privacyGate.allows(.typing) { TypingStatisticsExtras.recordSkin(statisticsID) }
     }
     KeyboardTheme.reload(session.sharedPreferences, dark: drawsDark)
     closeKeyboardPicker()
@@ -15975,9 +15850,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 按当前的按键音开关、完全访问和共享偏好（`plugins.key_sound.pack`）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
   private func synchronizeKeySoundPack() {
-    let preferences = session.sharedPreferences
     wantedKeySoundPack = KeySoundPackPolicy.wantedPack(
-      soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: preferences)
+      soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: nil)
     keySounds.want(wantedKeySoundPack)
   }
 
