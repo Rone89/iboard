@@ -454,6 +454,8 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
   let candidateHighlighted: [Bool]
   /// 引擎按双拼触点首选规则让这一行纠错坐了首选（View 的 `confident_correction`，只在为真时出现），与 `candidates` 对齐。候选条和展开网格据此用强调色画它，读屏念「已纠正」；纠错前的拼写照旧在 `candidateAnnotations` 里。
   let candidateConfidentCorrections: [Bool]
+  /// 引擎是否对该候选应用了拼写纠错（View 的 `corrected`），用于手机候选栏隐藏冗余的纠错原始字母后缀。
+  let candidateCorrected: [Bool]
   let candidatePageCount: Int
   let answeredByPinyinFallback: Bool
   let diagnosticText: String?
@@ -503,6 +505,7 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
        candidateGlosses: [String] = [],
        candidateAnnotations: [String] = [], candidateSources: [Int] = [], candidateFixedPositions: [Int] = [],
        candidateHighlighted: [Bool] = [], candidateConfidentCorrections: [Bool] = [],
+       candidateCorrected: [Bool] = [],
        candidatePageCount: Int = 0, answeredByPinyinFallback: Bool = false,
        diagnosticText: String? = nil, localMode: String = "none",
        nineKeySpellings: [String] = [], nineKeyReading: String = "", nineKeySingleCharacter: Bool = false,
@@ -527,6 +530,7 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
     self.candidateFixedPositions = candidateFixedPositions
     self.candidateHighlighted = candidateHighlighted
     self.candidateConfidentCorrections = candidateConfidentCorrections
+    self.candidateCorrected = candidateCorrected
     self.candidatePageCount = candidatePageCount
     self.answeredByPinyinFallback = answeredByPinyinFallback
     self.diagnosticText = diagnosticText
@@ -3287,6 +3291,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       candidateFixedPositions: candidateFixedPositions,
       candidateHighlighted: try rows.map { try strictBool($0["highlighted"], fallback: false) },
       candidateConfidentCorrections: try rows.map { try strictBool($0["confident_correction"], fallback: false) },
+      candidateCorrected: try rows.map { try strictBool($0["corrected"], fallback: false) },
       candidatePageCount: pageCount,
       answeredByPinyinFallback: try strictBool(view["answered_by_pinyin_fallback"], fallback: false),
       diagnosticText: value["diagnostic"] as? String,

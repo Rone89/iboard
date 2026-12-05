@@ -375,4 +375,44 @@ final class NativeSkinStudioTests: XCTestCase {
     XCTAssertEqual(delete9Btn.configuration?.preferredSymbolConfigurationForImage, KeyboardViewController.nineKeyDeleteSymbolConfig)
     XCTAssertNotEqual(KeyboardViewController.nineKeyDeleteSymbolConfig, KeyboardViewController.functionSymbolConfig)
   }
+
+  func testQuanpinTypoCorrectionHidesRedundantRawLettersAfterCandidates() throws {
+    let savedScheme = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = savedScheme }
+
+    InputSchemePreference.scheme = .quanpin
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    defer { controller.viewDidDisappear(false) }
+
+    func allViews(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews) }
+    func tapLetter(_ ch: String) throws {
+      let btn = try XCTUnwrap(allViews(controller.view).first {
+        guard let b = $0 as? UIButton, !b.isHidden else { return false }
+        return b.accessibilityLabel == "字母 \(ch.uppercased())"
+      } as? UIButton)
+      btn.sendActions(for: .primaryActionTriggered)
+    }
+
+    try tapLetter("a")
+    try tapLetter("d")
+    try tapLetter("n")
+    controller.view.layoutIfNeeded()
+
+    let chips = allViews(controller.view).compactMap { view -> UIButton? in
+      guard let btn = view as? UIButton, !btn.isHidden,
+            let id = btn.accessibilityIdentifier, id.hasPrefix("candidate-") else { return nil }
+      return btn
+    }
+    XCTAssertFalse(chips.isEmpty, "输入 adn 应产生纠错候选词")
+    for chip in chips {
+      let attrTitle = chip.configuration?.attributedTitle.map { String($0.characters) }
+        ?? chip.configuration?.title ?? ""
+      XCTAssertFalse(attrTitle.lowercased().contains("adn"), "纠错候选不应再附带原始字母后缀 adn：\(attrTitle)")
+      XCTAssertFalse((chip.accessibilityLabel ?? "").contains("编码提示 adn"), "无障碍标签也不应播报冗余纠错字母 adn")
+    }
+  }
 }

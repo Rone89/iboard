@@ -841,6 +841,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var visibleCandidateHighlighted: [Bool] = []
   /// 候选条上每个候选是不是坐了首选的双拼纠错（View 的 `confident_correction`），与 `visibleCandidates` 对齐。
   private var visibleCandidateConfidentCorrections: [Bool] = []
+  private var visibleCandidateCorrected: [Bool] = []
   /// 候选条隐藏云占位行后，显示序号对应的 Engine 当前页索引。
   private var visibleCandidateEngineIndices: [Int] = []
   private var visibleCandidatePageCount = 0
@@ -12457,6 +12458,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     var mergedFixedPositions = visibleValues(snapshot.candidateFixedPositions)
     var mergedHighlighted = visibleValues(snapshot.candidateHighlighted)
     var mergedConfident = visibleValues(snapshot.candidateConfidentCorrections)
+    var mergedCorrected = visibleValues(snapshot.candidateCorrected)
     var lexiconOverrides: [Int: String] = [:]
     if hasComposition && !snapshot.isPrediction {
       let lexiconMatches = systemLexicon.matches(forInput: snapshot.editingText, preedit: shownPreedit)
@@ -12479,6 +12481,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           mergedFixedPositions.insert(0, at: min(idx, mergedFixedPositions.count))
           mergedHighlighted.insert(false, at: min(idx, mergedHighlighted.count))
           mergedConfident.insert(false, at: min(idx, mergedConfident.count))
+          mergedCorrected.insert(false, at: min(idx, mergedCorrected.count))
           visibleIndices.insert(-1, at: min(idx, visibleIndices.count))
           visibleCandidateIdentities.insert(nil, at: min(idx, visibleCandidateIdentities.count))
           offset += 1
@@ -12500,6 +12503,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                          candidateFixedPositions: mergedFixedPositions,
                          candidateHighlighted: mergedHighlighted,
                          candidateConfidentCorrections: mergedConfident,
+                         candidateCorrected: mergedCorrected,
                          candidatePageCount: snapshot.candidatePageCount,
                          candidateEngineIndices: visibleIndices,
                          answeredByPinyinFallback: snapshot.answeredByPinyinFallback,
@@ -12621,7 +12625,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                                     candidateCodes: [String] = [], candidateGlosses: [String] = [],
                                     candidateAnnotations: [String] = [], candidateSources: [Int] = [],
                                     candidateFixedPositions: [Int] = [], candidateHighlighted: [Bool] = [],
-                                    candidateConfidentCorrections: [Bool] = [], candidatePageCount: Int = 0,
+                                    candidateConfidentCorrections: [Bool] = [],
+                                    candidateCorrected: [Bool] = [],
+                                    candidatePageCount: Int = 0,
                                     candidateEngineIndices: [Int]? = nil,
                                     answeredByPinyinFallback: Bool = false, prediction: Bool = false) {
     // 光标前打到 `xxx@` 时邮箱后缀占候选条，排在英文建议之前，与 Android 一样；它们不是 Engine 的候选，不带编码、释义和来源。
@@ -12658,6 +12664,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     visibleCandidateFixedPositions = showsEmailSuffixes ? [] : candidateFixedPositions
     visibleCandidateHighlighted = showsEmailSuffixes ? [] : candidateHighlighted
     visibleCandidateConfidentCorrections = showsEmailSuffixes ? [] : candidateConfidentCorrections
+    visibleCandidateCorrected = showsEmailSuffixes ? [] : candidateCorrected
     if showsEmailSuffixes || candidates.isEmpty {
       visibleCandidateEngineIndices = []
     } else if let candidateEngineIndices, candidateEngineIndices.count == candidates.count {
@@ -13019,13 +13026,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func candidateAnnotation(at index: Int) -> KeyboardCandidateAnnotation {
     let code = visibleCandidateCodes.indices.contains(index) ? visibleCandidateCodes[index] : ""
     let engine = visibleCandidateAnnotations.indices.contains(index) ? visibleCandidateAnnotations[index] : ""
+    let corrected = visibleCandidateCorrected.indices.contains(index) && visibleCandidateCorrected[index]
     let (hint, description) = codeHint(code: code, engine: engine, typed: visiblePreedit,
-                                     candidate: visibleCandidates[index])
+                                     candidate: visibleCandidates[index], corrected: corrected)
     return hint.isEmpty ? .none : KeyboardCandidateAnnotation(text: hint, accessibilityDescription: description)
   }
 
-  /// The code shown under a candidate: the Wubi keys still to type, or else the Engine's own suffix - the candidate's helpcode when the scheme shows helpcodes, or the spelling a typo correction replaced. The Engine fills its suffix only when there is one to show, so the helpcode setting needs no second check here.
-  private func codeHint(code: String, engine: String, typed: String, candidate: String) -> (String, String) {
+  /// 候选词旁边的提示后缀：保留五笔剩余编码、五笔反查、韩语训音、拆字读音与显式辅助码（`(...)`）；
+  /// 全拼/双拼的拼写纠错原始字母串（如 `adn`）在手机候选栏隐藏，避免与顶栏重复展示并挤占候选宽度。
+  private func codeHint(code: String, engine: String, typed: String, candidate: String, corrected: Bool = false) -> (String, String) {
     let engine = BilingualCandidateCaptionPolicy.annotation(engine, candidate: candidate,
       enabled: bilingualGlideEnabled && inputScheme == .quanpin)
     let wubi = wubiCodeHint(code: code, typed: typed)
@@ -13037,9 +13046,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 全拼、双拼以及五笔候选都可能在这里携带展示注释：前两者是辅助码或纠错提示，五笔是词条反查编码。
     guard !engine.isEmpty, !isInLocalMode,
           inputScheme == .quanpin || usesShuangpin || inputScheme == .wubi else { return ("", "") }
-    // The Engine brackets its suffix for desktop windows that append it after the word; here it sits under the word like the Wubi hint, which is bare.
-    let bare = engine.hasPrefix("(") && engine.hasSuffix(")") && engine.count > 2
-      ? String(engine.dropFirst().dropLast()) : engine
+    let isBracketed = engine.hasPrefix("(") && engine.hasSuffix(")") && engine.count > 2
+    let bare = isBracketed ? String(engine.dropFirst().dropLast()) : engine
+    // 隐藏全拼/双拼拼写纠错带来的原始按键后缀（如 `adn`），保留带括号的辅助码（如 `(mY)`）与五笔反查码。
+    if inputScheme == .quanpin || usesShuangpin {
+      let normalizedTyped = typed.filter { $0.isLetter }.lowercased()
+      let matchesTypedPrefix = !normalizedTyped.isEmpty && normalizedTyped.hasPrefix(bare.lowercased())
+      if (corrected && (!isBracketed || matchesTypedPrefix)) || (!isBracketed && matchesTypedPrefix) {
+        return ("", "")
+      }
+    }
     return (bare, "编码提示 \(bare)")
   }
 
