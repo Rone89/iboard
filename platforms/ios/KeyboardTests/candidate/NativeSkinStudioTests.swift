@@ -329,4 +329,50 @@ final class NativeSkinStudioTests: XCTestCase {
     XCTAssertEqual(surface26.design.cornerRadius, 8.0, accuracy: 0.1)
     XCTAssertEqual(surface26.design.keyOpacity ?? 0, 0.85, accuracy: 0.02)
   }
+
+  func testShiftAndDeleteIconsLockOfficialMediumSymbolScaleForTwentySixAndNineKey() throws {
+    let savedScheme = InputSchemePreference.scheme
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedNineDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+    defer {
+      InputSchemePreference.scheme = savedScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedNineDoc
+      }
+    }
+
+    func allViews(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews) }
+
+    // 1. 26 键：大写键与删除键均显式锁定 19pt .regular .medium，不再被 UIButton.Configuration 放大为 .large
+    InputSchemePreference.scheme = .quanpin
+    let fullController = KeyboardViewController()
+    fullController.loadViewIfNeeded()
+    fullController.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    fullController.viewWillAppear(false)
+    fullController.view.layoutIfNeeded()
+    defer { fullController.viewDidDisappear(false) }
+
+    let shiftBtn = try XCTUnwrap(allViews(fullController.view).first { $0.accessibilityIdentifier == "shiftButton" } as? UIButton)
+    let delete26Btn = try XCTUnwrap(allViews(fullController.view).first { $0.accessibilityIdentifier == "letterDeleteKey" } as? UIButton)
+    XCTAssertEqual(shiftBtn.configuration?.preferredSymbolConfigurationForImage, KeyboardViewController.functionSymbolConfig)
+    XCTAssertEqual(delete26Btn.configuration?.preferredSymbolConfigurationForImage, KeyboardViewController.functionSymbolConfig)
+
+    // 2. 原生九键：删除键显式锁定 21.5pt .regular .medium（贴合官方九键实测 23.4×19.6pt）
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    })
+    let nineController = KeyboardViewController()
+    nineController.loadViewIfNeeded()
+    nineController.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    nineController.viewWillAppear(false)
+    nineController.view.layoutIfNeeded()
+    defer { nineController.viewDidDisappear(false) }
+
+    let delete9Btn = try XCTUnwrap(allViews(nineController.view).first { $0.accessibilityIdentifier == "iosNativeNineKeyDelete" } as? UIButton)
+    XCTAssertEqual(delete9Btn.configuration?.preferredSymbolConfigurationForImage, KeyboardViewController.nineKeyDeleteSymbolConfig)
+    XCTAssertNotEqual(KeyboardViewController.nineKeyDeleteSymbolConfig, KeyboardViewController.functionSymbolConfig)
+  }
 }

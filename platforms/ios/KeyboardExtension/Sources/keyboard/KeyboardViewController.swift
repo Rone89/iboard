@@ -2048,7 +2048,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       makeKey: { [unowned self] title, label, action in
         makeKey(title: title, accessibilityLabel: label, action: action)
       },
-      makeDeleteKey: { [unowned self] in makeDeleteKey() },
+      makeDeleteKey: { [unowned self] in
+        makeDeleteKey(symbolConfig: Self.nineKeyDeleteSymbolConfig, icon: Self.nineKeyBackspaceIcon)
+      },
       makeSpaceKey: { [unowned self] in makeSpaceKey() },
       makeGlobeKey: { [unowned self] in
         let globe = makeSymbolKey(symbol: "globe", accessibilityLabel: "选择下一个键盘")
@@ -5307,7 +5309,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func makeLetterRow(_ letters: [Character], includesShift: Bool) -> UIStackView {
     let row = makeRow()
     if includesShift {
-      let button = makeIconKey(Self.shiftIcon, accessibilityLabel: "大写") { [weak self] in
+      let button = makeIconKey(Self.shiftIcon, accessibilityLabel: "大写", symbolConfig: Self.functionSymbolConfig) { [weak self] in
         self?.handleLetterShift(keyID: TypingKeyID.shift)
       }
       button.accessibilityIdentifier = "shiftButton"
@@ -5370,7 +5372,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         width.isActive = true
       }
       // iPad 键盘在 ，。 之后的第二个 ⇧，手机在这个位置是 ⌫。两个 Shift 是同一个键。
-      let rightShift = makeIconKey(Self.shiftIcon, accessibilityLabel: "大写") { [weak self] in
+      let rightShift = makeIconKey(Self.shiftIcon, accessibilityLabel: "大写", symbolConfig: Self.functionSymbolConfig) { [weak self] in
         self?.handleLetterShift(keyID: TypingKeyID.shiftRight)
       }
       rightShift.accessibilityIdentifier = "rightShiftButton"
@@ -6480,8 +6482,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     [spaceButton, splitSpaceButton].compactMap { $0 }
   }
 
-  private func makeDeleteKey() -> UIButton {
-    let delete = makeIconKey(Self.backspaceIcon, accessibilityLabel: "删除")
+  private func makeDeleteKey(
+    symbolConfig: UIImage.SymbolConfiguration = KeyboardViewController.functionSymbolConfig,
+    icon: UIImage = KeyboardViewController.backspaceIcon
+  ) -> UIButton {
+    let delete = makeIconKey(icon, accessibilityLabel: "删除", symbolConfig: symbolConfig)
     // 按下就响退格声（`keyPressFeedback`），松手删一个字时不再响；按住连删时每删一下仍各响一下（`repeatBackspace`）。
     (delete as? KeyboardKeyButton)?.pressSoundClass = .backspace
     delete.addTarget(self, action: #selector(beginBackspacePress), for: .touchDown)
@@ -7576,7 +7581,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 设计稿的 ⇧ 及其带下划线的大写锁定样式，画法与 Android 的 `styleShiftKey` 一致：关闭时用功能键底色、图标为按键颜色；打开时（单次或锁定）用字母键底色、图标为强调色。皮肤处理会给所有功能键套上关闭时的颜色；它调用的 `updateSchemeButton` 再经 `updateLetterCaseControls` 重新设置这两个键的样式。
   private func styleShiftKeys() {
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     let lokeyVisual = usesLokeyKeycapStyle
     let on = letterCaseState != .lowercase
     for button in [shiftButton, rightShiftButton].compactMap({ $0 }) {
@@ -7586,6 +7591,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       case .shifted: configuration.image = Self.shiftFilledIcon
       case .capsLock: configuration.image = Self.capsLockIcon
       }
+      configuration.preferredSymbolConfigurationForImage = Self.functionSymbolConfig
       configuration.title = nil
       configuration.titleTextAttributesTransformer = Self.functionLabelTransformer
       // 不留内边距，图标本来就居中。
@@ -7606,9 +7612,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 功能键图标对齐 KeyboardKit / iOS 原生 SF Symbols（`shift`/`shift.fill`/`capslock.fill`/`delete.left`）。
-  private static let functionIconSide: CGFloat = 22
-  private static let functionSymbolConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .regular)
+  /// 功能键图标对齐官方 iOS 键盘实测尺寸：
+  /// - 26 键大写（官方实测 19.6×17.7pt）与删除（官方实测 20.6×16.8pt）：使用 `19pt .regular .medium`（~20.0×17.3pt / 20.3×17.0pt），
+  ///   并显式写入 `preferredSymbolConfigurationForImage` 防止 `UIButton.Configuration` 默认放大到 `.large`（~26×22pt）；
+  /// - 原生九键删除（按键更宽更高，官方实测 23.4×19.6pt）：使用 `21.5pt .regular .medium`（~22.7×19.3pt）。
+  private static let functionIconSide: CGFloat = 20
+  static let functionSymbolConfig = UIImage.SymbolConfiguration(pointSize: 19, weight: .regular, scale: .medium)
+  static let nineKeyDeleteSymbolConfig = UIImage.SymbolConfiguration(pointSize: 21.5, weight: .regular, scale: .medium)
   private static let shiftIcon: UIImage =
     UIImage(systemName: "shift", withConfiguration: functionSymbolConfig)
     ?? KeyboardIcon.shift.image(pointSize: functionIconSide)
@@ -7620,6 +7630,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     ?? KeyboardIcon.capsLock.image(pointSize: functionIconSide)
   private static let backspaceIcon: UIImage =
     UIImage(systemName: "delete.left", withConfiguration: functionSymbolConfig)
+    ?? KeyboardIcon.backspace.image(pointSize: functionIconSide)
+  private static let nineKeyBackspaceIcon: UIImage =
+    UIImage(systemName: "delete.left", withConfiguration: nineKeyDeleteSymbolConfig)
     ?? KeyboardIcon.backspace.image(pointSize: functionIconSide)
   private static let spaceMicIcon: UIImage =
     UIImage(systemName: "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .regular))
@@ -14269,13 +14282,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 显示 `image` 的功能键：SF Symbol 或设计稿的某个模板图标，用按键颜色着色。
   private func makeIconKey(
-    _ image: UIImage?, accessibilityLabel: String, action: (() -> Void)? = nil
+    _ image: UIImage?,
+    accessibilityLabel: String,
+    symbolConfig: UIImage.SymbolConfiguration? = nil,
+    action: (() -> Void)? = nil
   ) -> UIButton {
     let lokeyVisual = usesLokeyKeycapStyle
     var configuration = UIButton.Configuration.plain()
     // 固定圆角模式：避免系统动态字体（如小号 XS/S）把 `background.cornerRadius` 等比缩水，确保键帽圆角与设计/Lokey 精确对齐。
     configuration.cornerStyle = .fixed
     configuration.image = image
+    if let symbolConfig {
+      configuration.preferredSymbolConfigurationForImage = symbolConfig
+    }
     configuration.baseForegroundColor = lokeyVisual ? LokeyVisualStyle.foreground : KeyboardTheme.current.keyForeground
     configuration.background.backgroundColor = lokeyVisual
       ? LokeyVisualStyle.keyFill.resolvedColor(with: traitCollection)
