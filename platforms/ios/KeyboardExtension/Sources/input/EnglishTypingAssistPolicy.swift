@@ -72,12 +72,25 @@ enum EnglishTypingAssistPolicy {
   }
 }
 
-/// 英文输入辅助的轻状态跟踪器（双击空格计时、双击句号一键退格撤回、自动空格后标点回贴）。
+/// 英文自动纠错一键退格还原快照：按空格或标点触发自动纠错时记录原文与改写结果，紧接着按 ⌫ 可一步恢复原文并抑制后续重复改写。
+struct EnglishAutocorrectUndoRecord: Equatable {
+  let typedRaw: String
+  let committedWord: String
+  let suffix: String
+  let document: UUID?
+}
+
+/// 英文输入辅助的轻状态跟踪器（双击空格计时、双击句号一键退格撤回、自动空格后标点回贴、自动纠错退格还原与拒绝抑制）。
 struct EnglishTypingAssistTracker: Equatable {
+  private static let maxSuppressedWords = 128
+
   private var lastSpaceTime: TimeInterval?
   private var lastSpaceDocument: UUID?
   private var doubleSpaceUndoDocument: UUID?
   private var autoTrailingSpaceDocument: UUID?
+  private var lastAutocorrectUndo: EnglishAutocorrectUndoRecord?
+  /// 用户经退格撤回或点选原文明确拒绝过自动纠错的小写词集合（避免同一词反复被误纠）。
+  private var suppressedWords: Set<String> = []
 
   /// 当前这一次英文空格是否命中双击空格变句号窗口。
   mutating func shouldTriggerDoubleSpacePeriod(
@@ -94,6 +107,7 @@ struct EnglishTypingAssistTracker: Equatable {
     }
     lastSpaceTime = nil
     lastSpaceDocument = nil
+    lastAutocorrectUndo = nil
     return true
   }
 
@@ -105,11 +119,75 @@ struct EnglishTypingAssistTracker: Equatable {
     autoTrailingSpaceDocument = autoInserted ? document : nil
   }
 
+  /// 记录刚发生的一次英文边界自动纠错，供紧接着的 ⌫ 一键还原回用户原文。
+  mutating func recordAutocorrectApplied(
+    typedRaw: String,
+    committedWord: String,
+    suffix: String,
+    document: UUID?
+  ) {
+    guard !typedRaw.isEmpty, typedRaw != committedWord else {
+      lastAutocorrectUndo = nil
+      return
+    }
+    lastAutocorrectUndo = EnglishAutocorrectUndoRecord(
+      typedRaw: typedRaw,
+      committedWord: committedWord,
+      suffix: suffix,
+      document: document
+    )
+  }
+
+  /// 紧接着的一次 ⌫ 是否应撤销刚发生的英文自动纠错：若命中则返回需删除字数、待还原原文与原纠错备选，并把原文加入抑制集。
+  mutating func consumeAutocorrectUndo(
+    beforeCursor: String?,
+    document: UUID?
+  ) -> (deleteCount: Int, restoreText: String, alternativeCandidate: String)? {
+    guard let record = lastAutocorrectUndo else { return nil }
+    lastAutocorrectUndo = nil
+    let written = record.committedWord + record.suffix
+    guard record.document == document,
+          beforeCursor?.hasSuffix(written) == true else {
+      return nil
+    }
+    markAutocorrectSuppressed(record.typedRaw)
+    lastSpaceTime = nil
+    lastSpaceDocument = nil
+    doubleSpaceUndoDocument = nil
+    autoTrailingSpaceDocument = nil
+    return (
+      deleteCount: written.count,
+      restoreText: record.typedRaw,
+      alternativeCandidate: record.committedWord
+    )
+  }
+
+  /// 标记某词在本会话不再被自动纠错改写（受容量上限保护）。
+  mutating func markAutocorrectSuppressed(_ raw: String) {
+    let key = raw.lowercased()
+    guard !key.isEmpty else { return }
+    if suppressedWords.count >= Self.maxSuppressedWords, !suppressedWords.contains(key) {
+      suppressedWords.removeFirst()
+    }
+    suppressedWords.insert(key)
+  }
+
+  /// 查询某词是否已被用户撤回/拒绝过自动纠错。
+  func isAutocorrectSuppressed(_ raw: String) -> Bool {
+    suppressedWords.contains(raw.lowercased())
+  }
+
+  /// 仅清除待撤回的自动纠错快照（保留已记住的抑制集），供用户继续输入新字符时调用。
+  mutating func clearAutocorrectUndo() {
+    lastAutocorrectUndo = nil
+  }
+
   /// 记录刚完成一次双击空格转句号，供紧接着的 ⌫ 一键还原为单个空格。
   mutating func recordDoubleSpacePeriodApplied(document: UUID?) {
     lastSpaceTime = nil
     lastSpaceDocument = nil
     autoTrailingSpaceDocument = nil
+    lastAutocorrectUndo = nil
     doubleSpaceUndoDocument = document
   }
 
@@ -141,5 +219,6 @@ struct EnglishTypingAssistTracker: Equatable {
     lastSpaceDocument = nil
     doubleSpaceUndoDocument = nil
     autoTrailingSpaceDocument = nil
+    lastAutocorrectUndo = nil
   }
 }

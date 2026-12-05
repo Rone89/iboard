@@ -415,6 +415,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var boardSwipeDismissTriggered = false
   /// 个人触点偏移在线学习器；默认使用 App Group 共享单例，测试可注入隔离实例。
   var touchOffsetTrainer: TouchOffsetTrainer = .shared
+  /// 26 键动态热区撤回反馈跟踪器：用户按 ⌫ 并重按原键时自动衰减该键对的边缘改判幅度。
+  private var dynamicHitboxRevertTracker = DynamicHitboxRevertTracker()
   private lazy var keyboardCursorPan: UIPanGestureRecognizer = {
     let pan = UIPanGestureRecognizer(target: self, action: #selector(handleKeyboardCursorPan(_:)))
     pan.name = "keyboardCursorPan"
@@ -6508,6 +6510,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       if let touchDown {
         let adjustedTouchDown = recordAndCompensateTouchOffset(
           character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+        if let scalar = character.unicodeScalars.first, scalar.value >= 97, scalar.value <= 122 {
+          dynamicHitboxRevertTracker.noteTypedKey(Int(scalar.value - 97), now: ProcessInfo.processInfo.systemUptime)
+        }
         if TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
                                        quanpinLetters: typesQuanpinLetters, hasTouchDown: true,
                                        voiceOver: isVoiceOverRunning()),
@@ -6535,8 +6540,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       render(session.handleCharacter(character))
     } else {
+      englishTypingAssist.clearAutocorrectUndo()
       if let touchDown {
         _ = recordAndCompensateTouchOffset(character: character, touchDown: touchDown, isRealTouch: isRealTouch)
+      }
+      if let scalar = character.lowercased().unicodeScalars.first, scalar.value >= 97, scalar.value <= 122 {
+        dynamicHitboxRevertTracker.noteTypedKey(Int(scalar.value - 97), now: ProcessInfo.processInfo.systemUptime)
       }
       let output = letterCaseState == .lowercase ? character : character.uppercased()
       insertDirectText(output)
@@ -6635,8 +6644,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     guard englishCorrectionsEnabled, " ,.!?:;".contains(boundary), boundary.count == 1 else { return false }
     let typed = englishWordBeforeCursor
     guard !typed.isEmpty else { return false }
-    let rejected = typed == englishCorrectionRejectedPrefix
-      && englishCorrectionRejectedDocument == KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let rejected = (typed == englishCorrectionRejectedPrefix
+      && englishCorrectionRejectedDocument == document)
+      || englishTypingAssist.isAutocorrectSuppressed(typed)
     let items = rejected ? [typed] : session.englishCorrections(forPrefix: typed)
     let lexiconMatch = boundary == " " ? systemLexicon.matches(forInput: typed).first : nil
     let engineCandidate = items.first == typed && items.count == 2 ? items[1] : nil
@@ -6653,6 +6664,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let word = FullWidthInputPolicy.output(replacement?.insert ?? "",
       enabled: fullWidthInput && !typesKorean && !typesCasedLetters)
     insertOwnText(word + suffix)
+    if let replacement, !replacement.insert.isEmpty, replacement.insert != typed, !isCredentialField {
+      englishTypingAssist.recordAutocorrectApplied(
+        typedRaw: typed,
+        committedWord: word,
+        suffix: suffix,
+        document: document
+      )
+    } else {
+      englishTypingAssist.clearAutocorrectUndo()
+    }
     englishCorrectionRejectedPrefix = ""
     updateCandidateStrip(preedit: "", candidates: [])
     return true
@@ -6674,6 +6695,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       if englishSuggestionCorrected {
         englishCorrectionRejectedPrefix = typed
         englishCorrectionRejectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+        englishTypingAssist.markAutocorrectSuppressed(typed)
       }
       englishSuggestionCorrected = false
       updateCandidateStrip(preedit: "", candidates: [])
@@ -10777,6 +10799,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     // Deleting document text may take the opening half of a pair with it; a backspace inside a spelling only edits the spelling.
     if !hasComposition { pairedPunctuation.clear() }
+    dynamicHitboxRevertTracker.noteBackspace(now: ProcessInfo.processInfo.systemUptime)
     if !isChineseMode {
       nineKeyLastGlideUndo = nil
       if let undone = pendingEnglishGlideUndo {
@@ -10786,6 +10809,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         return
       }
       let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      if let autocorrectUndo = englishTypingAssist.consumeAutocorrectUndo(
+        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        document: document
+      ) {
+        for _ in 0..<autocorrectUndo.deleteCount { deleteOwnBackward() }
+        insertOwnText(autocorrectUndo.restoreText)
+        englishCorrectionRejectedPrefix = autocorrectUndo.restoreText
+        englishCorrectionRejectedDocument = document
+        englishSuggestionPrefix = autocorrectUndo.restoreText
+        englishSuggestionDocument = document
+        englishSuggestionCorrected = false
+        updateAutomaticCapitalization()
+        updateCandidateStrip(preedit: "", candidates: [autocorrectUndo.restoreText, autocorrectUndo.alternativeCandidate])
+        return
+      }
       if englishTypingAssist.consumeDoubleSpacePeriodUndo(
         beforeCursor: textDocumentProxy.documentContextBeforeInput,
         document: document
@@ -11347,7 +11385,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 挂接个人触点偏移在线学习器与命中容差档位到键区根视图。
+  /// 挂接个人触点偏移在线学习器、命中容差档位与 26 键语言模型驱动动态热区到键区根视图。
   private func configureTouchHitTuning(on root: KeyAreaStackView) {
     root.touchTargetTolerance = touchTargetTolerance
     root.virtualKeyOffset = { [weak self] control, frame in
@@ -11355,6 +11393,41 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             !self.isCredentialField, !self.isVoiceOverRunning(),
             let key = self.learnedTouchOffsetKey(for: control) else { return .zero }
       return self.touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: self.isLandscape)
+    }
+    root.dynamicHitboxWeights = { [weak self] in
+      guard let self, !self.isCredentialField, !self.isVoiceOverRunning(),
+            !self.showsSymbols, !self.isInLocalMode, !self.replyKeyboardShown,
+            !self.usesLetterGrid else { return nil }
+      if self.isChineseMode {
+        if self.inputScheme == .quanpin {
+          return DynamicKeyHitboxPredictor.quanpinWeights(for: self.activeChineseRawKeys)
+        }
+        if self.typesShuangpinLetters {
+          return DynamicKeyHitboxPredictor.shuangpinWeights(for: self.activeChineseRawKeys)
+        }
+        return nil
+      }
+      return DynamicKeyHitboxPredictor.englishWeights(for: self.englishWordBeforeCursor)
+    }
+    root.dynamicHitboxLetterIndex = { [weak self] control in
+      guard let self,
+            let entry = self.letterButtons.first(where: { $0.button === control }),
+            let scalar = entry.lowercase.unicodeScalars.first,
+            scalar.value >= 97, scalar.value <= 122 else { return nil }
+      return Int(scalar.value - 97)
+    }
+    root.dynamicHitboxLetterButtons = { [weak self] in
+      self?.letterButtons.map(\.button) ?? []
+    }
+    root.dynamicHitboxPairPenalty = { [weak self] orig, remapped in
+      self?.dynamicHitboxRevertTracker.penalty(original: orig, remapped: remapped) ?? 0
+    }
+    root.onDynamicHitboxRemap = { [weak self] orig, remapped in
+      self?.dynamicHitboxRevertTracker.recordRemap(
+        original: orig,
+        remapped: remapped,
+        now: ProcessInfo.processInfo.systemUptime
+      )
     }
   }
 
