@@ -872,6 +872,13 @@ impl InputSession {
         let mut lexicon_hits = Vec::new();
         if let Some(bin_ref) = bin.as_deref().filter(|b| b.quanpin_entry_count() > 0) {
             lexicon_hits.extend(matcher.score_binary_lexicon(bin_ref, limit, mode));
+            // 长笔画（3–4 字及以上）叠加双段组合词召回，覆盖未作为整体收录进 `msime-glide.bin` 的常用多字组合（如谷歌邮箱、快递单号）。
+            lexicon_hits.extend(matcher.score_compositional_two_part(
+                bin_ref,
+                16,
+                mode,
+                f32::INFINITY,
+            ));
         } else {
             let starting = matcher.lexicon_starting_letters();
             self.engine
@@ -883,6 +890,14 @@ impl InputSession {
         let user_entries = self.glide_user_lexicon.entries(&self.journal_path);
         if !user_entries.is_empty() {
             lexicon_hits.extend(matcher.score_lexicon_with_mode(user_entries, 12, mode));
+        }
+        // 对纯由束搜索产出的 Top-16 超长假设（>= 11 字母，3–4 字词）补做 SHARK2 双通道同尺度重标定，避免其停留在纯位置 DP 高代价被词典直评的次优词反超。
+        for hyp in hypotheses.iter_mut().take(16) {
+            if hyp.letters.len() >= 11 {
+                if let Some(dual) = matcher.score_pinyin_dual_bounded(&hyp.letters, mode, hyp.cost) {
+                    hyp.cost = hyp.cost.min(dual);
+                }
+            }
         }
         for hit in lexicon_hits {
             if let Some(existing) = hypotheses.iter_mut().find(|h| h.letters == hit.letters) {

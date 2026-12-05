@@ -58,6 +58,10 @@ const BUCKET_COUNT: usize = 26 * 26;
 const BUCKET_TABLE_LEN: usize = BUCKET_COUNT + 1;
 const BUCKET_TABLE_BYTES: usize = BUCKET_TABLE_LEN * 4;
 const QP_ENTRY_BYTES: usize = 12;
+/// 全拼条目 `syms` 字节高位标记：置 1 表示仅用于 26 键长词直扫的扩展层（Tier 1），
+/// 严格排在桶内核心词（Tier 0，与 `SYLLABLE_CAPS` 完全一致）之后；常规与九键遍历遇此标记即早退，保证短词与九键零挤占、零开销。
+const QP_SYMS_EXTENDED_LONG_BIT: u8 = 0x80;
+const QP_SYMS_COUNT_MASK: u8 = 0x7f;
 const EN_ENTRY_BYTES: usize = 24;
 
 const MAX_QP_ENTRIES: usize = 600_000;
@@ -590,6 +594,9 @@ impl GlideLexiconBin {
         let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
         for idx in start..end {
             let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            if (self.bytes[e_off + 9] & QP_SYMS_EXTENDED_LONG_BIT) != 0 {
+                break;
+            }
             let mask = read_u32(&self.bytes, e_off + 4);
             if (mask & !near_mask) != 0 {
                 continue;
@@ -635,6 +642,9 @@ impl GlideLexiconBin {
         let mut matched = 0usize;
         for idx in start..end {
             let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            if (self.bytes[e_off + 9] & QP_SYMS_EXTENDED_LONG_BIT) != 0 {
+                break;
+            }
             let mask = read_u32(&self.bytes, e_off + 4);
             if (mask & !near_mask) != 0 {
                 continue;
@@ -659,6 +669,119 @@ impl GlideLexiconBin {
             }
         }
         true
+    }
+
+    /// 零拷贝遍历全拼 `(first, last)` 双端分桶中满足 `syms >= min_syms` 且 `l_len >= min_len` 的长词条目，
+    /// 供长笔画直扫 3–4 字常用词而不受桶前段 2 字词 `per_bucket_cap` 截断影响。
+    pub(crate) fn for_each_quanpin_bucket_long_words(
+        &self,
+        first: usize,
+        last: usize,
+        near_mask: u32,
+        min_syms: u8,
+        min_len: usize,
+        max_len: &mut usize,
+        max_matched: usize,
+        mut f: impl FnMut(&str, &mut usize) -> bool,
+    ) -> bool {
+        if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
+            return true;
+        }
+        let bucket = first * 26 + last;
+        let b_off = self.qp_buckets_offset + bucket * 4;
+        let start = read_u32(&self.bytes, b_off) as usize;
+        let end = read_u32(&self.bytes, b_off + 4) as usize;
+        let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
+        let mut matched = 0usize;
+        for idx in start..end {
+            let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            let syms = self.bytes[e_off + 9] & QP_SYMS_COUNT_MASK;
+            if syms < min_syms {
+                continue;
+            }
+            let l_len = usize::from(self.bytes[e_off + 8]);
+            if l_len < min_len || (*max_len > 0 && l_len > *max_len) {
+                continue;
+            }
+            let mask = read_u32(&self.bytes, e_off + 4);
+            if (mask & !near_mask) != 0 {
+                continue;
+            }
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+            matched += 1;
+            let l_off = read_u32(&self.bytes, e_off) as usize;
+            let Some(slice) = arena.get(l_off..l_off + l_len) else {
+                continue;
+            };
+            let Ok(letters) = std::str::from_utf8(slice) else {
+                continue;
+            };
+            if !f(letters, max_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 零拷贝遍历全拼 `(first, last)` 双端分桶中音节数 `<= max_syms` 的高频词，
+    /// 向回调提供 `(letters, weight_q, syms)`，供长笔画双段组合桥接器零分配检索前后半词。
+    pub(crate) fn for_each_quanpin_bucket_by_syms(
+        &self,
+        first: usize,
+        last: usize,
+        near_mask: u32,
+        max_syms: u8,
+        min_weight_q: u16,
+        max_matched: usize,
+        mut f: impl FnMut(&str, u16, u8),
+    ) {
+        if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
+            return;
+        }
+        let bucket = first * 26 + last;
+        let b_off = self.qp_buckets_offset + bucket * 4;
+        let start = read_u32(&self.bytes, b_off) as usize;
+        let end = read_u32(&self.bytes, b_off + 4) as usize;
+        let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
+        let mut matched = 0usize;
+        for idx in start..end {
+            let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            let raw_syms = self.bytes[e_off + 9];
+            if (raw_syms & QP_SYMS_EXTENDED_LONG_BIT) != 0 {
+                break;
+            }
+            let weight_q = read_u16(&self.bytes, e_off + 10);
+            // 桶内核心层严格按 `weight_q` 降序排列，低于下限立即早退。
+            if weight_q < min_weight_q {
+                break;
+            }
+            let syms = raw_syms & QP_SYMS_COUNT_MASK;
+            if syms == 0 || syms > max_syms {
+                continue;
+            }
+            let mask = read_u32(&self.bytes, e_off + 4);
+            if (mask & !near_mask) != 0 {
+                continue;
+            }
+            let l_len = usize::from(self.bytes[e_off + 8]);
+            if l_len < 2 {
+                continue;
+            }
+            let l_off = read_u32(&self.bytes, e_off) as usize;
+            let Some(slice) = arena.get(l_off..l_off + l_len) else {
+                continue;
+            };
+            let Ok(letters) = std::str::from_utf8(slice) else {
+                continue;
+            };
+            f(letters, weight_q, syms);
+            matched += 1;
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+        }
     }
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶（保留兼容接口）。
@@ -747,7 +870,7 @@ pub fn build_glide_lexicon_bin(
     let mut bigram_weight = vec![0.0f64; syl_count * syl_count];
     let mut bigram_count = vec![0u32; syl_count * syl_count];
 
-    // 每音节长度的收集上限：1 音节全收、2 音节全收（~6.9 万）、3 音节前 6 万、4 音节前 4.5 万、5 音节前 1 万，总计 ~18.5 万。
+    // 词前缀树与九键索引保持紧凑高权上限（1–2 音节全收，3 音节前 6 万，4 音节前 4.5 万，5 音节前 1 万），不膨胀内存也不扰动九键排序。
     const SYLLABLE_CAPS: [(usize, usize); 5] = [
         (1, 1_000),
         (2, 80_000),
@@ -755,6 +878,10 @@ pub fn build_glide_lexicon_bin(
         (4, 45_000),
         (5, 10_000),
     ];
+    // 仅追加进 26 键只读 `mmap` 双端直评桶（每条 23 字节）的 3–4 音节长词扩展名额：
+    // 覆盖所有中高权 3–4 字词（如 `早上好`/`晚上好`/`明天见`/`快递单号`）及高频 2+2 组合短语（如 `谷歌邮箱`），保留真实 `raw_weight` 排序，绝不挤占桶前段 2 字词。
+    const QP_LONG_RAW_CAPS: [(usize, usize); 2] = [(3, 180_000), (4, 180_000)];
+    const QP_LONG_COMP_EXTRA_CAPS: [(usize, usize); 2] = [(3, 20_000), (4, 65_000)];
 
     let mut existing_tables: Vec<String> = Vec::new();
     {
@@ -843,9 +970,96 @@ pub fn build_glide_lexicon_bin(
         bigram_u8[slot] = (1.0 + norm * 254.0).round().clamp(1.0, 255.0) as u8;
     }
 
-    // 去重压缩全拼词条（同字母串保留最高权重）并按 676 双端分桶；同步收集带 `'` 规范键供音节词前缀树构建。
+    // 建立 1–2 音节词频索引，供 3–4 音节词评估组合常用度（如「谷歌邮箱」原权 100 但「谷歌」28万+「邮箱」22万，
+    // 「快递单号」原权 1969 但「快递」11.8万+「单号」6182），避免日常常用多字组合被生僻四字词挤出离线滑行库。
+    let mut short_weights: HashMap<String, i64> =
+        HashMap::with_capacity(per_len_rows[1].len() + per_len_rows[2].len());
+    for syl_len in [1usize, 2usize] {
+        for (key, _, weight) in &per_len_rows[syl_len] {
+            let entry = short_weights.entry(key.clone()).or_insert(*weight);
+            if *weight > *entry {
+                *entry = *weight;
+            }
+        }
+    }
+    let subword_effective_weight = |key: &str, syl_len: usize, raw_weight: i64| -> i64 {
+        let mut best = raw_weight;
+        if syl_len == 3 {
+            let mut parts = key.split('\'');
+            if let (Some(a), Some(b), Some(c), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                let ab = format!("{a}'{b}");
+                if let (Some(&w1), Some(&w2)) = (short_weights.get(&ab), short_weights.get(c)) {
+                    // 2+1 组合取子词短板并适度折减，仅当两段均为真实高频词时提升排序优先级。
+                    best = best.max(w1.min(w2) / 3);
+                }
+                let bc = format!("{b}'{c}");
+                if let (Some(&w1), Some(&w2)) = (short_weights.get(a), short_weights.get(&bc)) {
+                    best = best.max(w1.min(w2) / 3);
+                }
+            }
+        } else if syl_len == 4 {
+            let mut parts = key.split('\'');
+            if let (Some(a), Some(b), Some(c), Some(d), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                let ab = format!("{a}'{b}");
+                let cd = format!("{c}'{d}");
+                if let (Some(&w1), Some(&w2)) = (short_weights.get(&ab), short_weights.get(&cd)) {
+                    // 2+2 组合取两段 2 字词的几何均值折减，识别「谷歌+邮箱」「快递+单号」等高频生活短语。
+                    let geo = ((w1.max(1) as f64) * (w2.max(1) as f64)).sqrt() as i64;
+                    let bounded = geo.min(w1.min(w2).saturating_mul(4));
+                    best = best.max(bounded / 2);
+                }
+            }
+        }
+        best
+    };
+
+    // 去重压缩全拼词条（同字母串保留最高真实权重，绝不虚高 3–4 字词的 `weight_q` 以免挤出桶前段 2 字词）；
+    // 先按真实权重取常规上限，再对 3–4 音节词按子词组合常用度补录高频日常短语（如「谷歌邮箱」「快递单号」「早上好」「晚上好」「明天见」）。
     let mut qp_dedup: HashMap<String, (u8, i64)> = HashMap::new();
     let mut trie_dedup: HashMap<String, i64> = HashMap::new();
+    fn extract_valid_letters(key: &str) -> Option<String> {
+        let mut letters = String::with_capacity(key.len());
+        for b in key.bytes() {
+            if b == b'\'' {
+                continue;
+            }
+            if !b.is_ascii_lowercase() {
+                return None;
+            }
+            letters.push(char::from(b));
+        }
+        if !(2..=super::MAX_GLIDE_LETTERS).contains(&letters.len()) {
+            return None;
+        }
+        Some(letters)
+    }
+    fn push_qp_extended(
+        qp_dedup: &mut HashMap<String, (u8, i64)>,
+        key: &str,
+        syms: u8,
+        eff_weight: i64,
+    ) -> bool {
+        let Some(letters) = extract_valid_letters(key) else {
+            return false;
+        };
+        if let Some(existing) = qp_dedup.get_mut(&letters) {
+            // 绝不改动核心层（Tier 0）的 `syms` 与真实权重；仅在同字母串同属扩展层（Tier 1）时取更高有效权重。
+            if (existing.0 & QP_SYMS_EXTENDED_LONG_BIT) != 0 && eff_weight > existing.1 {
+                existing.1 = eff_weight;
+            }
+            return false;
+        }
+        qp_dedup.insert(letters, (syms | QP_SYMS_EXTENDED_LONG_BIT, eff_weight));
+        true
+    }
     for (syl_len, cap) in SYLLABLE_CAPS {
         let list = &mut per_len_rows[syl_len];
         list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -854,21 +1068,9 @@ pub fn build_glide_lexicon_bin(
             if taken >= cap {
                 break;
             }
-            let mut letters = String::with_capacity(key.len());
-            let mut valid = true;
-            for b in key.bytes() {
-                if b == b'\'' {
-                    continue;
-                }
-                if !b.is_ascii_lowercase() {
-                    valid = false;
-                    break;
-                }
-                letters.push(char::from(b));
-            }
-            if !valid || !(2..=super::MAX_GLIDE_LETTERS).contains(&letters.len()) {
+            let Some(letters) = extract_valid_letters(key) else {
                 continue;
-            }
+            };
             let entry = qp_dedup.entry(letters).or_insert((*syms, *weight));
             if *weight > entry.1 {
                 *entry = (*syms, *weight);
@@ -878,6 +1080,43 @@ pub fn build_glide_lexicon_bin(
                 *trie_entry = *weight;
             }
             taken += 1;
+        }
+    }
+    // 扩展 26 键长词直扫层（Tier 1，不写入 `trie_dedup`，且排在每个桶的核心层之后，常规/九键遍历遇标记即早退）；
+    // Tier 1 内部按子词组合有效权重降序排列，确保「谷歌邮箱」「快递单号」「早上好」「晚上好」「明天见」排在长词扩展段最前。
+    for (syl_len, raw_cap) in QP_LONG_RAW_CAPS {
+        let list = &per_len_rows[syl_len];
+        let mut taken = 0usize;
+        for (key, syms, weight) in list.iter() {
+            if taken >= raw_cap || qp_dedup.len() >= MAX_QP_ENTRIES - 70_000 {
+                break;
+            }
+            let eff = subword_effective_weight(key, syl_len, *weight);
+            if push_qp_extended(&mut qp_dedup, key, *syms, eff) {
+                taken += 1;
+            }
+        }
+    }
+    for (syl_len, extra_cap) in QP_LONG_COMP_EXTRA_CAPS {
+        let list = &per_len_rows[syl_len];
+        let mut ranked_extra: Vec<(usize, i64)> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (key, _, raw_w))| {
+                let eff = subword_effective_weight(key, syl_len, *raw_w);
+                (eff > *raw_w).then_some((idx, eff))
+            })
+            .collect();
+        ranked_extra.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut added = 0usize;
+        for (idx, eff) in ranked_extra {
+            if added >= extra_cap || qp_dedup.len() >= MAX_QP_ENTRIES {
+                break;
+            }
+            let (key, syms, _) = &list[idx];
+            if push_qp_extended(&mut qp_dedup, key, *syms, eff) {
+                added += 1;
+            }
         }
     }
     let trie_entries: Vec<(String, i64)> = trie_dedup.into_iter().collect();
@@ -903,8 +1142,16 @@ pub fn build_glide_lexicon_bin(
     for b in 0..BUCKET_COUNT {
         qp_buckets[b] = qp_entries.len() as u32;
         let list = &mut qp_by_bucket[b];
-        // 桶内按权重降序，Preview 档只需扫描前 K 条高频词！
-        list.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        // 桶内先排核心层（Tier 0，按真实词频降序），再排长词扩展层（Tier 1，按有效词频降序），
+        // 保证常规与九键路径只扫核心层且次序与旧版完全一致，长笔画直扫可无缝跨越两层。
+        list.sort_by(|a, b| {
+            let a_ext = (a.2 & QP_SYMS_EXTENDED_LONG_BIT) != 0;
+            let b_ext = (b.2 & QP_SYMS_EXTENDED_LONG_BIT) != 0;
+            a_ext
+                .cmp(&b_ext)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         for (letters, mask, syms, weight_q) in list.drain(..) {
             let off = qp_arena.len() as u32;
             let len = letters.len() as u8;

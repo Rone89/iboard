@@ -1892,3 +1892,107 @@ fn benchmark_shipped_mmap_vs_sqlite_and_bigram() {
         }
     }
 }
+
+#[test]
+fn rank_by_dictionary_protects_low_weight_long_words_with_compositional_dp() {
+    // 真实 4 字词 `gu'ge'you'xiang` 原权仅 100，但拆成 2+2（`gu'ge` + `you'xiang`）极高频；
+    // 组合 DP 参与取 max 后，真整词不再输给未收录的拼词 `gu'ge'ou'xiang`（几何略便宜 0.25）。
+    let hyps4 = vec![
+        GlideHypothesis {
+            letters: "gugeouxiang".to_owned(),
+            cost: 9.0,
+        },
+        GlideHypothesis {
+            letters: "gugeyouxiang".to_owned(),
+            cost: 9.25,
+        },
+    ];
+    let ranked4 = rank_by_dictionary(hyps4, |_| {
+        HashMap::from([
+            ("gu'ge'you'xiang".to_owned(), 100),
+            ("gu'ge".to_owned(), 280_000),
+            ("you'xiang".to_owned(), 220_000),
+            ("ou'xiang".to_owned(), 40_000),
+        ])
+    });
+    assert_eq!(ranked4[0].letters, "gugeyouxiang");
+
+    // 真实 3 字词 `ming'tian'jian` 原权适中，同样不应输给仅靠 2+1 组合拼出的非词 `ming'tian'nian`。
+    let hyps3 = vec![
+        GlideHypothesis {
+            letters: "mingtiannian".to_owned(),
+            cost: 9.1,
+        },
+        GlideHypothesis {
+            letters: "mingtianjian".to_owned(),
+            cost: 9.2,
+        },
+    ];
+    let ranked3 = rank_by_dictionary(hyps3, |_| {
+        HashMap::from([
+            ("ming'tian'jian".to_owned(), 2_500),
+            ("ming'tian".to_owned(), 250_000),
+            ("jian".to_owned(), 600_000),
+            ("nian".to_owned(), 200_000),
+        ])
+    });
+    assert_eq!(ranked3[0].letters, "mingtianjian");
+}
+
+#[test]
+fn long_word_binary_bucket_and_compositional_two_part_recall_four_char_compounds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let py_path = dir.path().join("pinyin.db");
+    let bin_path = dir.path().join("msime-glide.bin");
+    {
+        let conn = rusqlite::Connection::open(&py_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE tbl_2_g (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_2_y (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_2_k (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_2_d (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_4_k (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             INSERT INTO tbl_2_g VALUES ('gu''ge', 'gg', '谷歌', 280000);
+             INSERT INTO tbl_2_y VALUES ('you''xiang', 'yx', '邮箱', 220000);
+             INSERT INTO tbl_2_k VALUES ('kuai''di', 'kd', '快递', 120000);
+             INSERT INTO tbl_2_d VALUES ('dan''hao', 'dh', '单号', 8000);
+             INSERT INTO tbl_4_k VALUES ('kuai''di''dan''hao', 'kddh', '快递单号', 1969);",
+        )
+        .expect("seed sqlite");
+    }
+    build_glide_lexicon_bin(&py_path, None, &bin_path).expect("build glide bin");
+    let bin = GlideLexiconBin::load(&bin_path).expect("load glide bin");
+
+    // 1. `kuaididanhao` 应在长词双端桶直扫中命中（即使不靠束搜索）。
+    let mut long_hits = Vec::new();
+    let mut max_len = MAX_GLIDE_LETTERS;
+    let all_mask = (1u32 << 26) - 1;
+    bin.for_each_quanpin_bucket_long_words(
+        usize::from(b'k' - b'a'),
+        usize::from(b'o' - b'a'),
+        all_mask,
+        3,
+        9,
+        &mut max_len,
+        0,
+        |letters, _| {
+            long_hits.push(letters.to_owned());
+            true
+        },
+    );
+    assert!(
+        long_hits.iter().any(|w| w == "kuaididanhao"),
+        "expected kuaididanhao in long-word bucket scan, got {long_hits:?}"
+    );
+
+    // 2. 即使词库未收录 4 字整词 `gugeyouxiang`，`score_compositional_two_part` 也能从 `guge` + `youxiang` 合成并召回。
+    let kb = keyboard();
+    let pts = stroke("gugeyouxiang", 0.0, &[]);
+    let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+    let comp = matcher.score_compositional_two_part(&bin, 16, GlideDecodeMode::Final, f32::INFINITY);
+    assert!(
+        comp.iter().any(|h| h.letters == "gugeyouxiang"),
+        "expected compositional 2+2 recall for gugeyouxiang, got {:?}",
+        comp.iter().map(|h| &h.letters).collect::<Vec<_>>()
+    );
+}

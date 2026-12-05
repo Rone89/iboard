@@ -229,19 +229,19 @@ pub(super) fn resample_polyline(
 /// 预计算起点/终点/可达字母位掩码以及 SHARK2 24 点归一化形状模板，让双语滑行与中文整词直评都能零堆分配完成 O(1) 剪枝与形状+位置双通道计分。
 pub struct GlideMatcher {
     pub(super) decoder: Decoder,
-    centers: [(f32, f32); 26],
+    pub(super) centers: [(f32, f32); 26],
     start_mask: u32,
     end_mask: u32,
     near_mask: u32,
-    lex_start_mask: u32,
-    lex_end_mask: u32,
+    pub(super) lex_start_mask: u32,
+    pub(super) lex_end_mask: u32,
     lex_near_mask: u32,
     stroke_raw: [(f32, f32); SHAPE_POINTS],
     stroke_norm: [(f32, f32); SHAPE_POINTS],
     stroke_dirs: [(f32, f32); SHAPE_POINTS - 1],
-    stroke_arc_len: f32,
-    start_point: (f32, f32),
-    end_point: (f32, f32),
+    pub(super) stroke_arc_len: f32,
+    pub(super) start_point: (f32, f32),
+    pub(super) end_point: (f32, f32),
     pause_anchors: Vec<geometry::PauseAnchor>,
 }
 
@@ -549,6 +549,81 @@ impl GlideMatcher {
             );
             if !keep_going {
                 break;
+            }
+        }
+        // 长笔画（弧长 >= 27.5 键，覆盖 3–4 字长词且绝不触碰日常 2 字词）在最近 4 个 `(first, last)` 主桶上追加独立的长词直扫（`syms >= 3 && len >= 9`），
+        // 避免桶前段 2 字词占满 `per_bucket_cap` 或低代价短词收紧 `cutoff`/`max_len` 剪死 `谷歌邮箱`/`快递单号`/`早上好` 等长词。
+        if mode == GlideDecodeMode::Final && self.stroke_arc_len >= 27.5 {
+            let long_budget = std::time::Duration::from_millis(12 * debug_scale);
+            let long_started = std::time::Instant::now();
+            let long_limit = limit.min(24);
+            let mut long_results: Vec<GlideHypothesis> = Vec::with_capacity(long_limit + 1);
+            let mut long_cutoff = f32::INFINITY;
+            let mut long_max_len = MAX_GLIDE_LETTERS;
+            let mut long_eval = 0usize;
+            let mut long_timed_out = false;
+            for &(first, last, _) in bucket_pairs.iter().take(4) {
+                if long_timed_out {
+                    break;
+                }
+                let keep = bin.for_each_quanpin_bucket_long_words(
+                    first,
+                    last,
+                    self.lex_near_mask,
+                    3,
+                    9,
+                    &mut long_max_len,
+                    0,
+                    |letters, live_max_len| {
+                        long_eval += 1;
+                        if long_eval & 31 == 0
+                            && !long_results.is_empty()
+                            && long_started.elapsed() >= long_budget
+                        {
+                            long_timed_out = true;
+                            return false;
+                        }
+                        let Some(cost) = self.score_pinyin_dual_bounded(letters, mode, long_cutoff)
+                        else {
+                            return true;
+                        };
+                        if cost >= long_cutoff {
+                            return true;
+                        }
+                        long_results.push(GlideHypothesis {
+                            letters: letters.to_owned(),
+                            cost,
+                        });
+                        if long_results.len() > long_limit {
+                            let mut worst_idx = 0usize;
+                            let mut worst_cost = long_results[0].cost;
+                            for (i, item) in long_results.iter().enumerate().skip(1) {
+                                if item.cost > worst_cost {
+                                    worst_cost = item.cost;
+                                    worst_idx = i;
+                                }
+                            }
+                            long_results.swap_remove(worst_idx);
+                            long_cutoff = long_results
+                                .iter()
+                                .map(|h| h.cost)
+                                .fold(f32::NEG_INFINITY, f32::max);
+                            *live_max_len = ((long_cutoff / 0.45).floor() as usize)
+                                .clamp(9, MAX_GLIDE_LETTERS);
+                        }
+                        true
+                    },
+                );
+                if !keep {
+                    break;
+                }
+            }
+            for hit in long_results {
+                if let Some(existing) = results.iter_mut().find(|h| h.letters == hit.letters) {
+                    existing.cost = existing.cost.min(hit.cost);
+                } else {
+                    results.push(hit);
+                }
             }
         }
         results.sort_by(|a, b| {

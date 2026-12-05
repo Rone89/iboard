@@ -16,6 +16,7 @@ use super::syllables::{intact_pinyin_list, is_intact, MAX_SYLLABLE_LENGTH};
 
 mod binary;
 mod calibration;
+mod compositional;
 mod fuzzy;
 mod geometry;
 mod lexicon;
@@ -1576,7 +1577,11 @@ pub fn rank_by_dictionary_with_options(
                 if let Some(ln_w) = lookup_ln_weight(&range.key) {
                     let score = ln_w + syllable_bonus * (k - 1) as f32;
                     best_word = Some(best_word.map_or(score, |b| b.max(score)));
-                    continue;
+                    // 1–2 音节整词直接结束；3 音节以上低权整词（如「明天见」「晚上好」「谷歌邮箱」）仍继续评估组合 DP，
+                    // 防止由高频子词构成的真整词反而输给未收录的拼词（如「明天年」「完善好」「谷歌偶像」）。
+                    if k < 3 {
+                        continue;
+                    }
                 }
                 if (2..=MAX_COMP_SYLLABLES).contains(&k) {
                     // dp[pos][segments] = 覆盖 split[0..pos] 用恰好 segments 个已知词段时的最大 (最小段对数权重, 对数权重和)。
@@ -1636,8 +1641,13 @@ pub fn rank_by_dictionary_with_options(
                     }
                 }
             }
-            let (lang_discount, extra_penalty) = if let Some(score) = best_word.or(best_compositional)
-            {
+            let best_lang = match (best_word, best_compositional) {
+                (Some(w), Some(c)) => Some(w.max(c)),
+                (Some(w), None) => Some(w),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            let (lang_discount, extra_penalty) = if let Some(score) = best_lang {
                 (dict_weight * score, 0.0)
             } else {
                 let fallback_ln = splits

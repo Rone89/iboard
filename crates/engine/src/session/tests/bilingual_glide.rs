@@ -494,14 +494,14 @@ INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',90000);",
     );
     session.command(Command::Cancel);
 
-    // 2. 切弯略微偏离中间键 `a`（超过严格位置半径 1.65 键宽，仍在 SHARK2 圆角通道 2.45 键宽内）时，
+    // 2. 切弯略微偏离中间键 `a`（超过急转弯严格位置半径 2.10 键宽，仍在 SHARK2 圆角通道 2.45 键宽内）时，
     //    外部 GlideBeam 读音 `nihao` 走 `score_pinyin_dual` 应能被成功接住而非被严格 DP 丢弃。
     let (ax, ay) = kb.centers[0];
     let (ix, iy) = kb.centers[usize::from(b'i' - b'a')];
     let (hx, hy) = kb.centers[usize::from(b'h' - b'a')];
     let (ox, oy) = kb.centers[usize::from(b'o' - b'a')];
     let (nx, ny) = kb.centers[usize::from(b'n' - b'a')];
-    let mid_x = ax + kb.key_width * 1.9;
+    let mid_x = ax + kb.key_width * 2.2;
     let mid_y = ay;
     let cut_corner = vec![
         crate::GlidePoint { x: nx, y: ny, time_ms: Some(0) },
