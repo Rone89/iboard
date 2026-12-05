@@ -1300,10 +1300,12 @@ final class KeyLayoutStyleTests: XCTestCase {
     controller.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
     try layoutAtRequestedHeight(controller)
     XCTAssertTrue(shown(try button("tallReturnKey", in: controller)))
-    controller.applyInputContext(keyboardType: .decimalPad, documentIdentifier: UUID())
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
     try layoutAtRequestedHeight(controller)
     XCTAssertEqual(visibleBottomRow(controller).map(\.slot), TouchBottomRowLayout.numberPadNative(globe: controller.needsInputModeSwitchKey).map(\.slot))
     XCTAssertTrue(shown(try button("nineKey1", in: controller)))
+    XCTAssertEqual(try button("nineKey2", in: controller).configuration?.subtitle, "ABC", "纯数字键盘 2–9 应对齐官方展示字母副标")
+    XCTAssertEqual(try button("nineKey9", in: controller).configuration?.subtitle, "WXYZ")
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertFalse(shown(try button("tallReturnKey", in: controller)))
@@ -1334,19 +1336,50 @@ final class KeyLayoutStyleTests: XCTestCase {
       try layoutAtRequestedHeight(nineController)
       XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5, "number pad keeps iosNative total height (\(type.rawValue))")
       XCTAssertTrue(shown(try button("nineKey1", in: nineController)), "\(type.rawValue)")
+      XCTAssertEqual(try button("nineKey2", in: nineController).configuration?.subtitle, "ABC", "4×3 纯数字键盘 2 键应带官方 ABC 副标")
       XCTAssertEqual(try button("nineKey1", in: nineController).bounds.height,
                      try button("nineKeyZero", in: nineController).bounds.height, accuracy: 0.5, "\(type.rawValue)")
       XCTAssertLessThan(try button("nineKey1", in: nineController).bounds.height, 50.0, "\(type.rawValue)")
-      try button("layoutToggleButton", in: nineController).sendActions(for: .primaryActionTriggered)
+      let cornerButton = try button("layoutToggleButton", in: nineController)
+      final class SimulatedLongPress: UILongPressGestureRecognizer {
+        var forcedState: UIGestureRecognizer.State = .began
+        override var state: UIGestureRecognizer.State {
+          get { forcedState }
+          set { forcedState = newValue }
+        }
+      }
+      if type == .decimalPad {
+        XCTAssertEqual(cornerButton.configuration?.title, ".", "小数键盘左下角应对齐官方显示小数点")
+        XCTAssertEqual(cornerButton.accessibilityLabel, "小数点")
+        // 长按左下角小数点可切回原生九键，且按钮不放大
+        let hold = SimulatedLongPress()
+        nineController.perform(NSSelectorFromString("handleLayoutToggleHold:"), with: hold)
+      } else if type == .phonePad {
+        XCTAssertEqual(cornerButton.configuration?.title, "+*#", "电话键盘左下角应对齐官方显示 +*#")
+        XCTAssertEqual(try button("nineKeyZero", in: nineController).configuration?.subtitle, "+", "电话键盘 0 键应带 + 副标")
+        let hold = SimulatedLongPress()
+        nineController.perform(NSSelectorFromString("handleLayoutToggleHold:"), with: hold)
+      } else {
+        cornerButton.sendActions(for: .primaryActionTriggered)
+      }
       try layoutAtRequestedHeight(nineController)
-      XCTAssertTrue(shown(try button("iosNativeNineKey1", in: nineController)), "staying in iosNative does not inflate to standard")
+      XCTAssertTrue(shown(try button("iosNativeNineKey1", in: nineController)), "staying in iosNative does not inflate to standard (\(type.rawValue))")
       XCTAssertEqual(try button("iosNativeNineKey1", in: nineController).bounds.height, baselineKeyHeight, accuracy: 0.5)
       XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5)
     }
 
+    // `.numbersAndPunctuation` 焦点自动打开原生九键 5×4 数字标点盘，离开后恢复拼音九键
+    nineController.applyInputContext(keyboardType: .numbersAndPunctuation, documentIdentifier: UUID())
+    try layoutAtRequestedHeight(nineController)
+    let nativeView = try XCTUnwrap(descendants(nineController.view).first { $0 is IOSNativeNineKeyView } as? IOSNativeNineKeyView)
+    XCTAssertTrue(shown(nativeView))
+    XCTAssertTrue(nativeView.isNumericMode, "numbersAndPunctuation 在原生九键下应自动进入 5×4 数字标点层")
+    XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5)
+
     nineController.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
     try layoutAtRequestedHeight(nineController)
     XCTAssertTrue(shown(try button("iosNativeNineKey1", in: nineController)))
+    XCTAssertFalse(nativeView.isNumericMode)
     XCTAssertEqual(height(of: nineController), baselineNineHeight, accuracy: 0.5)
     nineController.viewDidDisappear(false)
 

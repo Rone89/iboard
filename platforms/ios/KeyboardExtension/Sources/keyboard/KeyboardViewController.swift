@@ -3817,6 +3817,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   private func applyNineKeyDigitLayer(_ digits: Bool) {
     let shuangpin = inputScheme == .nineKeyShuangpin
+    let officialNumericPad = digits && KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
+    let isPhonePad = officialNumericPad && inputContext.keyboardType == .phonePad
     for key in nineKeyGridKeys {
       if shuangpin {
         let face = nineKeyShuangpinLayout?.keys.first { $0.key == String(key.digit) }
@@ -3831,8 +3833,44 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         key.button.accessibilityHint = nil
         key.numberHint?.isHidden = true
       } else {
-        key.button.configuration?.subtitle = nil
-        key.button.configuration?.title = digits ? String(key.digit) : (key.letters ?? Self.nineKeySymbolsFace)
+        if var cfg = key.button.configuration {
+          if officialNumericPad {
+            // 对齐官方 iOS 4×3 纯数字键盘：1 居中大号 25pt 数字，2–9 主数字 24pt + 下方 10pt 粗体 ABC…WXYZ 副标。
+            cfg.title = String(key.digit)
+            cfg.subtitle = key.letters
+            cfg.titleAlignment = .center
+            cfg.titlePadding = -1
+            let titleSize: CGFloat = key.letters == nil ? 25 : 24
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+              var attributes = attributes
+              attributes.font = KeyboardTheme.current.usesMonospacedFont
+                ? .monospacedSystemFont(ofSize: titleSize, weight: .regular)
+                : .systemFont(ofSize: titleSize, weight: .regular)
+              return attributes
+            }
+            cfg.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+              var attributes = attributes
+              attributes.font = .systemFont(ofSize: 10, weight: .bold)
+              attributes.kern = 1.2
+              return attributes
+            }
+          } else {
+            cfg.subtitle = nil
+            cfg.title = digits ? String(key.digit) : (key.letters ?? Self.nineKeySymbolsFace)
+            cfg.titleAlignment = .center
+            cfg.titlePadding = 0
+            let titleSize: CGFloat = digits ? 24 : 21
+            let weight: UIFont.Weight = digits ? .regular : .medium
+            cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+              var attributes = attributes
+              attributes.font = KeyboardTheme.current.usesMonospacedFont
+                ? .monospacedSystemFont(ofSize: titleSize, weight: weight)
+                : .systemFont(ofSize: titleSize, weight: weight)
+              return attributes
+            }
+          }
+          key.button.configuration = cfg
+        }
         key.button.accessibilityLabel = digits
           ? "数字 \(key.digit)"
           : (key.letters.map { "\(key.digit) \($0)" } ?? "1 符号")
@@ -3843,7 +3881,34 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       key.button.gestureRecognizers?.filter { $0.name == "nineKeyDigitHold" }.forEach { $0.isEnabled = !shuangpin && !digits }
     }
     let zero = nineKeyShuangpinLayout?.keys.first { $0.key == "0" }
-    nineKeyZeroButton?.configuration?.titleTextAttributesTransformer = digits ? Self.keyLabelTransformer : Self.functionLabelTransformer
+    if var zeroCfg = nineKeyZeroButton?.configuration {
+      if digits {
+        zeroCfg.title = "0"
+        zeroCfg.subtitle = isPhonePad ? "+" : nil
+        zeroCfg.titleAlignment = .center
+        zeroCfg.titlePadding = isPhonePad ? -2 : 0
+        let zeroSize: CGFloat = officialNumericPad ? 25 : 24
+        zeroCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+          var attributes = attributes
+          attributes.font = KeyboardTheme.current.usesMonospacedFont
+            ? .monospacedSystemFont(ofSize: zeroSize, weight: .regular)
+            : .systemFont(ofSize: zeroSize, weight: .regular)
+          return attributes
+        }
+        if isPhonePad {
+          zeroCfg.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var attributes = attributes
+            attributes.font = .systemFont(ofSize: 11, weight: .bold)
+            return attributes
+          }
+        }
+      } else {
+        zeroCfg.subtitle = nil
+        zeroCfg.titlePadding = 0
+        zeroCfg.titleTextAttributesTransformer = Self.functionLabelTransformer
+      }
+      nineKeyZeroButton?.configuration = zeroCfg
+    }
     nineKeyZeroButton?.accessibilityLabel = shuangpin && !digits ? (zero?.accessibilityLabel ?? "数字 0") : "数字 0"
   }
 
@@ -4007,8 +4072,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 数字层底排的 0 长按输入句点：原生排法没有右列中格，小数和版本号的 `.` 从这里进，与 Android Gboard 的 0 长按一致。九键双拼字母层的 0 照旧直接打 0，不挂这个手势。
   @objc private func handleDigitPadZeroHold(_ gesture: UILongPressGestureRecognizer) {
     guard gesture.state == .began, showsSymbols else { return }
-    countKeyPress(TypingKeyID.character("."))
-    typeNumberPadText(".")
+    let text = inputContext.keyboardType == .phonePad ? "+" : "."
+    countKeyPress(TypingKeyID.character(text))
+    typeNumberPadText(text)
   }
 
   private static let nineKeyLetters: [Int: String] = [
@@ -6031,17 +6097,33 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
     let layoutToggle = makeKey(title: "123", accessibilityLabel: "切换到数字和符号", function: true) {
       [weak self] in
-      self?.countKeyPress(TypingKeyID.layer)
-      self?.toggleLayout()
+      guard let self else { return }
+      if self.numberPadShown && self.inputContext.keyboardType == .decimalPad {
+        self.countKeyPress(TypingKeyID.character("."))
+        self.typeNumberPadText(".")
+        return
+      }
+      if self.numberPadShown && self.inputContext.keyboardType == .phonePad {
+        self.countKeyPress(TypingKeyID.character("*"))
+        self.typeNumberPadText("*")
+        return
+      }
+      self.countKeyPress(TypingKeyID.layer)
+      self.toggleLayout()
     }
     if var configuration = layoutToggle.configuration {
       configuration.contentInsets = NSDirectionalEdgeInsets(
         top: 0, leading: 4, bottom: 0, trailing: 4)
       configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { [weak self, weak layoutToggle] attributes in
         var attributes = attributes
+        let title = layoutToggle?.configuration?.title
+        if self?.numberPadShown == true && self?.inputContext.keyboardType == .decimalPad && title == "." {
+          attributes.font = .systemFont(ofSize: 26, weight: .semibold)
+          return attributes
+        }
         let size: CGFloat
         if self?.lokeyStyleActive == true {
-          size = layoutToggle?.configuration?.title == SymbolLayerLayout.lettersTitle(chinese: true)
+          size = title == SymbolLayerLayout.lettersTitle(chinese: true)
             ? LokeyVisualStyle.pinyinToggleFontSize
             : LokeyVisualStyle.layerToggleFontSize
         } else {
@@ -7159,21 +7241,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   // Explicit UIKit-trait boundary also allows layout/state regression tests without a fake engine.
   func applyInputContext(keyboardType: UIKeyboardType, documentIdentifier: UUID) {
     let fieldChanged = inputContext.documentIdentifier != documentIdentifier || inputContext.keyboardType != keyboardType
-    let wasNumeric = KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
-    let isNumeric = KeyboardInputContext.prefersNumericPad(keyboardType)
+    let wasNumericOrSymbol = KeyboardInputContext.prefersNumericOrSymbolLayer(inputContext.keyboardType)
+    let isNumericOrSymbol = KeyboardInputContext.prefersNumericOrSymbolLayer(keyboardType)
     let language = inputContext.languageOverride(for: keyboardType, document: documentIdentifier,
                                                  isChinese: isChineseMode)
-    // 换了输入框：只收数字的框自动切换到 `4×3` 数字键盘，离开后恢复；同框重复回调不打断用户手动切回字母层。
+    // 换了输入框：纯数字框自动切到 4×3 数字盘，`.numbersAndPunctuation` 自动切到数字标点层，离开后恢复；同框重复回调不打断用户手动切回字母层。
     defer { if actionRow != nil { updateKeyboardLayoutIfNeeded() } }
     guard let chinese = language else {
       if fieldChanged {
-        if isNumeric {
+        if isNumericOrSymbol {
           inlineMarkedText = ""
           if !session.dictionarySessionSuspended { render(discardComposition()) }
           showsSymbols = true
           showsMoreSymbols = false
           updateCandidateStrip(preedit: "", candidates: [])
-        } else if wasNumeric {
+        } else if wasNumericOrSymbol {
           showsSymbols = false
         }
         resetLetterCaseState()
@@ -7188,7 +7270,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 会话挂起时（键盘出现之前，或已经收起）没有组字可丢，也没有会话可问；问了只会拿回「尚未准备完成」的诊断画在键盘上。
     if !session.dictionarySessionSuspended { render(discardComposition()) }
     isChineseMode = chinese
-    showsSymbols = isNumeric
+    showsSymbols = isNumericOrSymbol
     showsMoreSymbols = false
     letterCaseState = .lowercase
     isAutomaticShift = false
@@ -10078,8 +10160,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let lokeyProfile: LokeyScreenProfile
     /// 网址或邮箱语境会调整底行独立句点与常用标点键面。
     let urlOrEmailContext: UIKeyboardType
-    /// 只收数字的输入框语境：26 键等非九键方案的 123 层在其中改为呈现 `4×3` 数字九宫格。
-    let numericPadContext: Bool
+    /// 数字类输入框具体语境（`.numberPad` / `.decimalPad` / `.asciiCapableNumberPad` / `.phonePad` / `.numbersAndPunctuation`），便于不同数字键盘之间直接切换焦点时实时刷新左下角与副标。
+    let numericPadContext: UIKeyboardType
   }
 
   /// 字母键面只有在这些输入变化时才需要重写。候选变化不会影响键面，连续打字时可以复用上一次配置。
@@ -10112,7 +10194,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       landscape: isLandscape, largeScreen: phonePaddingLargeScreen,
       lokeyProfile: currentLokeyProfile,
       urlOrEmailContext: KeyboardContextBottomPolicy.showsIndependentPeriodKey(keyboardType: inputContext.keyboardType) ? inputContext.keyboardType : .default,
-      numericPadContext: KeyboardInputContext.prefersNumericPad(inputContext.keyboardType))
+      numericPadContext: KeyboardInputContext.prefersNumericOrSymbolLayer(inputContext.keyboardType) ? inputContext.keyboardType : .default)
   }
 
   private var toolbarEmojiAvailable: Bool {
@@ -10396,10 +10478,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 数字页复用三列网格，原方案与 Engine 的组码布局不变；改排 iOS 原生的 4×3：左栏和右列整体隐藏，
     // 底行换成原生的 返回 |（🌐）| 0 | ⌫（`TouchBottomRowLayout.numberPadNative`），三排网格加底行正好四排等高。
     let nineKeyDigits = numberPad
-    // 「iOS 原生」十键样式：同时承载拼音九键字母层与非纯数字框的 5×4 数字层，整块对称网格替代九键容器与底行。
+    // 「iOS 原生」十键样式：同时承载拼音九键字母层与非纯数字框的 5×4 数字层；
+    // 纯数字框仅在数字层（`numberPad == true`）呈现 4×3 拨号数字盘，切回九键字母层时必须保持 `IOSNativeNineKeyView`，避免退回传统大按钮九键并跳高 21pt。
     let iosNativeNineKey = nineKeyFrame && isChineseMode && !isInLocalMode
       && inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative
-      && !KeyboardInputContext.prefersNumericPad(inputContext.keyboardType)
+      && !(numberPad && KeyboardInputContext.prefersNumericPad(inputContext.keyboardType))
     if iosNativeNineKey {
       ensureIOSNativeNineKeyLayout()
     } else if nineKeyFrame {
@@ -10639,14 +10722,30 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     for (row, height) in standardRowHeights { height.isActive = !row.isHidden }
     // 数字九宫格回到字母的键印进入前那块键盘的名字（`numberPadReturnTitle`）：从其他键面借来的数字九宫格与拼音九键一族自己的数字层（「九键」）同一条规则。#+= 页保持原来的字样（`moreSymbolsReturnTitle`），大千 #+= 页的这个键回到数字九宫格、印 123。
     let borrowedNumberPad = numberPad && !nineKey
+    let decimalCorner = numberPad && inputContext.keyboardType == .decimalPad
+    let phoneCorner = numberPad && inputContext.keyboardType == .phonePad
     if var configuration = layoutToggleButton?.configuration {
-      configuration.title = numberPad
-        ? Self.numberPadReturnTitle(scheme: inputScheme, chinese: isChineseMode, localMode: isInLocalMode,
-                                    letterGrid: typesLetterGrid ? letterGrid : nil)
-        : showsSymbols ? Self.moreSymbolsReturnTitle(scheme: inputScheme, chinese: isChineseMode, localMode: isInLocalMode,
-                                                     letterGrid: typesLetterGrid ? letterGrid : nil)
-        : "123"
+      if decimalCorner {
+        configuration.title = "."
+      } else if phoneCorner {
+        configuration.title = "+*#"
+      } else {
+        configuration.title = numberPad
+          ? Self.numberPadReturnTitle(scheme: inputScheme, chinese: isChineseMode, localMode: isInLocalMode,
+                                      letterGrid: typesLetterGrid ? letterGrid : nil)
+          : showsSymbols ? Self.moreSymbolsReturnTitle(scheme: inputScheme, chinese: isChineseMode, localMode: isInLocalMode,
+                                                       letterGrid: typesLetterGrid ? letterGrid : nil)
+          : "123"
+      }
       layoutToggleButton?.configuration = configuration
+    }
+    if let delete = actionDeleteButton, var cfg = delete.configuration {
+      let targetConfig = numberPad ? Self.nineKeyDeleteSymbolConfig : Self.functionSymbolConfig
+      if cfg.preferredSymbolConfigurationForImage != targetConfig {
+        cfg.image = numberPad ? Self.nineKeyBackspaceIcon : Self.backspaceIcon
+        cfg.preferredSymbolConfigurationForImage = targetConfig
+        delete.configuration = cfg
+      }
     }
     // 右列第三格的结束标点跟着语言换键面，按下写出的就是键面（`nineKeyClosingFace`）。
     let closingFace = nineKeyClosingFace
@@ -10654,7 +10753,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       closing.configuration?.title = closingFace
       closing.accessibilityLabel = "符号 \(closingFace)"
     }
-    layoutToggleButton?.accessibilityLabel = dachenMoreSymbolsShown ? SymbolLayerLayout.toggleLabel(more: true)
+    layoutToggleButton?.accessibilityLabel = decimalCorner ? "小数点"
+      : phoneCorner ? "星号井号与加号"
+      : dachenMoreSymbolsShown ? SymbolLayerLayout.toggleLabel(more: true)
       : symbolLayer || borrowedNumberPad
       ? (strokes ? "切换到笔画" : "切换到字母键盘") : showsSymbols ? "切换到字母" : "切换到数字和符号"
     // The kana layout keeps this key on its own Japanese punctuation menu rather than the symbol
@@ -11370,7 +11471,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return (spaceVoiceArmed || (!spaceVoiceEnabled && !hasHandwritingInk))
         && !cursorMovement.isActive && !anySwipeSelectionActive
     }
-    if gestureRecognizer.name == "layoutToggleSymbolsHold" { return !showsSymbols }
+    if gestureRecognizer.name == "layoutToggleSymbolsHold" {
+      return !showsSymbols || (numberPadShown && (inputContext.keyboardType == .decimalPad || inputContext.keyboardType == .phonePad))
+    }
     if gestureRecognizer is EighteenKeySwipeGestureRecognizer { return typesEighteenKeyShuangpin && !showsSymbols }
     if gestureRecognizer.name == "nineKeyDigitHold" { return !showsSymbols && !glideActive && !anySwipeSelectionActive }
     if gestureRecognizer.name == "nineKeySpellingPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
@@ -15371,7 +15474,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 长按字母层的 123（见 `makeActionRow`）：直接打开符号面板。
   @objc private func handleLayoutToggleHold(_ gesture: UILongPressGestureRecognizer) {
-    guard gesture.state == .began, !showsSymbols else { return }
+    guard gesture.state == .began else { return }
+    if numberPadShown && (inputContext.keyboardType == .decimalPad || inputContext.keyboardType == .phonePad) {
+      countKeyPress(TypingKeyID.layer)
+      toggleLayout()
+      return
+    }
+    guard !showsSymbols else { return }
     openSymbolPanelFromLayoutToggle()
   }
 

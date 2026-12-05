@@ -17,12 +17,17 @@ struct KeyboardInputContext {
     }
   }
 
-  /// 是否属于只收数字的输入框：切入这类新焦点时应像系统键盘和 Android 一样默认弹出数字键盘。
+  /// 是否属于只收数字的输入框：切入这类新焦点时应像系统键盘和 Android 一样默认弹出 4×3 纯数字键盘。
   static func prefersNumericPad(_ type: UIKeyboardType) -> Bool {
     switch type {
     case .numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad: return true
     default: return false
     }
+  }
+
+  /// 是否属于切入新焦点时应自动停在数字/标点层的输入框（含 4×3 纯数字框与 `.numbersAndPunctuation` 数字标点框）。
+  static func prefersNumericOrSymbolLayer(_ type: UIKeyboardType) -> Bool {
+    prefersNumericPad(type) || type == .numbersAndPunctuation
   }
 
   mutating func languageOverride(for type: UIKeyboardType, document: UUID, isChinese: Bool,
