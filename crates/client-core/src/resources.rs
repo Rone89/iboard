@@ -40,20 +40,19 @@ pub const ON_DEMAND_JAPANESE_ARTIFACTS: [&str; 3] = [
     "msime-mozc_LICENSE.txt",
 ];
 
-/// macOS、Android 和鸿蒙发布包可以不内置、改为按需下载的五笔码表（见 [`on_demand_artifacts`]）。拼音用户用不到它：五笔反查编码只在五笔方案里显示，设置页的五笔查码只在五笔可用时出现；缺少它时五笔方案像缺词库的粤拼一样回退到别的方案，日志里的五笔行在准备代次时跳过。五笔是默认方案的版本（五笔版）的发布包始终带着它，这由打包脚本保证（macOS 的 `stage-resources.sh`，Android 的 `build-apk.sh` 只给 full 和拼音版打瘦包），运行时的校验只容许它缺席。
+/// macOS、Android、鸿蒙和 iOS 瘦包可以不内置、改为按需下载的五笔码表（见 [`on_demand_artifacts`]）。拼音用户用不到它：五笔反查编码只在五笔方案里显示，设置页的五笔查码只在五笔可用时出现；缺少它时五笔方案像缺词库的粤拼一样回退到别的方案，日志里的五笔行在准备代次时跳过。五笔是默认方案的版本（五笔版）的发布包始终带着它，这由打包脚本保证（macOS 的 `stage-resources.sh`，Android 的 `build-apk.sh` 只给 full 和拼音版打瘦包），运行时的校验只容许它缺席。
 pub const ON_DEMAND_WUBI_ARTIFACTS: [&str; 1] = ["msime-wubi.db"];
 
-/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android 和鸿蒙是日文词典那一组和五笔码表，iOS 是日文词典那一组，其余平台照旧全部内置，返回空列表。iOS 的键盘扩展没有体积上限要守，发布包仍带着五笔码表。iOS 的发布构建以 `MSIME_IOS_OMIT_ON_DEMAND=1` 暂存资源（#7687），键盘扩展的 `EngineResources` 不带这一组；这里不列 iOS 时，运行时按完整清单校验，发布包里的键盘一启动就以 `ExistingGeneration`（缺这三个文件）报「输入运行时准备失败」。
+/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android、鸿蒙和 iOS 都是日文词典那一组和五笔码表，其余平台照旧全部内置，返回空列表。当目录里实际带着 `msime-wubi.db` 时仍按完整锁文件校验长度与哈希，只有整个文件缺席时才允许按子集通过。
 ///
 /// 按参数判断而不是只写 `cfg!`，测试在任何一台主机上都能检查每个目标的规则；宿主按 `std::env::consts::OS` 取本平台的那一份。
 pub const fn on_demand_artifacts(target_os: &str) -> &'static [&'static [&'static str]] {
     if same_text(target_os, "macos")
         || same_text(target_os, "android")
         || same_text(target_os, "ohos")
+        || same_text(target_os, "ios")
     {
         &[&ON_DEMAND_JAPANESE_ARTIFACTS, &ON_DEMAND_WUBI_ARTIFACTS]
-    } else if same_text(target_os, "ios") {
-        &[&ON_DEMAND_JAPANESE_ARTIFACTS]
     } else {
         &[]
     }
@@ -1119,10 +1118,10 @@ mod tests {
             .is_err());
     }
 
-    /// macOS、Android、鸿蒙和 iOS 的发布包可以不带日文词典组，macOS、Android 和鸿蒙还可以不带五笔码表；Linux、Windows 以及其他目标照旧要求带齐。
+    /// macOS、Android、鸿蒙和 iOS 的发布包都可以不带日文词典组和五笔码表；Linux、Windows 以及其他目标照旧要求带齐。
     #[test]
     fn only_macos_android_and_ios_ship_without_the_japanese_group() {
-        for target in ["macos", "android", "ohos"] {
+        for target in ["macos", "android", "ohos", "ios"] {
             assert_eq!(
                 on_demand_artifacts(target),
                 [
@@ -1132,10 +1131,6 @@ mod tests {
                 "{target}"
             );
         }
-        assert_eq!(
-            on_demand_artifacts("ios"),
-            [ON_DEMAND_JAPANESE_ARTIFACTS.as_slice()]
-        );
         for target in [
             "linux", "windows", "", "androi", "android ", "ohos ", "ios ", "macos ",
         ] {
@@ -1155,13 +1150,13 @@ mod tests {
             .is_err());
     }
 
-    /// 按组裁剪：五笔码表和日文词典组各自整体缺席或在场，互不影响；macOS 和 Android 上两组都缺、只缺一组的目录都按各自的子集校验通过，iOS 不容许缺五笔码表。
+    /// 按组裁剪：五笔码表和日文词典组各自整体缺席或在场，互不影响；macOS、Android 和 iOS 上两组都缺、只缺一组的目录都按各自的子集校验通过，带着五笔时仍严格校哈希，Linux 则不允许缺席。
     #[test]
     fn each_on_demand_group_is_left_out_on_its_own() {
         let mut spec = desktop_specification();
         spec.artifacts
             .push(fixture_artifact(ON_DEMAND_WUBI_ARTIFACTS[0], b"wubi"));
-        for target in ["macos", "android"] {
+        for target in ["macos", "android", "ios"] {
             let groups = on_demand_artifacts(target);
             let directory = tempfile::tempdir().unwrap();
             write_core(directory.path());
@@ -1174,7 +1169,7 @@ mod tests {
             assert!(ResourceStore::new(directory.path())
                 .verify(directory.path(), &shipped)
                 .is_ok());
-            // 五笔版那样带着五笔码表、不带日文词典：五笔码表照常校验。
+            // 带着五笔码表、不带日文词典：五笔码表照常校验。
             fs::write(directory.path().join("msime-wubi.db"), b"wubi").unwrap();
             let shipped = spec.as_shipped_in_groups(directory.path(), groups);
             assert_eq!(
@@ -1193,13 +1188,13 @@ mod tests {
                 )
                 .is_err());
         }
-        // iOS 只容许缺日文词典组：缺五笔码表的目录按完整清单校验失败。
+        // Linux 照旧要求完整清单：缺五笔码表的目录校验失败。
         let directory = tempfile::tempdir().unwrap();
         write_core(directory.path());
-        let ios = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("ios"));
-        assert!(names(&ios).contains(&"msime-wubi.db"));
+        let linux = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("linux"));
+        assert!(names(&linux).contains(&"msime-wubi.db"));
         assert!(ResourceStore::new(directory.path())
-            .verify(directory.path(), &ios)
+            .verify(directory.path(), &linux)
             .is_err());
     }
 
