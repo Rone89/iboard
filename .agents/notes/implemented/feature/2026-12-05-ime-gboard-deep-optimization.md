@@ -76,7 +76,18 @@ Status: implemented
 - **iOS 分层控制器与真机瘦身（[MemoryPressureManager.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/MemoryPressureManager.swift)、[MetasequoiaInputSessionBridge.swift](../../../../platforms/ios/SharedUI/core/MetasequoiaInputSessionBridge.swift)、[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
   - 优先依据真实余量 `os_proc_available_memory()` 分级（< 36/22/12 MiB 触发 1/2/3 级），`available == 0` 时回退保守绝对占用阈值（38/48/56 MiB），配 5 秒冷却窗防止抖动；
   - 键盘收起触发 Level 1，空闲上屏按冷却主动检测，系统 `didReceiveMemoryWarning` 在保留全部既有日志与组字保护契约的同时触发 Level 2/3；
-  - 补齐真机个人瘦身安装脚本 `target/ios/signed-18pm/install-18pm.sh` 对 `msime-wubi.db` 的裁剪（与脚本文档一致，不改动标准发包 `project.yml`），真机 `.app` 从 `475 MB` 实测降至 `339 MB`（`-136 MB`）。
+  - 补齐真机个人瘦身安装脚本 `target/ios/signed-18pm/install-18pm.sh` 对 `msime-wubi.db` 的裁剪（与脚本文档一致，不改动标准发包 `project.yml`），并在 [resources.rs](../../../../crates/client-core/src/resources.rs) 允许 iOS 瘦包按需省略 `msime-wubi.db`，真机 `.app` 从 `475 MB` 实测降至 `339 MB`（`-136 MB`）。
+
+### 6. 真机实测反馈三项补强（26 键长词一次滑出、九键空格移光标动效、中文联想空格行为统一）
+
+- **26 键 3–4 字长词分层全拼桶 + 双段组合召回 + 低权整词保护（[binary.rs](../../../../crates/engine/src/pinyin/glide/binary.rs)、[lexicon.rs](../../../../crates/engine/src/pinyin/glide/lexicon.rs)、[compositional.rs](../../../../crates/engine/src/pinyin/glide/compositional.rs)、[glide.rs](../../../../crates/engine/src/pinyin/glide.rs)、[session/glide.rs](../../../../crates/engine/src/session/glide.rs)）**：
+  - 根因：`msime-glide.bin` 原 3/4 字上限（6 万 / 4.5 万）截掉了「谷歌邮箱」（原权 100）、「快递单号」（1969）、「早上好」「晚上好」「明天见」等日常多字词，且 `rank_by_dictionary_with_options` 命中 3–4 字低权整词后 `continue` 跳过了组合 DP，导致真整词反输给未收录拼词（如「谷歌邮箱」输给「谷歌偶像」、「明天见」输给「明天年」）；
+  - 方案：利用全拼条目 `syms` 字节未用的最高位 `0x80`（`QP_SYMS_EXTENDED_LONG_BIT`），将 676 双端桶分为 **Tier 0 核心层**（与原 18.5 万清洗词库逐条同序，常规 26 键与 9 键遍历遇高位标记即 `break`，零挤占、零延迟回退）与 **Tier 1 长词扩展层**（补齐全部中高权 3–4 字词与高频 2+2/2+1 子词组合词，按子词组合有效权重降序排列，须经 `msime-dict-build mobile-cleanse` 清洗重建）；
+  - 长笔画（`Final` 且 `stroke_arc_len >= 27.5`）在主桶上执行独立长词直扫（`syms >= 3 && len >= 9`）并叠加双段组合合成器 `score_compositional_two_part` 覆盖词表外 2+2 组合，同时在 `rank_by_dictionary_with_options` 中对 `k >= 3` 取 `max(整词得分, 组合DP得分)`。
+- **九键空格滑动移动光标动效对齐 26 键（[IOSNativeNineKeyView.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/IOSNativeNineKeyView.swift)、[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
+  - 为 `IOSNativeNineKeyView` 暴露 `spaceCursorDimmedViews`（除 `spaceButton` 外的全部周围键）与 `setSpaceCursorTitle(_:)`，在 `setSpaceCursorDimmed` 与 `handleSpaceCursorMovement` 中对传统九键、原生九键、14/18 键、注音键面统一施加与 26 键完全一致的 `0.12s` 淡出（`alpha = 0.28`）、微缩（`scale = 0.985`）、`isCursorTrackpadActive` 轨道板聚焦与临时标题「移动光标」/「移动拼音光标」恢复。
+- **中文纯联想态按空格统一插入空格（[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
+  - 在 `handleSpace()` 提交候选前拦截 `(enginePrediction || visibleCandidatesArePrediction) && !hasComposition`：收起中文联想条并直接插入空格，不再自动选中首位联想词，与英文键盘体验保持一致；点击联想词或数字选词照常上屏。
 
 ## Alternatives considered
 
@@ -102,10 +113,11 @@ Status: implemented
   - `cargo test -p msime-engine --lib emoji_suggest`（3/3）、`prediction_pool`（11/11）、`cargo test -p msime-input-runtime --lib prediction_rerank`（12/12）、`cargo test -p msime-onnx-rerank --features runtime`（5 单元 + 13 真实 ONNX 集成，含两阶段生成式续写测试）全部通过；
   - `cargo test -p msime-engine --lib stream_cache`（1/1）、`tap_touch`（4/4，含 `54426` 外圈擦偏救回「你好」而键心精准点按零误触）、`glide_calibrator_tracks_key_variance`（1/1）、`touch::tests`（13/13）、`glide::tests`（67/67）、`nine_key::glide`（53/53）全部通过。
 - **离线与真实轨迹基准（单任务 release 实测）**：
-  - `glide26_eval`：`daily/center` Top1 `95.8%` / Top3 `100.0%`（commit p50 `13.15 ms`），`daily/cut23` Top3 从 `97.9% (47/48)` 提升至 **`100.0% (48/48)`**，`bilingual-en/16` Top1 `100.0%`；
-  - `ninekey_trace_replay`（284 笔真实人手轨迹聚合回放，不输出明文）：Top1 `178/284 (62.7%)`、Top3 `230/284 (81.0%)`、Top10 `254/284 (89.4%)`、unhandled `0`、p50 `5.19 ms`、p95 `31.21 ms`（零回归且尾延迟略降）。
+  - `glide26_eval`（清洗版 Tier 0/1 `msime-glide.bin`，23.55 MB）：`daily/center` Top1 `95.8%` / Top3 `100.0%`，`daily/cut23` Top1 `91.7% (44/48)` / Top3 **`100.0% (48/48)`**，`long/center` Top1 从 `90.0% (18/20)` 升至 **`100.0% (20/20)`**，`long/cut23` Top1 从 `75.0% (15/20)` 升至 **`90.0% (18/20)`**、Top3 从 `75.0%` 升至 **`100.0% (20/20)`**（「谷歌邮箱」「快递单号」「早上好」均中 Top1，「明天见」「晚上好」均为 Top2），`bilingual-en/16` Top1 `100.0%`；
+  - `ninekey_trace_replay`（284 笔真实人手轨迹聚合回放，不输出明文）：Top1 `178/284 (62.7%)`、Top3 `230/284 (81.0%)`、Top10 `254/284 (89.4%)`、unhandled `0`（与升级前逐笔一致，零回归）；
+  - Rust 单测：`pinyin::glide`（45/45，含 `rank_by_dictionary_protects_low_weight_long_words_with_compositional_dp` 与 `long_word_binary_bucket_and_compositional_two_part_recall_four_char_compounds`）、`nine_key::glide`（53/53）、`glide_adaptive`（9/9）、`bilingual_glide`（22/22）全部通过。
 - **iOS 模拟器测试（`iPhone 18 Pro Max`）与真机 Release 打包（`RCe2027`）**：
-  - `MSIMEKeyboardTests` 中 `DynamicKeyHitboxAndEnglishUndoTests`（8/8）、`KeyGapRoutingTests`（20/20）、`EnglishSuggestionPolicyTests`（14/14）、`EnglishTypingAssistTests`（5/5）、`MemoryPressureManagerTests`（4/4）全部通过；
+  - `MSIMEKeyboardTests` 中 `DynamicKeyHitboxAndEnglishUndoTests`（8/8）、`KeyGapRoutingTests`（20/20）、`EnglishSuggestionPolicyTests`（14/14）、`EnglishTypingAssistTests`（5/5）、`MemoryPressureManagerTests`（4/4）、`NextWordPredictionTests`（7/7，含 `testSpaceDuringChinesePredictionInsertsSpaceWithoutSelectingFirstPrediction`）全部通过；`KeyboardCursorSwipeTests` 23/24 通过（新增 `testNineKeySpacePanDimsSurroundingKeysAndRestoresSpaceTitle` 通过，唯一失败 `testNineKeySymbolShortcutIsExcludedButTheDigitLayerCanSwipe` 查找旧 `nineKey1` 系 `iosNativeNineKey` 既有皮肤差异）；
   - `KeyboardMemoryTests` 14/15 通过（唯一失败项 `testUnpresentedKeyboardsReleaseViewsAfterCompositionAndLayoutChanges` 查找旧 `nineKey6`，系 `fork/iboard` 默认采用 `iosNativeNineKey` 皮肤的既有差异），`TouchPointTests` 16/19 通过（3 项失败均因 `fork/iboard` 已通过 `isShuangpinFamily` 屏蔽双拼方案导致微软双拼 `;` 与双拼 14 键用例回退全拼，其余含全拼双头触点纠错的 16 项全部通过）；
   - 真机 Release 包完成全量重编（含真机 `libmsime_host_api.a`）、`msime-wubi.db` 裁剪与 `codesign --verify --deep --strict` 严格验签，成品 `target/ios/signed-18pm/MSIMEApp.app` 体积 `339 MB`（较 475 MB 缩减 136 MB）；验证时真机 `RCe2027` 处于 `unavailable` 离线状态，待连接/解锁后即可 `--skip-build` 直接推送安装。
 

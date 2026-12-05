@@ -378,6 +378,45 @@ final class KeyboardCursorSwipeTests: XCTestCase {
     XCTAssertFalse(area.suppressesKeyHits)
   }
 
+  /// 原生九键滑动空格键移动光标时，周围按键应同步淡出并保持空格键聚焦与轨道板激活态，结束拖动后全部还原。
+  func testNineKeySpacePanDimsSurroundingKeysAndRestoresSpaceTitle() throws {
+    InputSchemePreference.scheme = .nineKey
+    let (controller, document) = try documentKeyboard()
+    let nativeView = try XCTUnwrap(nodes(controller.view).first { $0 is IOSNativeNineKeyView } as? IOSNativeNineKeyView)
+    let spaceButton = try XCTUnwrap(nativeView.spaceButton as? KeyboardKeyButton)
+    let dimmedViews = nativeView.spaceCursorDimmedViews
+    XCTAssertFalse(dimmedViews.isEmpty)
+
+    let pan = DirectionalPan()
+    pan.name = "spaceCursorPan"
+    spaceButton.addGestureRecognizer(pan)
+    let selector = NSSelectorFromString("handleSpacePan:")
+    XCTAssertTrue(controller.responds(to: selector))
+
+    pan.phase = .began
+    pan.position = 0
+    controller.perform(selector, with: pan)
+    XCTAssertTrue(spaceButton.isCursorTrackpadActive, "九键空格拖动时应进入轨道板激活态")
+    XCTAssertEqual(spaceButton.accessibilityLabel, "移动光标")
+    XCTAssertEqual(spaceButton.alpha, 1.0, accuracy: 0.01)
+    for sub in dimmedViews {
+      XCTAssertLessThan(sub.alpha, 0.5, "九键空格拖动期间周围键应淡出")
+    }
+
+    pan.phase = .changed
+    pan.position = 24
+    controller.perform(selector, with: pan)
+    XCTAssertFalse(document.offsets.isEmpty, "九键拖动空格应正常移动光标")
+
+    pan.phase = .ended
+    controller.perform(selector, with: pan)
+    XCTAssertFalse(spaceButton.isCursorTrackpadActive, "松手后应退出轨道板激活态")
+    XCTAssertEqual(spaceButton.accessibilityLabel, "空格", "松手后九键空格标题应还原")
+    for sub in dimmedViews {
+      XCTAssertEqual(sub.alpha, 1.0, accuracy: 0.01, "松手后周围键透明度应完全恢复")
+    }
+  }
+
   /// 用公开代理协议记录宿主收到的位移，未合入 #9375 时明确跳过依赖的用例。
   private final class Document: NSObject, UITextDocumentProxy {
     var documentIdentifier = UUID()

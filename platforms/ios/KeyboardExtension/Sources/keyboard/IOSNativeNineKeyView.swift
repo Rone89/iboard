@@ -518,6 +518,28 @@ final class IOSNativeNineKeyView: UIView {
     if globeButton.isHidden == shown { globeButton.isHidden = !shown }
   }
 
+  /// 空格轨道板拖动期间需同步淡出并微缩放的周围视图（保留 `spaceButton` 本身聚焦高亮）。
+  var spaceCursorDimmedViews: [UIView] {
+    var views: [UIView] = [leftContainer, rightStack]
+    views.append(contentsOf: centerRows.prefix(3).map { $0 as UIView })
+    views.append(contentsOf: [spellingToggleButton, zeroButton, globeButton])
+    return views
+  }
+
+  /// 空格拖动移动光标期间显示临时标题；传入 `nil` 时按原生字距还原为「空格」。
+  func setSpaceCursorTitle(_ title: String?) {
+    guard var configuration = spaceButton.configuration else { return }
+    configuration.titleTextAttributesTransformer = nil
+    configuration.image = nil
+    if let title {
+      configuration.attributedTitle = Self.attributedTitle(title, font: keyFont(size: 13))
+    } else {
+      configuration.attributedTitle = Self.attributedTitle("空格", font: keyFont(size: 16), kern: Self.spaceLabelKern)
+    }
+    spaceButton.configuration = configuration
+    spaceButton.accessibilityLabel = title ?? "空格"
+  }
+
   /// 切换九键拼音模式与九键数字模式（保持 5×4 布局不变，仅切换按键符号、0 键显隐与无障碍提示）。
   func setNumericMode(_ numeric: Bool) {
     guard isNumericMode != numeric else { return }

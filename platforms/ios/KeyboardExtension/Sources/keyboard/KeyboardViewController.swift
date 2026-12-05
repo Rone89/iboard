@@ -7700,6 +7700,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       space.accessibilityLabel = "空格"
     }
     japaneseKeys?.setComposing(hasComposition)
+    if !cursorMovement.isActive {
+      iosNativeNineKeyView?.setSpaceCursorTitle(nil)
+    }
   }
 
   /// 空格键上的麦克风线框图标，尺寸取 Android 的 `SpaceKeyFace.MIC_DP`。
@@ -11449,10 +11452,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 14 键、18 键（全拼、双拼、五笔）的拼写是各组的组码字母（`editing_text`），读音行显示的是引擎给的读音，光标走进组码会把读音换成 `bug|ao` 这样的组码，所以与 Android 一样先结束组字（上屏首选），再移动文档光标。
       spaceDragEditsComposition = hasComposition && inputScheme.hasSpellingCaret && !typesLetterGrid
       if hasComposition && !spaceDragEditsComposition { render(session.finishComposition()) }
-      // 分离式键盘有两个空格，只给正在拖的那个换标题；结束时 updateSpaceKeyTitle 把两个都还原。
+      // 分离式键盘有两个空格，只给正在拖的那个换标题；结束时 updateSpaceKeyTitle 把两个及原生九键空格都还原。
       // 拖动时的标签单独显示、不带麦克风，与 Android 的临时空格标签一致。
-      if let space, var configuration = space.configuration {
-        configuration.title = spaceDragEditsComposition ? "移动拼音光标" : "移动光标"
+      let cursorTitle = spaceDragEditsComposition ? "移动拼音光标" : "移动光标"
+      if let native = iosNativeNineKeyView, space === native.spaceButton {
+        native.setSpaceCursorTitle(cursorTitle)
+      } else if let space, var configuration = space.configuration {
+        configuration.title = cursorTitle
         configuration.image = nil
         space.configuration = configuration
       }
@@ -11490,10 +11496,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
   }
 
-  /// 空格轨道板拖动期间适度淡出周围按键并施加轻柔压陷缩放，仅保留正在拖动的空格视觉聚焦与轨道板锁定态。
+  /// 空格轨道板拖动期间适度淡出周围按键并施加轻柔压陷缩放，仅保留正在拖动的空格视觉聚焦与轨道板锁定态（覆盖 26 键、传统九键与原生九键等全部键面）。
   private func setSpaceCursorDimmed(_ dimmed: Bool, activeSpace: KeyboardKeyButton? = nil) {
-    let targetSpace = dimmed ? (activeSpace ?? (spaceButton as? KeyboardKeyButton)) : nil
-    for key in spaceKeys.compactMap({ $0 as? KeyboardKeyButton }) {
+    let nativeSpace = iosNativeNineKeyView?.spaceButton as? KeyboardKeyButton
+    let fallbackSpace: KeyboardKeyButton? = (iosNativeNineKeyView?.isHidden == false)
+      ? (nativeSpace ?? (spaceButton as? KeyboardKeyButton))
+      : (spaceButton as? KeyboardKeyButton)
+    let targetSpace = dimmed ? (activeSpace ?? fallbackSpace) : nil
+    let allSpaces = spaceKeys.compactMap({ $0 as? KeyboardKeyButton }) + [nativeSpace].compactMap { $0 }
+    for key in allSpaces {
       key.isCursorTrackpadActive = dimmed && (key === targetSpace)
     }
     guard spaceCursorDimmed != dimmed else { return }
@@ -11502,11 +11513,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let targetTransform: CGAffineTransform = (dimmed && !UIAccessibility.isReduceMotionEnabled)
       ? CGAffineTransform(scaleX: 0.985, y: 0.985)
       : .identity
-    let rows: [UIView] = ([numberRowView, symbolExtraRowView] as [UIView?]).compactMap { $0 }
+    let rows: [UIView] = ([numberRowView, symbolExtraRowView, nineKeyContainer] as [UIView?]).compactMap { $0 }
       + letterRowViews + symbolRowViews + symbolLayerRowViews
+      + fourteenKeyRowViews + eighteenKeyRowViews + zhuyinRowViews
     let actionSiblings = (actionRow?.arrangedSubviews ?? []).filter { $0 !== spaceButton && $0 !== splitSpaceButton }
+    let nativeNineKeySiblings = iosNativeNineKeyView?.spaceCursorDimmedViews ?? []
     UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-      for view in rows + actionSiblings {
+      for view in rows + actionSiblings + nativeNineKeySiblings {
         view.alpha = targetAlpha
         view.transform = targetTransform
       }
@@ -11703,6 +11716,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let snapshot = session.handleCharacter(" ")
       render(snapshot)
       if !snapshot.isHandled { insertDirectText(" ") }
+      return
+    }
+    // 中文上屏后纯联想态（无组字）按空格与英文保持一致：收起联想条并直接插入空格，不选中首位联想词。
+    if (enginePrediction || visibleCandidatesArePrediction) && !hasComposition {
+      if enginePrediction {
+        render(session.cancel())
+      } else {
+        updateCandidateStrip(preedit: "", candidates: [])
+      }
+      insertDirectText(" ")
       return
     }
     let snapshot = commitVisibleCandidate()

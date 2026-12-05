@@ -164,6 +164,62 @@ final class NextWordPredictionTests: XCTestCase {
     XCTAssertFalse(buttons.close || buttons.expand || buttons.divider)
   }
 
+  /// 中文纯联想态（无组字）下轻点键盘空格键应与英文联想保持一致：收起联想并插入空格，不选中首位联想词。
+  func testSpaceDuringChinesePredictionInsertsSpaceWithoutSelectingFirstPrediction() throws {
+    let previous = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = previous }
+    InputSchemePreference.scheme = .quanpin
+
+    final class RecordingProxy: NSObject, UITextDocumentProxy {
+      var documentIdentifier = UUID()
+      var insertions: [String] = []
+      var documentContextBeforeInput: String? { "你" }
+      var documentContextAfterInput: String? { nil }
+      var selectedText: String? { nil }
+      var documentInputMode: UITextInputMode? { nil }
+      var hasText: Bool { true }
+      func insertText(_ text: String) { insertions.append(text) }
+      func deleteBackward() {}
+      func adjustTextPosition(byCharacterOffset offset: Int) {}
+      func setMarkedText(_ text: String, selectedRange: NSRange) {}
+      func unmarkText() {}
+    }
+
+    let proxy = RecordingProxy()
+    let selector = #selector(getter: UIInputViewController.textDocumentProxy)
+    let inherited = try XCTUnwrap(class_getInstanceMethod(UIInputViewController.self, selector))
+    let original = method_getImplementation(inherited)
+    let block: @convention(block) (AnyObject) -> AnyObject = { _ in proxy }
+    let replacement = imp_implementationWithBlock(block)
+    if !class_addMethod(KeyboardViewController.self, selector, replacement, method_getTypeEncoding(inherited)) {
+      method_setImplementation(try XCTUnwrap(class_getInstanceMethod(KeyboardViewController.self, selector)), replacement)
+    }
+    defer {
+      if let own = class_getInstanceMethod(KeyboardViewController.self, selector) {
+        method_setImplementation(own, original)
+      }
+      imp_removeBlock(replacement)
+    }
+
+    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    defer { controller.viewDidDisappear(false) }
+
+    controller.render(try bridge.snapshot(from: try Self.predictionFixture(flag: "true")))
+    controller.view.layoutIfNeeded()
+
+    let spaceKey = try XCTUnwrap(Self.nodes(controller.view).first { $0.accessibilityIdentifier == "spaceKey" } as? UIButton)
+    spaceKey.sendActions(for: .primaryActionTriggered)
+
+    XCTAssertEqual(proxy.insertions, [" "], "中文联想态按空格应直接插入空格，不应选中首位联想词「们」")
+  }
+
   private static func nodes(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(nodes) }
 
   /// host-api 上屏后联想的 View JSON：没有预编辑、拼写和读音，候选带身份；`flag` 为 nil 时不写 `prediction`。
