@@ -2943,13 +2943,30 @@ final class KeyLayoutStyleTests: XCTestCase {
     }
     controller.view.layoutIfNeeded()
 
-    // 收起态（候选词上方直接展示候选拼音条）：未选拼音前 lo 不得误高亮；点底部「选拼音」选中 lo 后，候选栏首位切为 lo 读音字而非「口」；点退格恢复未高亮。
+    // 收起态（候选词上方直接展示候选拼音条）：未选拼音前 lo 不得误高亮；单音节轻点「选拼音」不误锁，滑动「选拼音」选中 lo 后候选栏首位切为 lo 读音字而非「口」；点退格恢复未高亮。
     let topSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     XCTAssertTrue(shown(topSpellingBar))
     let collapsedInitial = descendants(topSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
     XCTAssertEqual(collapsedInitial.first?.configuration?.title, "lo")
     XCTAssertTrue(collapsedInitial.allSatisfy { !$0.isSelected }, "收起态未选拼音前 lo 不得误高亮")
-    try button("iosNativeNineKeySpelling", in: controller).sendActions(for: .primaryActionTriggered)
+    let spellingBtn = try button("iosNativeNineKeySpelling", in: controller)
+    let spellingSelector = NSSelectorFromString("handleNineKeySpellingPan:")
+    final class LocalSpellingPan: UIPanGestureRecognizer {
+      var phase: UIGestureRecognizer.State = .possible
+      var x: CGFloat = 0
+      override var state: UIGestureRecognizer.State { get { phase } set { phase = newValue } }
+      override func translation(in view: UIView?) -> CGPoint { CGPoint(x: x, y: 0) }
+      override func velocity(in view: UIView?) -> CGPoint { CGPoint(x: 240, y: 0) }
+    }
+    let collapsedPan = LocalSpellingPan()
+    collapsedPan.name = "nineKeySpellingPan"
+    spellingBtn.addGestureRecognizer(collapsedPan)
+    collapsedPan.phase = .began; collapsedPan.x = 0
+    controller.perform(spellingSelector, with: collapsedPan)
+    collapsedPan.phase = .changed; collapsedPan.x = 24
+    controller.perform(spellingSelector, with: collapsedPan)
+    collapsedPan.phase = .ended
+    controller.perform(spellingSelector, with: collapsedPan)
     controller.view.layoutIfNeeded()
     let collapsedAfterLo = descendants(topSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
     XCTAssertEqual(collapsedAfterLo.filter(\.isSelected).compactMap { $0.configuration?.title }, ["lo"])
@@ -2994,8 +3011,16 @@ final class KeyLayoutStyleTests: XCTestCase {
       initialButtons.allSatisfy { !$0.isSelected && $0.configuration?.background.backgroundColor == .clear },
       "未选中 lo 时不得把 lo 画成选中高亮容器")
 
-    // 首次按「选拼音」真正选中 lo：顶栏仅 lo 高亮，只出 lo 读音的单字（如 咯/囖/啰）
-    cycleButton.sendActions(for: .primaryActionTriggered)
+    // 展开态横向滑动「选拼音」真正选中 lo：顶栏仅 lo 高亮，只出 lo 读音的单字（如 咯/囖/啰）
+    let panelPan = LocalSpellingPan()
+    panelPan.name = "nineKeySpellingPan"
+    cycleButton.addGestureRecognizer(panelPan)
+    panelPan.phase = .began; panelPan.x = 0
+    controller.perform(spellingSelector, with: panelPan)
+    panelPan.phase = .changed; panelPan.x = 24
+    controller.perform(spellingSelector, with: panelPan)
+    panelPan.phase = .ended
+    controller.perform(spellingSelector, with: panelPan)
     controller.view.layoutIfNeeded()
     let afterLo = visibleSpellingButtons()
     XCTAssertEqual(afterLo.filter(\.isSelected).compactMap { $0.configuration?.title }, ["lo"])

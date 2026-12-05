@@ -1022,6 +1022,7 @@
 		C5113452ACAE71C1665EACA7 /* AppNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FEA3249112BAD489652BD99 /* AppNavigation.swift */; };
 		C515FF6BEDB4DFB7A9E75728 /* CloudSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2553CFA247A85DED74EC90F /* CloudSync.swift */; };
 		C54E0D63405A3CE89839E5A6 /* PairedPunctuationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 430CEF9F25B7660AE6166101 /* PairedPunctuationPolicy.swift */; };
+		C5DBA307454486AA9A86598E /* NativeSkinStudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 011FD48974E1026C340CF243 /* NativeSkinStudioTests.swift */; };
 		C5E456C0F2A36B00C15FB721 /* SettingsDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63D9E02FC594E5917E0DCD63 /* SettingsDesign.swift */; };
 		C60957CB0572070224533D51 /* CandidatePanelTransitionController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AD0BE072A2556791816496A /* CandidatePanelTransitionController.swift */; };
 		C628CEDCA606A8562E6DCE19 /* CandidateStripRowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6C73ED8C2CF0724F527F0D6 /* CandidateStripRowTests.swift */; };
@@ -1311,6 +1312,7 @@
 		FF1818EC41EBBEF4FB50232F /* MetasequoiaTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F03A68AA9F5CC4B135BEAD1 /* MetasequoiaTheme.swift */; };
 		FF54B8AC64127407336F27E6 /* KeyboardIconPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = B063B1760382A73A3B650384 /* KeyboardIconPaths.swift */; };
 		FF834C95C1D01DF89F5F19DB /* BackendCommunityResourceClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7FA6A2465AAF8B5759E2157 /* BackendCommunityResourceClient.swift */; };
+		FF8A9702B45336656470E5AC /* NativeSkinStudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D0407A745FFB22D2758E927 /* NativeSkinStudioView.swift */; };
 		FFB9B1C427032C4E50C3DFD5 /* KeyboardTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 268C07E14E8904421A470FCC /* KeyboardTheme.swift */; };
 		FFF62F9326C22CC657FA217A /* IOSResourcePackDownload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22D630ABE061BC4F6C621106 /* IOSResourcePackDownload.swift */; };
 /* End PBXBuildFile section */
@@ -1381,6 +1383,7 @@
 /* Begin PBXFileReference section */
 		00E85789EA19D3907FAA0C8A /* PersonalDictionaryStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalDictionaryStoreTests.swift; sourceTree = "<group>"; };
 		011C4FBDC81E473AA36023F6 /* AsynchronousLetterInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AsynchronousLetterInputTests.swift; sourceTree = "<group>"; };
+		011FD48974E1026C340CF243 /* NativeSkinStudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSkinStudioTests.swift; sourceTree = "<group>"; };
 		012742117C737E324CEAD81A /* BackspaceSwipeDeleteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackspaceSwipeDeleteTests.swift; sourceTree = "<group>"; };
 		0146BFD678E30F01D26C80F8 /* sentence-model-Apache-2.0.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "sentence-model-Apache-2.0.txt"; sourceTree = "<group>"; };
 		01D5C080EC1AAF97F3A2693A /* WAVPCMExtractorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WAVPCMExtractorTests.swift; sourceTree = "<group>"; };
@@ -1496,6 +1499,7 @@
 		2A7F8933677814FA11B2E430 /* KeyboardAIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardAIService.swift; sourceTree = "<group>"; };
 		2B4AB9546334C6C2278949DE /* DictionarySnapshotQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DictionarySnapshotQueueTests.swift; sourceTree = "<group>"; };
 		2B7ADA6A964F03595EE175C6 /* GoogleSignIn-Dependencies.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "GoogleSignIn-Dependencies.txt"; sourceTree = "<group>"; };
+		2D0407A745FFB22D2758E927 /* NativeSkinStudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSkinStudioView.swift; sourceTree = "<group>"; };
 		2D7C0956C2183B09335BD442 /* KeyboardSkinTrial.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardSkinTrial.swift; sourceTree = "<group>"; };
 		2DDC085E013555DC6ABB2004 /* EnglishSuggestionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnglishSuggestionPolicy.swift; sourceTree = "<group>"; };
 		2DFE17ED3E9DB00FB995626A /* StatisticsAchievements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatisticsAchievements.swift; sourceTree = "<group>"; };
@@ -2096,6 +2100,7 @@
 				554DF108CE1D88971DE22972 /* CommunitySkinTrialView.swift */,
 				B249F70169DFCEB2B819CCF6 /* CommunityUnseenItems.swift */,
 				B13D513386E7FBA1868D7A85 /* CustomSkinEditorView.swift */,
+				2D0407A745FFB22D2758E927 /* NativeSkinStudioView.swift */,
 				AA4DF64DBA4E83E11DF1882F /* SkinCommunityView.swift */,
 			);
 			path = community;
@@ -3231,6 +3236,7 @@
 				618A24F0ED0F6C887ABEBC68 /* KeyboardSkinTests.swift */,
 				685BE6AFE6198B61D33EB140 /* KeyboardSkinTrialTests.swift */,
 				F982C925445372025F6E0BC2 /* LongEnglishCandidateTests.swift */,
+				011FD48974E1026C340CF243 /* NativeSkinStudioTests.swift */,
 				75C1FF3113D3D2E64FBF8F3D /* SharedThemeTestSupport.swift */,
 				488B833986CE8AAD950359C9 /* SkinCommunityAccountTests.swift */,
 				F2134ADB15FD507683C832FF /* SkinCommunityTests.swift */,
@@ -3958,6 +3964,7 @@
 				3779D525B9020247AB817BDF /* MetasequoiaInputSessionBridge.swift in Sources */,
 				FF1818EC41EBBEF4FB50232F /* MetasequoiaTheme.swift in Sources */,
 				0197A005AD149E2B2AE79D9B /* MorePanelFoldTests.swift in Sources */,
+				C5DBA307454486AA9A86598E /* NativeSkinStudioTests.swift in Sources */,
 				2D57808EFA5CE226199A1AB7 /* NextWordPredictionPreference.swift in Sources */,
 				D32B682349AB8AB97334061E /* NextWordPredictionTests.swift in Sources */,
 				E15BF05A27C7C9B96CD673EC /* NineKeyGlideTraceBridge.swift in Sources */,
@@ -4826,6 +4833,7 @@
 				76E0714F0583DF3A437D73AE /* MetasequoiaImeApp.swift in Sources */,
 				9444AEA990CC78F76BFD5054 /* MetasequoiaInputSessionBridge.swift in Sources */,
 				9804D17EE0E0071706ACD3C2 /* MetasequoiaTheme.swift in Sources */,
+				FF8A9702B45336656470E5AC /* NativeSkinStudioView.swift in Sources */,
 				56800239675F17C082423585 /* NextWordPredictionPreference.swift in Sources */,
 				4AB30E8070FE25B374B8C8D8 /* NineKeyGlideTraceRecorder.swift in Sources */,
 				B2C942A06D6BD291EBA08C60 /* NineKeyGlideTraceView.swift in Sources */,

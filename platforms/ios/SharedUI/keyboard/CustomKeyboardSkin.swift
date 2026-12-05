@@ -35,16 +35,78 @@ struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
   var photoPosition: Double?
   /// 为 `true` 时保留键帽与前景色，将键盘底板与候选栏背景交给系统 Liquid Glass 透出。
   var usesSystemBackdrop: Bool? = nil
+  /// 为 `true` 时跟随系统浅/深色原生键盘配色与液态玻璃材质，并叠加透明度、圆角、行距、高度与候选栏等定制参数。
+  var followsNativePalette: Bool? = nil
+  /// 皮肤覆盖的行距（`4.0...14.0` pt）；为 `nil` 时跟随全局布局设置。
+  var rowSpacing: Double? = nil
+  /// 皮肤覆盖的键距（`2.0...10.0` pt）；为 `nil` 时跟随全局布局设置。
+  var keySpacing: Double? = nil
+  /// 皮肤覆盖的键盘高度增减（`-12.0...48.0` pt）；为 `nil` 时跟随全局布局设置。
+  var heightAdjustment: Double? = nil
+  /// 皮肤覆盖的首选候选词标识样式（`CandidateSelectionStyle.rawValue`）。
+  var candidateSelectionStyle: String? = nil
+  /// 皮肤覆盖的圆角底色候选胶囊配色模式（`CandidateCapsuleColorMode.rawValue`）。
+  var candidateCapsuleColorMode: String? = nil
+  /// 皮肤覆盖的首选候选词高亮色（24 位 RGB）；为 `nil` 时跟随当前皮肤强调色或全局设置。
+  var candidateSelectionColor: UInt32? = nil
+  /// 皮肤覆盖的候选词隔断样式（`CandidateDividerStyle.rawValue`）。
+  var candidateDividerStyle: String? = nil
+  /// 皮肤覆盖的候选栏缩放比例（`0.85...1.25`）。
+  var candidateBarScale: Double? = nil
+  /// 皮肤覆盖的候选栏底板不透明度（`0.0...1.0`，`0` 或 `nil` 保持原生通透底板）。
+  var candidateBarOpacity: Double? = nil
+
+  /// 是否动态跟随系统浅/深色原生配色。
+  var usesDynamicNativePalette: Bool {
+    followsNativePalette == true
+  }
 
   /// 判断是否启用系统透底背板；同时兼容早先未带该字段的旧版 `"iOS 原生"` 与 `"iOS 原生（深色）"` 模板数据。
   var usesNativeSystemBackdrop: Bool {
     if let usesSystemBackdrop { return usesSystemBackdrop }
+    if followsNativePalette == true { return true }
     guard photo == nil, gradientEnd == nil, pattern == 0 else { return false }
     let isLegacyLight = background == 0xE1E4E8 && keyBackground == 0xFDFEFF && accent == 0x0A5DC8
     let isLegacyDark = background == 0x1C1C1E && keyBackground == 0x434344 && accent == 0x8CC2FF
     return isLegacyLight || isLegacyDark
   }
 
+  /// 基于 iOS 原生 Liquid Glass 皮肤创建默认起始配置，供原生皮肤工坊进一步调节并生成新皮肤。
+  static func nativeBase() -> CustomKeyboardSkin {
+    var skin = CustomKeyboardSkin()
+    skin.background = 0xE1E4E8
+    skin.keyBackground = 0xFDFEFF
+    skin.keyForeground = 0x1A1A1A
+    skin.accent = 0x0A5DC8
+    skin.actionBackground = 0x0088FF
+    skin.cornerRadius = Double(SystemKeyboardTokens.cornerRadius)
+    skin.borderWidth = 0
+    skin.shadow = 0
+    skin.keyShape = .rounded
+    skin.keyMaterial = .flat
+    skin.keyOpacity = 0.75
+    skin.usesSystemBackdrop = true
+    skin.followsNativePalette = true
+    return skin.normalized
+  }
+
+  /// 将皮肤自带的候选栏样式、胶囊底色、高亮色与隔断覆盖叠加到全局配置上；未设置的项保持全局设置不变。
+  func applyingCandidateOverrides(to base: CandidateSelectionConfiguration) -> CandidateSelectionConfiguration {
+    var result = base
+    if let raw = candidateSelectionStyle, let style = CandidateSelectionStyle(rawValue: raw) {
+      result.style = style
+    }
+    if let raw = candidateCapsuleColorMode, let mode = CandidateCapsuleColorMode(rawValue: raw) {
+      result.capsuleColorMode = mode
+    }
+    if let rgb = candidateSelectionColor {
+      result.colorHex = String(format: "#%06X", rgb & 0xFFFFFF)
+    }
+    if let raw = candidateDividerStyle, let divider = CandidateDividerStyle(rawValue: raw) {
+      result.dividerStyle = divider
+    }
+    return result
+  }
 
   var normalized: Self {
     var result = self
@@ -62,6 +124,15 @@ struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
     result.patternOpacity = patternOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...0.5) : 0.15 }
     result.photoShade = photoShade.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...0.8) : 0.25 }
     result.photoPosition = photoPosition.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...1) : 0.5 }
+    result.rowSpacing = rowSpacing.map { $0.isFinite ? SharedNumber.clamped($0, to: 4...14) : 10 }
+    result.keySpacing = keySpacing.map { $0.isFinite ? SharedNumber.clamped($0, to: 2...10) : 6 }
+    result.heightAdjustment = heightAdjustment.map { $0.isFinite ? SharedNumber.clamped($0, to: -12...48) : 0 }
+    result.candidateSelectionStyle = candidateSelectionStyle.flatMap { CandidateSelectionStyle(rawValue: $0)?.rawValue }
+    result.candidateCapsuleColorMode = candidateCapsuleColorMode.flatMap { CandidateCapsuleColorMode(rawValue: $0)?.rawValue }
+    result.candidateSelectionColor = candidateSelectionColor.map { $0 & 0xFFFFFF }
+    result.candidateDividerStyle = candidateDividerStyle.flatMap { CandidateDividerStyle(rawValue: $0)?.rawValue }
+    result.candidateBarScale = candidateBarScale.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.85...1.25) : 1.0 }
+    result.candidateBarOpacity = candidateBarOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...1) : 0 }
     if let photo, photo.count > 512_000 { result.photo = nil }
     result.pattern = (0...3).contains(pattern) ? pattern : 0
     return result
@@ -145,7 +216,7 @@ enum CustomKeyboardSkinStore {
   }
 }
 
-struct SavedKeyboardSkin: Codable, Identifiable, Equatable {
+struct SavedKeyboardSkin: Codable, Identifiable, Equatable, Hashable {
   var id = UUID()
   var name: String
   var design: CustomKeyboardSkin

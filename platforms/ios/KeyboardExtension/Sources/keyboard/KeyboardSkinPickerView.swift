@@ -335,9 +335,9 @@ final class KeyboardSkinMiniature: UIView {
       let surface = SkinKeySurfaceView(frame: CGRect(origin: .zero, size: frame.size))
       surface.design = design
       surface.scale = 1
-      surface.fillColor = key.fill == .action
-        ? CustomKeyboardSkin.color(design.actionBackground)
-        : CustomKeyboardSkin.color(design.keyBackground).withAlphaComponent(design.keyOpacity ?? 1)
+      surface.fillColor = (key.fill == .action ? skin.actionBackground : skin.keyBackground)
+        .resolvedColor(with: traitCollection)
+      surface.borderColor = skin.borderColor.resolvedColor(with: traitCollection)
       context.saveGState()
       context.translateBy(x: frame.minX, y: frame.minY)
       surface.draw(surface.bounds)

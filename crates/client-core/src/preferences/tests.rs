@@ -4638,6 +4638,17 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
         photo: Some("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into()),
         photo_shade: Some(0.8),
         photo_position: Some(1.0),
+        uses_system_backdrop: Some(true),
+        follows_native_palette: Some(true),
+        row_spacing: Some(8.5),
+        key_spacing: Some(5.0),
+        height_adjustment: Some(16.0),
+        candidate_selection_style: Some("capsule".into()),
+        candidate_capsule_color_mode: Some("tint".into()),
+        candidate_selection_color: Some(0x1D6BF3),
+        candidate_divider_style: Some("dot".into()),
+        candidate_bar_scale: Some(1.15),
+        candidate_bar_opacity: Some(0.65),
     };
     let preferences = Preferences {
         global_theme: crate::theme::GlobalTheme::Custom,
@@ -4652,6 +4663,17 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
     let value = serde_json::to_value(&saved.preferences.custom_theme.keyboard).unwrap();
     assert_eq!(value["keyBackground"], 0x291E40);
     assert_eq!(value["keyShape"], "pebble");
+    assert_eq!(value["usesSystemBackdrop"], true);
+    assert_eq!(value["followsNativePalette"], true);
+    assert_eq!(value["rowSpacing"], 8.5);
+    assert_eq!(value["keySpacing"], 5.0);
+    assert_eq!(value["heightAdjustment"], 16.0);
+    assert_eq!(value["candidateSelectionStyle"], "capsule");
+    assert_eq!(value["candidateCapsuleColorMode"], "tint");
+    assert_eq!(value["candidateSelectionColor"], 0x1D6BF3);
+    assert_eq!(value["candidateDividerStyle"], "dot");
+    assert_eq!(value["candidateBarScale"], 1.15);
+    assert_eq!(value["candidateBarOpacity"], 0.65);
     assert!(value.get("key_background").is_none());
 
     for invalid in [
@@ -4665,6 +4687,42 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
         },
         TouchKeyboardSkinDesign {
             key_opacity: Some(0.24),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            row_spacing: Some(15.0),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            key_spacing: Some(1.5),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            height_adjustment: Some(50.0),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_selection_style: Some("glow".into()),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_capsule_color_mode: Some("rainbow".into()),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_selection_color: Some(0x1000000),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_divider_style: Some("dash".into()),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_bar_scale: Some(1.5),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            candidate_bar_opacity: Some(1.2),
             ..TouchKeyboardSkinDesign::default()
         },
         TouchKeyboardSkinDesign {

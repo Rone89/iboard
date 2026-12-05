@@ -1,0 +1,203 @@
+import ObjectiveC.runtime
+import UIKit
+import XCTest
+
+@MainActor
+final class NativeSkinStudioTests: XCTestCase {
+  private var savedTheme: String!
+  private var savedCustomThemeDoc: Any?
+  private var savedGlobalThemeDoc: Any?
+  private var savedLayoutGeometry: KeyboardGeometry!
+  private var savedHeightAdjustment: Double = 0
+
+  override func setUp() {
+    super.setUp()
+    enableAllInputSchemes()
+    savedTheme = GlobalThemePreference.selected
+    let doc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    savedGlobalThemeDoc = doc?["global_theme"]
+    savedCustomThemeDoc = doc?["custom_theme"]
+    savedLayoutGeometry = KeyboardLayoutPreference.geometry
+    savedHeightAdjustment = KeyboardLayoutPreference.heightAdjustment
+  }
+
+  override func tearDown() {
+    let globalTheme = savedGlobalThemeDoc
+    let customTheme = savedCustomThemeDoc
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc["global_theme"] = globalTheme
+      doc["custom_theme"] = customTheme
+    }
+    if let doc = MetasequoiaInputSessionBridge.loadSharedPreferences() {
+      GlobalThemePreference.mirror(doc)
+      KeyboardTheme.reload(doc)
+    }
+    KeyboardLayoutPreference.keySpacing = savedLayoutGeometry.keySpacing
+    KeyboardLayoutPreference.rowSpacing = savedLayoutGeometry.rowSpacing
+    KeyboardLayoutPreference.heightAdjustment = savedHeightAdjustment
+    super.tearDown()
+  }
+
+  func testNativeBaseDefaultsAndNormalizationBounds() {
+    let base = CustomKeyboardSkin.nativeBase()
+    XCTAssertEqual(base.usesSystemBackdrop, true)
+    XCTAssertEqual(base.followsNativePalette, true)
+    XCTAssertTrue(base.usesDynamicNativePalette)
+    XCTAssertTrue(base.usesNativeSystemBackdrop)
+    XCTAssertEqual(base.keyOpacity ?? 0, 0.75, accuracy: 0.001)
+    XCTAssertEqual(base.cornerRadius, Double(SystemKeyboardTokens.cornerRadius), accuracy: 0.001)
+
+    var dirty = base
+    dirty.keyOpacity = 0.05
+    dirty.cornerRadius = 99
+    dirty.rowSpacing = 1
+    dirty.keySpacing = 50
+    dirty.heightAdjustment = 200
+    dirty.candidateSelectionStyle = "invalid-style"
+    dirty.candidateCapsuleColorMode = "unknown"
+    dirty.candidateDividerStyle = "dash"
+    dirty.candidateBarScale = 2.5
+    dirty.candidateBarOpacity = -0.3
+    dirty.candidateSelectionColor = 0xFF123456
+
+    let normalized = dirty.normalized
+    XCTAssertEqual(normalized.keyOpacity ?? 0, 0.25, accuracy: 0.001)
+    XCTAssertEqual(normalized.cornerRadius, 20.0, accuracy: 0.001)
+    XCTAssertEqual(normalized.rowSpacing ?? 0, 4.0, accuracy: 0.001)
+    XCTAssertEqual(normalized.keySpacing ?? 0, 10.0, accuracy: 0.001)
+    XCTAssertEqual(normalized.heightAdjustment ?? 0, 48.0, accuracy: 0.001)
+    XCTAssertNil(normalized.candidateSelectionStyle)
+    XCTAssertNil(normalized.candidateCapsuleColorMode)
+    XCTAssertNil(normalized.candidateDividerStyle)
+    XCTAssertEqual(normalized.candidateBarScale ?? 0, 1.25, accuracy: 0.001)
+    XCTAssertEqual(normalized.candidateBarOpacity ?? -1, 0.0, accuracy: 0.001)
+    XCTAssertEqual(normalized.candidateSelectionColor, 0x123456)
+  }
+
+  func testDynamicNativePaletteAdaptsLightAndDarkAndRespectsKeyOpacity() {
+    var design = CustomKeyboardSkin.nativeBase()
+    design.keyOpacity = 0.45
+    design.candidateSelectionColor = 0xE63946
+    let theme = KeyboardTheme.designed(design)
+
+    XCTAssertTrue(theme.drawsNativeBackground)
+    XCTAssertTrue(theme.followsNativePalette)
+
+    let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+    let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+    let lightKey = theme.keyBackground.resolvedColor(with: lightTraits)
+    let darkKey = theme.keyBackground.resolvedColor(with: darkTraits)
+
+    var lr: CGFloat = 0, lg: CGFloat = 0, lb: CGFloat = 0, la: CGFloat = 0
+    var dr: CGFloat = 0, dg: CGFloat = 0, db: CGFloat = 0, da: CGFloat = 0
+    XCTAssertTrue(lightKey.getRed(&lr, green: &lg, blue: &lb, alpha: &la))
+    XCTAssertTrue(darkKey.getRed(&dr, green: &dg, blue: &db, alpha: &da))
+    XCTAssertEqual(la, 0.45, accuracy: 0.01, "浅色键帽应按 keyOpacity 绘制")
+    XCTAssertEqual(da, 0.45, accuracy: 0.01, "深色键帽应按 keyOpacity 绘制")
+    XCTAssertGreaterThan(lr, 0.95, "浅色原生键帽应偏白")
+    XCTAssertLessThan(dr, 0.40, "深色原生键帽应为深灰")
+
+    XCTAssertEqual(CustomKeyboardSkin.rgb(theme.candidateAccent), 0xE63946, "自定义首选高亮色应覆盖 candidateAccent")
+  }
+
+  func testCandidateOverridesAndStripBackgroundOpacity() {
+    var design = CustomKeyboardSkin.nativeBase()
+    design.candidateSelectionStyle = CandidateSelectionStyle.rope.rawValue
+    design.candidateCapsuleColorMode = CandidateCapsuleColorMode.tint.rawValue
+    design.candidateSelectionColor = 0x2A9D8F
+    design.candidateDividerStyle = CandidateDividerStyle.dot.rawValue
+
+    let merged = design.applyingCandidateOverrides(to: CandidateSelectionConfiguration.default)
+    XCTAssertEqual(merged.style, .rope)
+    XCTAssertEqual(merged.capsuleColorMode, .tint)
+    XCTAssertEqual(merged.colorHex, "#2A9D8F")
+    XCTAssertEqual(merged.dividerStyle, .dot)
+
+    // 候选栏底板透明度：0 保持原生通透（nativeBackgroundFill），0.6 绘制半透明底板
+    design.candidateBarOpacity = 0.0
+    let clearFill = KeyboardViewController.stripBackground(.designed(design), palette: nil)
+    XCTAssertEqual(clearFill.cgColor.alpha, KeyboardTheme.nativeBackgroundFillAlpha, accuracy: 0.01)
+
+    design.candidateBarOpacity = 0.6
+    let frostedFill = KeyboardViewController.stripBackground(.designed(design), palette: nil)
+    let resolvedFrosted = frostedFill.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light))
+    XCTAssertEqual(resolvedFrosted.cgColor.alpha, 0.6, accuracy: 0.02)
+  }
+
+  func testSharedPreferencesRoundTripPreservesAllNativeStudioFields() throws {
+    var design = CustomKeyboardSkin.nativeBase()
+    design.keyOpacity = 0.55
+    design.cornerRadius = 15.0
+    design.borderWidth = 1.0
+    design.shadow = 0.15
+    design.rowSpacing = 7.5
+    design.keySpacing = 4.5
+    design.heightAdjustment = 24.0
+    design.candidateSelectionStyle = CandidateSelectionStyle.outline.rawValue
+    design.candidateCapsuleColorMode = CandidateCapsuleColorMode.tint.rawValue
+    design.candidateSelectionColor = 0x3A86FF
+    design.candidateDividerStyle = CandidateDividerStyle.line.rawValue
+    design.candidateBarScale = 1.15
+    design.candidateBarOpacity = 0.50
+
+    XCTAssertTrue(GlobalThemePreference.apply(design), "Rust 共享偏好文档应接受全部原生皮肤定制字段")
+    let reloaded = KeyboardTheme.reload(MetasequoiaInputSessionBridge.loadSharedPreferences())
+    let roundTripped = try XCTUnwrap(reloaded.design)
+
+    XCTAssertEqual(roundTripped.usesSystemBackdrop, true)
+    XCTAssertEqual(roundTripped.followsNativePalette, true)
+    XCTAssertEqual(roundTripped.keyOpacity ?? 0, 0.55, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.cornerRadius, 15.0, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.borderWidth, 1.0, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.shadow, 0.15, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.rowSpacing ?? 0, 7.5, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.keySpacing ?? 0, 4.5, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.heightAdjustment ?? 0, 24.0, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.candidateSelectionStyle, CandidateSelectionStyle.outline.rawValue)
+    XCTAssertEqual(roundTripped.candidateCapsuleColorMode, CandidateCapsuleColorMode.tint.rawValue)
+    XCTAssertEqual(roundTripped.candidateSelectionColor, 0x3A86FF)
+    XCTAssertEqual(roundTripped.candidateDividerStyle, CandidateDividerStyle.line.rawValue)
+    XCTAssertEqual(roundTripped.candidateBarScale ?? 0, 1.15, accuracy: 0.001)
+    XCTAssertEqual(roundTripped.candidateBarOpacity ?? 0, 0.50, accuracy: 0.001)
+  }
+
+  func testKeyboardControllerAppliesCustomHeightAndRestoresGlobalHeightOnNativeSwitch() throws {
+    KeyboardLayoutPreference.heightAdjustment = 0
+    XCTAssertTrue(GlobalThemePreference.save(GlobalThemeCatalog.nativeId))
+
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    defer { controller.viewDidDisappear(false) }
+
+    let baselineHeight = controller.preferredContentSize.height
+
+    var tallDesign = CustomKeyboardSkin.nativeBase()
+    tallDesign.heightAdjustment = 26.0
+    tallDesign.keySpacing = 4.0
+    tallDesign.cornerRadius = 16.0
+    tallDesign.candidateBarOpacity = 0.55
+    XCTAssertTrue(GlobalThemePreference.apply(tallDesign))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    let heightOnlyDelta = controller.preferredContentSize.height - baselineHeight
+    XCTAssertEqual(heightOnlyDelta, 26.0, accuracy: 1.0, "切换到仅高度覆盖的定制皮肤后键盘高度应同步增加 26pt")
+
+    // 再叠加行距覆盖 12pt：行距增量应进一步反映在键盘总高度上
+    tallDesign.rowSpacing = 12.0
+    XCTAssertTrue(GlobalThemePreference.apply(tallDesign))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    XCTAssertGreaterThan(controller.preferredContentSize.height, baselineHeight + 26.0, "叠加更大行距后总高度应继续增加")
+
+    // 切回内置原生皮肤后，高度自动回退至全局基准高度，不污染全局高度设置
+    XCTAssertTrue(GlobalThemePreference.save(GlobalThemeCatalog.nativeId))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.preferredContentSize.height, baselineHeight, accuracy: 1.0, "切回原生皮肤后应恢复全局高度")
+    XCTAssertEqual(KeyboardLayoutPreference.heightAdjustment, 0, accuracy: 0.01, "全局高度偏好不得被皮肤覆盖污染")
+  }
+}

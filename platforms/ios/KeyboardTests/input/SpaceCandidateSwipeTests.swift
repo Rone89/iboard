@@ -1,7 +1,6 @@
 import ObjectiveC.runtime
 import UIKit
 import XCTest
-@testable import MSIMEKeyboardExtension
 
 @MainActor
 final class SpaceCandidateSwipeTests: XCTestCase {
@@ -104,6 +103,27 @@ final class SpaceCandidateSwipeTests: XCTestCase {
     XCTAssertEqual(SpaceCandidateSwipePolicy.steppedSpellingIndex(current: 2, delta: -1, count: 4), 1)
     XCTAssertEqual(SpaceCandidateSwipePolicy.steppedSpellingIndex(current: 0, delta: -1, count: 4), 0)
     XCTAssertEqual(SpaceCandidateSwipePolicy.steppedSpellingIndex(current: 3, delta: 1, count: 4), 3)
+
+    // 多音节点击「选拼音」确认判定：仅在未锁数字大于目标音节位数时确认锁定，单音节返回 nil。
+    let items = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "ni", raw: "ni", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mi", raw: "mi", engineIndex: 1),
+    ]
+    XCTAssertNil(SpaceCandidateSwipePolicy.confirmMultiSyllableSpellingTarget(
+      in: items, currentDisplayed: 1, unlockedDigits: 2, lockedSegmentCount: 0, reading: "mi"),
+      "单音节 64（未锁 2 位 == mi 长度 2）不应确认锁定")
+    XCTAssertEqual(SpaceCandidateSwipePolicy.confirmMultiSyllableSpellingTarget(
+      in: items, currentDisplayed: 1, unlockedDigits: 5, lockedSegmentCount: 0, reading: "mi'hao"),
+      items[1],
+      "多音节 64426 已滑选 mi 时点击应确认高亮项 mi")
+    XCTAssertEqual(SpaceCandidateSwipePolicy.confirmMultiSyllableSpellingTarget(
+      in: items, currentDisplayed: nil, unlockedDigits: 5, lockedSegmentCount: 0, reading: "mi'hao"),
+      items[1],
+      "多音节未手动滑选时点击应优先确认与当前读音首段匹配的项")
+    XCTAssertNil(SpaceCandidateSwipePolicy.confirmMultiSyllableSpellingTarget(
+      in: [NineKeySpellingCyclePolicy.DisplayedItem(title: "hao", raw: "hao", engineIndex: 0)],
+      currentDisplayed: 0, unlockedDigits: 3, lockedSegmentCount: 1, reading: "mi'hao"),
+      "锁定前段后仅剩最后单音节 426（未锁 3 位 == hao 长度 3）不应再次锁定")
   }
 
   // MARK: - 26 键与九键控制器端到端集成测试
@@ -319,6 +339,99 @@ final class SpaceCandidateSwipeTests: XCTestCase {
 
     spaceButton.sendActions(for: .primaryActionTriggered)
     XCTAssertEqual(proxy.insertions, [secondWord], "九键轻点空格应上屏刚才滑选的第 2 个候选词")
+  }
+
+  func testNineKeySpellingButtonSwipesEvenWhenSpaceSwipeDisabledAndTapConfirmsOnlyMultiSyllable() throws {
+    KeyboardLayoutPreference.spaceSwipeCandidate = false
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    })
+    let (controller, _) = try makeController()
+    let nativeView = try XCTUnwrap(nodes(controller.view).first { $0 is IOSNativeNineKeyView } as? IOSNativeNineKeyView)
+    let spellingButton = nativeView.spellingToggleButton
+    let topSpellingBar = try XCTUnwrap(nodes(controller.view).first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
+    let lockedBubble = try XCTUnwrap(nodes(topSpellingBar).first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble" })
+    let lockedLabel = try XCTUnwrap(nodes(topSpellingBar).first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix" } as? UILabel)
+
+    // 1. 单音节 64：关闭空格滑选开关后，「选拼音」仍支持左右滑切拼音；但轻点「选拼音」不应锁定收起拼音条
+    for d in [6, 4] {
+      try XCTUnwrap(nativeView.digitButtons[d]).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    let spellingPan = SimulatedPan()
+    spellingPan.name = "nineKeySpellingPan"
+    spellingButton.addGestureRecognizer(spellingPan)
+    let spellingSelector = NSSelectorFromString("handleNineKeySpellingPan:")
+    XCTAssertTrue(controller.gestureRecognizerShouldBegin(spellingPan), "关闭空格滑选候选词开关后，九键「选拼音」仍应支持滑动切拼音")
+
+    spellingPan.phase = .began; spellingPan.position = 0; spellingPan.velocityX = 240
+    controller.perform(spellingSelector, with: spellingPan)
+    spellingPan.phase = .changed; spellingPan.position = 48
+    controller.perform(spellingSelector, with: spellingPan)
+    spellingPan.phase = .ended
+    controller.perform(spellingSelector, with: spellingPan)
+    controller.view.layoutIfNeeded()
+
+    // 单音节下点按「选拼音」不锁定进气泡
+    spellingButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(lockedBubble.isHidden, "单音节 64 点击「选拼音」不应误锁定进入气泡")
+
+    // 清空上一轮单音节组字（避免把 64 的浏览态带进下一轮），从头输入多音节 64426
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+
+    // 2. 输入多音节 64426：先滑动切到第 2 个候选拼音，再轻点「选拼音」确认锁定并切到下一音节
+    for d in [6, 4, 4, 2, 6] {
+      try XCTUnwrap(nativeView.digitButtons[d]).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(lockedBubble.isHidden, "刚输入多音节 64426 时气泡应隐藏")
+
+    spellingPan.phase = .began; spellingPan.position = 0; spellingPan.velocityX = 240
+    controller.perform(spellingSelector, with: spellingPan)
+    spellingPan.phase = .changed; spellingPan.position = 24
+    controller.perform(spellingSelector, with: spellingPan)
+    spellingPan.phase = .changed; spellingPan.position = 48
+    controller.perform(spellingSelector, with: spellingPan)
+    let browsedTitle = try XCTUnwrap(spellingButton.accessibilityLabel)
+    spellingPan.phase = .ended
+    controller.perform(spellingSelector, with: spellingPan)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(lockedBubble.isHidden, "滑动原地浏览阶段不应提前锁定气泡")
+
+    // 多音节时点击「选拼音」确认当前滑选拼音
+    spellingButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(lockedBubble.isHidden, "多音节点击「选拼音」应正式锁定当前候选拼音进入气泡")
+    XCTAssertEqual(lockedLabel.text, browsedTitle, "锁定气泡应显示刚才滑选确认的音节")
+
+    // 锁定首音节后，顶栏应切换出剩余 426 的候选拼音（如 hao/gao）
+    let remainingTitles = nodes(topSpellingBar)
+      .compactMap { $0 as? UIButton }
+      .filter { !$0.isHidden }
+      .compactMap { $0.configuration?.title }
+    XCTAssertFalse(remainingTitles.isEmpty, "确认锁定首音节后顶栏应切到下一音节候选拼音")
+    XCTAssertTrue(remainingTitles.contains { $0 == "hao" || $0 == "gao" || $0 == "han" }, "剩余 426 应展示对应音节：\(remainingTitles)")
+
+    // 此时仅剩最后单音节 426，再次点击「选拼音」不应再把最后单音节锁进气泡隐藏拼音条
+    spellingButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedLabel.text, browsedTitle, "最后单音节点击「选拼音」不应继续追加锁定")
+
+    // 3. 验证多音节不先滑选、直接点击「选拼音」也能锁定当前首选音节并切到下一音节
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    for d in [6, 4, 4, 2, 6] {
+      try XCTUnwrap(nativeView.digitButtons[d]).sendActions(for: .primaryActionTriggered)
+    }
+    controller.view.layoutIfNeeded()
+    spellingButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(lockedBubble.isHidden, "多音节直接点击「选拼音」应确认锁定当前首选首段音节")
+    XCTAssertEqual(lockedLabel.text, "ni", "64426 直接点击「选拼音」应锁定首选首段 ni")
   }
 
   // MARK: - 测试辅助

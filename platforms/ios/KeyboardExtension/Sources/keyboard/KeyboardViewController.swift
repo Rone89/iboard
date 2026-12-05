@@ -1431,7 +1431,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     glideTypingEnabled = KeyboardLayoutPreference.glideTyping
     bilingualGlideEnabled = KeyboardLayoutPreference.bilingualGlide
     candidateTransitionStyle = CandidateTransitionPreference.style
-    let latestSelectionConfig = CandidateSelectionPreference.current
+    let latestSelectionConfig = resolvedCandidateSelectionConfig(for: KeyboardTheme.current)
     let latestSpellingSelectionConfig = SpellingSelectionPreference.current
     if latestSelectionConfig != candidateSelectionConfig || latestSpellingSelectionConfig != spellingSelectionConfig {
       candidateSelectionConfig = latestSelectionConfig
@@ -2136,7 +2136,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           return
         }
         guard self.hasComposition, !self.currentNineKeySpellings.isEmpty, !self.visibleCandidates.isEmpty else { return }
-        self.cycleNineKeySpelling()
+        self.confirmMultiSyllableNineKeySpelling()
       },
       onNumericDigitTap: { [weak self] digit in
         guard let self else { return }
@@ -8329,8 +8329,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     refreshPronunciationTable(force: forcePronunciationCheck)
     let lines = currentGlossLines()
     let tablet = formFactor == .tablet
-    // 「候选栏大小」连同字号一起缩放候选栏（#10137），字号倍数在这里乘上它，下游画字的地方不用再管。
-    let barScale = CandidateFontPreference.barScale(in: session.sharedPreferences)
+    // 「候选栏大小」连同字号一起缩放候选栏（#10137），皮肤显式指定缩放倍数时优先采用皮肤值，切回无覆盖皮肤自动还原全局设置。
+    let barScale = KeyboardTheme.current.design?.candidateBarScale.map { CGFloat($0) }
+      ?? CandidateFontPreference.barScale(in: session.sharedPreferences)
     let candidateScale = CandidateFontPreference.candidateScale(in: session.sharedPreferences, tablet: tablet) * barScale
     let preeditScale = CandidateFontPreference.preeditScale(in: session.sharedPreferences, tablet: tablet) * barScale
     let families = CandidateFontPreference.families(in: session.sharedPreferences)
@@ -9534,11 +9535,25 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return topRowHeightChanged
   }
 
-  /// 在当前九键候选拼音列表里原地循环切换到下一项（不提前锁定跳段，不展开面板）。
-  private func cycleNineKeySpelling() {
+  /// 九键点击「选拼音」：多音节时确认锁定当前高亮（或首段）候选拼音并切到剩余音节；单音节不误锁，交由左右滑动原地切换。
+  private func confirmMultiSyllableNineKeySpelling() {
     guard hasComposition, !currentNineKeySpellings.isEmpty else { return }
     let displayedItems = visibleTopBarNineKeySpellings
     guard !displayedItems.isEmpty else { return }
+    let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+    let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
+    let lockedSegments = NineKeySpellingCyclePolicy.lockedSegments(
+      preedit: currentNineKeyPreedit,
+      editingText: currentNineKeyEditingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
+    let unlockedDigits = NineKeySpellingCyclePolicy.unlockedDigitCount(
+      preedit: currentNineKeyPreedit,
+      editingText: currentNineKeyEditingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    )
     let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }
     let rawSelected = NineKeySpellingCyclePolicy.selectedIndex(
       in: currentNineKeySpellings,
@@ -9549,12 +9564,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       in: displayedItems,
       rawSelectedIndex: rawSelected,
       rawSpellings: currentNineKeySpellings)
-    if let nextDisplayed = NineKeySpellingCyclePolicy.nextIndex(
-      in: displayedItems.map(\.raw),
-      currentSelected: currentDisplayed),
-      displayedItems.indices.contains(nextDisplayed) {
-      browseVisibleNineKeySpelling(at: UInt(displayedItems[nextDisplayed].engineIndex))
-    }
+    guard let target = SpaceCandidateSwipePolicy.confirmMultiSyllableSpellingTarget(
+      in: displayedItems,
+      currentDisplayed: currentDisplayed,
+      unlockedDigits: unlockedDigits,
+      lockedSegmentCount: lockedSegments.count,
+      reading: currentNineKeyReading
+    ) else { return }
+    chooseVisibleNineKeySpelling(at: UInt(target.engineIndex))
   }
 
   /// 九键面板两栏里的按键。选拼音、退格、筛选都会让 Engine 换一代候选，`refreshCandidatePanelAnnotations` 按新的一代重建面板，面板不关。
@@ -9580,7 +9597,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
         return
       }
-      cycleNineKeySpelling()
+      confirmMultiSyllableNineKeySpelling()
     case .delete:
       // 笔画模式下先删笔画，删完了才删拼音。
       if nineKeyPanelStrokeMode && !currentNineKeyStrokes.isEmpty {
@@ -9969,7 +9986,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let keySpacing = effectiveKeySpacing
     let rowSpacing = keyRowSpacing
     let nativeNineRowSpacing = effectiveIOSNativeNineKeyRowSpacing
-    iosNativeNineKeyView?.applySpacing(row: nativeNineRowSpacing, key: layout.keySpacing)
+    iosNativeNineKeyView?.applySpacing(row: nativeNineRowSpacing, key: keySpacing)
     updateLetterRowInsets()
     guard appliedLayout != layout || appliedEffectiveRowSpacing != rowSpacing || appliedEffectiveKeySpacing != keySpacing else { return }
     appliedLayout = layout
@@ -9985,8 +10002,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 侧边数字键盘的行距和键距与九宫格相同，三行才逐行对得齐。
     oneHandSidePadGrid.spacing = rowSpacing
     oneHandSidePadStack.spacing = rowSpacing
-    strokeKeys?.applySpacing(row: rowSpacing, key: layout.keySpacing)
-    iosNativeNineKeyView?.applySpacing(row: nativeNineRowSpacing, key: layout.keySpacing)
+    strokeKeys?.applySpacing(row: rowSpacing, key: keySpacing)
+    iosNativeNineKeyView?.applySpacing(row: nativeNineRowSpacing, key: keySpacing)
     nineKeyHeight.constant = rowSpacing * 2
     japaneseHeight?.constant = Self.japaneseKeyBlockHeight
     // 分几步拼出来：写成一个长的 + 表达式时，CI 上的编译器会在类型推断上超时。
@@ -11340,7 +11357,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if gestureRecognizer is EighteenKeySwipeGestureRecognizer { return typesEighteenKeyShuangpin && !showsSymbols }
     if gestureRecognizer.name == "nineKeyDigitHold" { return !showsSymbols && !glideActive && !anySwipeSelectionActive }
     if gestureRecognizer.name == "nineKeySpellingPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
-      guard spaceSwipeCandidateEnabled, !cursorMovement.isActive, !anySwipeSelectionActive,
+      guard !cursorMovement.isActive, !anySwipeSelectionActive,
             !glideActive, canSwipeNineKeySpelling else { return false }
       let velocity = pan.velocity(in: view)
       return velocity.x.isFinite && velocity.y.isFinite && abs(velocity.x) > abs(velocity.y)
@@ -11502,7 +11519,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if !nineKeyQuickSymbols.isEmpty { return nineKeyQuickSymbols.count >= 2 }
     guard hasComposition, inputScheme.isMandarinNineKey, !nineKeyPanelStrokeMode else { return false }
     if let native = iosNativeNineKeyView, !native.isHidden, native.isNumericMode { return false }
-    return visibleTopBarNineKeySpellings.count >= 2
+    return !visibleTopBarNineKeySpellings.isEmpty
   }
 
   private func installNineKeySpellingPan(on button: UIButton) {
@@ -14347,6 +14364,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       if surface.design != design { surface.design = design }
       let fill = configuration.background.backgroundColor ?? skin.keyBackground
       if surface.fillColor != fill { surface.fillColor = fill }
+      let stroke = skin.borderColor
+      if surface.borderColor != stroke { surface.borderColor = stroke }
       configuration.background.customView = surface
       configuration.background.backgroundColor = .clear
       configuration.background.cornerRadius = 0
@@ -14440,8 +14459,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     formFactor == .phone && (letterRowViews.first?.isHidden == false || (showsSymbols && usesPhoneLetterBaseLayout))
   }
 
-  /// 当前样式与设备下实际生效的水平键距：Lokey 样式在用户未改动默认 6pt 时采用 Lokey 分档键距（竖屏 6.25pt / 横屏 7pt）。
+  /// 当前样式与设备下实际生效的水平键距：皮肤显式覆盖优先，其次 Lokey 分档键距或全局键距。
   private var effectiveKeySpacing: CGFloat {
+    if let override = KeyboardTheme.current.design?.keySpacing {
+      return CGFloat(override)
+    }
     let stored = KeyboardLayoutPreference.keySpacing
     if lokeyStyleActive && abs(stored - 6.0) < 0.05 {
       return currentLokeyMetrics.horizontalGap
@@ -14449,8 +14471,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return CGFloat(stored)
   }
 
-  /// 当前设备形态与方向下生效的排距：Lokey 样式在用户未改动默认 10pt 时采用 Lokey 分档排距（10.5 / 11 / 7pt），其余沿用标准规则。
+  /// 当前设备形态与方向下生效的排距：皮肤显式覆盖优先，其次 Lokey 分档排距或全局排距。
   private var keyRowSpacing: CGFloat {
+    if let override = KeyboardTheme.current.design?.rowSpacing {
+      return CGFloat(KeyboardLayoutPreference.effectiveRowSpacing(rowSpacing: override, tablet: formFactor == .tablet, landscape: isLandscape))
+    }
     let stored = KeyboardLayoutPreference.rowSpacing
     if lokeyStyleActive && abs(stored - KeyboardLayoutPreference.defaultRowSpacing) < 0.05 {
       return currentLokeyMetrics.verticalGap
@@ -14475,8 +14500,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         && inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative)
   }
 
-  /// 九键「iOS 原生」视图在手机竖屏且用户未改排距默认值时采用实测原生 7 pt 行距，用户显式调过排距时尊重用户设置。
+  /// 九键「iOS 原生」视图在皮肤指定行距时优先跟随皮肤，否则在手机竖屏且用户未改排距默认值时采用实测原生 7 pt 行距。
   private var effectiveIOSNativeNineKeyRowSpacing: CGFloat {
+    if let override = KeyboardTheme.current.design?.rowSpacing {
+      return CGFloat(override)
+    }
     let stored = KeyboardLayoutPreference.rowSpacing
     if formFactor == .phone && !isLandscape && abs(stored - KeyboardLayoutPreference.defaultRowSpacing) < 0.05 {
       return IOSNativeNineKeyView.nativeRowSpacing
@@ -14598,10 +14626,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       || zhuyinRowViews.first?.isHidden == false
   }
 
+  /// 实际生效的键盘高度微调：当前皮肤定义了独立高度覆盖时优先采用，切回无覆盖皮肤时自动还原全局高度。
+  private var effectiveKeyboardHeightAdjustment: CGFloat {
+    if let override = KeyboardTheme.current.design?.heightAdjustment {
+      return CGFloat(override)
+    }
+    return sharedKeyboardHeightAdjustment
+  }
+
   /// 计算键盘根视图的目标高度（扣除当前设备形态的上下内边距），确保多余宿主高度不会把按钮撑大。
   private func expectedKeyboardRootHeight(for visiblePreferred: CGFloat) -> CGFloat {
     let padding = currentKeyboardPadding
-    return max(120, visiblePreferred + sharedKeyboardHeightAdjustment - padding.top - padding.bottom)
+    return max(120, visiblePreferred + effectiveKeyboardHeightAdjustment - padding.top - padding.bottom)
   }
 
   /// 键盘视图的高度：键盘本身（默认高度加用户的高度调整），再加键盘调整的底部抬高与兜底 `heightNudge`，
@@ -14610,7 +14646,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let visiblePreferred = preferredKeyboardHeight
     let expectedRootHeight = expectedKeyboardRootHeight(for: visiblePreferred)
     let nudge = topBandCoordinator?.heightGuard.heightNudge ?? 0
-    let adjustedHeight = visiblePreferred + sharedKeyboardHeightAdjustment + keyboardFrame.bottomLift + nudge
+    let adjustedHeight = visiblePreferred + effectiveKeyboardHeightAdjustment + keyboardFrame.bottomLift + nudge
     if keyboardHeightConstraint?.constant != adjustedHeight { keyboardHeightConstraint?.constant = adjustedHeight }
     if let maxRootHeight = keyboardRootMaxHeightConstraint, abs(maxRootHeight.constant - expectedRootHeight) > 0.01 {
       maxRootHeight.constant = expectedRootHeight
@@ -14664,7 +14700,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     coordinator.expectedHeightsForEarlyCheck = { [weak self] in
       guard let self else { return [] }
-      let extra = self.sharedKeyboardHeightAdjustment + self.keyboardFrame.bottomLift
+      let extra = self.effectiveKeyboardHeightAdjustment + self.keyboardFrame.bottomLift
       return [
         self.preferredKeyboardHeight + extra,
         self.preferredKeyboardHeight(forHostTopPadding: 0) + extra,
@@ -15460,9 +15496,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return candidateCanvasSkin?.panelLoaded == true ? .clear : Self.stripBackground(skin, palette: candidatePalette)
   }
 
+  /// 将皮肤自带的候选栏样式覆盖合并到全局候选标识配置上。
+  private func resolvedCandidateSelectionConfig(for skin: KeyboardTheme) -> CandidateSelectionConfiguration {
+    let base = CandidateSelectionPreference.current
+    guard let design = skin.design else { return base }
+    return design.applyingCandidateOverrides(to: base)
+  }
+
   /// The top row sits straight on the keyboard in the design (dc.html `mobCands`, the 48px row); the desktop palette brings its own surface, and a keyboard design keeps a veil of its key fill so the candidates stay legible over a photo or pattern.
   static func stripBackground(_ skin: KeyboardTheme, palette: CandidatePalette?) -> UIColor {
     if let palette { return palette.surface }
+    if let opacity = skin.design?.candidateBarOpacity {
+      if opacity > 0.01 {
+        return skin.opaqueKeyBackground.withAlphaComponent(CGFloat(opacity))
+      }
+      return skin.drawsNativeBackground ? skin.nativeBackgroundFill : .clear
+    }
     // 把背景交给系统底板的皮肤（「原生」、「跟随系统」及启用系统透底的自定义模板）始终优先返回几乎透明的
     // `nativeBackgroundFill`，避免被自定义设计分支盖上一层 0.6 透明度的色条；同时留 1% 填充维持触摸命中（#10173）。
     if skin.drawsNativeBackground { return skin.nativeBackgroundFill }
@@ -15476,6 +15525,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let lokeyVisual = usesLokeyKeycapStyle
     let reskinsKeys = !onlyIfChanged || appliedKeySkin != skin || appliedLokeyKeycapStyle != lokeyVisual
       || (view.window != nil && (keySkinNeedsWindowPass || appliedKeySkinTraits != traitCollection))
+    let latestSelectionConfig = resolvedCandidateSelectionConfig(for: skin)
+    if latestSelectionConfig != candidateSelectionConfig {
+      candidateSelectionConfig = latestSelectionConfig
+    }
     if reskinsKeys {
       handwritingView?.canvas.setNeedsDisplay()
       replyModel.objectWillChange.send()
@@ -15483,7 +15536,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     candidatePalette = currentCandidatePalette()
     refreshCandidatePalette()
     candidateButtonStyleRevision &+= 1
-    if reskinsKeys { recolorKeys(skin, recolorTree: recolorBuiltKeys) }
+    if reskinsKeys {
+      recolorKeys(skin, recolorTree: recolorBuiltKeys)
+      applyLayoutPreferences()
+      applyCandidateGlossLayout()
+      updatePreferredKeyboardHeight()
+    }
     styleReturnKey()
     styleShiftKeys()
     updateLanguageModeButton()

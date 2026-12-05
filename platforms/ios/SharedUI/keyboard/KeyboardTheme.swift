@@ -138,6 +138,8 @@ struct KeyboardTheme: Equatable {
   var isCustom: Bool { id == GlobalThemeCatalog.customId }
   /// 「原生」皮肤：画系统键盘的 token，背景交给系统键盘底板。
   var isNative: Bool { id == GlobalThemeCatalog.nativeId }
+  /// 基于原生皮肤派生的自定义皮肤：配色动态跟随系统浅/深色原生 token，但透明度、圆角、间距、高度与候选栏由设计决定。
+  var followsNativePalette: Bool { design?.usesDynamicNativePalette == true }
   /// 原生皮肤在 iOS 26 起画的扁平按键：字母键和功能键同色、没有底边阴影、圆角更大。
   private var drawsLiquidGlassKeys: Bool { isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard }
   /// 键盘是否把背景交给系统底板：原生皮肤、默认「跟随系统」（`design == nil`）、经典兜底，以及显式或按模板签名启用系统透底的自定义设计都为 `true`。
@@ -163,10 +165,10 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 按键弹出气泡的填充底色：原生皮肤在深色下使用 KeyboardKit `11.2.4` 标准不透明深灰 `#6B6B6B`，浅色保持不透明 `#FDFEFF`，确保气泡清晰浮于半透明键帽之上；其余主题沿用 `opaqueKeyBackground`。
+  /// 按键弹出气泡的填充底色：原生皮肤及基于原生派生的皮肤在深色下使用 `#6B6B6B`，浅色保持不透明 `#FDFEFF`，确保气泡清晰浮于半透明键帽之上；其余主题沿用 `opaqueKeyBackground`。
   var calloutBackground: UIColor {
     let opaque = opaqueKeyBackground
-    guard isNative else { return opaque }
+    guard isNative || followsNativePalette else { return opaque }
     let appearance = self.appearance
     return UIColor { traits in
       if Self.isDark(traits, appearance) {
@@ -176,9 +178,9 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 按键弹出气泡的细边描边：原生皮肤在深色气泡（`#6B6B6B`）下用轻微亮边、浅色用轻微暗边；其余主题沿用 `hairline`。
+  /// 按键弹出气泡的细边描边：原生皮肤及基于原生派生的皮肤在深色气泡（`#6B6B6B`）下用轻微亮边、浅色用轻微暗边；其余主题沿用 `hairline`。
   var calloutBorder: UIColor {
-    guard isNative else { return hairline }
+    guard isNative || followsNativePalette else { return hairline }
     let appearance = self.appearance
     return UIColor { traits in
       Self.isDark(traits, appearance)
@@ -202,11 +204,20 @@ struct KeyboardTheme: Equatable {
   }
 
   var background: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.background }
     if let design { return CustomKeyboardSkin.color(design.background) }
     return drawnPalette?.background ?? (isNative ? SystemKeyboardTokens.background : NativeKeyboardTokens.background)
   }
   /// Letter keys and the space bar (`kb.key`).
   var keyBackground: UIColor {
+    if followsNativePalette {
+      let alpha = CGFloat(design?.keyOpacity ?? 0.75)
+      return UIColor { traits in
+        traits.userInterfaceStyle == .dark
+          ? UIColor(red: 0x52 / 255.0, green: 0x52 / 255.0, blue: 0x54 / 255.0, alpha: alpha)
+          : UIColor(red: 0xFD / 255.0, green: 0xFE / 255.0, blue: 1.0, alpha: alpha)
+      }
+    }
     if let design { return CustomKeyboardSkin.color(design.keyBackground).withAlphaComponent(CGFloat(design.keyOpacity ?? 1)) }
     return drawnPalette?.key ?? (isNative ? SystemKeyboardTokens.key : NativeKeyboardTokens.key)
   }
@@ -216,31 +227,37 @@ struct KeyboardTheme: Equatable {
     return drawnPalette?.functionKey ?? (isNative ? SystemKeyboardTokens.functionKey : NativeKeyboardTokens.functionKey)
   }
   var keyForeground: UIColor {
+    if followsNativePalette { return NativeKeyboardTokens.text }
     if let design { return CustomKeyboardSkin.color(design.keyForeground) }
     return drawnPalette?.text ?? NativeKeyboardTokens.text
   }
   /// Key hints, the space bar label, candidate numbers (`kb.sub`).
   var secondary: UIColor {
-    drawnPalette?.secondary ?? (design.map { CustomKeyboardSkin.color($0.keyForeground).withAlphaComponent(0.6) } ?? NativeKeyboardTokens.secondary)
+    if followsNativePalette { return NativeKeyboardTokens.secondary }
+    return drawnPalette?.secondary ?? (design.map { CustomKeyboardSkin.color($0.keyForeground).withAlphaComponent(0.6) } ?? NativeKeyboardTokens.secondary)
   }
   /// 主题强调色：提示和开启态标记；候选条首选的字色另见 `candidateAccent`。
   var accent: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.accent }
     if let design { return CustomKeyboardSkin.color(design.accent) }
     return drawnPalette?.accent ?? (isNative ? SystemKeyboardTokens.accent : NativeKeyboardTokens.accent)
   }
-  /// 候选条首选（空格会上屏的那个）的字色：配色给了 `candidateAccent` 时用它（跟随系统的季节配色和经典兜底，浅色加深到 WCAG AA），否则就是 `accent`；没有配色的经典兜底用 `NativeKeyboardTokens.candidateAccent`。
+  /// 候选条首选（空格会上屏的那个）的字色：设计指定候选高亮色时优先采用，否则按配色或原生系统强调色取值。
   var candidateAccent: UIColor {
+    if let rgb = design?.candidateSelectionColor { return CustomKeyboardSkin.color(rgb) }
     if design != nil { return accent }
     if let palette = drawnPalette { return palette.candidateAccent ?? palette.accent }
     return isNative ? SystemKeyboardTokens.accent : NativeKeyboardTokens.candidateAccent
   }
-  /// 回车键使用主题强调色；原生皮肤对齐 iOS 原生蓝色，键盘设计使用自己的操作色。
+  /// 回车键使用主题强调色；原生皮肤与原生派生皮肤对齐 iOS 原生蓝色，自定义配色皮肤使用自己的操作色。
   var actionBackground: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.actionBackground }
     if let design { return CustomKeyboardSkin.color(design.actionBackground) }
     return drawnPalette?.accent ?? (isNative ? SystemKeyboardTokens.actionBackground : NativeKeyboardTokens.accent)
   }
-  /// `actionBackground` 上的文字：原生皮肤固定使用白色，其余皮肤沿用配色或对比度计算。
+  /// `actionBackground` 上的文字：原生与原生派生皮肤固定使用白色，其余皮肤沿用配色或对比度计算。
   var actionForeground: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.actionForeground }
     if let design { return CustomKeyboardSkin.color(CustomKeyboardSkin.readableText(on: design.actionBackground)) }
     if let palette = drawnPalette { return palette.onAccent }
     if isNative { return SystemKeyboardTokens.actionForeground }
@@ -248,6 +265,7 @@ struct KeyboardTheme: Equatable {
   }
   /// 画在 `accent` 填充上的图形，例如语音面板的麦克风：配色自己的 `on_accent`；键盘设计时为其主色上可读的文字色；经典主色上与 `actionForeground` 一样用白或黑。
   var onAccent: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.onAccent }
     if let design { return CustomKeyboardSkin.color(CustomKeyboardSkin.readableText(on: design.accent)) }
     if let palette = drawnPalette { return palette.onAccent }
     if isNative { return SystemKeyboardTokens.onAccent }
@@ -255,6 +273,7 @@ struct KeyboardTheme: Equatable {
   }
   /// 作为浅色调的主题主色：凡是有配色的主题，浅色下透明度 `22`、深色下 `40`（即设计稿的 `accentSoft`，与 Android 的 `KeyboardSkin` 一致）；什么都没解析出来时为经典的 `.14` / `.26` 绿色；键盘设计时为其主色的 20%。它是候选栏 `selected` 槽位的兜底。
   var accentSoft: UIColor {
+    if followsNativePalette { return SystemKeyboardTokens.accentSoft }
     if design != nil { return accent.withAlphaComponent(0.2) }
     guard let palette = drawnPalette else { return isNative ? SystemKeyboardTokens.accentSoft : NativeKeyboardTokens.accentSoft }
     // 尽量用共享或静态颜色：候选栏配色会做相等比较，而新建的动态颜色永远不等于另一个颜色。
@@ -274,7 +293,7 @@ struct KeyboardTheme: Equatable {
   /// 分隔线、虚线辅助线、未激活的页码圆点和未选中的圆环（设计稿的 `kbHair`）：深色键盘上为白色 .14，浅色键盘上为黑色 .12。主题在深色模式下、固定深色外观下，或属于 `darkSurfaceIds` 时算深色；键盘设计在背景相对亮度低于 0.5 时算深色。
   var hairline: UIColor {
     let light = UIColor(white: 0, alpha: 0.12), dark = UIColor(white: 1, alpha: 0.14)
-    if let design { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
+    if let design, !followsNativePalette { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
     let alwaysDark = Self.darkSurfaceIds.contains(id), appearance = self.appearance
     return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
   }
@@ -282,14 +301,14 @@ struct KeyboardTheme: Equatable {
   /// 滑行输入轨迹的半透明浅灰填充：浅色模式压低不透明度（`white: 0.68, alpha: 0.32`）避免在纯白键帽上发灰发重、遮挡字符；深色模式、固定深色外观与深色皮肤采用更亮的半透银灰（`white: 0.74, alpha: 0.42`），兼顾轻盈透感与轨迹可读性。
   var glideTrailColor: UIColor {
     let light = UIColor(white: 0.68, alpha: 0.32), dark = UIColor(white: 0.74, alpha: 0.42)
-    if let design { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
+    if let design, !followsNativePalette { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
     let alwaysDark = Self.darkSurfaceIds.contains(id), appearance = self.appearance
     return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
   }
 
-  /// 工具栏 logo 的圆底：当前皮肤的强调色混入键盘底色；原生皮肤保留系统 token。
+  /// 工具栏 logo 的圆底：当前皮肤的强调色混入键盘底色；原生及原生派生皮肤保留系统 token。
   var logoCircle: UIColor {
-    if isNative { return SystemKeyboardTokens.logoCircle }
+    if isNative || followsNativePalette { return SystemKeyboardTokens.logoCircle }
     return UIColor { traits in
       AppThemePalette.mix(accent.resolvedColor(with: traits), Self.isDark(traits, appearance) ? 22 : 14,
                           background.resolvedColor(with: traits))
@@ -297,7 +316,7 @@ struct KeyboardTheme: Equatable {
   }
   /// 圆底里的 logo 图形随皮肤强调色着色，白色笔画保持原样。
   var logoMark: UIColor {
-    if isNative { return SystemKeyboardTokens.logoMark }
+    if isNative || followsNativePalette { return SystemKeyboardTokens.logoMark }
     return UIColor { traits in
       AppThemePalette.mix(accent.resolvedColor(with: traits), 82, .black)
     }
@@ -317,6 +336,7 @@ struct KeyboardTheme: Equatable {
   var borderWidth: CGFloat { design.map { CGFloat($0.borderWidth) } ?? 0 }
   var borderColor: UIColor {
     if let rgb = design?.customBorderColor { return CustomKeyboardSkin.color(rgb) }
+    if followsNativePalette { return hairline }
     return accent.withAlphaComponent(0.28)
   }
   /// 按键投影，含透明度：优先用设计自带的，否则为按键边缘 `0 1px 0 rgba(38,62,44,.3)`（浅色）和 `rgba(0,0,0,.55)`（深色）（`NativeKeyboardTokens.keyShadowColor`）。绘制类按键单元格的面板会连同 `shadowOffset` 和 `shadowRadius` 一起复用它。

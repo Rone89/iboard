@@ -1,0 +1,607 @@
+import SwiftUI
+import UIKit
+
+/// 基于系统原生皮肤进行精细微调并生成新皮肤的专属定制页面。
+/// 所有参数均保存在新皮肤的 `CustomKeyboardSkin` 中，切换回内置原生或其他皮肤时自动还原全局布局与候选栏设置。
+struct NativeSkinStudioView: View {
+  /// 传入已有皮肤时进入二次编辑模式，可原地覆盖更新或另存为新皮肤。
+  var editingSkin: SavedKeyboardSkin? = nil
+  var onSaved: (() -> Void)? = nil
+
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var systemColorScheme
+
+  @State private var design: CustomKeyboardSkin
+  @State private var previewNineKey = InputSchemePreference.scheme.isMandarinNineKey
+  @State private var previewDark: Bool? = nil
+  @State private var showSavePrompt = false
+  @State private var saveName = ""
+  @State private var saveAsNewCopy = false
+  @State private var statusMessage: String? = nil
+  @State private var statusIsError = false
+  @State private var showLibraryFullAlert = false
+
+  init(editingSkin: SavedKeyboardSkin? = nil, onSaved: (() -> Void)? = nil) {
+    self.editingSkin = editingSkin
+    self.onSaved = onSaved
+    _design = State(initialValue: (editingSkin?.design ?? CustomKeyboardSkin.nativeBase()).normalized)
+  }
+
+  private var resolvedPreviewScheme: ColorScheme {
+    if let previewDark { return previewDark ? .dark : .light }
+    return systemColorScheme
+  }
+
+  private var followsNativePalette: Bool {
+    design.followsNativePalette ?? false
+  }
+
+  private var effectiveKeyOpacity: Double {
+    design.keyOpacity ?? (followsNativePalette ? 0.75 : 1.0)
+  }
+
+  private var effectiveCandidateBarOpacity: Double {
+    design.candidateBarOpacity ?? 0.0
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      previewDeck
+      ScrollView {
+        VStack(alignment: .leading, spacing: 24) {
+          if let statusMessage {
+            Text(statusMessage)
+              .font(.system(size: 13))
+              .foregroundStyle(statusIsError ? MetasequoiaTheme.danger : MetasequoiaTheme.accent)
+              .padding(.horizontal, 20)
+              .accessibilityIdentifier("nativeSkinStudioStatus")
+          }
+          keyAppearanceGroup
+          geometryGroup
+          candidateBarGroup
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 32)
+      }
+    }
+    .background(MetasequoiaTheme.canvas.ignoresSafeArea())
+    .navigationTitle(editingSkin == nil ? "基于原生定制皮肤" : "编辑皮肤")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        HStack(spacing: 12) {
+          Button("重置") {
+            withAnimation(.easeInOut(duration: 0.18)) {
+              design = CustomKeyboardSkin.nativeBase()
+              statusMessage = nil
+            }
+          }
+          .font(.system(size: 15))
+          .accessibilityIdentifier("nativeSkinResetButton")
+
+          Button(editingSkin == nil ? "生成皮肤" : "保存") {
+            prepareSave(asNew: editingSkin == nil)
+          }
+          .font(.system(size: 15, weight: .semibold))
+          .accessibilityIdentifier("nativeSkinSaveButton")
+        }
+      }
+    }
+    .alert(saveAsNewCopy ? "生成新皮肤" : "保存皮肤修改", isPresented: $showSavePrompt) {
+      TextField("输入皮肤名称", text: $saveName)
+      Button("取消", role: .cancel) {}
+      Button("保存并应用") {
+        commitSave(asNew: saveAsNewCopy)
+      }
+      if editingSkin != nil && !saveAsNewCopy {
+        Button("另存为新皮肤") {
+          commitSave(asNew: true)
+        }
+      }
+    } message: {
+      Text("保存后会出现在「皮肤 → 我的」与键盘换肤面板中，并立即应用到键盘。")
+    }
+    .alert("皮肤库已满", isPresented: $showLibraryFullAlert) {
+      Button("好", role: .cancel) {}
+    } message: {
+      Text("本机最多保存 12 套自定义皮肤，请先在「我的」里长按删除一套后再新建。")
+    }
+  }
+
+  // MARK: - 实时预览区
+
+  private var previewDeck: some View {
+    VStack(spacing: 10) {
+      HStack(spacing: 8) {
+        previewPill(title: "26 键", active: !previewNineKey) { previewNineKey = false }
+          .accessibilityIdentifier("nativeSkinPreview26")
+        previewPill(title: "9 键", active: previewNineKey) { previewNineKey = true }
+          .accessibilityIdentifier("nativeSkinPreview9")
+        Spacer()
+        previewPill(title: "浅色", active: resolvedPreviewScheme == .light) { previewDark = false }
+          .accessibilityIdentifier("nativeSkinPreviewLight")
+        previewPill(title: "深色", active: resolvedPreviewScheme == .dark) { previewDark = true }
+          .accessibilityIdentifier("nativeSkinPreviewDark")
+      }
+      .padding(.horizontal, 16)
+
+      ZStack {
+        // 模拟系统桌面透底层，便于直观看出按键透明度与候选栏底板透明度的通透变化。
+        LinearGradient(
+          colors: resolvedPreviewScheme == .dark
+            ? [Color(red: 0.10, green: 0.14, blue: 0.22), Color(red: 0.16, green: 0.12, blue: 0.20)]
+            : [Color(red: 0.80, green: 0.87, blue: 0.96), Color(red: 0.92, green: 0.86, blue: 0.90)],
+          startPoint: .topLeading,
+          endPoint: .bottomTrailing
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+        KeyboardSkinPreview(
+          skin: .designed(design),
+          nineKey: previewNineKey,
+          topStrip: .candidates
+        )
+        .environment(\.colorScheme, resolvedPreviewScheme)
+        .padding(4)
+      }
+      .padding(.horizontal, 12)
+    }
+    .padding(.top, 8)
+    .padding(.bottom, 12)
+    .background(MetasequoiaTheme.surface.opacity(0.65))
+    .overlay(alignment: .bottom) {
+      DesignDivider(leading: 0)
+    }
+  }
+
+  private func previewPill(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      DesignPillLabel(title: title, style: active ? .filled : .neutral, size: .compact)
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: - 按键外观
+
+  private var keyAppearanceGroup: some View {
+    DesignGroup(
+      title: "按键外观",
+      info: "以系统原生液态玻璃键盘为基底，调整按键不透明度、圆角、边框与阴影。"
+    ) {
+      StudioSliderRow(
+        title: "按键不透明度",
+        valueText: "\(Int((effectiveKeyOpacity * 100).rounded()))%",
+        value: Binding(
+          get: { effectiveKeyOpacity },
+          set: { design.keyOpacity = $0 }
+        ),
+        range: 0.25...1.0,
+        step: 0.05,
+        identifier: "nativeSkinKeyOpacitySlider"
+      )
+      DesignDivider()
+      StudioSliderRow(
+        title: "按键圆角",
+        valueText: String(format: "%.1f pt", design.cornerRadius),
+        value: Binding(
+          get: { design.cornerRadius },
+          set: { design.cornerRadius = $0 }
+        ),
+        range: 0...20,
+        step: 0.5,
+        identifier: "nativeSkinCornerRadiusSlider"
+      )
+      DesignDivider()
+      StudioSliderRow(
+        title: "按键边框",
+        valueText: design.borderWidth < 0.05 ? "无" : String(format: "%.1f pt", design.borderWidth),
+        value: Binding(
+          get: { design.borderWidth },
+          set: { design.borderWidth = $0 }
+        ),
+        range: 0...2.0,
+        step: 0.5,
+        identifier: "nativeSkinBorderWidthSlider"
+      )
+      DesignDivider()
+      StudioSliderRow(
+        title: "按键阴影",
+        valueText: design.shadow < 0.01 ? "无" : "\(Int((design.shadow * 100).rounded()))%",
+        value: Binding(
+          get: { design.shadow },
+          set: { design.shadow = $0 }
+        ),
+        range: 0...0.4,
+        step: 0.05,
+        identifier: "nativeSkinShadowSlider"
+      )
+      DesignDivider()
+      DesignToggleRow(
+        title: "跟随系统浅深色原生配色",
+        info: "开启时键帽与文字自动随系统浅色/深色模式切换；关闭后可固定自定义键帽与文字配色。",
+        isOn: Binding(
+          get: { followsNativePalette },
+          set: { enabled in
+            design.followsNativePalette = enabled
+            if enabled {
+              design.usesSystemBackdrop = true
+            }
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinFollowPaletteSwitch")
+
+      if !followsNativePalette {
+        DesignDivider()
+        DesignToggleRow(
+          title: "保留系统毛玻璃底板",
+          isOn: Binding(
+            get: { design.usesSystemBackdrop ?? true },
+            set: { design.usesSystemBackdrop = $0 }
+          )
+        )
+        DesignDivider()
+        colorPickerRow(title: "按键底色", keyPath: \.keyBackground)
+        DesignDivider()
+        colorPickerRow(title: "按键文字色", keyPath: \.keyForeground)
+        DesignDivider()
+        colorPickerRow(title: "回车键颜色", keyPath: \.actionBackground)
+        if design.usesSystemBackdrop == false {
+          DesignDivider()
+          colorPickerRow(title: "键盘底板色", keyPath: \.background)
+        }
+      }
+    }
+  }
+
+  // MARK: - 行距与高度
+
+  private var geometryGroup: some View {
+    DesignGroup(
+      title: "行距与高度",
+      info: "仅对这套定制皮肤生效，切回内置原生或其他皮肤时自动还原全局布局参数。"
+    ) {
+      DesignToggleRow(
+        title: "自定义行距",
+        isOn: Binding(
+          get: { design.rowSpacing != nil },
+          set: { enabled in
+            design.rowSpacing = enabled ? KeyboardLayoutPreference.rowSpacing : nil
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinRowSpacingToggle")
+
+      if design.rowSpacing != nil {
+        StudioSliderRow(
+          title: "行距大小",
+          valueText: String(format: "%.1f pt", design.rowSpacing ?? KeyboardLayoutPreference.defaultRowSpacing),
+          value: Binding(
+            get: { design.rowSpacing ?? KeyboardLayoutPreference.defaultRowSpacing },
+            set: { design.rowSpacing = $0 }
+          ),
+          range: 4...14,
+          step: 0.5,
+          identifier: "nativeSkinRowSpacingSlider"
+        )
+      }
+
+      DesignDivider()
+      DesignToggleRow(
+        title: "自定义键距",
+        isOn: Binding(
+          get: { design.keySpacing != nil },
+          set: { enabled in
+            design.keySpacing = enabled ? KeyboardLayoutPreference.keySpacing : nil
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinKeySpacingToggle")
+
+      if design.keySpacing != nil {
+        StudioSliderRow(
+          title: "键距大小",
+          valueText: String(format: "%.1f pt", design.keySpacing ?? 6.0),
+          value: Binding(
+            get: { design.keySpacing ?? 6.0 },
+            set: { design.keySpacing = $0 }
+          ),
+          range: 2...10,
+          step: 0.5,
+          identifier: "nativeSkinKeySpacingSlider"
+        )
+      }
+
+      DesignDivider()
+      DesignToggleRow(
+        title: "自定义键盘高度",
+        isOn: Binding(
+          get: { design.heightAdjustment != nil },
+          set: { enabled in
+            design.heightAdjustment = enabled ? KeyboardLayoutPreference.heightAdjustment : nil
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinHeightToggle")
+
+      if design.heightAdjustment != nil {
+        let current = Int((design.heightAdjustment ?? 0).rounded())
+        StudioSliderRow(
+          title: "高度微调",
+          valueText: current > 0 ? "+\(current) pt" : "\(current) pt",
+          value: Binding(
+            get: { design.heightAdjustment ?? 0 },
+            set: { design.heightAdjustment = $0.rounded() }
+          ),
+          range: -12...48,
+          step: 2,
+          identifier: "nativeSkinHeightSlider"
+        )
+      }
+    }
+  }
+
+  // MARK: - 候选栏效果
+
+  private var candidateBarGroup: some View {
+    DesignGroup(
+      title: "候选栏效果",
+      info: "定制这套皮肤专属的首选高亮风格、隔断、缩放与底板透明度，不覆盖全局候选栏设置。"
+    ) {
+      menuRow(
+        title: "首选标识样式",
+        value: design.candidateSelectionStyle.flatMap { CandidateSelectionStyle(rawValue: $0)?.title } ?? "跟随全局"
+      ) {
+        Button("跟随全局") { design.candidateSelectionStyle = nil }
+        ForEach(CandidateSelectionStyle.allCases, id: \.self) { style in
+          Button(style.title) { design.candidateSelectionStyle = style.rawValue }
+        }
+      }
+      .accessibilityIdentifier("nativeSkinCandidateStyleMenu")
+
+      if design.candidateSelectionStyle == CandidateSelectionStyle.capsule.rawValue {
+        DesignDivider()
+        menuRow(
+          title: "胶囊底色来源",
+          value: design.candidateCapsuleColorMode.flatMap { CandidateCapsuleColorMode(rawValue: $0)?.title } ?? "跟随全局"
+        ) {
+          Button("跟随全局") { design.candidateCapsuleColorMode = nil }
+          ForEach(CandidateCapsuleColorMode.allCases, id: \.self) { mode in
+            Button(mode.title) { design.candidateCapsuleColorMode = mode.rawValue }
+          }
+        }
+        .accessibilityIdentifier("nativeSkinCandidateCapsuleModeMenu")
+      }
+
+      DesignDivider()
+      menuRow(
+        title: "候选词隔断",
+        value: design.candidateDividerStyle.flatMap { CandidateDividerStyle(rawValue: $0)?.title } ?? "跟随全局"
+      ) {
+        Button("跟随全局") { design.candidateDividerStyle = nil }
+        ForEach(CandidateDividerStyle.allCases, id: \.self) { divider in
+          Button(divider.title) { design.candidateDividerStyle = divider.rawValue }
+        }
+      }
+      .accessibilityIdentifier("nativeSkinCandidateDividerMenu")
+
+      DesignDivider()
+      DesignToggleRow(
+        title: "自定义候选栏大小",
+        isOn: Binding(
+          get: { design.candidateBarScale != nil },
+          set: { enabled in
+            design.candidateBarScale = enabled ? 1.0 : nil
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinCandidateScaleToggle")
+
+      if design.candidateBarScale != nil {
+        let scale = design.candidateBarScale ?? 1.0
+        StudioSliderRow(
+          title: "候选栏缩放",
+          valueText: "\(Int((scale * 100).rounded()))%",
+          value: Binding(
+            get: { design.candidateBarScale ?? 1.0 },
+            set: { design.candidateBarScale = $0 }
+          ),
+          range: 0.85...1.25,
+          step: 0.05,
+          identifier: "nativeSkinCandidateScaleSlider"
+        )
+      }
+
+      DesignDivider()
+      StudioSliderRow(
+        title: "候选栏底板透明度",
+        valueText: effectiveCandidateBarOpacity < 0.01 ? "通透" : "\(Int((effectiveCandidateBarOpacity * 100).rounded()))%",
+        value: Binding(
+          get: { effectiveCandidateBarOpacity },
+          set: { design.candidateBarOpacity = $0 }
+        ),
+        range: 0...1.0,
+        step: 0.05,
+        identifier: "nativeSkinCandidateBarOpacitySlider"
+      )
+
+      DesignDivider()
+      DesignToggleRow(
+        title: "自定义首选高亮色",
+        isOn: Binding(
+          get: { design.candidateSelectionColor != nil },
+          set: { enabled in
+            design.candidateSelectionColor = enabled ? 0x0A5DC8 : nil
+          }
+        )
+      )
+      .accessibilityIdentifier("nativeSkinCandidateColorToggle")
+
+      if let rgb = design.candidateSelectionColor {
+        DesignDivider()
+        HStack {
+          Text("高亮颜色").font(.system(size: 17)).foregroundStyle(.primary)
+          Spacer()
+          ColorPicker(
+            "",
+            selection: Binding(
+              get: { Color(uiColor: CustomKeyboardSkin.color(rgb)) },
+              set: { design.candidateSelectionColor = CustomKeyboardSkin.rgb(UIColor($0)) }
+            ),
+            supportsOpacity: false
+          )
+          .labelsHidden()
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, minHeight: 52)
+      }
+    }
+  }
+
+  // MARK: - 通用行控件
+
+  private func colorPickerRow(title: String, keyPath: WritableKeyPath<CustomKeyboardSkin, UInt32>) -> some View {
+    HStack {
+      Text(title).font(.system(size: 17)).foregroundStyle(.primary)
+      Spacer()
+      ColorPicker(
+        "",
+        selection: Binding(
+          get: { Color(uiColor: CustomKeyboardSkin.color(design[keyPath: keyPath])) },
+          set: { design[keyPath: keyPath] = CustomKeyboardSkin.rgb(UIColor($0)) }
+        ),
+        supportsOpacity: false
+      )
+      .labelsHidden()
+    }
+    .padding(.vertical, 8)
+    .padding(.horizontal, 20)
+    .frame(maxWidth: .infinity, minHeight: 52)
+  }
+
+  private func menuRow<MenuContent: View>(
+    title: String,
+    value: String,
+    @ViewBuilder content: () -> MenuContent
+  ) -> some View {
+    Menu {
+      content()
+    } label: {
+      HStack(spacing: 12) {
+        Text(title).font(.system(size: 17)).foregroundStyle(.primary)
+        Spacer(minLength: 8)
+        HStack(spacing: 6) {
+          Text(value)
+            .font(.system(size: 16))
+            .foregroundStyle(MetasequoiaTheme.sub)
+            .lineLimit(1)
+          Image(systemName: "chevron.up.chevron.down")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(MetasequoiaTheme.sub.opacity(0.65))
+        }
+      }
+      .padding(.vertical, 8)
+      .padding(.horizontal, 20)
+      .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: - 保存与应用
+
+  private func prepareSave(asNew: Bool) {
+    let existing = CustomSkinLibrary.designs
+    if asNew && existing.count >= 12 {
+      showLibraryFullAlert = true
+      return
+    }
+    saveAsNewCopy = asNew
+    if let editingSkin, !asNew {
+      saveName = editingSkin.name
+    } else {
+      saveName = Self.nextDefaultSkinName(existing: existing.map(\.name))
+    }
+    showSavePrompt = true
+  }
+
+  private func commitSave(asNew: Bool) {
+    var library = CustomSkinLibrary.designs
+    let normalizedDesign = design.normalized
+    let trimmed = saveName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let finalName = trimmed.isEmpty ? Self.nextDefaultSkinName(existing: library.map(\.name)) : String(trimmed.prefix(32))
+
+    let targetId: UUID
+    if !asNew, let editingSkin, let idx = library.firstIndex(where: { $0.id == editingSkin.id }) {
+      library[idx].name = finalName
+      library[idx].design = normalizedDesign
+      targetId = editingSkin.id
+    } else {
+      guard library.count < 12 else {
+        showLibraryFullAlert = true
+        return
+      }
+      let newItem = SavedKeyboardSkin(name: finalName, design: normalizedDesign)
+      library.insert(newItem, at: 0)
+      targetId = newItem.id
+    }
+
+    guard CustomSkinLibrary.save(library) else {
+      statusIsError = true
+      statusMessage = "皮肤保存失败，请稍后重试。"
+      return
+    }
+    guard GlobalThemePreference.apply(normalizedDesign) else {
+      statusIsError = true
+      statusMessage = "皮肤已保存至「我的」，但同步到键盘失败，请在皮肤列表重试点击应用。"
+      return
+    }
+    TypingStatisticsExtras.recordSkin(targetId.uuidString)
+    statusIsError = false
+    statusMessage = "已保存并应用「\(finalName)」。"
+    onSaved?()
+    dismiss()
+  }
+
+  /// 生成不重名的默认原生定制皮肤名称（如「原生定制 1」「原生定制 2」）。
+  static func nextDefaultSkinName(existing: [String]) -> String {
+    let occupied = Set(existing)
+    for index in 1...99 {
+      let candidate = "原生定制 \(index)"
+      if !occupied.contains(candidate) {
+        return candidate
+      }
+    }
+    return "原生定制"
+  }
+}
+
+private struct StudioSliderRow: View {
+  let title: String
+  let valueText: String
+  @Binding var value: Double
+  let range: ClosedRange<Double>
+  let step: Double
+  let identifier: String
+
+  var body: some View {
+    VStack(spacing: 6) {
+      HStack {
+        Text(title)
+          .font(.system(size: 16))
+          .foregroundStyle(.primary)
+        Spacer()
+        Text(valueText)
+          .font(.system(size: 14, weight: .medium).monospacedDigit())
+          .foregroundStyle(MetasequoiaTheme.sub)
+      }
+      Slider(value: $value, in: range, step: step)
+        .tint(MetasequoiaTheme.accent)
+        .accessibilityIdentifier(identifier)
+    }
+    .padding(.vertical, 10)
+    .padding(.horizontal, 20)
+  }
+}

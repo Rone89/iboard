@@ -5,6 +5,8 @@ import UIKit
 final class SkinKeySurfaceView: UIView {
   var design = CustomKeyboardSkin() { didSet { setNeedsDisplay() } }
   var fillColor = UIColor.white { didSet { setNeedsDisplay() } }
+  /// 可选描边颜色，缺省时按设计自定义的边框色或强调色取值；原生派生皮肤传入自适应细边色。
+  var borderColor: UIColor? { didSet { setNeedsDisplay() } }
   var scale: CGFloat = 1 { didSet { setNeedsDisplay() } }
 
   override init(frame: CGRect) {
@@ -12,6 +14,9 @@ final class SkinKeySurfaceView: UIView {
     isOpaque = false
     isUserInteractionEnabled = false
     contentMode = .redraw
+    registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: SkinKeySurfaceView, _: UITraitCollection) in
+      view.setNeedsDisplay()
+    }
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -98,7 +103,12 @@ final class SkinKeySurfaceView: UIView {
     }
     context.restoreGState()
     if value.borderWidth > 0 {
-      CustomKeyboardSkin.color(value.customBorderColor ?? value.accent).setStroke()
+      let stroke = borderColor
+        ?? (value.customBorderColor.map { CustomKeyboardSkin.color($0) }
+            ?? (value.usesDynamicNativePalette
+                ? (traitCollection.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.18) : UIColor(white: 0, alpha: 0.14))
+                : CustomKeyboardSkin.color(value.accent)))
+      stroke.resolvedColor(with: traitCollection).setStroke()
       path.lineWidth = value.borderWidth * scale; path.stroke()
     }
   }
@@ -108,11 +118,16 @@ struct SkinKeySurface: UIViewRepresentable {
   let design: CustomKeyboardSkin
   let action: Bool
   var scale: CGFloat = 1
+  @Environment(\.colorScheme) private var colorScheme
   func makeUIView(context: Context) -> SkinKeySurfaceView { SkinKeySurfaceView() }
   func updateUIView(_ view: SkinKeySurfaceView, context: Context) {
+    let style: UIUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+    view.overrideUserInterfaceStyle = style
     view.design = design
     view.scale = scale
-    view.fillColor = CustomKeyboardSkin.color(action ? design.actionBackground : design.keyBackground)
-      .withAlphaComponent(action ? 1 : design.keyOpacity ?? 1)
+    let theme = KeyboardTheme.designed(design)
+    let traits = UITraitCollection(userInterfaceStyle: style)
+    view.fillColor = (action ? theme.actionBackground : theme.keyBackground).resolvedColor(with: traits)
+    view.borderColor = theme.borderColor.resolvedColor(with: traits)
   }
 }

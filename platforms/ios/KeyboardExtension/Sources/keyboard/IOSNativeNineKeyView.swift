@@ -605,16 +605,30 @@ final class IOSNativeNineKeyView: UIView {
     spellingToggleButton.alpha = 1.0
   }
 
-  /// 应用皮肤与实测原生视觉：10 pt 连续圆角、全键统一键底色（回车色由外层 `styleReturnKey` 统一接管）。
+  /// 应用皮肤与实测原生视觉：自定义皮肤同步圆角、透明度、边框与阴影；原生内置皮肤保持 10 pt 连续圆角与无阴影液态玻璃观感。
   func applyTheme(_ skin: KeyboardTheme) {
     UIView.performWithoutAnimation {
       applyTypography()
       let radius = skin.design == nil ? Self.nativeCornerRadius : skin.cornerRadius
+      let strokeWidth = skin.design == nil ? 0 : skin.borderWidth
+      let strokeColor = strokeWidth > 0 ? skin.borderColor : .clear
+      let drawsShadow = skin.design != nil && skin.hasShadow
+      let shadowColor = skin.shadowColor.resolvedColor(with: traitCollection).cgColor
       for button in allNativeKeys {
         button.layer.cornerCurve = .continuous
+        if drawsShadow {
+          button.layer.shadowColor = shadowColor
+          button.layer.shadowOpacity = 1
+          button.layer.shadowRadius = skin.shadowRadius
+          button.layer.shadowOffset = CGSize(width: 0, height: skin.shadowOffset)
+        } else {
+          button.layer.shadowOpacity = 0
+        }
         guard var config = button.configuration else { continue }
         config.cornerStyle = .fixed
         config.background.cornerRadius = radius
+        config.background.strokeWidth = strokeWidth
+        config.background.strokeColor = strokeColor
         if button !== returnButton {
           config.background.backgroundColor = skin.keyBackground
           config.baseForegroundColor = skin.keyForeground

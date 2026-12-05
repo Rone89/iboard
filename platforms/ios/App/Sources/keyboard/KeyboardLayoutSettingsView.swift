@@ -636,8 +636,8 @@ struct KeyboardLayoutSettingsView: View {
                       }))
         .accessibilityIdentifier("appBackspaceBySyllableGlideOnlySwitch")
       DesignDivider()
-      DesignToggleRow(title: "滑动切换候选与拼音",
-                      info: "26 键或九键有候选词时左右滑动空格切换候选词，松手保持高亮并轻点空格上屏；九键有候选拼音时左右滑动「选拼音」切换候选拼音；无候选词时滑动空格仍移动光标",
+      DesignToggleRow(title: "滑动空格切换候选词",
+                      info: "26 键或九键有候选词时左右滑动空格切换候选词，松手保持高亮并轻点空格上屏；无候选词时滑动空格仍移动光标。九键「选拼音」键始终支持左右滑动切换候选拼音，多音节时点击确认当前候选拼音。",
                       isOn: Binding(get: { spaceSwipeCandidate }, set: { enabled in
                         spaceSwipeCandidate = enabled
                         KeyboardLayoutPreference.spaceSwipeCandidate = enabled

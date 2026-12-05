@@ -31,6 +31,8 @@ struct SkinSettingsView: View {
   @State private var skinSaveFailed = false
   /// 本地皮肤库（「我的」分类列出的设计）。
   @State private var library: [SavedKeyboardSkin] = CustomSkinLibrary.designs
+  /// 在「我的」分类长按皮肤进入原生参数定制页时选中的皮肤项。
+  @State private var editingNativeSkin: SavedKeyboardSkin? = nil
   /// 缩略图画用户正在用的那一类键盘（`KeyboardPreviewFace`）：九键一族连同笔画画九宫格外框，14/18 键画字母格，与 Android `SkinsPage` 相同；共享文档读回来之前按 App Group 镜像画。
   @State private var previewFace = KeyboardPreviewFace.mirrored
 
@@ -58,6 +60,12 @@ struct SkinSettingsView: View {
     .reloadOnAppearAndActive({ reloadLibrary(); reloadThemes() })
     // 在「社区」里刚获取的皮肤，切到「我的」时就要列出来。
     .onChange(of: tab) { reloadLibrary() }
+    .navigationDestination(item: $editingNativeSkin) { item in
+      NativeSkinStudioView(editingSkin: item) {
+        reloadLibrary()
+        reloadThemes()
+      }
+    }
   }
 
   // MARK: - 分类
@@ -74,6 +82,20 @@ struct SkinSettingsView: View {
           saveFailure
         }
         DesignGroup {
+          NavigationLink(destination: NativeSkinStudioView {
+            reloadLibrary()
+            reloadThemes()
+            tab = .mine
+          }) {
+            DesignNavRowLabel(
+              title: "基于原生定制新皮肤",
+              info: "在原生皮肤基础上调整按键透明度、圆角、行距、高度与候选栏效果，保存为独立新皮肤。",
+              symbol: "slider.horizontal.3"
+            )
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("nativeSkinStudioLink")
+          DesignDivider()
           NavigationLink(destination: SkinAppearanceSettingsView()) {
             DesignNavRowLabel(title: "明暗与候选颜色")
           }
@@ -98,7 +120,7 @@ struct SkinSettingsView: View {
             }
             .padding(4)
           } else {
-            Text("还没有保存的皮肤。可到社区获取喜欢的皮肤，或在下方设计自己的皮肤。")
+            Text("还没有保存的皮肤。可基于原生皮肤定制，或到社区获取、自由设计皮肤。")
               .font(.system(size: 14)).foregroundStyle(MetasequoiaTheme.sub)
               .padding(.horizontal, 20)
               .accessibilityIdentifier("savedSkinsEmpty")
@@ -106,6 +128,19 @@ struct SkinSettingsView: View {
           saveFailure
         }
         DesignGroup {
+          NavigationLink(destination: NativeSkinStudioView {
+            reloadLibrary()
+            reloadThemes()
+          }) {
+            DesignNavRowLabel(
+              title: "基于原生定制新皮肤",
+              info: "在原生皮肤基础上调整按键透明度、圆角、行距、高度与候选栏效果，保存为独立新皮肤。",
+              symbol: "slider.horizontal.3"
+            )
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("mineNativeSkinStudioLink")
+          DesignDivider()
           NavigationLink(destination: CustomSkinEditorView()) {
             DesignNavRowLabel(title: "设计我的皮肤",
                               subtitle: savedDesigns == 0 ? "还没有命名保存的方案" : "本机保存了 \(savedDesigns) 套方案")
@@ -153,6 +188,26 @@ struct SkinSettingsView: View {
       }
     }
     .buttonStyle(SkinTilePressStyle())
+    .contextMenu {
+      Button {
+        editingNativeSkin = item
+      } label: {
+        Label("调整皮肤参数", systemImage: "slider.horizontal.3")
+      }
+      Button(role: .destructive) {
+        var remaining = library
+        remaining.removeAll { $0.id == item.id }
+        if CustomSkinLibrary.save(remaining) {
+          reloadLibrary()
+          if selected {
+            _ = GlobalThemePreference.save(GlobalThemeCatalog.nativeId)
+            reloadThemes()
+          }
+        }
+      } label: {
+        Label("删除皮肤", systemImage: "trash")
+      }
+    }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(item.name)
     .accessibilityHint("我保存的皮肤")

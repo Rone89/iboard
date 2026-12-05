@@ -46,24 +46,41 @@ struct KeyboardSkinPreview: View {
       .accessibilityIdentifier("fullKeyboardSkinPreview")
   }
 
+  /// 皮肤覆写了行距、键距、高度或候选栏缩放时自动优先采用皮肤值，保证预览与真机键盘一致。
+  private var effectiveRowSpacing: CGFloat {
+    CGFloat(skin.design?.rowSpacing ?? layout.rowSpacing)
+  }
+
+  private var effectiveKeySpacingOverride: CGFloat? {
+    skin.design?.keySpacing.map { CGFloat($0) }
+  }
+
+  private var effectiveHeightAdjustment: CGFloat {
+    CGFloat(skin.design?.heightAdjustment ?? heightAdjustment)
+  }
+
+  private var effectiveStripScale: CGFloat {
+    CGFloat(skin.design?.candidateBarScale ?? Double(stripScale))
+  }
+
   /// 390 点宽时的画布高度。带工具栏和无顶栏两种变体是设计稿的键盘缩略图（390 × 292，去掉工具栏为 234），按键下方以主屏指示条区域收尾；候选行变体保持原先的 260，不带该区域。
   private var referenceHeight: CGFloat {
     switch topStrip {
-    case .candidates: 260 - Self.candidateStripHeight * (1 - stripScale)
-    case .toolbar: 292 - Self.toolbarStripHeight * (1 - stripScale)
+    case .candidates: 260 - Self.candidateStripHeight * (1 - effectiveStripScale)
+    case .toolbar: 292 - Self.toolbarStripHeight * (1 - effectiveStripScale)
     case .hidden: 234
-    case .reserved: 292 - Self.toolbarStripHeight * (1 - stripScale)
+    case .reserved: 292 - Self.toolbarStripHeight * (1 - effectiveStripScale)
     }
   }
 
   /// 画布高度：设计稿高度加上用户拖出的高度调整；画顶部数字行时再加一排字母行和一道行距，字母键的大小因此不变，就像键盘打开数字行时整块变高一排。
   private var canvasHeight: CGFloat {
-    let height: CGFloat = referenceHeight + heightAdjustment
+    let height: CGFloat = referenceHeight + effectiveHeightAdjustment
     guard letterLayer.numberRow else { return height }
-    let spacing = CGFloat(layout.rowSpacing)
+    let spacing = effectiveRowSpacing
     let strip: CGFloat = switch topStrip {
-    case .candidates: Self.candidateStripHeight * stripScale + spacing
-    case .toolbar, .reserved: Self.toolbarStripHeight * stripScale + spacing
+    case .candidates: Self.candidateStripHeight * effectiveStripScale + spacing
+    case .toolbar, .reserved: Self.toolbarStripHeight * effectiveStripScale + spacing
     case .hidden: 0
     }
     let padding = 7 + (drawsHomeIndicator ? Self.homeIndicatorHeight : 7)
@@ -81,7 +98,7 @@ struct KeyboardSkinPreview: View {
   private static let keysWidth: CGFloat = 390 - 14
 
   /// 工具栏图标和标志只随顶栏缩小、不随它放大。
-  private var toolbarContentScale: CGFloat { min(1, stripScale) }
+  private var toolbarContentScale: CGFloat { min(1, effectiveStripScale) }
 
   private var drawsHomeIndicator: Bool { topStrip != .candidates }
 
@@ -92,7 +109,7 @@ struct KeyboardSkinPreview: View {
 
   private var keyboard: some View {
     VStack(spacing: 0) {
-      VStack(spacing: layout.rowSpacing) {
+      VStack(spacing: effectiveRowSpacing) {
         if topStrip != .hidden { strip }
         keys
       }
@@ -110,20 +127,110 @@ struct KeyboardSkinPreview: View {
     case .candidates: candidateStrip
     case .toolbar(let items): toolbarStrip(items)
     case .hidden: EmptyView()
-    case .reserved: Color.clear.frame(height: Self.toolbarStripHeight * stripScale)
+    case .reserved: Color.clear.frame(height: Self.toolbarStripHeight * effectiveStripScale)
     }
   }
 
-  private var candidateStrip: some View {
-    HStack(spacing: 10) {
-      Text("ni hao").font(.caption).foregroundStyle(color(skin.accent))
-      Text("你好").font(.subheadline.weight(.medium))
-      Text("你号").font(.subheadline)
-      Spacer(minLength: 0)
-      Text(nineKey ? "九键" : letterGrid?.title ?? "全拼").font(.caption)
+  private var previewCandidateConfig: CandidateSelectionConfiguration {
+    let base = CandidateSelectionPreference.current
+    guard let design = skin.design else { return base }
+    return design.applyingCandidateOverrides(to: base)
+  }
 
-    }.padding(.horizontal, 6).frame(height: Self.candidateStripHeight * stripScale)
-      .background(color(skin.keyBackground).opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+  private var candidateStripFill: Color {
+    if let opacity = skin.design?.candidateBarOpacity {
+      return opacity > 0.01 ? color(skin.opaqueKeyBackground).opacity(opacity) : .clear
+    }
+    if skin.drawsNativeBackground { return .clear }
+    return color(skin.keyBackground).opacity(0.6)
+  }
+
+  private var candidateStrip: some View {
+    let config = previewCandidateConfig
+    let highlight = config.resolvedCustomColor.map { color($0) } ?? color(skin.candidateAccent)
+    let fontSize = 14 * effectiveStripScale
+    let capsuleRadius = CGFloat(skin.design?.cornerRadius ?? Double(skin.cornerRadius))
+    let hidesDividerNearFirst = config.style == .capsule || config.style == .outline
+    return HStack(spacing: 8) {
+      Text("ni'hao").font(.system(size: 11 * effectiveStripScale)).foregroundStyle(color(skin.secondary))
+      previewFirstCandidate("你好", config: config, highlight: highlight, fontSize: fontSize, radius: min(capsuleRadius, 12))
+      if !hidesDividerNearFirst {
+        previewCandidateDivider(config.dividerStyle)
+      }
+      Text("你号").font(.system(size: fontSize))
+      previewCandidateDivider(config.dividerStyle)
+      Text("拟好").font(.system(size: fontSize))
+      Spacer(minLength: 0)
+      Text(nineKey ? "九键" : letterGrid?.title ?? "全拼")
+        .font(.system(size: 11 * effectiveStripScale))
+        .foregroundStyle(color(skin.secondary))
+    }
+    .padding(.horizontal, 8)
+    .frame(height: Self.candidateStripHeight * effectiveStripScale)
+    .background(candidateStripFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  }
+
+  @ViewBuilder
+  private func previewFirstCandidate(
+    _ text: String,
+    config: CandidateSelectionConfiguration,
+    highlight: Color,
+    fontSize: CGFloat,
+    radius: CGFloat
+  ) -> some View {
+    let label = Text(text)
+      .font(.system(size: fontSize, weight: .semibold))
+      .foregroundStyle(config.style == .capsule && config.capsuleColorMode == .key ? color(skin.keyForeground) : highlight)
+    switch config.style {
+    case .text:
+      label
+    case .capsule:
+      let fill = config.capsuleColorMode == .key
+        ? color(skin.opaqueKeyBackground)
+        : highlight.opacity(Double(CandidateSelectionConfiguration.capsuleTintAlpha))
+      label
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(fill, in: RoundedRectangle(cornerRadius: max(4, radius), style: .continuous))
+    case .outline:
+      label
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .overlay(
+          RoundedRectangle(cornerRadius: max(4, radius), style: .continuous)
+            .stroke(highlight, lineWidth: 1.5)
+        )
+    case .underline:
+      VStack(spacing: 2) {
+        label
+        Capsule().fill(highlight).frame(width: 24, height: 2.5)
+      }
+    case .rope:
+      VStack(spacing: 2) {
+        label
+        if let rope = CandidateRopeRenderer.image(size: CGSize(width: 28, height: 4.5), color: UIColor(highlight), scale: 3) {
+          Image(uiImage: rope).resizable().frame(width: 28, height: 4.5)
+        } else {
+          Capsule().fill(highlight).frame(width: 24, height: 3)
+        }
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func previewCandidateDivider(_ style: CandidateDividerStyle) -> some View {
+    switch style {
+    case .none:
+      EmptyView()
+    case .line:
+      Rectangle()
+        .fill(color(skin.hairline))
+        .frame(width: 1, height: 14 * effectiveStripScale)
+    case .dot:
+      Circle()
+        .fill(color(skin.secondary).opacity(0.6))
+        .frame(width: 3, height: 3)
+    }
   }
 
   /// 用皮肤配色画的空闲工具栏：品牌圆片，各项目等宽排列，最后是收起箭头。
@@ -144,7 +251,7 @@ struct KeyboardSkinPreview: View {
         .frame(maxWidth: .infinity)
     }
     .lineLimit(1)
-    .frame(height: Self.toolbarStripHeight * stripScale)
+    .frame(height: Self.toolbarStripHeight * effectiveStripScale)
   }
 
   /// 键盘工具栏左上角图标：与真实键盘一致使用 SF Symbol `command`。
@@ -226,9 +333,9 @@ struct KeyboardSkinPreview: View {
         }
       }.frame(maxHeight: .infinity)
     } else {
-      VStack(spacing: layout.rowSpacing) {
+      VStack(spacing: effectiveRowSpacing) {
         let lokey = keyLayout.twentySixKey == .lokey
-        let keyGap: CGFloat = lokey ? 6.25 : 5
+        let keyGap: CGFloat = effectiveKeySpacingOverride ?? (lokey ? 6.25 : 5)
         let middleInset = lokey
           ? LokeyLayoutMetrics.middleRowHorizontalInset(keysWidth: Self.keysWidth, keySpacing: keyGap)
           : KeyboardGeometry.phoneMiddleRowHorizontalInset(keysWidth: Self.keysWidth, keySpacing: keyGap)
@@ -309,8 +416,8 @@ struct KeyboardSkinPreview: View {
 
   /// 九键「iOS 原生」皮肤预览：5 等宽列 × 4 等高行，全键使用统一浅/深键面色，左下 ABC 与右下回车跨两行。
   private var nineKeyIOSNative: some View {
-    let colGap: CGFloat = 6
-    let spacing = CGFloat(layout.rowSpacing)
+    let colGap: CGFloat = effectiveKeySpacingOverride ?? 6
+    let spacing = effectiveRowSpacing
     let col = (Self.keysWidth - colGap * 4) / 5
     let spaceWidth = col * 2 + colGap
     return GeometryReader { proxy in
@@ -346,7 +453,7 @@ struct KeyboardSkinPreview: View {
         VStack(spacing: spacing) {
           key("⌫").frame(height: rowHeight)
           key("^_^").frame(height: rowHeight)
-          key("↵").frame(height: tallHeight)
+          key("↵", emphasized: true).frame(height: tallHeight)
         }.frame(width: col)
       }
     }.frame(maxHeight: .infinity)
@@ -360,7 +467,7 @@ struct KeyboardSkinPreview: View {
   /// 一排按份额分宽的底行键：`width` 扣掉键距后按 `TouchBottomRowLayout` 的份额分给各键。
   private func bottomRow(_ keys: [TouchBottomRowLayout.Key], width: CGFloat) -> some View {
     let lokey = !nineKey && letterGrid == nil && keyLayout.twentySixKey == .lokey
-    let spacing: CGFloat = lokey ? 6.25 : (miniatureBottomRow ? 5 : 6)
+    let spacing: CGFloat = effectiveKeySpacingOverride ?? (lokey ? 6.25 : (miniatureBottomRow ? 5 : 6))
     let total = keys.reduce(0) { $0 + $1.weight }
     let unit = total > 0 ? max(width - spacing * CGFloat(max(keys.count - 1, 0)), 0) / total : 0
     return HStack(spacing: spacing) {

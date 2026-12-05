@@ -781,6 +781,39 @@ pub struct TouchKeyboardSkinDesign {
     pub photo: Option<String>,
     pub photo_shade: Option<f64>,
     pub photo_position: Option<f64>,
+    /// 保留系统毛玻璃 / 液态玻璃底板，而不是绘制不透明自定义背景。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_system_backdrop: Option<bool>,
+    /// 跟随系统浅/深色原生键盘配色与液态玻璃材质，同时叠加按键透明度、圆角、行距、高度与候选栏等定制参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_native_palette: Option<bool>,
+    /// 皮肤覆盖的行距（`4.0..=14.0` pt）；缺省时跟随全局布局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_spacing: Option<f64>,
+    /// 皮肤覆盖的键距（`2.0..=10.0` pt）；缺省时跟随全局布局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_spacing: Option<f64>,
+    /// 皮肤覆盖的键盘高度增减（`-12.0..=48.0` pt）；缺省时跟随全局布局设置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_adjustment: Option<f64>,
+    /// 皮肤覆盖的首选候选词标识样式（`text` / `underline` / `rope` / `capsule` / `outline`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_selection_style: Option<String>,
+    /// 皮肤覆盖的圆角底色候选胶囊配色模式（`key` / `tint`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_capsule_color_mode: Option<String>,
+    /// 皮肤覆盖的首选候选词高亮色（24 位 RGB，缺省时跟随皮肤或全局强调色）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_selection_color: Option<u32>,
+    /// 皮肤覆盖的候选词隔断样式（`none` / `line` / `dot`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_divider_style: Option<String>,
+    /// 皮肤覆盖的候选栏缩放比例（`0.85..=1.25`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bar_scale: Option<f64>,
+    /// 皮肤覆盖的候选栏底板不透明度（`0.0..=1.0`，`0` 或缺省时保持原生通透效果）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bar_opacity: Option<f64>,
 }
 
 impl Default for TouchKeyboardSkinDesign {
@@ -806,6 +839,17 @@ impl Default for TouchKeyboardSkinDesign {
             photo: None,
             photo_shade: None,
             photo_position: None,
+            uses_system_backdrop: None,
+            follows_native_palette: None,
+            row_spacing: None,
+            key_spacing: None,
+            height_adjustment: None,
+            candidate_selection_style: None,
+            candidate_capsule_color_mode: None,
+            candidate_selection_color: None,
+            candidate_divider_style: None,
+            candidate_bar_scale: None,
+            candidate_bar_opacity: None,
         }
     }
 }
@@ -840,6 +884,7 @@ impl TouchKeyboardSkinDesign {
             Some(self.action_background),
             self.gradient_end,
             self.custom_border_color,
+            self.candidate_selection_color,
         ];
         if colors.into_iter().flatten().any(|color| color > 0xFFFFFF)
             || !self.corner_radius.is_finite()
@@ -853,6 +898,23 @@ impl TouchKeyboardSkinDesign {
             || !valid_optional_number(self.pattern_opacity, 0.0, 0.5)
             || !valid_optional_number(self.photo_shade, 0.0, 0.8)
             || !valid_optional_number(self.photo_position, 0.0, 1.0)
+            || !valid_optional_number(self.row_spacing, 4.0, 14.0)
+            || !valid_optional_number(self.key_spacing, 2.0, 10.0)
+            || !valid_optional_number(self.height_adjustment, -12.0, 48.0)
+            || !valid_optional_number(self.candidate_bar_scale, 0.85, 1.25)
+            || !valid_optional_number(self.candidate_bar_opacity, 0.0, 1.0)
+            || !valid_optional_enum(
+                self.candidate_selection_style.as_deref(),
+                &["text", "underline", "rope", "capsule", "outline"],
+            )
+            || !valid_optional_enum(
+                self.candidate_capsule_color_mode.as_deref(),
+                &["key", "tint"],
+            )
+            || !valid_optional_enum(
+                self.candidate_divider_style.as_deref(),
+                &["none", "line", "dot"],
+            )
         {
             return false;
         }
@@ -895,11 +957,48 @@ impl TouchKeyboardSkinDesign {
         self.photo_position = self
             .photo_position
             .map(|value| normalized_number(value, 0.0, 1.0, 0.5));
+        self.row_spacing = self
+            .row_spacing
+            .map(|value| normalized_number(value, 4.0, 14.0, 10.0));
+        self.key_spacing = self
+            .key_spacing
+            .map(|value| normalized_number(value, 2.0, 10.0, 6.0));
+        self.height_adjustment = self
+            .height_adjustment
+            .map(|value| normalized_number(value, -12.0, 48.0, 0.0));
+        self.candidate_selection_style = normalized_optional_enum(
+            self.candidate_selection_style,
+            &["text", "underline", "rope", "capsule", "outline"],
+        );
+        self.candidate_capsule_color_mode =
+            normalized_optional_enum(self.candidate_capsule_color_mode, &["key", "tint"]);
+        self.candidate_selection_color = self
+            .candidate_selection_color
+            .map(|color| color & 0xFFFFFF);
+        self.candidate_divider_style =
+            normalized_optional_enum(self.candidate_divider_style, &["none", "line", "dot"]);
+        self.candidate_bar_scale = self
+            .candidate_bar_scale
+            .map(|value| normalized_number(value, 0.85, 1.25, 1.0));
+        self.candidate_bar_opacity = self
+            .candidate_bar_opacity
+            .map(|value| normalized_number(value, 0.0, 1.0, 0.0));
         if self.photo.is_some() && !self.validate() {
             self.photo = None;
         }
         self
     }
+}
+
+fn valid_optional_enum(value: Option<&str>, allowed: &[&str]) -> bool {
+    match value {
+        Some(raw) => allowed.contains(&raw),
+        None => true,
+    }
+}
+
+fn normalized_optional_enum(value: Option<String>, allowed: &[&str]) -> Option<String> {
+    value.filter(|raw| allowed.contains(&raw.as_str()))
 }
 
 fn normalized_number(value: f64, minimum: f64, maximum: f64, fallback: f64) -> f64 {

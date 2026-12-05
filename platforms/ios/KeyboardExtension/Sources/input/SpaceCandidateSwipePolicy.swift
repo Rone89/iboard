@@ -122,4 +122,40 @@ enum SpaceCandidateSwipePolicy {
     let clampedCurrent = min(count - 1, max(0, current))
     return min(count - 1, max(0, clampedCurrent + delta))
   }
+
+  /// 判定九键点击「选拼音」键时是否应确认并锁定当前候选拼音以进入下一音节：
+  /// - 仅在未锁定数字位数大于目标拼音占用位数（多音节，确认后仍有剩余按键待选）时返回目标项；
+  /// - 若已滑选高亮某项（`currentDisplayed`），优先确认该项；否则优先匹配 `reading` 当前未锁定的首段音节，找不到时回退列表首项；
+  /// - 单音节（确认后无剩余按键）返回 `nil`，避免点击误锁并收起拼音条。
+  static func confirmMultiSyllableSpellingTarget(
+    in displayedItems: [NineKeySpellingCyclePolicy.DisplayedItem],
+    currentDisplayed: Int?,
+    unlockedDigits: Int,
+    lockedSegmentCount: Int,
+    reading: String
+  ) -> NineKeySpellingCyclePolicy.DisplayedItem? {
+    guard !displayedItems.isEmpty, unlockedDigits > 1 else { return nil }
+    let target: NineKeySpellingCyclePolicy.DisplayedItem?
+    if let currentDisplayed, displayedItems.indices.contains(currentDisplayed) {
+      target = displayedItems[currentDisplayed]
+    } else {
+      let readingSegments = reading
+        .split(separator: "'", omittingEmptySubsequences: true)
+        .map { $0.lowercased() }
+      let leadingUnlocked: String? = lockedSegmentCount < readingSegments.count
+        ? readingSegments[lockedSegmentCount]
+        : nil
+      if let leadingUnlocked,
+         let matched = displayedItems.first(where: {
+           $0.raw.lowercased() == leadingUnlocked || $0.title.lowercased() == leadingUnlocked
+         }) {
+        target = matched
+      } else {
+        target = displayedItems.first
+      }
+    }
+    guard let target else { return nil }
+    guard unlockedDigits > target.raw.utf8.count else { return nil }
+    return target
+  }
 }
