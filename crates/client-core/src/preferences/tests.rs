@@ -4649,6 +4649,19 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
         candidate_divider_style: Some("dot".into()),
         candidate_bar_scale: Some(1.15),
         candidate_bar_opacity: Some(0.65),
+        twenty_six_key: Some(TouchKeyboardSkinLayoutOverrides {
+            key_opacity: Some(0.75),
+            corner_radius: Some(9.0),
+            row_spacing: Some(10.0),
+            ..TouchKeyboardSkinLayoutOverrides::default()
+        }),
+        nine_key: Some(TouchKeyboardSkinLayoutOverrides {
+            key_opacity: Some(0.35),
+            corner_radius: Some(18.0),
+            row_spacing: Some(7.0),
+            height_adjustment: Some(12.0),
+            ..TouchKeyboardSkinLayoutOverrides::default()
+        }),
     };
     let preferences = Preferences {
         global_theme: crate::theme::GlobalTheme::Custom,
@@ -4674,6 +4687,9 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
     assert_eq!(value["candidateDividerStyle"], "dot");
     assert_eq!(value["candidateBarScale"], 1.15);
     assert_eq!(value["candidateBarOpacity"], 0.65);
+    assert_eq!(value["twentySixKey"]["cornerRadius"], 9.0);
+    assert_eq!(value["nineKey"]["keyOpacity"], 0.35);
+    assert_eq!(value["nineKey"]["cornerRadius"], 18.0);
     assert!(value.get("key_background").is_none());
 
     for invalid in [
@@ -4723,6 +4739,20 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
         },
         TouchKeyboardSkinDesign {
             candidate_bar_opacity: Some(1.2),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            nine_key: Some(TouchKeyboardSkinLayoutOverrides {
+                key_opacity: Some(0.1),
+                ..TouchKeyboardSkinLayoutOverrides::default()
+            }),
+            ..TouchKeyboardSkinDesign::default()
+        },
+        TouchKeyboardSkinDesign {
+            twenty_six_key: Some(TouchKeyboardSkinLayoutOverrides {
+                corner_radius: Some(25.0),
+                ..TouchKeyboardSkinLayoutOverrides::default()
+            }),
             ..TouchKeyboardSkinDesign::default()
         },
         TouchKeyboardSkinDesign {

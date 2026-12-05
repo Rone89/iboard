@@ -11,6 +11,66 @@ enum SkinKeyMaterial: String, Codable, CaseIterable, Sendable {
   var title: String { switch self { case .flat: return "哑光"; case .raised: return "立体"; case .glass: return "玻璃"; case .paper: return "纸张" } }
 }
 
+/// 单个键盘布局（26 键或 9 键）专属的皮肤外观、几何与候选栏覆盖参数。
+/// 任意字段为 `nil` 时自动继承所属 `CustomKeyboardSkin` 的主参数。
+struct SkinLayoutOverrides: Codable, Equatable, Hashable, Sendable {
+  var keyOpacity: Double? = nil
+  var cornerRadius: Double? = nil
+  var borderWidth: Double? = nil
+  var shadow: Double? = nil
+  var rowSpacing: Double? = nil
+  var keySpacing: Double? = nil
+  var heightAdjustment: Double? = nil
+  var candidateSelectionStyle: String? = nil
+  var candidateCapsuleColorMode: String? = nil
+  var candidateSelectionColor: UInt32? = nil
+  var candidateDividerStyle: String? = nil
+  var candidateBarScale: Double? = nil
+  var candidateBarOpacity: Double? = nil
+
+  var isEmpty: Bool {
+    self == Self()
+  }
+
+  /// 从一套完整的皮肤主参数抓取一份初始布局覆盖，供首次开启「26 键 / 9 键分别设置」或互相复制时使用。
+  static func capturing(from skin: CustomKeyboardSkin) -> SkinLayoutOverrides {
+    let base = skin.normalized
+    return SkinLayoutOverrides(
+      keyOpacity: base.keyOpacity ?? (base.usesDynamicNativePalette ? 0.75 : 1.0),
+      cornerRadius: base.cornerRadius,
+      borderWidth: base.borderWidth,
+      shadow: base.shadow,
+      rowSpacing: base.rowSpacing,
+      keySpacing: base.keySpacing,
+      heightAdjustment: base.heightAdjustment,
+      candidateSelectionStyle: base.candidateSelectionStyle,
+      candidateCapsuleColorMode: base.candidateCapsuleColorMode,
+      candidateSelectionColor: base.candidateSelectionColor,
+      candidateDividerStyle: base.candidateDividerStyle,
+      candidateBarScale: base.candidateBarScale,
+      candidateBarOpacity: base.candidateBarOpacity
+    )
+  }
+
+  var normalized: SkinLayoutOverrides? {
+    var result = self
+    result.keyOpacity = keyOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.25...1) : 1 }
+    result.cornerRadius = cornerRadius.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...20) : 8 }
+    result.borderWidth = borderWidth.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...2) : 0 }
+    result.shadow = shadow.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...0.4) : 0 }
+    result.rowSpacing = rowSpacing.map { $0.isFinite ? SharedNumber.clamped($0, to: 4...14) : 10 }
+    result.keySpacing = keySpacing.map { $0.isFinite ? SharedNumber.clamped($0, to: 2...10) : 6 }
+    result.heightAdjustment = heightAdjustment.map { $0.isFinite ? SharedNumber.clamped($0, to: -12...48) : 0 }
+    result.candidateSelectionStyle = candidateSelectionStyle.flatMap { CandidateSelectionStyle(rawValue: $0)?.rawValue }
+    result.candidateCapsuleColorMode = candidateCapsuleColorMode.flatMap { CandidateCapsuleColorMode(rawValue: $0)?.rawValue }
+    result.candidateSelectionColor = candidateSelectionColor.map { $0 & 0xFFFFFF }
+    result.candidateDividerStyle = candidateDividerStyle.flatMap { CandidateDividerStyle(rawValue: $0)?.rawValue }
+    result.candidateBarScale = candidateBarScale.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.85...1.25) : 1.0 }
+    result.candidateBarOpacity = candidateBarOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...1) : 0 }
+    return result.isEmpty ? nil : result
+  }
+}
+
 struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
   var background: UInt32 = 0xE8F0EB
   var keyBackground: UInt32 = 0xFFFFFF
@@ -55,6 +115,37 @@ struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
   var candidateBarScale: Double? = nil
   /// 皮肤覆盖的候选栏底板不透明度（`0.0...1.0`，`0` 或 `nil` 保持原生通透底板）。
   var candidateBarOpacity: Double? = nil
+  /// 26 键布局专属的外观、几何与候选栏覆盖参数；为 `nil` 时沿用皮肤主参数。
+  var twentySixKey: SkinLayoutOverrides? = nil
+  /// 9 键布局专属的外观、几何与候选栏覆盖参数；为 `nil` 时沿用皮肤主参数。
+  var nineKey: SkinLayoutOverrides? = nil
+
+  /// 是否启用了 26 键与 9 键独立的外观/几何参数。
+  var hasPerLayoutOverrides: Bool {
+    twentySixKey != nil || nineKey != nil
+  }
+
+  /// 按当前键盘布局（26 键或 9 键）解析最终生效的一套扁平皮肤参数。
+  func resolved(forNineKey isNineKey: Bool) -> CustomKeyboardSkin {
+    guard let overrides = (isNineKey ? nineKey : twentySixKey) else { return self }
+    var merged = self
+    if let v = overrides.keyOpacity { merged.keyOpacity = v }
+    if let v = overrides.cornerRadius { merged.cornerRadius = v }
+    if let v = overrides.borderWidth { merged.borderWidth = v }
+    if let v = overrides.shadow { merged.shadow = v }
+    if let v = overrides.rowSpacing { merged.rowSpacing = v }
+    if let v = overrides.keySpacing { merged.keySpacing = v }
+    if let v = overrides.heightAdjustment { merged.heightAdjustment = v }
+    if let v = overrides.candidateSelectionStyle { merged.candidateSelectionStyle = v }
+    if let v = overrides.candidateCapsuleColorMode { merged.candidateCapsuleColorMode = v }
+    if let v = overrides.candidateSelectionColor { merged.candidateSelectionColor = v }
+    if let v = overrides.candidateDividerStyle { merged.candidateDividerStyle = v }
+    if let v = overrides.candidateBarScale { merged.candidateBarScale = v }
+    if let v = overrides.candidateBarOpacity { merged.candidateBarOpacity = v }
+    merged.twentySixKey = nil
+    merged.nineKey = nil
+    return merged.normalized
+  }
 
   /// 是否动态跟随系统浅/深色原生配色。
   var usesDynamicNativePalette: Bool {
@@ -133,6 +224,8 @@ struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
     result.candidateDividerStyle = candidateDividerStyle.flatMap { CandidateDividerStyle(rawValue: $0)?.rawValue }
     result.candidateBarScale = candidateBarScale.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.85...1.25) : 1.0 }
     result.candidateBarOpacity = candidateBarOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...1) : 0 }
+    result.twentySixKey = twentySixKey?.normalized
+    result.nineKey = nineKey?.normalized
     if let photo, photo.count > 512_000 { result.photo = nil }
     result.pattern = (0...3).contains(pattern) ? pattern : 0
     return result

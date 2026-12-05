@@ -46,21 +46,26 @@ struct KeyboardSkinPreview: View {
       .accessibilityIdentifier("fullKeyboardSkinPreview")
   }
 
+  /// 按当前预览布局（26 键或 9 键）解析后的皮肤主题，确保分设外观参数的皮肤在切换预览时实时生效。
+  private var resolvedSkin: KeyboardTheme {
+    skin.resolved(forNineKey: nineKey)
+  }
+
   /// 皮肤覆写了行距、键距、高度或候选栏缩放时自动优先采用皮肤值，保证预览与真机键盘一致。
   private var effectiveRowSpacing: CGFloat {
-    CGFloat(skin.design?.rowSpacing ?? layout.rowSpacing)
+    CGFloat(resolvedSkin.design?.rowSpacing ?? layout.rowSpacing)
   }
 
   private var effectiveKeySpacingOverride: CGFloat? {
-    skin.design?.keySpacing.map { CGFloat($0) }
+    resolvedSkin.design?.keySpacing.map { CGFloat($0) }
   }
 
   private var effectiveHeightAdjustment: CGFloat {
-    CGFloat(skin.design?.heightAdjustment ?? heightAdjustment)
+    CGFloat(resolvedSkin.design?.heightAdjustment ?? heightAdjustment)
   }
 
   private var effectiveStripScale: CGFloat {
-    CGFloat(skin.design?.candidateBarScale ?? Double(stripScale))
+    CGFloat(resolvedSkin.design?.candidateBarScale ?? Double(stripScale))
   }
 
   /// 390 点宽时的画布高度。带工具栏和无顶栏两种变体是设计稿的键盘缩略图（390 × 292，去掉工具栏为 234），按键下方以主屏指示条区域收尾；候选行变体保持原先的 260，不带该区域。
@@ -116,8 +121,8 @@ struct KeyboardSkinPreview: View {
       .padding(.horizontal, 7).padding(.top, 7).padding(.bottom, drawsHomeIndicator ? 0 : 7)
       if drawsHomeIndicator { homeIndicator }
     }
-    .foregroundStyle(color(skin.keyForeground))
-    .background(KeyboardSkinBackdrop(skin: skin))
+    .foregroundStyle(color(resolvedSkin.keyForeground))
+    .background(KeyboardSkinBackdrop(skin: resolvedSkin))
     .clipShape(RoundedRectangle(cornerRadius: 12))
   }
 
@@ -133,26 +138,26 @@ struct KeyboardSkinPreview: View {
 
   private var previewCandidateConfig: CandidateSelectionConfiguration {
     let base = CandidateSelectionPreference.current
-    guard let design = skin.design else { return base }
+    guard let design = resolvedSkin.design else { return base }
     return design.applyingCandidateOverrides(to: base)
   }
 
   private var candidateStripFill: Color {
-    if let opacity = skin.design?.candidateBarOpacity {
-      return opacity > 0.01 ? color(skin.opaqueKeyBackground).opacity(opacity) : .clear
+    if let opacity = resolvedSkin.design?.candidateBarOpacity {
+      return opacity > 0.01 ? color(resolvedSkin.opaqueKeyBackground).opacity(opacity) : .clear
     }
-    if skin.drawsNativeBackground { return .clear }
-    return color(skin.keyBackground).opacity(0.6)
+    if resolvedSkin.drawsNativeBackground { return .clear }
+    return color(resolvedSkin.keyBackground).opacity(0.6)
   }
 
   private var candidateStrip: some View {
     let config = previewCandidateConfig
-    let highlight = config.resolvedCustomColor.map { color($0) } ?? color(skin.candidateAccent)
+    let highlight = config.resolvedCustomColor.map { color($0) } ?? color(resolvedSkin.candidateAccent)
     let fontSize = 14 * effectiveStripScale
-    let capsuleRadius = CGFloat(skin.design?.cornerRadius ?? Double(skin.cornerRadius))
+    let capsuleRadius = CGFloat(resolvedSkin.design?.cornerRadius ?? Double(resolvedSkin.cornerRadius))
     let hidesDividerNearFirst = config.style == .capsule || config.style == .outline
     return HStack(spacing: 8) {
-      Text("ni'hao").font(.system(size: 11 * effectiveStripScale)).foregroundStyle(color(skin.secondary))
+      Text("ni'hao").font(.system(size: 11 * effectiveStripScale)).foregroundStyle(color(resolvedSkin.secondary))
       previewFirstCandidate("你好", config: config, highlight: highlight, fontSize: fontSize, radius: min(capsuleRadius, 12))
       if !hidesDividerNearFirst {
         previewCandidateDivider(config.dividerStyle)
@@ -163,7 +168,7 @@ struct KeyboardSkinPreview: View {
       Spacer(minLength: 0)
       Text(nineKey ? "九键" : letterGrid?.title ?? "全拼")
         .font(.system(size: 11 * effectiveStripScale))
-        .foregroundStyle(color(skin.secondary))
+        .foregroundStyle(color(resolvedSkin.secondary))
     }
     .padding(.horizontal, 8)
     .frame(height: Self.candidateStripHeight * effectiveStripScale)
@@ -180,13 +185,13 @@ struct KeyboardSkinPreview: View {
   ) -> some View {
     let label = Text(text)
       .font(.system(size: fontSize, weight: .semibold))
-      .foregroundStyle(config.style == .capsule && config.capsuleColorMode == .key ? color(skin.keyForeground) : highlight)
+      .foregroundStyle(config.style == .capsule && config.capsuleColorMode == .key ? color(resolvedSkin.keyForeground) : highlight)
     switch config.style {
     case .text:
       label
     case .capsule:
       let fill = config.capsuleColorMode == .key
-        ? color(skin.opaqueKeyBackground)
+        ? color(resolvedSkin.opaqueKeyBackground)
         : highlight.opacity(Double(CandidateSelectionConfiguration.capsuleTintAlpha))
       label
         .padding(.horizontal, 8)
@@ -547,18 +552,18 @@ struct KeyboardSkinPreview: View {
   }
   @ViewBuilder
   private func keySurface(emphasized: Bool = false, function: Bool = false) -> some View {
-    if let design = skin.design {
+    if let design = resolvedSkin.design {
       // 键盘设计里的功能键和字母键画法相同，正如 `functionKeyBackground` 所规定。
       SkinKeySurface(design: design, action: emphasized)
     } else if usesLokeyVisualSurface {
       RoundedRectangle(cornerRadius: 9, style: .continuous)
         .fill(color(LokeyVisualStyle.keyFill))
     } else {
-      let effectiveRadius = (keyLayout.twentySixKey == .lokey && !nineKey && letterGrid == nil) ? 9 : skin.cornerRadius
+      let effectiveRadius = (keyLayout.twentySixKey == .lokey && !nineKey && letterGrid == nil) ? 9 : resolvedSkin.cornerRadius
       RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
-        .fill(color(emphasized ? skin.actionBackground : function ? skin.functionKeyBackground : skin.keyBackground))
-        .overlay(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous).stroke(color(skin.borderColor), lineWidth: skin.borderWidth))
-        .shadow(color: skin.hasShadow ? color(skin.shadowColor) : .clear, radius: skin.shadowRadius, y: skin.shadowOffset)
+        .fill(color(emphasized ? resolvedSkin.actionBackground : function ? resolvedSkin.functionKeyBackground : resolvedSkin.keyBackground))
+        .overlay(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous).stroke(color(resolvedSkin.borderColor), lineWidth: resolvedSkin.borderWidth))
+        .shadow(color: resolvedSkin.hasShadow ? color(resolvedSkin.shadowColor) : .clear, radius: resolvedSkin.shadowRadius, y: resolvedSkin.shadowOffset)
     }
   }
 }

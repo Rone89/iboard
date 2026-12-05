@@ -605,7 +605,7 @@ final class IOSNativeNineKeyView: UIView {
     spellingToggleButton.alpha = 1.0
   }
 
-  /// 应用皮肤与实测原生视觉：自定义皮肤同步圆角、透明度、边框与阴影；原生内置皮肤保持 10 pt 连续圆角与无阴影液态玻璃观感。
+  /// 应用皮肤与实测原生视觉：自定义皮肤同步圆角、透明度、边框与阴影；所有按键强制清除 `customView` 走单层连续圆角绘制，避免与 `SkinKeySurfaceView` 叠画产生半透明边缘重影。
   func applyTheme(_ skin: KeyboardTheme) {
     UIView.performWithoutAnimation {
       applyTypography()
@@ -625,11 +625,17 @@ final class IOSNativeNineKeyView: UIView {
           button.layer.shadowOpacity = 0
         }
         guard var config = button.configuration else { continue }
+        config.background.customView = nil
         config.cornerStyle = .fixed
         config.background.cornerRadius = radius
         config.background.strokeWidth = strokeWidth
         config.background.strokeColor = strokeColor
-        if button !== returnButton {
+        if button === returnButton {
+          if skin.design != nil {
+            config.background.backgroundColor = skin.actionBackground
+            config.baseForegroundColor = skin.actionForeground
+          }
+        } else {
           config.background.backgroundColor = skin.keyBackground
           config.baseForegroundColor = skin.keyForeground
         }

@@ -756,6 +756,121 @@ pub enum TouchSkinKeyMaterial {
     Paper,
 }
 
+/// 单个键盘布局（26 键或 9 键）专属的皮肤外观、几何与候选栏覆盖参数。
+/// 任意字段为 `None` 时自动继承所属 `TouchKeyboardSkinDesign` 的主参数。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TouchKeyboardSkinLayoutOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radius: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_spacing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_spacing: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_adjustment: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_selection_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_capsule_color_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_selection_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_divider_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bar_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bar_opacity: Option<f64>,
+}
+
+impl TouchKeyboardSkinLayoutOverrides {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn validate(&self) -> bool {
+        if self
+            .candidate_selection_color
+            .is_some_and(|color| color > 0xFFFFFF)
+        {
+            return false;
+        }
+        valid_optional_number(self.key_opacity, 0.25, 1.0)
+            && valid_optional_number(self.corner_radius, 0.0, 20.0)
+            && valid_optional_number(self.border_width, 0.0, 2.0)
+            && valid_optional_number(self.shadow, 0.0, 0.4)
+            && valid_optional_number(self.row_spacing, 4.0, 14.0)
+            && valid_optional_number(self.key_spacing, 2.0, 10.0)
+            && valid_optional_number(self.height_adjustment, -12.0, 48.0)
+            && valid_optional_number(self.candidate_bar_scale, 0.85, 1.25)
+            && valid_optional_number(self.candidate_bar_opacity, 0.0, 1.0)
+            && valid_optional_enum(
+                self.candidate_selection_style.as_deref(),
+                &["text", "underline", "rope", "capsule", "outline"],
+            )
+            && valid_optional_enum(
+                self.candidate_capsule_color_mode.as_deref(),
+                &["key", "tint"],
+            )
+            && valid_optional_enum(
+                self.candidate_divider_style.as_deref(),
+                &["none", "line", "dot"],
+            )
+    }
+
+    pub fn normalized(mut self) -> Option<Self> {
+        self.key_opacity = self
+            .key_opacity
+            .map(|value| normalized_number(value, 0.25, 1.0, 1.0));
+        self.corner_radius = self
+            .corner_radius
+            .map(|value| normalized_number(value, 0.0, 20.0, 8.0));
+        self.border_width = self
+            .border_width
+            .map(|value| normalized_number(value, 0.0, 2.0, 0.0));
+        self.shadow = self
+            .shadow
+            .map(|value| normalized_number(value, 0.0, 0.4, 0.0));
+        self.row_spacing = self
+            .row_spacing
+            .map(|value| normalized_number(value, 4.0, 14.0, 10.0));
+        self.key_spacing = self
+            .key_spacing
+            .map(|value| normalized_number(value, 2.0, 10.0, 6.0));
+        self.height_adjustment = self
+            .height_adjustment
+            .map(|value| normalized_number(value, -12.0, 48.0, 0.0));
+        self.candidate_selection_style = normalized_optional_enum(
+            self.candidate_selection_style,
+            &["text", "underline", "rope", "capsule", "outline"],
+        );
+        self.candidate_capsule_color_mode =
+            normalized_optional_enum(self.candidate_capsule_color_mode, &["key", "tint"]);
+        self.candidate_selection_color = self
+            .candidate_selection_color
+            .map(|color| color & 0xFFFFFF);
+        self.candidate_divider_style =
+            normalized_optional_enum(self.candidate_divider_style, &["none", "line", "dot"]);
+        self.candidate_bar_scale = self
+            .candidate_bar_scale
+            .map(|value| normalized_number(value, 0.85, 1.25, 1.0));
+        self.candidate_bar_opacity = self
+            .candidate_bar_opacity
+            .map(|value| normalized_number(value, 0.0, 1.0, 0.0));
+        if self.is_empty() {
+            None
+        } else {
+            Some(self)
+        }
+    }
+}
+
 /// Apple-compatible keyboard editor design: the keyboard half of the custom theme. Named designs live in a separate bounded library.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -814,6 +929,12 @@ pub struct TouchKeyboardSkinDesign {
     /// 皮肤覆盖的候选栏底板不透明度（`0.0..=1.0`，`0` 或缺省时保持原生通透效果）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_bar_opacity: Option<f64>,
+    /// 26 键布局专属的外观、几何与候选栏覆盖参数；缺省时沿用皮肤主参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub twenty_six_key: Option<TouchKeyboardSkinLayoutOverrides>,
+    /// 9 键布局专属的外观、几何与候选栏覆盖参数；缺省时沿用皮肤主参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nine_key: Option<TouchKeyboardSkinLayoutOverrides>,
 }
 
 impl Default for TouchKeyboardSkinDesign {
@@ -850,6 +971,8 @@ impl Default for TouchKeyboardSkinDesign {
             candidate_divider_style: None,
             candidate_bar_scale: None,
             candidate_bar_opacity: None,
+            twenty_six_key: None,
+            nine_key: None,
         }
     }
 }
@@ -915,6 +1038,14 @@ impl TouchKeyboardSkinDesign {
                 self.candidate_divider_style.as_deref(),
                 &["none", "line", "dot"],
             )
+            || !self
+                .twenty_six_key
+                .as_ref()
+                .is_none_or(TouchKeyboardSkinLayoutOverrides::validate)
+            || !self
+                .nine_key
+                .as_ref()
+                .is_none_or(TouchKeyboardSkinLayoutOverrides::validate)
         {
             return false;
         }
@@ -983,6 +1114,12 @@ impl TouchKeyboardSkinDesign {
         self.candidate_bar_opacity = self
             .candidate_bar_opacity
             .map(|value| normalized_number(value, 0.0, 1.0, 0.0));
+        self.twenty_six_key = self
+            .twenty_six_key
+            .and_then(TouchKeyboardSkinLayoutOverrides::normalized);
+        self.nine_key = self
+            .nine_key
+            .and_then(TouchKeyboardSkinLayoutOverrides::normalized);
         if self.photo.is_some() && !self.validate() {
             self.photo = None;
         }

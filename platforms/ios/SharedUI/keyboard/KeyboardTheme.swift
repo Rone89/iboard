@@ -65,6 +65,18 @@ struct KeyboardTheme: Equatable {
     KeyboardTheme(id: GlobalThemeCatalog.customId, palette: nil, appearance: nil, design: design)
   }
 
+  /// 按当前键盘布局（26 键或 9 键）解析最终生效的主题：若皮肤未分设布局参数，零开销返回自身。
+  func resolved(forNineKey isNineKey: Bool) -> KeyboardTheme {
+    guard let design, design.hasPerLayoutOverrides else { return self }
+    return KeyboardTheme(
+      id: id,
+      palette: palette,
+      darkPalette: darkPalette,
+      appearance: appearance,
+      design: design.resolved(forNineKey: isNineKey)
+    )
+  }
+
   static let system = KeyboardTheme(id: GlobalThemeCatalog.systemId, palette: nil, appearance: nil, design: nil)
 
   /// 按 `document` 的设置解析主题 `id`。浅色、深色各解析一次：两次的固定明暗相同时（内置主题、跟随系统、没设皮肤的自定义主题）键盘配色与明暗无关，用浅色那次；自定义主题的两个槽位放了不同明暗的皮肤时两次不同，这时不固定明暗，键盘按自己的明暗在两套配色之间取，深色槽位的皮肤才画得出来。没有文档时用 App Group 里的设计代替 `custom_theme`，即键盘在会话加载前看到的样子。
