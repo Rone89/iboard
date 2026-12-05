@@ -22,6 +22,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var bottomLanguageButton: UIButton?
   private var appliedLayout: KeyboardGeometry?
   private var appliedEffectiveRowSpacing: CGFloat?
+  private var appliedNativeNineRowSpacing: CGFloat?
 
   private var keyboardHeightConstraint: NSLayoutConstraint?
   /// Seeded from the stored setting because updatePreferredKeyboardHeight() runs long before the
@@ -818,6 +819,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private var appliedKeySkinTraits: UITraitCollection?
   /// 上一次换装是否套用了 Lokey 扁平键帽视觉样式，便于在 `.lokey` 与其他样式之间实时切换时完整重涂。
   private var appliedLokeyKeycapStyle: Bool?
+  /// 防止 `applyKeyboardSkin` 内部调用 `updateKeyboardLayout` 时再次触发换肤重入。
+  private var isApplyingKeyboardSkin = false
   /// 有按键在窗口外经过 `decorateKey`：阴影色是静态的 CGColor，这时按默认外观解析，要等一次在窗口里的完整换装重新解析。
   private var keySkinNeedsWindowPass = true
   private var candidatePreeditGapConstraint: NSLayoutConstraint?
@@ -1526,7 +1529,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 到这里视图已经进了窗口、trait 也定了，而第一帧还没画。`viewWillAppear` 时视图通常还不在窗口里：在那里按 trait 和「有按键在窗口外装饰过」判断，`viewDidLoad` 留下的标记会让第一次出现再整棵走一遍，在窗口外走完又把标记留给下一次，每次出现都是完整换装。所以这两项在这里判断，只有确实要补的时候才换装。
   override func viewIsAppearing(_ animated: Bool) {
     super.viewIsAppearing(animated)
-    if keySkinNeedsWindowPass || appliedKeySkin != KeyboardTheme.current
+    if keySkinNeedsWindowPass || appliedKeySkin != activeSkin
       || appliedKeySkinTraits != traitCollection || appliedLokeyKeycapStyle != usesLokeyKeycapStyle {
       applyKeyboardSkin()
     }
@@ -2026,12 +2029,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     installTallReturnKey()
     (keyboardRoot as? KeyAreaStackView)?.overlayKeys = [tallReturnKey].compactMap { $0 }
     if let layout = appliedLayout {
-      let rowSpacing = layout.rowSpacing
+      let rowSpacing = keyRowSpacing
+      let keySpacing = effectiveKeySpacing
       nineGrid?.spacing = rowSpacing
       nineControls?.spacing = rowSpacing
-      strokeKeys?.applySpacing(row: rowSpacing, key: layout.keySpacing)
-      nineKeyRows.forEach { ($0 as? UIStackView)?.spacing = layout.keySpacing }
-      nineKeyContainer.spacing = layout.keySpacing
+      strokeKeys?.applySpacing(row: rowSpacing, key: keySpacing)
+      nineKeyRows.forEach { ($0 as? UIStackView)?.spacing = keySpacing }
+      nineKeyContainer.spacing = keySpacing
       if let sidebar = nineSidebarWidth?.firstItem as? UIView {
         nineSidebarWidth?.isActive = false
         nineSidebarWidth = sidebar.widthAnchor.constraint(equalTo: nineKeyContainer.widthAnchor, multiplier: layout.sidebarRatio)
@@ -2164,21 +2168,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         self?.countKeyPress(TypingKeyID.layer)
         self?.toggleMoreSymbols()
       }
-    ))
+    ), skin: activeSkin)
     nativeView.isHidden = true
     if let index = keyColumn.arrangedSubviews.firstIndex(of: nineKeyContainer) {
       keyColumn.insertArrangedSubview(nativeView, at: index + 1)
     } else {
       keyColumn.addArrangedSubview(nativeView)
     }
-    if let layout = appliedLayout {
-      nativeView.applySpacing(row: effectiveIOSNativeNineKeyRowSpacing, key: layout.keySpacing)
-    }
+    nativeView.applySpacing(row: effectiveIOSNativeNineKeyRowSpacing, key: effectiveKeySpacing)
     iosNativeNineKeyView = nativeView
     installNineKeySpellingPan(on: nativeView.spellingToggleButton)
     updateReturnKey()
-    styleReturnKey()
     nativeView.applyTheme(activeSkin)
+    styleReturnKey()
     refreshShadowColors(in: [nativeView])
   }
 
@@ -4694,7 +4696,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func updateShortcutButtons() {
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     // 固定的额外按钮保留 SF Symbols 或文字键面；与旁边的工具栏图标（`KeyboardToolbarButton`）一样使用 `skin.secondary`。
     func configure(_ button: UIButton, title: String?, symbol: String?, label: String, id: String) {
       var configuration = UIButton.Configuration.plain()
@@ -5804,7 +5806,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 是否套用 Lokey 原版键帽配色、无阴影与零缩放按压质感（原生 / 跟随系统默认皮肤且无自定义设计时生效；用户显式选择彩色或自定义皮肤时保留皮肤色彩）。
   private var usesLokeyKeycapStyle: Bool {
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     return lokeyStyleActive && skin.design == nil && (skin.isNative || skin.id == GlobalThemeCatalog.systemId)
   }
 
@@ -7282,6 +7284,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func toggleInputMode(rememberChoice: Bool = true) {
+    let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
     englishCorrectionRejectedPrefix = ""
     lastEnglishGlideWord = nil
     chineseCommitUndo = nil
@@ -7303,6 +7306,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateLanguageModeButton()
     updateReturnKey()
     updateAutomaticCapitalization()
+    topBandCoordinator?.handleRequestedHeightChanged(
+      from: previousRequestedHeight,
+      to: keyboardHeightConstraint?.constant ?? 0
+    )
   }
 
   /// 全拼 26 键第三排最左固定是 ⇧ 大小写键（与英文一致），点按在当前方案内切换真实大小写/大写锁定，不切换到英文键盘。
@@ -7727,10 +7734,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     configuration.cornerStyle = .fixed
     configuration.title = isChineseMode ? Self.languageKeyTitle(inputScheme) : "英"
     // A function key like 123 in the design (`X('中')`, dc.html L2217); only return is ever emphasized.
+    let skin = activeSkin
     let fill = lokeyVisual
       ? LokeyVisualStyle.keyFill.resolvedColor(with: traitCollection)
-      : KeyboardTheme.current.functionKeyBackground
-    configuration.baseForegroundColor = lokeyVisual ? LokeyVisualStyle.foreground : KeyboardTheme.current.keyForeground
+      : skin.functionKeyBackground
+    configuration.baseForegroundColor = lokeyVisual ? LokeyVisualStyle.foreground : skin.keyForeground
     configuration.contentInsets = NSDirectionalEdgeInsets(
       top: 3, leading: 5, bottom: 3, trailing: 5)
     configuration.background.cornerRadius = currentKeyCornerRadius
@@ -7802,7 +7810,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 数字页的空格只有一个功能键宽，留出完整的图标空间，长按语音手势仍由原按键处理。
     let mic = face.mic && !numberPadShown
     let targetTitle: String? = face.label.isEmpty ? nil : face.label
-    let color = KeyboardTheme.current.secondary
+    let color = activeSkin.secondary
     for space in spaceKeys {
       guard var configuration = space.configuration else { continue }
       let hasMic = configuration.image != nil
@@ -8543,7 +8551,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   private func selectInputScheme(_ scheme: ChineseInputScheme, persistShared: Bool = true) {
     guard InputSchemePreference.offeredSchemes.contains(scheme) else { return }
-    if scheme == inputScheme { return }
+    if scheme == inputScheme {
+      // 当前停留在纯数字盘或符号层时，用户从方案面板点选同方案（如「拼音九键」）也应切回该方案字母层并同步分形态皮肤。
+      if showsSymbols || showsMoreSymbols {
+        let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
+        showsSymbols = false
+        showsMoreSymbols = false
+        updateKeyboardLayout()
+        updateLetterCaseControls()
+        if persistShared {
+          topBandCoordinator?.handleRequestedHeightChanged(
+            from: previousRequestedHeight,
+            to: keyboardHeightConstraint?.constant ?? 0
+          )
+        }
+      }
+      return
+    }
     let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
     let previous = inputScheme
     // 换到别的方案：「手写」图块记下的方案作废，图块自己在这之后重新记。
@@ -9528,7 +9552,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 同步顶部候选栏里「普通候选条 / 展开面板横向选拼音条 / 原生九键上方候选拼音条 / 占位空白」的显示与动态顶栏高度。
   @discardableResult
   private func updateNineKeyStripSpellingBar() -> Bool {
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     let showsGlidePreview = !activeGlidePreviewWords.isEmpty
     let usesTopBarSpellings = !showsGlidePreview && nineKeyPanelUsesTopBarSpellings
     let lockedBubbleText = currentNativeNineKeyLockedBubbleText
@@ -9816,7 +9840,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 在候选行完成几何布局后同步展开按钮高亮底衬并按需触发首次显现弹簧。
   private func finalizeExpandControlAppearance() {
     if activeGlideLivePreview == nil {
-      let skin = KeyboardTheme.current
+      let skin = activeSkin
       topStripModeTransitionController.syncExpandButtonHighlightGeometry(
         on: expandCandidatesButton,
         tintColor: candidatePalette?.secondary ?? skin.secondary
@@ -9980,7 +10004,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateLetterCaseControls()
 
     // 输入方式画设计稿的键盘线框图标；方案本身作为按钮的值朗读，并在它打开的选择器里显示。
-    schemeButton.apply(skin: KeyboardTheme.current)
+    schemeButton.apply(skin: activeSkin)
     schemeButton.accessibilityIdentifier = "schemeButton"
     schemeButton.accessibilityLabel = "选择输入方案"
     schemeButton.accessibilityValue = inputScheme.title
@@ -9988,11 +10012,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   private func toggleLayout() {
+    let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
     playInputClick()
     showsSymbols.toggle()
     updateKeyboardLayout()
     // 全拼的分词键只在字母层成立；数字页上的输入会把它按符号层重画成 ⇧，回到字母层时要按字母层重画。
     updateLetterCaseControls()
+    topBandCoordinator?.handleRequestedHeightChanged(
+      from: previousRequestedHeight,
+      to: keyboardHeightConstraint?.constant ?? 0
+    )
   }
 
   private var usesCustomQuickPunctuation: Bool {
@@ -10084,10 +10113,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let nativeNineRowSpacing = effectiveIOSNativeNineKeyRowSpacing
     iosNativeNineKeyView?.applySpacing(row: nativeNineRowSpacing, key: keySpacing)
     updateLetterRowInsets()
-    guard appliedLayout != layout || appliedEffectiveRowSpacing != rowSpacing || appliedEffectiveKeySpacing != keySpacing else { return }
+    guard appliedLayout != layout || appliedEffectiveRowSpacing != rowSpacing
+      || appliedEffectiveKeySpacing != keySpacing
+      || appliedNativeNineRowSpacing != nativeNineRowSpacing else { return }
     appliedLayout = layout
     appliedEffectiveRowSpacing = rowSpacing
     appliedEffectiveKeySpacing = keySpacing
+    appliedNativeNineRowSpacing = nativeNineRowSpacing
     keyboardRoot?.spacing = rowSpacing
     keyColumn.spacing = keyColumnSpacing
     actionRow.spacing = keySpacing
@@ -10118,7 +10150,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     actionRow.spacing = keySpacing
     for width in splitGapWidths { width.constant = -2 * layout.keySpacing }
-    nineKeyContainer.spacing = layout.keySpacing
+    nineKeyContainer.spacing = keySpacing
     if let old = nineSidebarWidth, let sidebar = old.firstItem as? UIView {
       old.isActive = false
       nineSidebarWidth = sidebar.widthAnchor.constraint(equalTo: nineKeyContainer.widthAnchor, multiplier: layout.sidebarRatio)
@@ -10238,9 +10270,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     guard appliedLayoutInputs != inputs else { return }
     appliedLayoutInputs = inputs
     updateKeyboardLayout()
-    if KeyboardTheme.current.design?.hasPerLayoutOverrides == true {
-      applyKeyboardSkin(onlyIfChanged: true)
-    }
   }
 
   /// 拼音与标点只交换侧栏内容，不改变网格和底行约束。字母层用自定义符号表时标点列换成 `customSidebarScroll`，组字时同样被拼音盖住。
@@ -10359,6 +10388,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
     }
     lastLayoutVisualMode = nextVisualMode
+    // 任意布局/方案/中英/数字盘切换完成后，若当前布局解析出的分形态皮肤或九键视图主题已变化，立即补刷避免切入九键保留旧外观。
+    if !isApplyingKeyboardSkin {
+      let targetSkin = activeSkin
+      let targetLokey = usesLokeyKeycapStyle
+      if appliedKeySkin != targetSkin || appliedLokeyKeycapStyle != targetLokey {
+        applyKeyboardSkin(onlyIfChanged: true)
+      } else if let nativeNineKey = iosNativeNineKeyView, !nativeNineKey.isHidden,
+                nativeNineKey.needsThemeRefresh(for: targetSkin, traits: traitCollection) {
+        nativeNineKey.applyTheme(targetSkin)
+        styleReturnKey()
+      }
+    }
   }
 
   /// 计算当前主键盘布局的视觉模式签名，用于判断是否需要触发布局切换动画。
@@ -12872,7 +12913,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let wasShowingCandidates = stripShowsCandidates
     let showsCandidates = showsGlidePreview || isInLocalMode || !visiblePreedit.isEmpty || !visibleCandidates.isEmpty || visibleDiagnostic != nil
     let stripBecameVisible = !wasShowingCandidates && showsCandidates
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     stripShowsCandidates = showsCandidates
     compositionContainer?.backgroundColor = currentStripBackground(skin)
     compositionContainer?.canvasVisible = showsCandidates && candidateCanvasActive
@@ -13100,7 +13141,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let listOpen = koreanHanjaListOpen
     hanjaButton.isHidden = !offersHanja
     guard offersHanja, var configuration = hanjaButton.configuration else { return }
-    let accent = candidatePalette?.accent ?? KeyboardTheme.current.accent
+    let accent = candidatePalette?.accent ?? activeSkin.accent
     configuration.baseForegroundColor = accent
     configuration.background.backgroundColor = listOpen ? accent.withAlphaComponent(0.22) : .clear
     hanjaButton.configuration = configuration
@@ -13569,7 +13610,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func makeCandidateButton(index: Int) -> KeyboardKeyButton {
     var configuration = UIButton.Configuration.plain()
     configuration.titleLineBreakMode = .byTruncatingTail
-    configuration.baseForegroundColor = KeyboardTheme.current.keyForeground
+    configuration.baseForegroundColor = activeSkin.keyForeground
     configuration.contentInsets = Self.candidateChipInsets
     // 只有首个词块（空格会上屏的那个）带底色（`updateCandidateButton`）；其余直接放在键盘背景上。
     configuration.background.backgroundColor = .clear
@@ -13787,7 +13828,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       ? candidateSelectionConfig.dividerStyle
       : .none
     let hidesAdjacent = candidateSelectionConfig.style == .capsule || candidateSelectionConfig.style == .outline
-    let dividerColor = candidatePalette?.text ?? KeyboardTheme.current.keyForeground
+    let dividerColor = candidatePalette?.text ?? activeSkin.keyForeground
     let opticalOffset: CGFloat = (usesCompactSingleLineTopBar && glossLineCount == 0)
       ? LokeyLayoutMetrics.compactTopBarOpticalOffset
       : 0
@@ -13806,8 +13847,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     _ button: KeyboardKeyButton, candidate: String, hint: String, hintSpoken: String? = nil, reading: String? = nil, glosses: [String],
     pronunciation: String? = nil,
     markers: [CandidateMarker] = [], number: Int, selected isPrimarySelected: Bool? = nil, converting: Bool, aiPlaceholder: Bool = false, source: Int = -1,
-    confidentCorrection: Bool = false, skin: KeyboardTheme = KeyboardTheme.current
+    confidentCorrection: Bool = false, skin: KeyboardTheme? = nil
   ) {
+    let skin = skin ?? activeSkin
     let display = chineseOutput(candidate, source: source)
     guard var configuration = button.configuration else { return }
     let primarySelected = isPrimarySelected ?? (number == 1)
@@ -14414,10 +14456,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if let symbolConfig {
       configuration.preferredSymbolConfigurationForImage = symbolConfig
     }
-    configuration.baseForegroundColor = lokeyVisual ? LokeyVisualStyle.foreground : KeyboardTheme.current.keyForeground
+    let skin = activeSkin
+    configuration.baseForegroundColor = lokeyVisual ? LokeyVisualStyle.foreground : skin.keyForeground
     configuration.background.backgroundColor = lokeyVisual
       ? LokeyVisualStyle.keyFill.resolvedColor(with: traitCollection)
-      : KeyboardTheme.current.functionKeyBackground
+      : skin.functionKeyBackground
     configuration.background.cornerRadius = currentKeyCornerRadius
     let button = KeyboardKeyButton(configuration: configuration)
     button.isFunctionKey = true
@@ -14453,15 +14496,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     configuration.cornerStyle = .fixed
     configuration.title = title
     configuration.titleLineBreakMode = .byClipping
+    let skin = activeSkin
     configuration.baseForegroundColor = emphasized
-      ? (lokeyVisual ? LokeyVisualStyle.actionForeground : KeyboardTheme.current.actionForeground)
-      : (lokeyVisual ? LokeyVisualStyle.foreground : KeyboardTheme.current.keyForeground)
+      ? (lokeyVisual ? LokeyVisualStyle.actionForeground : skin.actionForeground)
+      : (lokeyVisual ? LokeyVisualStyle.foreground : skin.keyForeground)
     configuration.background.backgroundColor =
       emphasized
-      ? (lokeyVisual ? LokeyVisualStyle.actionBackground.resolvedColor(with: traitCollection) : KeyboardTheme.current.actionBackground)
+      ? (lokeyVisual ? LokeyVisualStyle.actionBackground.resolvedColor(with: traitCollection) : skin.actionBackground)
       : lokeyVisual
         ? LokeyVisualStyle.keyFill.resolvedColor(with: traitCollection)
-        : (function ? KeyboardTheme.current.functionKeyBackground : KeyboardTheme.current.keyBackground)
+        : (function ? skin.functionKeyBackground : skin.keyBackground)
     configuration.background.cornerRadius = currentKeyCornerRadius
     configuration.titleTextAttributesTransformer = Self.keyLabelTransformer
     let button = KeyboardKeyButton(configuration: configuration, primaryAction: primaryAction)
@@ -14993,7 +15037,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 在 Lokey（7pt、无阴影纯白/透底）与其他样式（9pt）之间切换时同步刷新已建键帽圆角与视觉皮肤。
   private func updateLokeyKeyCornerRadiusIfNeeded() {
-    guard KeyboardTheme.current.design == nil else {
+    guard activeSkin.design == nil else {
       appliedKeyCornerRadius = nil
       return
     }
@@ -15678,6 +15722,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 给键盘换上 `KeyboardTheme.current`。`onlyIfChanged` 时（每次出现由 `viewWillAppear` 调用），皮肤和 trait 都与上一次换装相同、也没有按键在窗口外建过，就跳过重画背景、重走整棵按键树重设每个按键的配置这些重活；按键状态相关的更新（回车、方案键、工具栏、候选条）照常做。视图不在窗口里时只看皮肤：trait 还没定，在窗口外走的一遍也只会留下标记让 `viewIsAppearing` 再走一遍，这两项交给它判断。`recolorBuiltKeys` 为 false 时（仅 `viewDidLoad` 刚建完按键调用）跳过对刚建按键的重复重涂，避免冷启动首帧前整棵树走两遍。
   private func applyKeyboardSkin(onlyIfChanged: Bool = false, recolorBuiltKeys: Bool = true) {
+    isApplyingKeyboardSkin = true
+    defer { isApplyingKeyboardSkin = false }
     let skin = activeSkin
     let lokeyVisual = usesLokeyKeycapStyle
     let reskinsKeys = !onlyIfChanged || appliedKeySkin != skin || appliedLokeyKeycapStyle != lokeyVisual
@@ -15769,9 +15815,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       compositionContainer?.backgroundColor = currentStripBackground(skin)
       nineKeySidebarView?.backgroundColor = skin.opaqueKeyBackground.withAlphaComponent(0.6)
     }
+    iosNativeNineKeyView?.applyTheme(skin)
     if skin.design != nil {
       for enter in returnKeys {
-        // 原生九键回车由下方 `iosNativeNineKeyView?.applyTheme(skin)` 统一单层渲染，避免叠加 `SkinKeySurfaceView`。
+        // 原生九键回车已由上方 `iosNativeNineKeyView?.applyTheme(skin)` 统一单层渲染，避免叠加 `SkinKeySurfaceView`。
         if enter === iosNativeNineKeyView?.returnButton { continue }
         guard var configuration = enter.configuration else { continue }
         configuration.background.backgroundColor = skin.actionBackground
@@ -15786,7 +15833,6 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         decorateKey(enter)
       }
     }
-    iosNativeNineKeyView?.applyTheme(skin)
     appliedKeySkin = skin
     appliedKeySkinTraits = traitCollection
     appliedLokeyKeycapStyle = lokeyVisual
@@ -15865,7 +15911,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private func applyCandidateAppearance() {
     candidateButtonStyleRevision &+= 1
     candidateStack.spacing = candidatePalette?.layout?.horizontalGap(fontSize: Self.candidateChipFontSize * candidateFontScale) ?? 6
-    let skin = KeyboardTheme.current
+    let skin = activeSkin
     compositionContainer?.canvas = candidateCanvasSkin
     updateCandidateCanvasMetrics()
     compositionContainer?.backgroundColor = currentStripBackground(skin)

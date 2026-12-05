@@ -415,4 +415,260 @@ final class NativeSkinStudioTests: XCTestCase {
       XCTAssertFalse((chip.accessibilityLabel ?? "").contains("编码提示 adn"), "无障碍标签也不应播报冗余纠错字母 adn")
     }
   }
+
+  func testLiveSwitchingBetweenNumericPadTwentySixKeyEnglishAndNineKeyAppliesNineKeyCustomSkin() throws {
+    let savedScheme = InputSchemePreference.scheme
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedNineDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+    defer {
+      InputSchemePreference.scheme = savedScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedNineDoc
+      }
+    }
+
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    })
+
+    var splitSkin = CustomKeyboardSkin.nativeBase()
+    splitSkin.twentySixKey = SkinLayoutOverrides(
+      keyOpacity: 0.85,
+      cornerRadius: 6.0,
+      borderWidth: 0.5,
+      rowSpacing: 11.0,
+      keySpacing: 4.0,
+      heightAdjustment: 24.0,
+      candidateSelectionStyle: CandidateSelectionStyle.underline.rawValue,
+      candidateBarOpacity: 0.20
+    )
+    splitSkin.nineKey = SkinLayoutOverrides(
+      keyOpacity: 0.30,
+      cornerRadius: 19.0,
+      borderWidth: 1.5,
+      rowSpacing: 12.0,
+      keySpacing: 8.5,
+      heightAdjustment: 6.0,
+      candidateSelectionStyle: CandidateSelectionStyle.outline.rawValue,
+      candidateBarOpacity: 0.65
+    )
+    XCTAssertTrue(GlobalThemePreference.apply(splitSkin))
+
+    InputSchemePreference.scheme = .quanpin
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    window.overrideUserInterfaceStyle = .dark
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.viewIsAppearing(false)
+    controller.view.layoutIfNeeded()
+    defer {
+      controller.viewDidDisappear(false)
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+
+    func allViews(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews) }
+    func tap(_ id: String) throws {
+      let control = try XCTUnwrap(allViews(controller.view).first {
+        guard let c = $0 as? UIControl, !c.isHidden else { return false }
+        return c.accessibilityIdentifier == id
+      } as? UIControl, "应能找到可见控件 \(id)")
+      control.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+    }
+    func stripAlpha() throws -> CGFloat {
+      let strip = try XCTUnwrap(allViews(controller.view).first { $0.accessibilityIdentifier == "candidateStrip" })
+      let color = try XCTUnwrap(strip.backgroundColor?.resolvedColor(with: controller.traitCollection))
+      return color.cgColor.alpha
+    }
+    func assertNineKeySkinActive(_ context: String) throws {
+      let nativeView = try XCTUnwrap(
+        allViews(controller.view).first { ($0 as? IOSNativeNineKeyView)?.isHidden == false } as? IOSNativeNineKeyView,
+        "\(context)：应显示 IOSNativeNineKeyView"
+      )
+      let key2 = try XCTUnwrap(nativeView.digitButtons[2])
+      let key3 = try XCTUnwrap(nativeView.digitButtons[3])
+      let key5 = try XCTUnwrap(nativeView.digitButtons[5])
+      XCTAssertNil(key2.configuration?.background.customView, "\(context)：圆角扁平自定义皮肤不应叠加 SkinKeySurfaceView")
+      XCTAssertEqual(key2.configuration?.background.cornerRadius ?? 0, 19.0, accuracy: 0.1, "\(context)：九键圆角应为 19pt")
+      XCTAssertEqual(key2.configuration?.background.strokeWidth ?? 0, 1.5, accuracy: 0.05, "\(context)：九键边框应为 1.5pt")
+      let alpha = key2.configuration?.background.backgroundColor?.resolvedColor(with: controller.traitCollection).cgColor.alpha ?? 0
+      XCTAssertEqual(alpha, 0.30, accuracy: 0.02, "\(context)：九键不透明度应为 30%")
+      let key2Frame = key2.convert(key2.bounds, to: nativeView)
+      let key3Frame = key3.convert(key3.bounds, to: nativeView)
+      let key5Frame = key5.convert(key5.bounds, to: nativeView)
+      XCTAssertEqual(key3Frame.minX - key2Frame.maxX, 8.5, accuracy: 0.6, "\(context)：九键水平键距应为 8.5pt")
+      XCTAssertEqual(key5Frame.minY - key2Frame.maxY, 12.0, accuracy: 0.6, "\(context)：九键垂直行距应为 12pt")
+      XCTAssertEqual(try stripAlpha(), 0.65, accuracy: 0.03, "\(context)：九键候选栏底板透明度应为 65%")
+    }
+    func assertTwentySixKeySkinActive(_ context: String) throws {
+      let letterQ = try XCTUnwrap(allViews(controller.view).first {
+        ($0 as? UIButton)?.accessibilityLabel == "字母 Q" && !$0.isHidden
+      } as? UIButton, "\(context)：应显示 26 键字母 Q")
+      let surface = try XCTUnwrap(letterQ.configuration?.background.customView as? SkinKeySurfaceView)
+      XCTAssertEqual(surface.design.cornerRadius, 6.0, accuracy: 0.1, "\(context)：26 键圆角应为 6pt")
+      XCTAssertEqual(surface.design.keyOpacity ?? 0, 0.85, accuracy: 0.02, "\(context)：26 键不透明度应为 85%")
+      XCTAssertEqual(try stripAlpha(), 0.20, accuracy: 0.03, "\(context)：26 键候选栏底板透明度应为 20%")
+    }
+
+    // 1. 进入纯数字输入框（4×3 数字盘），此时当前方案为 26 键；通过工具栏方案面板切到拼音九键
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
+    controller.view.layoutIfNeeded()
+    try tap("schemeButton")
+    try tap("schemeCard-nineKey")
+    try assertNineKeySkinActive("从纯数字盘切到拼音九键")
+    let nineKeyHeightWithPlus6 = controller.preferredContentSize.height
+
+    // 验证九键独立高度覆盖确实生效：把九键高度微调从 +6pt 改为 +26pt，总高应精确增加 20pt
+    var tallerNineSkin = splitSkin
+    tallerNineSkin.nineKey?.heightAdjustment = 26.0
+    XCTAssertTrue(GlobalThemePreference.apply(tallerNineSkin))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(
+      controller.preferredContentSize.height - nineKeyHeightWithPlus6,
+      20.0,
+      accuracy: 1.0,
+      "九键独立高度微调从 +6pt 调整到 +26pt 时，键盘总高应精确增加 20pt"
+    )
+    XCTAssertTrue(GlobalThemePreference.apply(splitSkin))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    // 2. 在同一控制器内切到 26 键，应立即生效 26 键外观与独立高度
+    try tap("schemeButton")
+    try tap("schemeCard-quanpin")
+    try assertTwentySixKeySkinActive("从九键切到 26 键")
+    let twentySixHeightWithPlus24 = controller.preferredContentSize.height
+    var baseTwentySixSkin = splitSkin
+    baseTwentySixSkin.twentySixKey?.heightAdjustment = 0.0
+    XCTAssertTrue(GlobalThemePreference.apply(baseTwentySixSkin))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(
+      twentySixHeightWithPlus24 - controller.preferredContentSize.height,
+      24.0,
+      accuracy: 1.0,
+      "26 键独立高度微调 +24pt 应精确反映在键盘总高上"
+    )
+    XCTAssertTrue(GlobalThemePreference.apply(splitSkin))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+
+    // 3. 在同一控制器内再次切回九键（复用已创建的 IOSNativeNineKeyView），必须立刻切回九键自定义外观
+    try tap("schemeButton")
+    try tap("schemeCard-nineKey")
+    try assertNineKeySkinActive("复用已有九键视图再次切回九键")
+
+    // 4. 点九键左侧 ABC 切入英文 26 键，再点底栏「中」切回九键，双方外观必须实时切换
+    try tap("iosNativeNineKeyABC")
+    try assertTwentySixKeySkinActive("九键点 ABC 切到英文 26 键")
+    try tap("bottomLanguageKey")
+    try assertNineKeySkinActive("英文 26 键点中切回九键")
+
+    // 5. 在九键状态下进入新的纯数字框（4×3 数字盘），点底栏「九键」按钮与点方案面板「拼音九键」均应回到带九键外观的原生九键
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
+    controller.view.layoutIfNeeded()
+    try tap("layoutToggleButton")
+    try assertNineKeySkinActive("纯数字盘点底栏九键切回原生九键")
+
+    controller.applyInputContext(keyboardType: .numberPad, documentIdentifier: UUID())
+    controller.view.layoutIfNeeded()
+    try tap("schemeButton")
+    try tap("schemeCard-nineKey")
+    try assertNineKeySkinActive("纯数字盘点方案面板拼音九键切回原生九键")
+  }
+
+  func testIOSNativeNineKeyRenderedPixelsReflectCustomCornerRadiusAndOpacityWithoutGhosting() throws {
+    let savedScheme = InputSchemePreference.scheme
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedNineDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+    defer {
+      InputSchemePreference.scheme = savedScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedNineDoc
+      }
+    }
+
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    })
+
+    var design = CustomKeyboardSkin.nativeBase()
+    design.keyOpacity = 0.25
+    design.cornerRadius = 20.0
+    XCTAssertTrue(GlobalThemePreference.apply(design))
+
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+    window.overrideUserInterfaceStyle = .dark
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.viewIsAppearing(false)
+    controller.view.layoutIfNeeded()
+    defer {
+      controller.viewDidDisappear(false)
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+
+    func allViews(_ root: UIView) -> [UIView] { [root] + root.subviews.flatMap(allViews) }
+    let nativeView = try XCTUnwrap(allViews(controller.view).first { $0 is IOSNativeNineKeyView } as? IOSNativeNineKeyView)
+    let key2 = try XCTUnwrap(nativeView.digitButtons[2])
+    XCTAssertGreaterThan(key2.bounds.width, 40)
+    XCTAssertGreaterThan(key2.bounds.height, 40)
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = false
+    let rendered = UIGraphicsImageRenderer(size: key2.bounds.size, format: format).image { ctx in
+      key2.layer.render(in: ctx.cgContext)
+    }
+    let cg = try XCTUnwrap(rendered.cgImage)
+    let width = cg.width
+    let height = cg.height
+    var rgba = [UInt8](repeating: 0, count: width * height * 4)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapContext = try XCTUnwrap(CGContext(
+      data: &rgba,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: width * 4,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ))
+    bitmapContext.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+    func alphaAt(_ x: Int, _ y: Int) -> Double {
+      Double(rgba[(y * width + x) * 4 + 3]) / 255.0
+    }
+
+    // 20pt 大圆角：左上角顶点 (1, 1) 必须被裁切透明；距顶部 6pt 水平居中（避开文字）应为单层 25% 透明而非不透明或双层叠加（~44%）
+    XCTAssertLessThan(alphaAt(1, 1), 0.05, "20pt 大圆角按键左上角像素必须透明，不能画成直角")
+    let topEdgeFillAlpha = alphaAt(width / 2, 5)
+    XCTAssertEqual(topEdgeFillAlpha, 0.25, accuracy: 0.06, "单层 25% 透明按键填充区应渲染真实约 25% alpha")
+
+    // 切到胶囊键形 + 玻璃材质时，九键应切换为单层 SkinKeySurfaceView 且底层 backgroundColor 保持透明
+    var glassCapsule = CustomKeyboardSkin.nativeBase()
+    glassCapsule.keyOpacity = 0.40
+    glassCapsule.keyShape = .capsule
+    glassCapsule.keyMaterial = .glass
+    XCTAssertTrue(GlobalThemePreference.apply(glassCapsule))
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(key2.configuration?.background.customView is SkinKeySurfaceView, "特殊键形/材质应在九键上启用单层 SkinKeySurfaceView")
+    XCTAssertEqual(key2.configuration?.background.backgroundColor?.cgColor.alpha ?? 0, 0, accuracy: 0.001, "启用 SkinKeySurfaceView 时底层 backgroundColor 必须为透明")
+  }
 }

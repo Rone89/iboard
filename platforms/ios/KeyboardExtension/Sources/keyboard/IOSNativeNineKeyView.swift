@@ -124,8 +124,12 @@ final class IOSNativeNineKeyView: UIView {
   private var currentSpellings: [String] = []
   private var currentColSpacing: CGFloat = 6
   private var currentRowSpacing: CGFloat = 7
+  /// 最近一次应用到原生九键按键上的主题及明暗外观，供主控制器检测切入九键时是否需要补刷皮肤。
+  private(set) var appliedSkin: KeyboardTheme?
+  private var appliedUserInterfaceStyle: UIUserInterfaceStyle?
+  private var usesMonospacedFont = false
 
-  init(callbacks: Callbacks) {
+  init(callbacks: Callbacks, skin: KeyboardTheme = KeyboardTheme.current) {
     self.onDigitTap = callbacks.onDigitTap
     self.onPunctuationOrSeparatorTap = callbacks.onPunctuationOrSeparatorTap
     self.onKaomojiOrClear = callbacks.onKaomojiOrClear
@@ -219,8 +223,9 @@ final class IOSNativeNineKeyView: UIView {
     accessibilityIdentifier = "iosNativeNineKeyView"
 
     setupLayout(callbacks: callbacks)
+    usesMonospacedFont = skin.usesMonospacedFont
     applyTypography()
-    applyTheme(KeyboardTheme.current)
+    applyTheme(skin)
   }
 
   @available(*, unavailable)
@@ -390,7 +395,7 @@ final class IOSNativeNineKeyView: UIView {
   }
 
   private func keyFont(size: CGFloat) -> UIFont {
-    KeyboardTheme.current.usesMonospacedFont
+    usesMonospacedFont
       ? .monospacedSystemFont(ofSize: size, weight: .regular)
       : .systemFont(ofSize: size, weight: .regular)
   }
@@ -605,39 +610,80 @@ final class IOSNativeNineKeyView: UIView {
     spellingToggleButton.alpha = 1.0
   }
 
-  /// 应用皮肤与实测原生视觉：自定义皮肤同步圆角、透明度、边框与阴影；所有按键强制清除 `customView` 走单层连续圆角绘制，避免与 `SkinKeySurfaceView` 叠画产生半透明边缘重影。
+  /// 判断当前九键视图是否需要按目标主题与明暗补刷皮肤。
+  func needsThemeRefresh(for skin: KeyboardTheme, traits: UITraitCollection) -> Bool {
+    appliedSkin != skin || appliedUserInterfaceStyle != traits.userInterfaceStyle
+  }
+
+  /// 应用皮肤与实测原生视觉：
+  /// - 内置原生或圆角扁平自定义皮肤清除 `customView`，走单层 `UIButton.Configuration` 连续圆角绘制，避免与 `SkinKeySurfaceView` 叠画产生半透明边缘重影；
+  /// - 带特殊键形（胶囊/票券/卵石）或特殊材质（立体/玻璃/纸张）的自定义皮肤改由单层 `SkinKeySurfaceView` 绘制并清空底层 `backgroundColor`，与 26 键保持一致且同样零重影。
   func applyTheme(_ skin: KeyboardTheme) {
+    appliedSkin = skin
+    appliedUserInterfaceStyle = traitCollection.userInterfaceStyle
+    usesMonospacedFont = skin.usesMonospacedFont
     UIView.performWithoutAnimation {
       applyTypography()
-      let radius = skin.design == nil ? Self.nativeCornerRadius : skin.cornerRadius
-      let strokeWidth = skin.design == nil ? 0 : skin.borderWidth
+      let customDesign = skin.design
+      let usesCustomSurface = customDesign.map {
+        ($0.keyShape ?? .rounded) != .rounded || ($0.keyMaterial ?? .flat) != .flat
+      } ?? false
+      let radius = customDesign == nil ? Self.nativeCornerRadius : skin.cornerRadius
+      let strokeWidth = customDesign == nil ? 0 : skin.borderWidth
       let strokeColor = strokeWidth > 0 ? skin.borderColor : .clear
-      let drawsShadow = skin.design != nil && skin.hasShadow
+      let drawsShadow = customDesign != nil && skin.hasShadow && !usesCustomSurface
       let shadowColor = skin.shadowColor.resolvedColor(with: traitCollection).cgColor
       for button in allNativeKeys {
         button.layer.cornerCurve = .continuous
-        if drawsShadow {
-          button.layer.shadowColor = shadowColor
-          button.layer.shadowOpacity = 1
-          button.layer.shadowRadius = skin.shadowRadius
-          button.layer.shadowOffset = CGSize(width: 0, height: skin.shadowOffset)
+        let shadowOpacity: Float = drawsShadow ? 1 : 0
+        let shadowRadius: CGFloat = drawsShadow ? skin.shadowRadius : 0
+        let shadowOffset: CGSize = drawsShadow ? CGSize(width: 0, height: skin.shadowOffset) : .zero
+        if let keyButton = button as? KeyboardKeyButton {
+          keyButton.setRestingShadow(
+            color: drawsShadow ? shadowColor : nil,
+            opacity: shadowOpacity,
+            radius: shadowRadius,
+            offset: shadowOffset
+          )
         } else {
-          button.layer.shadowOpacity = 0
+          button.layer.shadowColor = drawsShadow ? shadowColor : nil
+          button.layer.shadowOpacity = shadowOpacity
+          button.layer.shadowRadius = shadowRadius
+          button.layer.shadowOffset = shadowOffset
         }
         guard var config = button.configuration else { continue }
-        config.background.customView = nil
-        config.cornerStyle = .fixed
-        config.background.cornerRadius = radius
-        config.background.strokeWidth = strokeWidth
-        config.background.strokeColor = strokeColor
-        if button === returnButton {
-          if skin.design != nil {
-            config.background.backgroundColor = skin.actionBackground
-            config.baseForegroundColor = skin.actionForeground
-          }
+        let isReturn = button === returnButton
+        if usesCustomSurface, let design = customDesign {
+          let surface = config.background.customView as? SkinKeySurfaceView ?? SkinKeySurfaceView()
+          if surface.design != design { surface.design = design }
+          let fill = (isReturn ? skin.actionBackground : skin.keyBackground).resolvedColor(with: traitCollection)
+          if surface.fillColor != fill { surface.fillColor = fill }
+          let border = skin.borderColor
+          if surface.borderColor != border { surface.borderColor = border }
+          config.background.customView = surface
+          config.background.backgroundColor = .clear
+          config.background.cornerRadius = 0
+          config.background.strokeWidth = 0
+          config.background.strokeColor = .clear
+          config.baseForegroundColor = isReturn ? skin.actionForeground : skin.keyForeground
         } else {
-          config.background.backgroundColor = skin.keyBackground
-          config.baseForegroundColor = skin.keyForeground
+          config.background.customView = nil
+          config.cornerStyle = .fixed
+          config.background.cornerRadius = radius
+          config.background.strokeWidth = strokeWidth
+          config.background.strokeColor = strokeColor
+          if isReturn {
+            if customDesign != nil {
+              config.background.backgroundColor = skin.actionBackground
+              config.baseForegroundColor = skin.actionForeground
+            } else {
+              config.background.backgroundColor = skin.keyBackground
+              config.baseForegroundColor = skin.keyForeground
+            }
+          } else {
+            config.background.backgroundColor = skin.keyBackground
+            config.baseForegroundColor = skin.keyForeground
+          }
         }
         button.configuration = config
       }
