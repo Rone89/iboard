@@ -364,6 +364,10 @@ impl CandidateScorer for OnnxScorer {
     fn supersedes_settled_rerank(&self) -> bool {
         true
     }
+
+    fn propose_next_tokens(&mut self, context: &str, limit: usize) -> Vec<(String, f32)> {
+        crate::generative_nwp::propose_next_tokens(self, context, limit)
+    }
     /// 打不了分（候选为空、太长，或图运行失败）时返回空表，`rerank_pick` 见长度不符就不动候选；失败后缓存作废，下一次按键从上文重来。
     fn log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Vec<f32> {
         if candidates.is_empty() || candidates.iter().any(|c| c.is_empty()) {

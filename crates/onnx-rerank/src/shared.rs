@@ -156,6 +156,10 @@ impl CandidateScorer for SharedOnnxScorer {
         Some(Arc::clone(&self.sentence))
     }
 
+    fn propose_next_tokens(&mut self, context: &str, limit: usize) -> Vec<(String, f32)> {
+        self.lock().propose_next_tokens(context, limit)
+    }
+
     fn context_changed(&mut self, context: &str) {
         if self.primer.is_none() {
             self.primer = spawn_context_primer(Arc::clone(&self.scorer));

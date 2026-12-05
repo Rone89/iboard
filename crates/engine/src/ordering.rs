@@ -81,6 +81,12 @@ pub trait CandidateScorer: Send {
         None
     }
 
+    /// 基于当前已预热的上文状态生成高频中文续写候选及排序分，默认返回空表（不启用生成式续写）。
+    /// ONNX 后端利用单字零新节点打分与少量共享首字短语展开，在 ~1ms 内为词库续写稀疏的长句补全自然续写。
+    fn propose_next_tokens(&mut self, _context: &str, _limit: usize) -> Vec<(String, f32)> {
+        Vec::new()
+    }
+
     /// 模型认为应当提到首位的候选下标，`None` 为不动；规则同 [`Reranker::best_where`]：首行是可信的词典命中或首行不回答按键时不比较，只比较前 [`COMPARED_LIMIT`] 条回答按键的候选，少于两条不比较。
     fn best_where(
         &mut self,

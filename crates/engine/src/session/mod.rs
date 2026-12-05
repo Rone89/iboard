@@ -690,6 +690,10 @@ impl Session {
             let Some((row, word, pinyin)) = self.prediction.selected(index) else {
                 return KeyResult::unhandled();
             };
+            if row.source == CandidateSource::Emoji {
+                self.prediction.clear();
+                return KeyResult::committed(row.word.to_string());
+            }
             let diagnostic = self.input.record_personal_context(Some(&row), false, false);
             self.show_prediction(&word, &pinyin, &row.word, &row.word);
             return KeyResult::committed(row.word.to_string()).with_diagnostic(diagnostic);
@@ -1415,8 +1419,10 @@ impl Session {
             .input
             .personal_context_applies()
             .then_some(self.input.personal_context.as_ref());
+        let emoji_enabled = self.input.mixed_candidates_enabled
+            && self.input.expressive_options.emoji_candidates;
         self.prediction
-            .show(word, pinyin, committed, previous, personal);
+            .show(word, pinyin, committed, previous, personal, emoji_enabled);
     }
 }
 

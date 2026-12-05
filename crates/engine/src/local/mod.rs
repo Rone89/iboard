@@ -6,6 +6,7 @@ pub mod command;
 pub mod database;
 pub mod date_time;
 pub mod emoji;
+pub mod emoji_suggest;
 pub mod expression;
 pub mod jianpin;
 pub mod mention;

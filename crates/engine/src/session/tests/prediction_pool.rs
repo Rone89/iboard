@@ -256,3 +256,85 @@ fn turning_the_pool_off_drops_the_pending_order() {
     assert!(calls.lock().unwrap().is_empty());
     assert_eq!(words(&session), BY_WEIGHT);
 }
+
+struct GenerativeStub {
+    proposals: Vec<(&'static str, f32)>,
+    means: Vec<(&'static str, f32)>,
+}
+
+impl CandidateScorer for GenerativeStub {
+    fn context_length(&self) -> usize {
+        64
+    }
+
+    fn log_probabilities(&mut self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+        candidates
+            .iter()
+            .map(|text| {
+                self.means
+                    .iter()
+                    .find(|(w, _)| w == text)
+                    .map_or(-5.0, |(_, s)| *s)
+            })
+            .collect()
+    }
+
+    fn propose_next_tokens(&mut self, _context: &str, limit: usize) -> Vec<(String, f32)> {
+        self.proposals
+            .iter()
+            .take(limit)
+            .map(|(w, s)| ((*w).to_owned(), *s))
+            .collect()
+    }
+}
+
+#[test]
+fn generative_proposals_fill_sparse_continuations_and_rank_with_dictionary() {
+    let fixture = pool_fixture();
+    let mut session = session(&fixture, true);
+    type_text(&mut session, "wo");
+    assert_eq!(
+        select_word(&mut session, "我").commit.as_deref(),
+        Some("我")
+    );
+    assert_eq!(words(&session), ["们"]);
+    let mut scorer = GenerativeStub {
+        proposals: vec![("知道", -1.2), ("想", -1.8)],
+        means: vec![("知道", -0.6), ("们", -2.5), ("想", -1.8)],
+    };
+    assert!(session.order_prediction(&mut scorer, "其实"));
+    assert_eq!(words(&session), ["知道", "想", "们"]);
+    assert_eq!(session.select(0).commit.as_deref(), Some("知道"));
+}
+
+#[test]
+fn contextual_emoji_suggestion_respects_emoji_candidates_toggle() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_2_w(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+INSERT INTO tbl_2_w VALUES('wan''an','wa','晚安',1000);",
+    );
+    let mut disabled = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.expressive.emoji_candidates = false;
+    });
+    type_text(&mut disabled, "wanan");
+    assert_eq!(
+        select_word(&mut disabled, "晚安").commit.as_deref(),
+        Some("晚安")
+    );
+    assert!(words(&disabled).is_empty());
+
+    let mut enabled = fixture.session_with(|options| {
+        options.next_word_prediction = true;
+        options.mixed_candidates = true;
+        options.expressive.emoji_candidates = true;
+    });
+    type_text(&mut enabled, "wanan");
+    assert_eq!(
+        select_word(&mut enabled, "晚安").commit.as_deref(),
+        Some("晚安")
+    );
+    assert_eq!(words(&enabled), ["🌙", "😴"]);
+    assert_eq!(enabled.select(0).commit.as_deref(), Some("🌙"));
+    assert!(words(&enabled).is_empty());
+}

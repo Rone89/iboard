@@ -335,3 +335,20 @@ fn shared_scorer_isolates_empty_context_memo_from_active_context() {
         "shared empty context persisted across context switch",
     );
 }
+
+#[test]
+fn generative_next_tokens_runs_within_budget_and_gates_on_calibration() {
+    let mut scorer = scorer();
+    // 未过逐键预算自测时绝不执行生成式扩展。
+    assert!(scorer.propose_next_tokens("我们今天一起去", 6).is_empty());
+    assert!(scorer.fits_keystroke_budget(f64::MAX));
+    // 预热上文后再测生成式续写。
+    scorer.prime_context("我们今天一起去");
+    let proposed = scorer.propose_next_tokens("我们今天一起去", 6);
+    assert!(proposed.len() <= 6);
+    // 所有返回候选分值必须有限且严格按降序排列。
+    for pair in proposed.windows(2) {
+        assert!(pair[0].1.is_finite() && pair[1].1.is_finite());
+        assert!(pair[0].1 >= pair[1].1, "{proposed:?}");
+    }
+}

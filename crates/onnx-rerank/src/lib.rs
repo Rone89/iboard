@@ -7,6 +7,8 @@
 pub mod prefix;
 
 #[cfg(feature = "runtime")]
+mod generative_nwp;
+#[cfg(feature = "runtime")]
 mod scorer;
 #[cfg(feature = "runtime")]
 pub use scorer::{LoadError, OnnxScorer};
