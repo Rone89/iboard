@@ -17,8 +17,60 @@ use super::journal::{
     prefer_write_ahead_log,
 };
 use crate::error::{EngineError, Result};
-use crate::lattice::ngram::SENTENCE_START;
+use crate::lattice::ngram::{fnv1a_words, SENTENCE_START};
 use crate::lattice::personal::{PersonalNgram, PersonalNgramOptions, PersonalTransition};
+
+/// 个人二元/三元学习记录的时间半衰期（天）：每过 45 天有效权重折半，避免数月前的历史高频旧词长期霸榜。
+pub const PERSONAL_NGRAM_HALF_LIFE_DAYS: f64 = 45.0;
+const SECONDS_PER_DAY: f64 = 86_400.0;
+const RECENCY_SCOPE_BIGRAM: i64 = 2;
+const RECENCY_SCOPE_TRIGRAM: i64 = 3;
+/// 满表减半时顺带清理超过 365 天未再命中的时间戳记录，防止伴生表无限膨胀。
+const RECENCY_PRUNE_AGE_SECS: i64 = 365 * 86_400;
+
+fn current_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 按时间半衰期把历史计数折算为有效计数；缺时间戳（`updated_at <= 0`）或刚写入的记录保持原值，兼容历史日志与既有夹具。
+pub(crate) fn decay_count_for_age(count: u32, updated_at: i64, now_unix: i64) -> u32 {
+    if count == 0 || updated_at <= 0 || now_unix <= updated_at {
+        return count;
+    }
+    let age_days = (now_unix - updated_at) as f64 / SECONDS_PER_DAY;
+    let factor = 0.5_f64.powf(age_days / PERSONAL_NGRAM_HALF_LIFE_DAYS);
+    ((count as f64) * factor).round().max(1.0) as u32
+}
+
+pub(crate) fn decay_u64_for_age(count: u64, updated_at: i64, now_unix: i64) -> u64 {
+    if count == 0 || updated_at <= 0 || now_unix <= updated_at {
+        return count;
+    }
+    let age_days = (now_unix - updated_at) as f64 / SECONDS_PER_DAY;
+    let factor = 0.5_f64.powf(age_days / PERSONAL_NGRAM_HALF_LIFE_DAYS);
+    ((count as f64) * factor).round().max(1.0) as u64
+}
+
+fn has_recency_table(connection: &Connection) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_ngram_recency'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .is_ok()
+}
+
+fn bigram_recency_key(previous: &str, word: &str) -> i64 {
+    fnv1a_words(&[previous, word]) as i64
+}
+
+fn trigram_recency_key(earlier: &str, previous: &str, word: &str) -> i64 {
+    fnv1a_words(&[earlier, previous, word]) as i64
+}
 
 pub const FLUSH_DELAY_MS: u64 = 2_000;
 pub const FLUSH_BATCH: usize = 64;
@@ -303,14 +355,37 @@ impl PersonalNgramStore {
             None
         };
         let mut counts = HashMap::<String, u64>::new();
+        let now_unix = current_unix_seconds();
         if let Some(connection) = writer.connection.as_ref().or(reader.as_ref()) {
+            let scan_limit = (limit * 4).min(128) as i64;
+            let recency_enabled = has_recency_table(connection);
+            let lookup_recency = |word: &str| -> i64 {
+                if !recency_enabled {
+                    return 0;
+                }
+                let key_hash = bigram_recency_key(previous, word);
+                connection
+                    .prepare_cached(
+                        "SELECT updated_at FROM personal_ngram_recency WHERE scope=?1 AND key_hash=?2",
+                    )
+                    .ok()
+                    .and_then(|mut stmt| {
+                        stmt.query_row(params![RECENCY_SCOPE_BIGRAM, key_hash], |r| r.get::<_, i64>(0))
+                            .ok()
+                    })
+                    .unwrap_or(0)
+            };
             if let Ok(mut statement) = connection.prepare_cached(
                 "SELECT word,count FROM personal_bigram WHERE previous=?1 AND count>0 ORDER BY count DESC,word LIMIT ?2"
             ) {
-                if let Ok(rows) = statement.query_map(params![previous, limit as i64], |row| {
+                if let Ok(rows) = statement.query_map(params![previous, scan_limit], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
                 }) {
-                    counts.extend(rows.flatten());
+                    for (word, raw_count) in rows.flatten() {
+                        let updated_at = lookup_recency(&word);
+                        let effective = decay_u64_for_age(raw_count, updated_at, now_unix);
+                        counts.insert(word, effective);
+                    }
                 }
             }
             // 待写词可能尚不在磁盘的前几名；补读这些词的旧计数，合并后它们才有机会进入前几名。
@@ -319,10 +394,13 @@ impl PersonalNgramStore {
             {
                 for word in queued.keys() {
                     if !counts.contains_key(word) {
-                        let count = statement
+                        let raw_count = statement
                             .query_row(params![previous, word], |row| row.get::<_, i64>(0))
-                            .unwrap_or(0);
-                        counts.insert(word.clone(), count.max(0) as u64);
+                            .unwrap_or(0)
+                            .max(0) as u64;
+                        let updated_at = lookup_recency(word);
+                        let effective = decay_u64_for_age(raw_count, updated_at, now_unix);
+                        counts.insert(word.clone(), effective);
                     }
                 }
             }
@@ -640,6 +718,13 @@ impl PersonalNgramStore {
                     break;
                 }
             }
+            if has_recency_table(connection) {
+                let cutoff = current_unix_seconds().saturating_sub(RECENCY_PRUNE_AGE_SECS);
+                let _ = connection.execute(
+                    "DELETE FROM personal_ngram_recency WHERE updated_at > 0 AND updated_at < ?1",
+                    params![cutoff],
+                );
+            }
             connection.execute_batch("COMMIT")?;
             Ok(())
         })();
@@ -693,25 +778,55 @@ fn load_from(connection: &Connection, model: &mut PersonalNgram) -> Result<()> {
             "personal n-gram state exceeds its memory limit",
         ));
     }
+    let now_unix = current_unix_seconds();
+    let mut recency: HashMap<(i64, i64), i64> = HashMap::new();
+    if has_recency_table(connection) {
+        if let Ok(mut stmt) =
+            connection.prepare("SELECT scope,key_hash,updated_at FROM personal_ngram_recency")
+        {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    if let (Ok(scope), Ok(key_hash), Ok(updated_at)) = (
+                        row.get::<_, i64>(0),
+                        row.get::<_, i64>(1),
+                        row.get::<_, i64>(2),
+                    ) {
+                        recency.insert((scope, key_hash), updated_at);
+                    }
+                }
+            }
+        }
+    }
     let mut pairs = connection.prepare("SELECT previous,word,count FROM personal_bigram")?;
     let mut rows = pairs.query([])?;
     while let Some(row) = rows.next()? {
-        model.add_pair(
-            &row.get::<_, String>(0)?,
-            &row.get::<_, String>(1)?,
-            clamp_count(row.get(2)?),
-        );
+        let previous = row.get::<_, String>(0)?;
+        let word = row.get::<_, String>(1)?;
+        let raw_count = clamp_count(row.get(2)?);
+        let updated_at = recency
+            .get(&(RECENCY_SCOPE_BIGRAM, bigram_recency_key(&previous, &word)))
+            .copied()
+            .unwrap_or(0);
+        let effective = decay_count_for_age(raw_count, updated_at, now_unix);
+        model.add_pair(&previous, &word, effective);
     }
     let mut triples =
         connection.prepare("SELECT earlier,previous,word,count FROM personal_trigram")?;
     let mut rows = triples.query([])?;
     while let Some(row) = rows.next()? {
-        model.add_triple(
-            &row.get::<_, String>(0)?,
-            &row.get::<_, String>(1)?,
-            &row.get::<_, String>(2)?,
-            clamp_count(row.get(3)?),
-        );
+        let earlier = row.get::<_, String>(0)?;
+        let previous = row.get::<_, String>(1)?;
+        let word = row.get::<_, String>(2)?;
+        let raw_count = clamp_count(row.get(3)?);
+        let updated_at = recency
+            .get(&(
+                RECENCY_SCOPE_TRIGRAM,
+                trigram_recency_key(&earlier, &previous, &word),
+            ))
+            .copied()
+            .unwrap_or(0);
+        let effective = decay_count_for_age(raw_count, updated_at, now_unix);
+        model.add_triple(&earlier, &previous, &word, effective);
     }
     Ok(())
 }
@@ -727,6 +842,8 @@ fn count_entries(connection: &Connection) -> Result<usize> {
 
 /// NS:501-542: a bigram per transition, a trigram only when the previous word is not the chain start.
 fn write_transitions(connection: &Connection, transitions: &[PersonalTransition]) -> Result<()> {
+    let recency_enabled = has_recency_table(connection);
+    let now_unix = current_unix_seconds();
     connection.execute_batch("BEGIN IMMEDIATE")?;
     let written = (|| -> Result<()> {
         let mut pair = connection.prepare_cached(
@@ -735,21 +852,38 @@ fn write_transitions(connection: &Connection, transitions: &[PersonalTransition]
         let mut triple = connection.prepare_cached(
             "INSERT INTO personal_trigram(earlier,previous,word,count) VALUES(?1,?2,?3,?4) ON CONFLICT(earlier,previous,word) DO UPDATE SET count=count+excluded.count",
         )?;
+        let mut recency = if recency_enabled {
+            Some(connection.prepare_cached(
+                "INSERT INTO personal_ngram_recency(scope,key_hash,updated_at) VALUES(?1,?2,?3) ON CONFLICT(scope,key_hash) DO UPDATE SET updated_at=excluded.updated_at",
+            )?)
+        } else {
+            None
+        };
         for transition in transitions {
             if transition.word.is_empty() || transition.times == 0 {
                 continue;
             }
             let previous = or_start(&transition.previous);
             pair.execute(params![previous, transition.word, transition.times])?;
+            if let Some(stmt) = recency.as_mut() {
+                stmt.execute(params![
+                    RECENCY_SCOPE_BIGRAM,
+                    bigram_recency_key(previous, &transition.word),
+                    now_unix
+                ])?;
+            }
             if previous == SENTENCE_START {
                 continue;
             }
-            triple.execute(params![
-                or_start(&transition.earlier),
-                previous,
-                transition.word,
-                transition.times
-            ])?;
+            let earlier = or_start(&transition.earlier);
+            triple.execute(params![earlier, previous, transition.word, transition.times])?;
+            if let Some(stmt) = recency.as_mut() {
+                stmt.execute(params![
+                    RECENCY_SCOPE_TRIGRAM,
+                    trigram_recency_key(earlier, previous, &transition.word),
+                    now_unix
+                ])?;
+            }
         }
         Ok(())
     })()
@@ -762,6 +896,7 @@ fn write_transitions(connection: &Connection, transitions: &[PersonalTransition]
 }
 
 fn unwrite_transitions(connection: &Connection, transitions: &[PersonalTransition]) -> Result<()> {
+    let recency_enabled = has_recency_table(connection);
     connection.execute_batch("BEGIN IMMEDIATE")?;
     let undone = (|| -> Result<()> {
         let mut dec_pair = connection.prepare_cached(
@@ -776,19 +911,40 @@ fn unwrite_transitions(connection: &Connection, transitions: &[PersonalTransitio
         let mut del_triple = connection.prepare_cached(
             "DELETE FROM personal_trigram WHERE earlier = ?1 AND previous = ?2 AND word = ?3 AND count <= 0",
         )?;
+        let mut del_recency = if recency_enabled {
+            Some(connection.prepare_cached(
+                "DELETE FROM personal_ngram_recency WHERE scope = ?1 AND key_hash = ?2",
+            )?)
+        } else {
+            None
+        };
         for transition in transitions {
             if transition.word.is_empty() || transition.times == 0 {
                 continue;
             }
             let previous = or_start(&transition.previous);
             dec_pair.execute(params![previous, transition.word, transition.times])?;
-            del_pair.execute(params![previous, transition.word])?;
+            if del_pair.execute(params![previous, transition.word])? > 0 {
+                if let Some(stmt) = del_recency.as_mut() {
+                    stmt.execute(params![
+                        RECENCY_SCOPE_BIGRAM,
+                        bigram_recency_key(previous, &transition.word)
+                    ])?;
+                }
+            }
             if previous == SENTENCE_START {
                 continue;
             }
             let earlier = or_start(&transition.earlier);
             dec_triple.execute(params![earlier, previous, transition.word, transition.times])?;
-            del_triple.execute(params![earlier, previous, transition.word])?;
+            if del_triple.execute(params![earlier, previous, transition.word])? > 0 {
+                if let Some(stmt) = del_recency.as_mut() {
+                    stmt.execute(params![
+                        RECENCY_SCOPE_TRIGRAM,
+                        trigram_recency_key(earlier, previous, &transition.word)
+                    ])?;
+                }
+            }
         }
         Ok(())
     })()
@@ -2009,5 +2165,78 @@ mod tests {
         );
         store.invalidations.fetch_add(1, Ordering::AcqRel);
         assert!(store.model().bigram_probability("甲", "乙") > 0.0);
+    }
+
+    #[test]
+    fn half_life_decay_scales_by_age_and_preserves_legacy_zero_timestamp() {
+        let now = 1_750_000_000i64;
+        // 历史无时间戳行（updated_at == 0）保持原值
+        assert_eq!(decay_count_for_age(64, 0, now), 64);
+        // 刚刚写入不衰减
+        assert_eq!(decay_count_for_age(64, now, now), 64);
+        // 经过 1 个半衰期（45 天）折半
+        assert_eq!(
+            decay_count_for_age(64, now - 45 * SECONDS_PER_DAY as i64, now),
+            32
+        );
+        // 经过 2 个半衰期（90 天）为四分之一
+        assert_eq!(
+            decay_count_for_age(64, now - 90 * SECONDS_PER_DAY as i64, now),
+            16
+        );
+        // 经过 4 个半衰期（180 天）降为十六分之一
+        assert_eq!(
+            decay_count_for_age(64, now - 180 * SECONDS_PER_DAY as i64, now),
+            4
+        );
+        // 极老记录至少保留有效计数 1，避免误清除仍在表中的词
+        assert_eq!(
+            decay_count_for_age(2, now - 365 * SECONDS_PER_DAY as i64, now),
+            1
+        );
+    }
+
+    #[test]
+    fn recent_phrase_outranks_stale_high_count_phrase_on_reload_and_next_words() {
+        let dir = Dir::new();
+        let journal = dir.journal();
+        let store = PersonalNgramStore::for_journal(&journal);
+        // 写入两条历史搭配：旧词「旧爱」计数 64，新词「新欢」计数 10。
+        store
+            .record(&[
+                transition("", "想买", "旧爱", 64),
+                transition("", "想买", "新欢", 10),
+            ])
+            .unwrap();
+        store.flush().unwrap();
+
+        // 把「旧爱」的时间戳拨回 180 天前（约 4 个半衰期，64 -> 4），「新欢」保持当前时间（10）。
+        let stale_ts = current_unix_seconds() - 180 * SECONDS_PER_DAY as i64;
+        {
+            let connection = Connection::open(&journal).unwrap();
+            connection
+                .execute(
+                    "UPDATE personal_ngram_recency SET updated_at = ?1 WHERE scope = ?2 AND key_hash = ?3",
+                    params![stale_ts, RECENCY_SCOPE_BIGRAM, bigram_recency_key("想买", "旧爱")],
+                )
+                .unwrap();
+        }
+
+        // 1. next_words 直接读取并按时间半衰期重排，「新欢」排在「旧爱」前面。
+        let next = store.next_words("想买", 4);
+        assert_eq!(next.len(), 2, "{next:?}");
+        assert_eq!(next[0].0, "新欢", "近期高频词应压过 180 天前的旧词: {next:?}");
+        assert_eq!(next[1].0, "旧爱");
+        assert!(next[0].1 > next[1].1, "{next:?}");
+
+        // 2. 重载内存 PersonalNgram 后，「新欢」的条件概率同样高于「旧爱」。
+        store.invalidate_for_tests();
+        let model = store.model();
+        let p_new = model.bigram_probability("想买", "新欢");
+        let p_old = model.bigram_probability("想买", "旧爱");
+        assert!(
+            p_new > p_old,
+            "重载后近期词概率应高于 180 天旧词: new={p_new}, old={p_old}"
+        );
     }
 }

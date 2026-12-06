@@ -87,6 +87,9 @@ earlier TEXT NOT NULL,previous TEXT NOT NULL,word TEXT NOT NULL,\
 count INTEGER NOT NULL CHECK(count>0),\
 PRIMARY KEY(earlier,previous,word)) WITHOUT ROWID;\
 CREATE INDEX IF NOT EXISTS personal_trigram_word ON personal_trigram(word);\
+CREATE TABLE IF NOT EXISTS personal_ngram_recency(\
+scope INTEGER NOT NULL,key_hash INTEGER NOT NULL,updated_at INTEGER NOT NULL,\
+PRIMARY KEY(scope,key_hash)) WITHOUT ROWID;\
 CREATE TABLE IF NOT EXISTS quick_phrase_slots(\
 code TEXT PRIMARY KEY,slot INTEGER NOT NULL CHECK(slot>=0));";
 
