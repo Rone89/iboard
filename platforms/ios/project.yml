@@ -316,7 +316,7 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: "$(MSIME_IOS_KEYBOARD_PROFILE)"
         CODE_SIGN_ENTITLEMENTS: KeyboardExtension/Resources/MSIMEKeyboardExtension.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/KeyboardExtension/Sources/core/MetasequoiaKeyboard-Bridging-Header.h"
-        EXCLUDED_SOURCE_FILE_NAMES[sdk=iphoneos*]: HandwritingInputViewFallback.swift
+        EXCLUDED_SOURCE_FILE_NAMES[sdk=iphoneos*]: HandwritingInputView.swift HandwritingDownloadSession.m
         EXCLUDED_SOURCE_FILE_NAMES[sdk=iphonesimulator*]: HandwritingInputView.swift HandwritingDownloadSession.m
         # 从宿主应用 Frameworks/ 目录加载共享的 MSIMEHostAPI.framework，避免将 Rust 静态库重复编进扩展二进制。
         LD_RUNPATH_SEARCH_PATHS:

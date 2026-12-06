@@ -88,10 +88,10 @@ enum ChineseInputScheme: String, CaseIterable {
     shuangpinProfile != nil || self == .nineKeyShuangpin || self == .cantoneseShuangpin
   }
 
-  /// 本精简版仅提供全拼 26 键、全拼 9 键与手写三种中文输入入口（英文由键盘内中/英切换提供），其余历史持久化值自动安全回退至全拼。
+  /// 本精简版仅提供全拼 26 键与全拼 9 键两种中文输入入口（英文由键盘内中/英切换提供），已移出不常用的手写依赖，历史持久化值自动安全回退至全拼。
   var isOfferedByEdition: Bool {
     switch self {
-    case .quanpin, .nineKey, .handwriting:
+    case .quanpin, .nineKey:
       return MSIMEAppEdition.offers("quanpin")
     default:
       return false

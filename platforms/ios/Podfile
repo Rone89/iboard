@@ -8,9 +8,12 @@ use_frameworks! :linkage => :static
 target 'MSIMEApp' do
 end
 
-# 仅键盘扩展链接 Google ML Kit 手写识别。
+# 默认精简包不链接 Google ML Kit 手写识别（节省约 20 MB 扩展二进制与第三方 Pod 依赖）；
+# 如需恢复 MLKit 手写，可在执行 `pod install` 时传入 `MSIME_ENABLE_MLKIT_HANDWRITING=1`。
 target 'MSIMEKeyboardExtension' do
-  pod 'MLKitDigitalInkRecognition', '8.0.0'
+  if ENV['MSIME_ENABLE_MLKIT_HANDWRITING'] == '1'
+    pod 'MLKitDigitalInkRecognition', '8.0.0'
+  end
 end
 
 post_install do |installer|

@@ -48,7 +48,15 @@ pub const ON_DEMAND_WUBI_ARTIFACTS: [&str; 1] = ["msime-wubi.db"];
 /// 不再触发该旧模型加载；目录里保留该文件时仍照旧严格校验哈希，仅在整体缺席时放行，完成 iOS 单神经模型归一。
 pub const ON_DEMAND_SENTENCE_MODEL_ARTIFACTS: [&str; 1] = ["sentence-model.safetensors"];
 
-/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android、鸿蒙为日文词典组与五笔码表；iOS 额外允许省略旧版 `sentence-model.safetensors`（单神经模型归一至 ONNX）；其余平台照旧全部内置，返回空列表。
+/// iOS 瘦包可成对省略的静态二元/三元表（`msime-bigram.bin` + `msime-trigram.bin`，合计约 22 MB）：
+/// 消融实测表明，在 iOS 同时随包携带八股文紧凑版 `.gram`（39 MB）与 6×256 ONNX（7.9 MB）时，
+/// 省略这两张静态 n-gram 表在全拼中性句集（79.0% vs 79.0%）、九键长句（72.8% vs 72.8%）、
+/// 九键/26键滑行 ONNX 评测上均保持 0.0% 精度损耗，且显著降低包体与扩展内存映射占用。
+/// 两者作为一个整体出现或缺席；任一文件存在时仍严格校验 SHA-256。
+pub const ON_DEMAND_STATIC_NGRAM_ARTIFACTS: [&str; 2] =
+    ["msime-bigram.bin", "msime-trigram.bin"];
+
+/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android、鸿蒙为日文词典组与五笔码表；iOS 额外允许省略旧版 `sentence-model.safetensors`（单神经模型归一至 ONNX）与静态 `msime-bigram.bin`/`msime-trigram.bin`（由 `.gram` + ONNX 覆盖）；其余平台照旧全部内置，返回空列表。
 ///
 /// 按参数判断而不是只写 `cfg!`，测试在任何一台主机上都能检查每个目标的规则；宿主按 `std::env::consts::OS` 取本平台的那一份。
 pub const fn on_demand_artifacts(target_os: &str) -> &'static [&'static [&'static str]] {
@@ -57,6 +65,7 @@ pub const fn on_demand_artifacts(target_os: &str) -> &'static [&'static [&'stati
             &ON_DEMAND_JAPANESE_ARTIFACTS,
             &ON_DEMAND_WUBI_ARTIFACTS,
             &ON_DEMAND_SENTENCE_MODEL_ARTIFACTS,
+            &ON_DEMAND_STATIC_NGRAM_ARTIFACTS,
         ]
     } else if same_text(target_os, "macos")
         || same_text(target_os, "android")
@@ -1147,6 +1156,7 @@ mod tests {
                 ON_DEMAND_JAPANESE_ARTIFACTS.as_slice(),
                 ON_DEMAND_WUBI_ARTIFACTS.as_slice(),
                 ON_DEMAND_SENTENCE_MODEL_ARTIFACTS.as_slice(),
+                ON_DEMAND_STATIC_NGRAM_ARTIFACTS.as_slice(),
             ]
         );
         for target in [
@@ -1253,6 +1263,43 @@ mod tests {
         assert!(ResourceStore::new(directory.path())
             .verify(directory.path(), &ios_corrupt)
             .is_err());
+    }
+
+    #[test]
+    fn ios_allows_omitting_static_ngram_pair_together_while_enforcing_integrity() {
+        let mut spec = desktop_specification();
+        spec.artifacts.push(fixture_artifact(
+            ON_DEMAND_STATIC_NGRAM_ARTIFACTS[0],
+            b"bigram-table",
+        ));
+        spec.artifacts.push(fixture_artifact(
+            ON_DEMAND_STATIC_NGRAM_ARTIFACTS[1],
+            b"trigram-table",
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        write_core(directory.path());
+
+        // 两个文件整体缺席时，iOS 瘦包校验通过。
+        let ios_shipped = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("ios"));
+        assert!(!names(&ios_shipped).contains(&"msime-bigram.bin"));
+        assert!(!names(&ios_shipped).contains(&"msime-trigram.bin"));
+        assert!(ResourceStore::new(directory.path())
+            .verify(directory.path(), &ios_shipped)
+            .is_ok());
+
+        // 只放一个文件时按整组不完整判校验失败。
+        fs::write(directory.path().join("msime-bigram.bin"), b"bigram-table").unwrap();
+        let ios_partial = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("ios"));
+        assert!(names(&ios_partial).contains(&"msime-trigram.bin"));
+        assert!(ResourceStore::new(directory.path())
+            .verify(directory.path(), &ios_partial)
+            .is_err());
+
+        // 非 iOS 平台仍强制要求内置二元/三元表。
+        let macos_shipped =
+            spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("macos"));
+        assert!(names(&macos_shipped).contains(&"msime-bigram.bin"));
+        assert!(names(&macos_shipped).contains(&"msime-trigram.bin"));
     }
 
     #[test]

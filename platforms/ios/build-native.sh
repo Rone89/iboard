@@ -30,10 +30,21 @@ if [ -d "$target_dir" ] && [ "$(cat "$ort_stamp" 2>/dev/null)" != "$ort_library_
   CARGO_TARGET_DIR="$target_dir" cargo clean -p ort-sys --target "$rust_target" --release
 fi
 
+extra_cargo_env=()
+if [ "$variant" = "device" ]; then
+  # 真机发布静态库启用 ThinLTO、单代码生成单元与符号裁剪（保留 panic=unwind 以保护 host-api 的 catch_unwind FFI 边界）。
+  extra_cargo_env+=(
+    CARGO_PROFILE_RELEASE_LTO=thin
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+    CARGO_PROFILE_RELEASE_STRIP=symbols
+  )
+fi
+
 env "$linker_var=$linker" \
   IPHONEOS_DEPLOYMENT_TARGET="$deployment_target" \
   CARGO_TARGET_DIR="$target_dir" \
   ORT_LIB_LOCATION="$ort_location" \
+  "${extra_cargo_env[@]}" \
   cargo build -p msime-host-api --features onnx-rerank --target "$rust_target" --release --locked
 mkdir -p "$target_dir"
 printf '%s\n' "$ort_library_sha" > "$ort_stamp"
