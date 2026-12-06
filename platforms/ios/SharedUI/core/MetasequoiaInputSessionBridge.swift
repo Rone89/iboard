@@ -487,6 +487,8 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
   let isPrediction: Bool
   /// 引擎持有的混合滑行确认状态；旧运行时缺字段时按 false 读。
   let requiresCandidateSelection: Bool
+  /// 引擎基于当前活跃候选与联想推导的 26 字母下一键概率（`a..z`，归一化 `0...1`）；无信号时为 `nil`。
+  let nextKeyWeights: [Float]?
 
   var isInLocalMode: Bool { !localMode.isEmpty && localMode != "none" }
 
@@ -512,7 +514,8 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
        nineKeyStrokes: String = "", editingText: String = "", caretPosition: Int = 0, gridComposing: Bool = false,
        cornerQuotes: Bool = false, hollowBrackets: Bool = false,
        enumerationCommaBackslash: Bool = true, enumerationCommaSlash: Bool = false,
-       isPrediction: Bool = false, requiresCandidateSelection: Bool = false) {
+       isPrediction: Bool = false, requiresCandidateSelection: Bool = false,
+       nextKeyWeights: [Float]? = nil) {
     self.isHandled = isHandled
     self.commitText = commitText
     self.commitCursorSuffix = commitCursorSuffix
@@ -548,6 +551,7 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
     self.enumerationCommaSlash = enumerationCommaSlash
     self.isPrediction = isPrediction
     self.requiresCandidateSelection = requiresCandidateSelection
+    self.nextKeyWeights = nextKeyWeights
   }
 }
 
@@ -3308,7 +3312,22 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       enumerationCommaBackslash: marks["enumeration_comma_backslash"] as? Bool ?? true,
       enumerationCommaSlash: marks["enumeration_comma_slash"] as? Bool ?? false,
       isPrediction: try strictBool(view["prediction"], fallback: false),
-      requiresCandidateSelection: try strictBool(view["requires_candidate_selection"], fallback: false))
+      requiresCandidateSelection: try strictBool(view["requires_candidate_selection"], fallback: false),
+      nextKeyWeights: decodeNextKeyWeights(view["next_key_weights"]))
+  }
+
+  private static func decodeNextKeyWeights(_ value: Any?) -> [Float]? {
+    guard let raw = value as? [NSNumber], raw.count == 26 else { return nil }
+    var weights = [Float](repeating: 0, count: 26)
+    var hasSignal = false
+    for idx in 0..<26 {
+      let clamped = max(0, min(255, raw[idx].intValue))
+      if clamped > 0 {
+        weights[idx] = Float(clamped) / 255.0
+        hasSignal = true
+      }
+    }
+    return hasSignal ? weights : nil
   }
 
   private static func strictInt(_ value: Any?, fallback: Int, range: ClosedRange<Int>) throws -> Int {

@@ -207,6 +207,54 @@ enum DynamicKeyHitboxPredictor {
     }
     return weights
   }
+
+  /// 融合引擎真实候选/联想下一键后验与前端静态语法兜底权重：
+  /// - 两者俱在（组字中）：`0.72 * engine + 0.28 * fallback`，兼顾词频/语境先验与合法音节可达性；
+  /// - 仅引擎有值（如中文上屏联想态、尚未输入新词首键）：保守按 `0.65 * engine` 温和提示高频起音键；
+  /// - 引擎无值：平滑回退静态兜底表。
+  static func blend(engineWeights: [Float]?, fallbackWeights: [Float]?) -> [Float]? {
+    let validEngine = (engineWeights?.count == 26) ? engineWeights : nil
+    let validFallback = (fallbackWeights?.count == 26) ? fallbackWeights : nil
+    switch (validEngine, validFallback) {
+    case let (engine?, fallback?):
+      var merged = [Float](repeating: 0, count: 26)
+      for i in 0..<26 {
+        let e = max(0, min(1, engine[i]))
+        let f = max(0, min(1, fallback[i]))
+        merged[i] = min(1, e * 0.72 + f * 0.28)
+      }
+      return merged
+    case let (engine?, nil):
+      return engine.map { max(0, min(1, $0)) * 0.65 }
+    case let (nil, fallback?):
+      return fallback
+    case (nil, nil):
+      return nil
+    }
+  }
+
+  /// 结合当前英文词典前缀补全候选计算下一字母真实权重，并与静态二/三元兜底融合。
+  static func englishWeights(for wordBeforeCursor: String, completions: [String]) -> [Float]? {
+    let fallback = englishWeights(for: wordBeforeCursor)
+    let cleaned = wordBeforeCursor.lowercased().filter { $0 >= "a" && $0 <= "z" }
+    guard !cleaned.isEmpty, !completions.isEmpty else { return fallback }
+    var scores = [Float](repeating: 0, count: 26)
+    var maxScore: Float = 0
+    for (rank, candidate) in completions.prefix(12).enumerated() {
+      let candLower = candidate.lowercased()
+      guard candLower.count > cleaned.count, candLower.hasPrefix(cleaned) else { continue }
+      let nextIdx = candLower.index(candLower.startIndex, offsetBy: cleaned.count)
+      guard let scalar = candLower[nextIdx].unicodeScalars.first,
+            scalar.value >= 97, scalar.value <= 122 else { continue }
+      let bucket = Int(scalar.value - 97)
+      let rankWeight: Float = 1.0 / (1.0 + 0.45 * Float(rank))
+      scores[bucket] += rankWeight
+      if scores[bucket] > maxScore { maxScore = scores[bucket] }
+    }
+    guard maxScore > 1e-6 else { return fallback }
+    let normalized = scores.map { $0 / maxScore }
+    return blend(engineWeights: normalized, fallbackWeights: fallback)
+  }
 }
 
 /// 26 键边缘动态热区裁决器（纯函数，无 UIKit 副作用，便于离线与模拟器单测）。
@@ -280,7 +328,7 @@ enum DynamicKeyHitboxResolver {
 }
 
 /// 动态热区误改撤回跟踪器（对标 Gboard `DynamicKeySizeRevertEvent:`）：
-/// 当用户对某次边缘动态改判立即按 ⌫ 并重按原键时，自动衰减该键对在本会话的改判力度。
+/// 当用户对某次边缘动态改判立即按 ⌫ 并重按原键时，自动衰减该键对的改判力度，并支持持久化到 App Group 跨会话保留（冷启温和衰减）。
 struct DynamicHitboxRevertTracker: Equatable {
   struct PendingRemap: Equatable {
     let originalKey: Int
@@ -288,15 +336,36 @@ struct DynamicHitboxRevertTracker: Equatable {
     let timestamp: TimeInterval
   }
 
+  static let defaultStorageKey = "keyboard.hitbox.revertPenaltiesV1"
   /// 判定「紧接着按 ⌫ 是在撤回刚发生的边缘改判」的最大时间窗（秒）。
   static let backspaceWindow: TimeInterval = 1.4
   /// 按 ⌫ 后用户重按原键确认误改的最大时间窗（秒）。
   static let retypeWindow: TimeInterval = 1.2
+  /// 跨键盘扩展重启时对历史误改惩罚施加的温和衰减系数，防止偶发历史误撤回永久锁死键对。
+  static let sessionLoadDecay: Float = 0.85
+  static let minimumPersistedPenalty: Float = 0.12
+  static let maxPersistedPairs = 64
 
   private var lastRemap: PendingRemap?
   private var awaitingRetype: PendingRemap?
   /// `(originalKey << 8) | remappedKey` → 衰减系数 `[0, 1]`（每次确认误改 +0.5，两次即彻底静音该键对）。
   private var penalties: [Int: Float] = [:]
+  private let defaults: UserDefaults?
+  private let storageKey: String
+
+  init(defaults: UserDefaults? = nil, storageKey: String = defaultStorageKey) {
+    self.defaults = defaults
+    self.storageKey = storageKey
+    if let defaults {
+      self.penalties = Self.load(from: defaults, key: storageKey)
+    }
+  }
+
+  static func == (lhs: DynamicHitboxRevertTracker, rhs: DynamicHitboxRevertTracker) -> Bool {
+    lhs.lastRemap == rhs.lastRemap
+      && lhs.awaitingRetype == rhs.awaitingRetype
+      && lhs.penalties == rhs.penalties
+  }
 
   mutating func recordRemap(original: Int, remapped: Int, now: TimeInterval) {
     lastRemap = PendingRemap(originalKey: original, remappedKey: remapped, timestamp: now)
@@ -320,6 +389,7 @@ struct DynamicHitboxRevertTracker: Equatable {
           keyIndex == pending.originalKey else { return }
     let pair = (pending.originalKey << 8) | pending.remappedKey
     penalties[pair] = min(1.0, (penalties[pair] ?? 0) + 0.5)
+    persistIfNeeded()
   }
 
   func penalty(original: Int, remapped: Int) -> Float {
@@ -329,5 +399,41 @@ struct DynamicHitboxRevertTracker: Equatable {
   mutating func clearPending() {
     lastRemap = nil
     awaitingRetype = nil
+  }
+
+  mutating func reset() {
+    lastRemap = nil
+    awaitingRetype = nil
+    penalties.removeAll()
+    defaults?.removeObject(forKey: storageKey)
+  }
+
+  private mutating func persistIfNeeded() {
+    guard let defaults else { return }
+    if penalties.count > Self.maxPersistedPairs {
+      let keep = penalties.sorted { $0.value > $1.value }.prefix(Self.maxPersistedPairs)
+      penalties = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+    }
+    let wire = Dictionary(uniqueKeysWithValues: penalties.map { (String($0.key), $0.value) })
+    if let data = try? JSONEncoder().encode(wire) {
+      defaults.set(data, forKey: storageKey)
+    }
+  }
+
+  private static func load(from defaults: UserDefaults, key: String) -> [Int: Float] {
+    guard let data = defaults.data(forKey: key),
+          let wire = try? JSONDecoder().decode([String: Float].self, from: data) else {
+      return [:]
+    }
+    var loaded: [Int: Float] = [:]
+    loaded.reserveCapacity(wire.count)
+    for (rawKey, value) in wire {
+      guard let pair = Int(rawKey), value.isFinite else { continue }
+      let decayed = min(1.0, max(0.0, value * sessionLoadDecay))
+      if decayed >= minimumPersistedPenalty {
+        loaded[pair] = decayed
+      }
+    }
+    return loaded
   }
 }

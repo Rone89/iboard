@@ -36,6 +36,7 @@ mod local;
 pub mod logging;
 mod mixed_cn_en;
 pub mod multilingual;
+pub mod next_key;
 mod nine_key;
 mod nine_key_shuangpin;
 mod offensive_placement;
@@ -77,7 +78,7 @@ pub use lattice::offensive::{
 };
 pub use nine_key::{GridHelpcodeOp, KeyGrid};
 pub use paths::RuntimePaths;
-pub use pinyin::glide::{GlideKeyboard, GlidePoint};
+pub use pinyin::glide::{GlideKeyboard, GlidePoint, GlidePosture};
 #[doc(hidden)]
 pub use pinyin::glide::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use punctuation::{BracketMarks, PunctuationMarks, QuoteMarks};

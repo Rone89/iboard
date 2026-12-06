@@ -1060,6 +1060,8 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         semicolon: Option<[f32; 2]>,
         #[serde(default)]
         landscape: bool,
+        #[serde(default)]
+        posture: Option<String>,
     }
     let request: GlideRequest =
         serde_json::from_slice(bytes).map_err(|_| "invalid glide request")?;
@@ -1067,12 +1069,18 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         .keys
         .try_into()
         .map_err(|_| "glide request needs 26 letter keys")?;
+    let posture = match request.posture.as_deref() {
+        Some(raw) => msime_input_runtime::GlidePosture::parse_str(raw)
+            .ok_or_else(|| "invalid glide posture".to_owned())?,
+        None => msime_input_runtime::GlidePosture::from_landscape(request.landscape),
+    };
     let keyboard = GlideKeyboard {
         centers: centers.map(|[x, y]| (x, y)),
         key_width: request.key_width,
         key_height: request.key_height,
         semicolon: request.semicolon.map(|[x, y]| (x, y)),
-        landscape: request.landscape,
+        landscape: request.landscape || posture == msime_input_runtime::GlidePosture::Landscape,
+        posture,
     };
     if !keyboard.is_valid() {
         return Err("invalid glide keyboard".into());

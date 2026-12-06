@@ -199,6 +199,9 @@ pub struct View {
     /// The scheme's openable candidate list (the Korean Hanja list) is showing. Hosts read this instead of inferring it from the scheme and a non-empty candidate list.
     pub candidate_list_open: bool,
     pub candidates: Vec<Candidate>,
+    /// 引擎基于当前活跃候选与联想推导的 26 字母下一键相对权重（`a..=z`，`0..=255`）；无信号时省略，旧宿主自动忽略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_key_weights: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Serialize)]

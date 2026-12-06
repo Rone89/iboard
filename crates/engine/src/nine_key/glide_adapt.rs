@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::KEYPAD;
+use crate::pinyin::glide::GlidePosture;
 
 /// 至少累积确认多少次九键滑行词后才启用键心偏移，避免偶发单次误滑影响解码。
 const MIN_TOTAL_OBSERVATIONS: u32 = 2;
@@ -94,8 +95,8 @@ pub(super) struct ActiveNineKeyGlideStroke {
     pub raw_centers: [(f32, f32); 8],
     /// 重采样归一化轨迹点（键宽/高单位）。
     pub sample_points: Vec<(f32, f32)>,
-    /// 本笔是否处于横屏姿态。
-    pub landscape: bool,
+    /// 本笔滑行的握姿分桶（竖屏 / 横屏 / 左单手 / 右单手）。
+    pub posture: GlidePosture,
     /// 本笔滑行写入后排在首位的词与全拼读音（用户取消或全删时视为拒绝目标）。
     pub top_word: String,
     pub top_reading: String,
@@ -315,6 +316,10 @@ pub(super) struct NineKeyGlideCalibrator {
     revert_ewma: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landscape: Option<Box<NineKeyOrientationCalibration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_handed_left: Option<Box<NineKeyOrientationCalibration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_handed_right: Option<Box<NineKeyOrientationCalibration>>,
     /// 个人已确认九键滑行词计数（按中文词面记录，如 `"地址"`、`"草莓"`、`"医院"`）。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     word_counts: HashMap<String, u32>,
@@ -341,6 +346,8 @@ impl Default for NineKeyGlideCalibrator {
             lm_scale: default_lm_scale(),
             revert_ewma: 0.0,
             landscape: None,
+            one_handed_left: None,
+            one_handed_right: None,
             word_counts: HashMap::new(),
             dirty_updates: 0,
         }
@@ -382,12 +389,50 @@ impl NineKeyGlideCalibrator {
         self.dirty_updates >= SAVE_BATCH_SIZE
     }
 
+    fn extra_bucket(&self, posture: GlidePosture) -> Option<&NineKeyOrientationCalibration> {
+        match posture {
+            GlidePosture::Portrait => None,
+            GlidePosture::Landscape => self.landscape.as_deref(),
+            GlidePosture::OneHandedLeft => self.one_handed_left.as_deref(),
+            GlidePosture::OneHandedRight => self.one_handed_right.as_deref(),
+        }
+    }
+
+    fn extra_bucket_mut(
+        &mut self,
+        posture: GlidePosture,
+    ) -> Option<&mut NineKeyOrientationCalibration> {
+        match posture {
+            GlidePosture::Portrait => None,
+            GlidePosture::Landscape => Some(
+                self.landscape
+                    .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default())),
+            ),
+            GlidePosture::OneHandedLeft => Some(
+                self.one_handed_left
+                    .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default())),
+            ),
+            GlidePosture::OneHandedRight => Some(
+                self.one_handed_right
+                    .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default())),
+            ),
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn effective_offset_for(&self, key_idx: usize, landscape: bool) -> (f32, f32) {
-        if landscape {
+        self.effective_offset_for_posture(key_idx, GlidePosture::from_landscape(landscape))
+    }
+
+    pub fn effective_offset_for_posture(
+        &self,
+        key_idx: usize,
+        posture: GlidePosture,
+    ) -> (f32, f32) {
+        if posture != GlidePosture::Portrait {
             return self
-                .landscape
-                .as_deref()
-                .map_or((0.0, 0.0), |l| l.effective_offset(key_idx));
+                .extra_bucket(posture)
+                .map_or((0.0, 0.0), |b| b.effective_offset(key_idx));
         }
         if self.total_observations < MIN_TOTAL_OBSERVATIONS || key_idx >= 8 {
             return (0.0, 0.0);
@@ -408,11 +453,21 @@ impl NineKeyGlideCalibrator {
         }
     }
 
-    /// 将当前姿态学习到的 8 键拇指偏移施加到归一化键心副本，供解码器与整词直评共享。
+    /// 将当前姿态学习到的 8 键拇指偏移施加到归一化键心副本（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn apply_centers(&self, raw_centers: [(f32, f32); 8], landscape: bool) -> [(f32, f32); 8] {
+        self.apply_centers_for_posture(raw_centers, GlidePosture::from_landscape(landscape))
+    }
+
+    /// 将指定握姿学习到的 8 键拇指偏移施加到归一化键心副本，供解码器与整词直评共享。
+    pub fn apply_centers_for_posture(
+        &self,
+        raw_centers: [(f32, f32); 8],
+        posture: GlidePosture,
+    ) -> [(f32, f32); 8] {
         let mut adjusted = raw_centers;
         for (idx, center) in adjusted.iter_mut().enumerate() {
-            let (ox, oy) = self.effective_offset_for(idx, landscape);
+            let (ox, oy) = self.effective_offset_for_posture(idx, posture);
             center.0 += ox;
             center.1 += oy;
         }
@@ -440,10 +495,8 @@ impl NineKeyGlideCalibrator {
             if let Some(aligned) =
                 align_collapsed_keys_to_samples(&keys, &stroke.sample_points, &stroke.raw_centers)
             {
-                let updated = if stroke.landscape {
-                    self.landscape
-                        .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default()))
-                        .observe_alignment(&aligned, &stroke.raw_centers)
+                let updated = if let Some(bucket) = self.extra_bucket_mut(stroke.posture) {
+                    bucket.observe_alignment(&aligned, &stroke.raw_centers)
                 } else {
                     let mut bucket = NineKeyOrientationCalibration {
                         key_offsets: self.key_offsets,
@@ -487,20 +540,25 @@ impl NineKeyGlideCalibrator {
             }
             changed = true;
         }
-        self.observe_outcome(stroke.landscape, false);
+        self.observe_outcome_for_posture(stroke.posture, false);
         if changed {
             self.dirty_updates = self.dirty_updates.saturating_add(1);
         }
         changed
     }
 
-    /// 返回当前姿态下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
+    /// 返回当前姿态下的自适应 `LM_SCALE`（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn adaptive_lm_scale(&self, landscape: bool) -> f32 {
-        if landscape {
-            self.landscape
-                .as_deref()
-                .filter(|l| l.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
-                .map_or(1.0, |l| l.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
+        self.adaptive_lm_scale_for_posture(GlidePosture::from_landscape(landscape))
+    }
+
+    /// 返回指定握姿下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
+    pub fn adaptive_lm_scale_for_posture(&self, posture: GlidePosture) -> f32 {
+        if posture != GlidePosture::Portrait {
+            self.extra_bucket(posture)
+                .filter(|b| b.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
+                .map_or(1.0, |b| b.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
         } else if self.total_observations >= MIN_LM_SCALE_OBSERVATIONS {
             self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX)
         } else {
@@ -508,13 +566,16 @@ impl NineKeyGlideCalibrator {
         }
     }
 
-    /// 记录一次九键滑行确认或撤回结果，结合空间方差动态回调 `LM_SCALE`。
+    /// 记录一次九键滑行确认或撤回结果（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn observe_outcome(&mut self, landscape: bool, reverted: bool) {
+        self.observe_outcome_for_posture(GlidePosture::from_landscape(landscape), reverted);
+    }
+
+    /// 记录一次九键滑行在指定握姿下的确认或撤回结果，结合空间方差动态回调 `LM_SCALE`。
+    pub fn observe_outcome_for_posture(&mut self, posture: GlidePosture, reverted: bool) {
         let step = if reverted { 0.025 } else { 0.0 };
-        if landscape {
-            let bucket = self
-                .landscape
-                .get_or_insert_with(|| Box::new(NineKeyOrientationCalibration::default()));
+        if let Some(bucket) = self.extra_bucket_mut(posture) {
             update_nine_key_lm_scale(
                 &mut bucket.lm_scale,
                 &mut bucket.revert_ewma,
@@ -556,6 +617,12 @@ impl NineKeyGlideCalibrator {
         self.revert_ewma = bucket.revert_ewma;
         if let Some(l) = self.landscape.as_deref_mut() {
             l.sanitize();
+        }
+        if let Some(l) = self.one_handed_left.as_deref_mut() {
+            l.sanitize();
+        }
+        if let Some(r) = self.one_handed_right.as_deref_mut() {
+            r.sanitize();
         }
     }
 }
@@ -663,7 +730,7 @@ mod tests {
         let stroke = ActiveNineKeyGlideStroke {
             raw_centers: raw,
             sample_points: shifted_pts,
-            landscape: false,
+            posture: GlidePosture::Portrait,
             top_word: "地址".to_string(),
             top_reading: "di'zhi".to_string(),
             digits_offset: 0,
@@ -689,7 +756,7 @@ mod tests {
         let outlier_stroke = ActiveNineKeyGlideStroke {
             raw_centers: raw,
             sample_points: vec![(3.9, 2.1), (2.1, 3.1), (4.1, 4.1)],
-            landscape: false,
+            posture: GlidePosture::Portrait,
             top_word: "草莓".to_string(),
             top_reading: "cao'mei".to_string(),
             digits_offset: 0,
@@ -701,7 +768,7 @@ mod tests {
         let normal_stroke = ActiveNineKeyGlideStroke {
             raw_centers: raw,
             sample_points: vec![(1.7, 0.6), (2.7, 1.6), (2.7, 0.6), (0.7, 1.6)],
-            landscape: false,
+            posture: GlidePosture::Portrait,
             top_word: "草莓".to_string(),
             top_reading: "cao'mei".to_string(),
             digits_offset: 0,

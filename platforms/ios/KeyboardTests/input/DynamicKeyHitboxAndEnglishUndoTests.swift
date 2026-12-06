@@ -141,4 +141,120 @@ final class DynamicKeyHitboxAndEnglishUndoTests: XCTestCase {
     XCTAssertNil(tracker.consumeAutocorrectUndo(beforeCursor: "the ", document: docB))
     XCTAssertFalse(tracker.isAutocorrectSuppressed("teh"))
   }
+
+  // MARK: - 引擎真实下一键概率融合、撤回持久化与四握姿偏心分桶
+
+  func testBlendFusesEngineAndFallbackWeightsAndSupportsPredictionOnly() {
+    var engine = [Float](repeating: 0, count: 26)
+    engine[7] = 1.0  // 'h'
+    var fallback = [Float](repeating: 0, count: 26)
+    fallback[0] = 1.0  // 'a'
+
+    let blended = DynamicKeyHitboxPredictor.blend(engineWeights: engine, fallbackWeights: fallback)
+    XCTAssertNotNil(blended)
+    XCTAssertEqual(blended?[7] ?? 0, 0.72, accuracy: 0.001)
+    XCTAssertEqual(blended?[0] ?? 0, 0.28, accuracy: 0.001)
+
+    // 仅引擎有值（中文上屏联想态）：温和缩放到 0.65，保持自然起音
+    let predOnly = DynamicKeyHitboxPredictor.blend(engineWeights: engine, fallbackWeights: nil)
+    XCTAssertEqual(predOnly?[7] ?? 0, 0.65, accuracy: 0.001)
+
+    // 非 26 维输入安全退回静态先验
+    let fallbackOnly = DynamicKeyHitboxPredictor.blend(engineWeights: [1.0, 2.0], fallbackWeights: fallback)
+    XCTAssertEqual(fallbackOnly?[0] ?? 0, 1.0, accuracy: 0.001)
+  }
+
+  func testEnglishWeightsIncorporateRealDictionaryCompletions() {
+    let idx: (Character) -> Int = { Int($0.asciiValue! - 97) }
+    let weights = DynamicKeyHitboxPredictor.englishWeights(
+      for: "app",
+      completions: ["apple", "application", "apply", "approach"]
+    )
+    XCTAssertNotNil(weights)
+    guard let weights else { return }
+    // `apple`/`application`/`apply` 的下一键 `l` 权重显著高于无关字母 `z`
+    XCTAssertGreaterThan(weights[idx("l")], 0.75)
+    XCTAssertLessThan(weights[idx("z")], 0.05)
+  }
+
+  func testRevertTrackerPersistsAcrossSessionsWithGentleDecay() {
+    let suiteName = "DynamicHitboxRevertTrackerTests.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+      XCTFail("无法创建隔离的 UserDefaults 套件")
+      return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    var first = DynamicHitboxRevertTracker(defaults: defaults, storageKey: "test.revert")
+    first.recordRemap(original: 22, remapped: 4, now: 1.0)
+    first.noteBackspace(now: 1.2)
+    first.noteTypedKey(22, now: 1.4)
+    XCTAssertEqual(first.penalty(original: 22, remapped: 4), 0.5, accuracy: 0.001)
+
+    // 重新构造实例模拟键盘扩展重启，读出上次惩罚并按 0.85 温和衰减
+    let reloaded = DynamicHitboxRevertTracker(defaults: defaults, storageKey: "test.revert")
+    XCTAssertEqual(reloaded.penalty(original: 22, remapped: 4), 0.5 * 0.85, accuracy: 0.001)
+  }
+
+  func testTouchOffsetTrainerIsolatesFourPosturesAndSupportsNineKeyDigits() {
+    let suiteName = "TouchOffsetPostureTests.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suiteName) else {
+      XCTFail("无法创建隔离的 UserDefaults 套件")
+      return
+    }
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let trainer = TouchOffsetTrainer(defaults: defaults, storageKey: "test.offset")
+    let keyFrame = CGRect(x: 100, y: 100, width: 100, height: 60)
+
+    // 右单手下九键数字 `6` 长期偏左（dx = -15pt）
+    for _ in 0..<15 {
+      trainer.record(
+        key: "6",
+        touchPoint: CGPoint(x: keyFrame.midX - 15, y: keyFrame.midY),
+        keyFrame: keyFrame,
+        posture: .oneHandedRight
+      )
+    }
+    // 左单手下九键数字 `6` 长期偏右（dx = +15pt）
+    for _ in 0..<15 {
+      trainer.record(
+        key: "6",
+        touchPoint: CGPoint(x: keyFrame.midX + 15, y: keyFrame.midY),
+        keyFrame: keyFrame,
+        posture: .oneHandedLeft
+      )
+    }
+
+    let rightOffset = trainer.offset(forKey: "6", keyFrame: keyFrame, posture: .oneHandedRight)
+    let leftOffset = trainer.offset(forKey: "6", keyFrame: keyFrame, posture: .oneHandedLeft)
+    let portraitOffset = trainer.offset(forKey: "6", keyFrame: keyFrame, posture: .portrait)
+
+    XCTAssertLessThan(rightOffset.dx, -10)
+    XCTAssertGreaterThan(leftOffset.dx, 10)
+    XCTAssertEqual(portraitOffset, .zero)
+
+    // 落盘后重载仍保持独立握姿桶
+    trainer.flush()
+    let reloaded = TouchOffsetTrainer(defaults: defaults, storageKey: "test.offset")
+    XCTAssertLessThan(reloaded.offset(forKey: "6", keyFrame: keyFrame, posture: .oneHandedRight).dx, -10)
+    XCTAssertGreaterThan(reloaded.offset(forKey: "6", keyFrame: keyFrame, posture: .oneHandedLeft).dx, 10)
+  }
+
+  func testGlideTypingRequestEncodesOneHandedPosture() {
+    let frames = (0..<26).map { i in CGRect(x: CGFloat(i) * 14, y: 0, width: 12, height: 30) }
+    let samples = [
+      GlideTyping.Sample(x: 6, y: 15, milliseconds: 0),
+      GlideTyping.Sample(x: 48, y: 15, milliseconds: 100),
+    ]
+    let payload = GlideTyping.request(
+      frames: frames,
+      samples: samples,
+      landscape: false,
+      posture: .oneHandedRight
+    )
+    XCTAssertNotNil(payload)
+    let json = payload.flatMap { String(data: $0, encoding: .utf8) }
+    XCTAssertTrue(json?.contains("\"posture\":\"one_handed_right\"") == true)
+  }
 }

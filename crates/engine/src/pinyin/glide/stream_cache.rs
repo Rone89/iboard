@@ -140,6 +140,7 @@ mod tests {
             key_height: 50.0,
             semicolon: None,
             landscape: false,
+            posture: crate::GlidePosture::Portrait,
         }
     }
 

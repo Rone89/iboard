@@ -395,7 +395,8 @@ enum GlideTyping {
     preview: Bool = false,
     englishOnly: Bool = false,
     semicolon: CGRect? = nil,
-    landscape: Bool = false
+    landscape: Bool = false,
+    posture: KeyboardPosture? = nil
   ) -> Data? {
     guard frames.count == letters.count, samples.count >= 2,
           frames.allSatisfy({ !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite }),
@@ -421,6 +422,9 @@ enum GlideTyping {
     }
     if landscape {
       payload += ",\"landscape\":true"
+    }
+    if let posture {
+      payload += ",\"posture\":\"\(posture.glideWireValue)\""
     }
     let hasAlignedScores = !readingScores.isEmpty && readingScores.count == readings.count
     var validReadings: [String] = []

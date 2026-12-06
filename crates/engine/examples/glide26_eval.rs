@@ -187,6 +187,7 @@ fn qwerty_keyboard() -> GlideKeyboard {
         key_height,
         semicolon: None,
         landscape: false,
+        posture: msime_engine::GlidePosture::Portrait,
     }
 }
 

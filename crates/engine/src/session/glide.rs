@@ -292,7 +292,7 @@ impl InputSession {
         let Some(last) = lattice.last_stroke() else {
             return;
         };
-        let landscape = last.raw_keyboard.landscape;
+        let posture = last.raw_keyboard.resolved_posture();
         let last_spelling = last.chosen_spelling.clone();
         let pair_spelling = lattice
             .prev_spelling_before_last()
@@ -301,7 +301,8 @@ impl InputSession {
         if let Some(pair) = pair_spelling {
             self.push_rejected_reading(pair);
         }
-        self.glide_calibrator.observe_outcome(landscape, true);
+        self.glide_calibrator
+            .observe_outcome_for_posture(posture, true);
     }
 
     /// 用户手动键入或退格后同步校验点按 + 滑行混合网格：
@@ -783,10 +784,10 @@ impl InputSession {
             pairs
         };
         let raw_centers = stroke.raw_keyboard.normalized_centers();
-        let _ = self.glide_calibrator.observe_alignment_for(
+        let _ = self.glide_calibrator.observe_alignment_for_posture(
             &aligned,
             &raw_centers,
-            stroke.raw_keyboard.landscape,
+            stroke.raw_keyboard.resolved_posture(),
         );
     }
 
@@ -1186,7 +1187,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
-                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                    lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                 };
                 rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1823,7 +1824,7 @@ impl InputSession {
                     } else {
                         GlideRankSource::Geometric
                     },
-                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                    lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                 };
                 let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1851,7 +1852,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
-                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                    lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                 };
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2043,7 +2044,7 @@ impl InputSession {
                         } else {
                             GlideRankSource::Geometric
                         },
-                        lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                        lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                     };
                     rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                         let weights = engine
@@ -2084,7 +2085,7 @@ impl InputSession {
                         fuzzy,
                         word_bonus: Some(&bonus_fn),
                         source: GlideRankSource::Geometric,
-                        lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                        lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                     };
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                         engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2114,7 +2115,7 @@ impl InputSession {
                     fuzzy,
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
-                    lm_scale: calibrator.adaptive_lm_scale(keyboard.landscape),
+                    lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                 };
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())

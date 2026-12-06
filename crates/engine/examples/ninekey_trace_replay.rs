@@ -129,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 key_height: st.height,
                 semicolon: None,
                 landscape: st.landscape,
+                posture: msime_engine::GlidePosture::from_landscape(st.landscape),
             };
             let pts: Vec<GlidePoint> = st
                 .points

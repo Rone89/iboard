@@ -1236,7 +1236,9 @@ fn build_nine_key_decoder(
     }
     let raw_centers = extract_nine_key_centers(keyboard)?;
     let centers = calibrator
-        .map_or(raw_centers, |cal| cal.apply_centers(raw_centers, keyboard.landscape));
+        .map_or(raw_centers, |cal| {
+            cal.apply_centers_for_posture(raw_centers, keyboard.resolved_posture())
+        });
     let (iso_x, iso_y) = iso_scales(keyboard);
     let normalized_points: Vec<GlidePoint> = points
         .iter()
@@ -1880,7 +1882,7 @@ struct ScoredGlideBatch {
     context: ActiveNineKeyContext,
     raw_centers: [(f32, f32); 8],
     sample_points: Vec<(f32, f32)>,
-    landscape: bool,
+    posture: crate::pinyin::glide::GlidePosture,
 }
 
 fn is_valid_pinyin_reading(s: &str) -> bool {
@@ -2104,7 +2106,7 @@ impl NineKeySession {
                 context,
                 raw_centers,
                 sample_points,
-                landscape: keyboard.landscape,
+                posture: keyboard.resolved_posture(),
             });
         }
         let table = syllable_table();
@@ -2403,7 +2405,7 @@ impl NineKeySession {
             context,
             raw_centers,
             sample_points,
-            landscape: keyboard.landscape,
+            posture: keyboard.resolved_posture(),
         })
     }
 
@@ -2539,7 +2541,7 @@ impl NineKeySession {
         let lm_scale = self
             .glide_calibrator
             .as_ref()
-            .map_or(1.0, |c| c.adaptive_lm_scale(batch.landscape));
+            .map_or(1.0, |c| c.adaptive_lm_scale_for_posture(batch.posture));
         let extras = JointRankingExtras {
             rejected_words: &self.rejected_glide.words,
             rejected_readings: &self.rejected_glide.readings,
@@ -2890,7 +2892,7 @@ impl NineKeySession {
         let lm_scale = self
             .glide_calibrator
             .as_ref()
-            .map_or(1.0, |c| c.adaptive_lm_scale(batch.landscape));
+            .map_or(1.0, |c| c.adaptive_lm_scale_for_posture(batch.posture));
         let extras = JointRankingExtras {
             rejected_words: &self.rejected_glide.words,
             rejected_readings: &self.rejected_glide.readings,
@@ -3728,7 +3730,7 @@ impl NineKeySession {
                         self.active_glide_stroke = Some(ActiveNineKeyGlideStroke {
                             raw_centers: batch.raw_centers,
                             sample_points: batch.sample_points,
-                            landscape: batch.landscape,
+                            posture: batch.posture,
                             top_word,
                             top_reading,
                             digits_offset: digits_before.min(self.digits.len()),
@@ -3793,7 +3795,7 @@ impl NineKeySession {
         let context = batch.context;
         let raw_centers = batch.raw_centers;
         let sample_points = batch.sample_points;
-        let landscape = batch.landscape;
+        let posture = batch.posture;
         let table = syllable_table();
 
         // 中文九键空态（或紧接上一笔英文滑行）起滑开启中英混滑时：若英文相对中文具备清晰几何优势，由英文领跑首位（连滑英文自动加空格上屏上一词）。
@@ -4043,7 +4045,7 @@ impl NineKeySession {
             self.active_glide_stroke = Some(ActiveNineKeyGlideStroke {
                 raw_centers,
                 sample_points,
-                landscape,
+                posture,
                 top_word,
                 top_reading,
                 digits_offset: digits_before,
@@ -4463,6 +4465,7 @@ pub(super) mod tests {
             key_height,
             semicolon: None,
             landscape: false,
+            posture: crate::pinyin::glide::GlidePosture::Portrait,
         }
     }
 

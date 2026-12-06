@@ -235,6 +235,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 记录最近一次中文完整上屏，紧接着按退格回删时调用引擎 `undoLastLearning` 撤销误学的新造词与词频。
   private var commitLearningUndo = CommitLearningUndoTracker()
   private var activeChineseRawKeys = ""
+  /// 引擎基于真实候选与联想词算出的 26 键下一键概率（范围 `0...1`），用于动态热区与静态先验融合。
+  private var activeEngineNextKeyWeights: [Float]?
   /// 记录九键最近一笔滑行落地后的编辑态，供单按 ⌫ 经引擎 `segmentBackspace()` 原子逐笔撤销（兼容多笔词网格跨笔回溯）。
   private var nineKeyLastGlideUndo: NineKeyGlideUndoRecord?
   /// 本次九键滑行调试录制序号，供紧随的选词、换拼音或删除撤回写入对应结局。
@@ -439,8 +441,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private weak var activeSpellingSwipeButton: UIButton?
   /// 个人触点偏移在线学习器；默认使用 App Group 共享单例，测试可注入隔离实例。
   var touchOffsetTrainer: TouchOffsetTrainer = .shared
-  /// 26 键动态热区撤回反馈跟踪器：用户按 ⌫ 并重按原键时自动衰减该键对的边缘改判幅度。
-  private var dynamicHitboxRevertTracker = DynamicHitboxRevertTracker()
+  /// 26 键动态热区撤回反馈跟踪器：用户按 ⌫ 并重按原键时自动衰减该键对的改判幅度，并持久化到 App Group。
+  private var dynamicHitboxRevertTracker = DynamicHitboxRevertTracker(defaults: InputSchemePreference.appGroupDefaults)
+  /// 当前真实握姿（全宽竖屏 / 横屏 / 左单手 / 右单手），供点按偏心学习与滑行校准独立分桶。
+  private var currentTouchPosture: KeyboardPosture {
+    let effective = KeyboardOneHandLayout.effective(
+      oneHandedMode, formFactor: formFactor, split: splitKeyboardShown)
+    return KeyboardPosture.resolve(landscape: isLandscape, oneHanded: effective)
+  }
   private lazy var keyboardCursorPan: UIPanGestureRecognizer = {
     let pan = UIPanGestureRecognizer(target: self, action: #selector(handleKeyboardCursorPan(_:)))
     pan.name = "keyboardCursorPan"
@@ -2950,7 +2958,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           readings: readings,
           readingScores: scores,
           preview: true,
-          landscape: landscape
+          landscape: landscape,
+          posture: currentTouchPosture
         ) {
           self.session.previewGlideAsync(request, maxCandidates: self.candidatePageSize) { preview in
             if let preview, !preview.isEmpty {
@@ -2975,7 +2984,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       preview: true,
       englishOnly: !isChineseMode,
       semicolon: semicolonFrame,
-      landscape: landscape
+      landscape: landscape,
+      posture: currentTouchPosture
     ) {
       session.previewGlideAsync(request, maxCandidates: candidatePageSize) { preview in
         completePreview(preview)
@@ -3061,6 +3071,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return frames
     }
     let landscape = isLandscape
+    let posture = currentTouchPosture
     let rustGlideOffsets = session.cachedGlideCalibrationOffsets(landscape: landscape)
     return frames.enumerated().map { index, frame in
       let maxDX = frame.width * 0.35
@@ -3076,13 +3087,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           dy = min(max(gDY, -maxDY), maxDY)
         } else {
           let key = String(GlideTyping.letters[index])
-          let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: landscape)
+          let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, posture: posture)
           dx = min(max(tapBias.dx, -maxDX), maxDX)
           dy = min(max(tapBias.dy, -maxDY), maxDY)
         }
       } else {
         let key = String(GlideTyping.letters[index])
-        let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: landscape)
+        let tapBias = touchOffsetTrainer.offset(forKey: key, keyFrame: frame, posture: posture)
         dx = min(max(tapBias.dx, -maxDX), maxDX)
         dy = min(max(tapBias.dy, -maxDY), maxDY)
       }
@@ -3148,7 +3159,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             readings: readings,
             readingScores: readingScores,
             semicolon: semicolonFrame,
-            landscape: isLandscape) else {
+            landscape: isLandscape,
+            posture: currentTouchPosture) else {
       stopGlideLivePreview()
       return
     }
@@ -3225,7 +3237,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             samples: samples,
             preview: false,
             englishOnly: true,
-            landscape: isLandscape) else {
+            landscape: isLandscape,
+            posture: currentTouchPosture) else {
       stopGlideLivePreview()
       return
     }
@@ -7281,6 +7294,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     commitLearningUndo.clear()
     nineKeyLastGlideUndo = nil
     activeChineseRawKeys = ""
+    activeEngineNextKeyWeights = nil
     if rememberChoice { playInputClick() }
     let snapshot = isChineseMode ? endComposition(at: .modeSwitch) : session.cancel()
     render(snapshot)
@@ -11267,6 +11281,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     chineseCommitUndo = nil
     nineKeyLastGlideUndo = nil
     activeChineseRawKeys = ""
+    activeEngineNextKeyWeights = nil
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
     clearNineKeyQuickSymbols(refreshStrip: true)
@@ -11956,7 +11971,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       guard let self, self.adaptiveTouchOffsetEnabled,
             !self.isCredentialField, !self.isVoiceOverRunning(),
             let key = self.learnedTouchOffsetKey(for: control) else { return .zero }
-      return self.touchOffsetTrainer.offset(forKey: key, keyFrame: frame, landscape: self.isLandscape)
+      return self.touchOffsetTrainer.offset(forKey: key, keyFrame: frame, posture: self.currentTouchPosture)
     }
     root.dynamicHitboxWeights = { [weak self] in
       guard let self, !self.isCredentialField, !self.isVoiceOverRunning(),
@@ -11964,14 +11979,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
             !self.usesLetterGrid else { return nil }
       if self.isChineseMode {
         if self.inputScheme == .quanpin {
-          return DynamicKeyHitboxPredictor.quanpinWeights(for: self.activeChineseRawKeys)
+          return DynamicKeyHitboxPredictor.blend(
+            engineWeights: self.activeEngineNextKeyWeights,
+            fallbackWeights: DynamicKeyHitboxPredictor.quanpinWeights(for: self.activeChineseRawKeys)
+          )
         }
         if self.typesShuangpinLetters {
-          return DynamicKeyHitboxPredictor.shuangpinWeights(for: self.activeChineseRawKeys)
+          return DynamicKeyHitboxPredictor.blend(
+            engineWeights: self.activeEngineNextKeyWeights,
+            fallbackWeights: DynamicKeyHitboxPredictor.shuangpinWeights(for: self.activeChineseRawKeys)
+          )
         }
         return nil
       }
-      return DynamicKeyHitboxPredictor.englishWeights(for: self.englishWordBeforeCursor)
+      let completions = self.visibleCandidatesArePrediction ? [] : self.visibleCandidates
+      return DynamicKeyHitboxPredictor.englishWeights(for: self.englishWordBeforeCursor, completions: completions)
     }
     root.dynamicHitboxLetterIndex = { [weak self] control in
       guard let self,
@@ -11997,8 +12019,33 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   private func learnedTouchOffsetKey(for control: UIControl) -> String? {
     if control === microsoftFinalKey { return ";" }
-    guard let entry = letterButtons.first(where: { $0.button === control }) else { return nil }
-    return entry.lowercase
+    if let entry = letterButtons.first(where: { $0.button === control }) {
+      return entry.lowercase
+    }
+    if isChineseMode, inputScheme == .nineKey, !showsSymbols, !isInLocalMode {
+      if let native = iosNativeNineKeyView, !native.isHidden {
+        guard !native.isNumericMode else { return nil }
+        for digit in 2...9 where native.digitButtons[digit] === control {
+          return String(digit)
+        }
+        return nil
+      }
+      if !nineKeyContainer.isHidden, !(nineGrid?.isHidden ?? true),
+         let entry = nineKeyGridKeys.first(where: { (2...9).contains($0.digit) && $0.button === control }) {
+        return String(entry.digit)
+      }
+    }
+    return nil
+  }
+
+  /// 按当前可见九键视图查找 `2..9` 对应的数字按钮，供九键点按偏心校准复用。
+  private func nineKeyTapDigitButton(for character: String) -> UIButton? {
+    guard character.count == 1, let digit = Int(character), (2...9).contains(digit) else { return nil }
+    if let native = iosNativeNineKeyView, !native.isHidden {
+      return native.isNumericMode ? nil : native.digitButtons[digit]
+    }
+    guard !nineKeyContainer.isHidden, !(nineGrid?.isHidden ?? true) else { return nil }
+    return nineKeyGridKeys.first(where: { $0.digit == digit })?.button
   }
 
   /// 记录真实手指落点偏差（脱敏相对均值），并返回扣除系统偏心后的补偿落点供空间纠错引擎使用。
@@ -12009,7 +12056,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   ) -> CGPoint {
     let keyButton: UIButton? = character == ";"
       ? microsoftFinalKey
-      : letterButtons.first(where: { $0.lowercase == character })?.button
+      : (letterButtons.first(where: { $0.lowercase == character })?.button ?? nineKeyTapDigitButton(for: character))
     guard adaptiveTouchOffsetEnabled, !isCredentialField, !isVoiceOverRunning(),
           let root = keyboardRoot as? KeyAreaStackView,
           let keyButton else {
@@ -12017,11 +12064,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     let keyFrame = KeyAreaStackView.layoutFrame(of: keyButton, in: root)
     guard !keyFrame.isEmpty else { return touchDown }
-    let landscape = isLandscape
+    let posture = currentTouchPosture
     let compensated = touchOffsetTrainer.compensatedTouchPoint(
-      touchDown, forKey: character, keyFrame: keyFrame, landscape: landscape)
+      touchDown, forKey: character, keyFrame: keyFrame, posture: posture)
     if isRealTouch {
-      touchOffsetTrainer.record(key: character, touchPoint: touchDown, keyFrame: keyFrame, landscape: landscape)
+      touchOffsetTrainer.record(key: character, touchPoint: touchDown, keyFrame: keyFrame, posture: posture)
     }
     return compensated
   }
@@ -12519,6 +12566,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       let originText = snapshot.editingText.isEmpty ? snapshot.preedit : snapshot.editingText
       glideOriginTracker.reconcile(editingText: originText, newOrigin: compositionOrigin)
+    }
+    if isChineseMode && (inputScheme == .quanpin || typesShuangpinLetters) {
+      activeEngineNextKeyWeights = snapshot.nextKeyWeights
+    } else {
+      activeEngineNextKeyWeights = nil
     }
     requiresCandidateSelection = snapshot.requiresCandidateSelection
     enginePrediction = snapshot.isPrediction

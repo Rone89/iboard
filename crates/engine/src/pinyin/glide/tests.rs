@@ -37,6 +37,7 @@ pub(crate) fn keyboard() -> GlideKeyboard {
         key_height: KEY_HEIGHT,
         semicolon: None,
         landscape: false,
+        posture: GlidePosture::Portrait,
     }
 }
 

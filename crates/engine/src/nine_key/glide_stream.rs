@@ -74,7 +74,7 @@ fn keyboard_fp(keyboard: &GlideKeyboard) -> u64 {
     let mut hasher = DefaultHasher::new();
     keyboard.key_width.to_bits().hash(&mut hasher);
     keyboard.key_height.to_bits().hash(&mut hasher);
-    keyboard.landscape.hash(&mut hasher);
+    keyboard.resolved_posture().hash(&mut hasher);
     for idx in [0usize, 3, 6, 9, 12, 15, 19, 22] {
         let (x, y) = keyboard.centers[idx];
         x.to_bits().hash(&mut hasher);

@@ -111,6 +111,7 @@ extension MetasequoiaInputSnapshot {
       cornerQuotes: cornerQuotes, hollowBrackets: hollowBrackets,
       enumerationCommaBackslash: enumerationCommaBackslash,
       enumerationCommaSlash: enumerationCommaSlash,
-      isPrediction: isPrediction, requiresCandidateSelection: requiresCandidateSelection)
+      isPrediction: isPrediction, requiresCandidateSelection: requiresCandidateSelection,
+      nextKeyWeights: nextKeyWeights)
   }
 }

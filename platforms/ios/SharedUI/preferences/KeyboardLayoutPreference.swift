@@ -574,6 +574,33 @@ enum TouchTargetTolerance: String, CaseIterable, Hashable {
 /// - 仅在本地保存脱敏的每键相对中心均值 `(count, dx, dy)`（限定 26 个字母 + `;`），绝不记录明文文本、词汇或输入顺序；
 /// - 单次异常大偏离（`> 0.65` 倍键宽/高）直接忽略，均值通过 EMA（`alpha = 0.08`）平滑演化并硬夹紧在 `±18%` 内；
 /// - 单键累计满 `5` 次才逐步启用、满 `15` 次达满权重，防止偶发误触拉偏命中区。
+/// 触点偏心与滑行校准的四握姿分桶：全宽竖屏、横屏、左单手、右单手各自独立统计，互不冲刷。
+enum KeyboardPosture: String, Codable, Equatable {
+  case portrait
+  case landscape
+  case oneHandedLeft
+  case oneHandedRight
+
+  /// 与 Rust `GlideRequest.posture` 对齐的线协议取值。
+  var glideWireValue: String {
+    switch self {
+    case .portrait: return "portrait"
+    case .landscape: return "landscape"
+    case .oneHandedLeft: return "one_handed_left"
+    case .oneHandedRight: return "one_handed_right"
+    }
+  }
+
+  static func resolve(landscape: Bool, oneHanded: KeyboardOneHandedMode) -> KeyboardPosture {
+    if landscape { return .landscape }
+    switch oneHanded {
+    case .off: return .portrait
+    case .left: return .oneHandedLeft
+    case .right: return .oneHandedRight
+    }
+  }
+}
+
 final class TouchOffsetTrainer {
   struct Entry: Codable, Equatable {
     var count: Int
@@ -584,9 +611,57 @@ final class TouchOffsetTrainer {
   struct Snapshot: Codable, Equatable {
     var portrait: [String: Entry] = [:]
     var landscape: [String: Entry] = [:]
+    var oneHandedLeft: [String: Entry] = [:]
+    var oneHandedRight: [String: Entry] = [:]
+
+    enum CodingKeys: String, CodingKey {
+      case portrait, landscape, oneHandedLeft, oneHandedRight
+    }
+
+    init(
+      portrait: [String: Entry] = [:],
+      landscape: [String: Entry] = [:],
+      oneHandedLeft: [String: Entry] = [:],
+      oneHandedRight: [String: Entry] = [:]
+    ) {
+      self.portrait = portrait
+      self.landscape = landscape
+      self.oneHandedLeft = oneHandedLeft
+      self.oneHandedRight = oneHandedRight
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      portrait = try container.decodeIfPresent([String: Entry].self, forKey: .portrait) ?? [:]
+      landscape = try container.decodeIfPresent([String: Entry].self, forKey: .landscape) ?? [:]
+      oneHandedLeft = try container.decodeIfPresent([String: Entry].self, forKey: .oneHandedLeft) ?? [:]
+      oneHandedRight = try container.decodeIfPresent([String: Entry].self, forKey: .oneHandedRight) ?? [:]
+    }
 
     var totalSampleCount: Int {
-      portrait.values.reduce(0) { $0 + $1.count } + landscape.values.reduce(0) { $0 + $1.count }
+      portrait.values.reduce(0) { $0 + $1.count }
+        + landscape.values.reduce(0) { $0 + $1.count }
+        + oneHandedLeft.values.reduce(0) { $0 + $1.count }
+        + oneHandedRight.values.reduce(0) { $0 + $1.count }
+    }
+
+    subscript(posture: KeyboardPosture) -> [String: Entry] {
+      get {
+        switch posture {
+        case .portrait: return portrait
+        case .landscape: return landscape
+        case .oneHandedLeft: return oneHandedLeft
+        case .oneHandedRight: return oneHandedRight
+        }
+      }
+      set {
+        switch posture {
+        case .portrait: portrait = newValue
+        case .landscape: landscape = newValue
+        case .oneHandedLeft: oneHandedLeft = newValue
+        case .oneHandedRight: oneHandedRight = newValue
+        }
+      }
     }
   }
 
@@ -598,7 +673,8 @@ final class TouchOffsetTrainer {
   static let fullConfidenceSamples: Int = 15
   static let persistEveryUpdates: Int = 12
 
-  private static let allowedKeys: Set<String> = Set("abcdefghijklmnopqrstuvwxyz;".map(String.init))
+  /// 覆盖 26 键字母、微软双拼 `;` 以及九键数字 `2..9`。
+  private static let allowedKeys: Set<String> = Set("abcdefghijklmnopqrstuvwxyz;23456789".map(String.init))
 
   static let shared = TouchOffsetTrainer()
 
@@ -620,8 +696,13 @@ final class TouchOffsetTrainer {
     return snapshot.totalSampleCount
   }
 
-  /// 记录一次已确认按键的真实落点偏差（按键宽/高归一化）；异常值或非法键名直接忽略。
+  /// 记录一次已确认按键的真实落点偏差（兼容横竖屏旧签名）。
   func record(key: String, touchPoint: CGPoint, keyFrame: CGRect, landscape: Bool) {
+    record(key: key, touchPoint: touchPoint, keyFrame: keyFrame, posture: landscape ? .landscape : .portrait)
+  }
+
+  /// 按四握姿分桶记录一次已确认按键的真实落点偏差（按键宽/高归一化）；异常值或非法键名直接忽略。
+  func record(key: String, touchPoint: CGPoint, keyFrame: CGRect, posture: KeyboardPosture) {
     let normalizedKey = key.lowercased()
     guard Self.allowedKeys.contains(normalizedKey),
           keyFrame.width > 1, keyFrame.height > 1,
@@ -633,7 +714,7 @@ final class TouchOffsetTrainer {
     guard abs(rawDX) <= Self.maxAcceptedDeviation, abs(rawDY) <= Self.maxAcceptedDeviation else { return }
 
     lock.lock()
-    var bucket = landscape ? snapshot.landscape : snapshot.portrait
+    var bucket = snapshot[posture]
     if var existing = bucket[normalizedKey] {
       let nextCount = min(existing.count + 1, 100_000)
       let alpha = existing.count < Self.fullConfidenceSamples
@@ -650,11 +731,7 @@ final class TouchOffsetTrainer {
         dy: Self.clampOffset(rawDY)
       )
     }
-    if landscape {
-      snapshot.landscape = bucket
-    } else {
-      snapshot.portrait = bucket
-    }
+    snapshot[posture] = bucket
     pendingUpdates += 1
     let shouldPersist = pendingUpdates >= Self.persistEveryUpdates
     let dataToSave = shouldPersist ? encodeLocked() : nil
@@ -666,13 +743,18 @@ final class TouchOffsetTrainer {
     }
   }
 
-  /// 返回该键在当前方向下的虚拟中心偏移（pt）；样本不足 `minimumSamplesToActivate` 时返回 `.zero`。
+  /// 返回该键在当前方向下的虚拟中心偏移（兼容横竖屏旧签名）。
   func offset(forKey key: String, keyFrame: CGRect, landscape: Bool) -> CGVector {
+    offset(forKey: key, keyFrame: keyFrame, posture: landscape ? .landscape : .portrait)
+  }
+
+  /// 返回该键在指定握姿下的虚拟中心偏移（pt）；样本不足 `minimumSamplesToActivate` 时返回 `.zero`。
+  func offset(forKey key: String, keyFrame: CGRect, posture: KeyboardPosture) -> CGVector {
     let normalizedKey = key.lowercased()
     guard Self.allowedKeys.contains(normalizedKey),
           keyFrame.width > 1, keyFrame.height > 1 else { return .zero }
     lock.lock()
-    let entry = (landscape ? snapshot.landscape : snapshot.portrait)[normalizedKey]
+    let entry = snapshot[posture][normalizedKey]
     lock.unlock()
     guard let entry else { return .zero }
     let weight = Self.confidenceWeight(forCount: entry.count)
@@ -683,9 +765,14 @@ final class TouchOffsetTrainer {
     )
   }
 
-  /// 将用户的系统性落点偏心从原始触点中扣除，使送入引擎空间纠错模型的落点重新以键心为中性基准。
+  /// 将用户的系统性落点偏心从原始触点中扣除（兼容横竖屏旧签名）。
   func compensatedTouchPoint(_ point: CGPoint, forKey key: String, keyFrame: CGRect, landscape: Bool) -> CGPoint {
-    let bias = offset(forKey: key, keyFrame: keyFrame, landscape: landscape)
+    compensatedTouchPoint(point, forKey: key, keyFrame: keyFrame, posture: landscape ? .landscape : .portrait)
+  }
+
+  /// 将用户的系统性落点偏心从原始触点中扣除，使送入引擎空间纠错模型的落点重新以键心为中性基准。
+  func compensatedTouchPoint(_ point: CGPoint, forKey key: String, keyFrame: CGRect, posture: KeyboardPosture) -> CGPoint {
+    let bias = offset(forKey: key, keyFrame: keyFrame, posture: posture)
     guard bias != .zero else { return point }
     return CGPoint(x: point.x - bias.dx, y: point.y - bias.dy)
   }

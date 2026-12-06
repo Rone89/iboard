@@ -120,6 +120,37 @@ pub struct GlidePoint {
     pub time_ms: Option<u32>,
 }
 
+/// 滑行与触点校准的握姿分桶：全宽竖屏、横屏、单手靠左、单手靠右各自独立学习偏心与方差，避免切换单手模式互相冲刷。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlidePosture {
+    #[default]
+    Portrait,
+    Landscape,
+    OneHandedLeft,
+    OneHandedRight,
+}
+
+impl GlidePosture {
+    pub const fn from_landscape(landscape: bool) -> Self {
+        if landscape {
+            Self::Landscape
+        } else {
+            Self::Portrait
+        }
+    }
+
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value {
+            "portrait" => Some(Self::Portrait),
+            "landscape" => Some(Self::Landscape),
+            "one_handed_left" => Some(Self::OneHandedLeft),
+            "one_handed_right" => Some(Self::OneHandedRight),
+            _ => None,
+        }
+    }
+}
+
 /// 宿主画出来的字母键，用宿主自己的坐标。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlideKeyboard {
@@ -129,8 +160,10 @@ pub struct GlideKeyboard {
     pub key_height: f32,
     /// 可选第 27 键（微软/自定义双拼的 `;` 韵母键中心），默认 `None`。
     pub semicolon: Option<(f32, f32)>,
-    /// 是否横屏姿态（用于 `GlideKeyCalibrator` 横竖屏分桶学习），默认 `false`。
+    /// 是否横屏姿态（兼容既有字段；未显式指定 `posture` 时按 `Portrait`/`Landscape` 解析），默认 `false`。
     pub landscape: bool,
+    /// 四分桶握姿（全宽竖屏 / 横屏 / 左单手 / 右单手），默认 `Portrait`。
+    pub posture: GlidePosture,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +189,14 @@ pub(super) struct Sample {
 }
 
 impl GlideKeyboard {
+    /// 解析生效的校准握姿：未显式设为单手/横屏但 `landscape == true` 时仍按 `Landscape` 处理，兼容旧调用方。
+    pub const fn resolved_posture(&self) -> GlidePosture {
+        match self.posture {
+            GlidePosture::Portrait if self.landscape => GlidePosture::Landscape,
+            other => other,
+        }
+    }
+
     /// 这套键位能不能用来解码：键宽键高为正的有限数，键中心都有限。
     pub fn is_valid(&self) -> bool {
         self.key_width.is_finite()

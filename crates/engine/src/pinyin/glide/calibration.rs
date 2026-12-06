@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::GlideKeyboard;
+use super::{GlideKeyboard, GlidePosture};
 
 /// 至少累积确认多少次滑行词后才启用键心偏移，避免前 1–2 次偶发滑偏影响后续解码。
 const MIN_TOTAL_OBSERVATIONS: u32 = 2;
@@ -263,6 +263,10 @@ pub struct GlideKeyCalibrator {
     revert_ewma: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     landscape: Option<Box<OrientationCalibration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_handed_left: Option<Box<OrientationCalibration>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_handed_right: Option<Box<OrientationCalibration>>,
     /// 个人滑行已确认读音计数（规范 `'` 分隔小写全拼，如 `"wo'men"`、`"ni'hao"`），用于在重排阶段给常用滑行词温和加分。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     word_counts: HashMap<String, u32>,
@@ -289,6 +293,8 @@ impl Default for GlideKeyCalibrator {
             lm_scale: default_lm_scale(),
             revert_ewma: 0.0,
             landscape: None,
+            one_handed_left: None,
+            one_handed_right: None,
             word_counts: HashMap::new(),
             dirty_updates: 0,
         }
@@ -296,7 +302,7 @@ impl Default for GlideKeyCalibrator {
 }
 
 impl GlideKeyCalibrator {
-    /// 已确认的有效滑行校准样本总数（含竖屏与横屏）。
+    /// 已确认的有效滑行校准样本总数（含竖屏、横屏与左/右单手）。
     #[cfg(test)]
     pub fn total_observations(&self) -> u32 {
         self.total_observations
@@ -304,6 +310,50 @@ impl GlideKeyCalibrator {
                 .landscape
                 .as_deref()
                 .map_or(0, |l| l.total_observations)
+            + self
+                .one_handed_left
+                .as_deref()
+                .map_or(0, |l| l.total_observations)
+            + self
+                .one_handed_right
+                .as_deref()
+                .map_or(0, |l| l.total_observations)
+    }
+
+    fn extra_bucket(&self, posture: GlidePosture) -> Option<&OrientationCalibration> {
+        match posture {
+            GlidePosture::Portrait => None,
+            GlidePosture::Landscape => self.landscape.as_deref(),
+            GlidePosture::OneHandedLeft => self.one_handed_left.as_deref(),
+            GlidePosture::OneHandedRight => self.one_handed_right.as_deref(),
+        }
+    }
+
+    fn extra_bucket_mut(&mut self, posture: GlidePosture) -> Option<&mut OrientationCalibration> {
+        match posture {
+            GlidePosture::Portrait => None,
+            GlidePosture::Landscape => Some(
+                self.landscape
+                    .get_or_insert_with(|| Box::new(OrientationCalibration::default())),
+            ),
+            GlidePosture::OneHandedLeft => Some(
+                self.one_handed_left
+                    .get_or_insert_with(|| Box::new(OrientationCalibration::default())),
+            ),
+            GlidePosture::OneHandedRight => Some(
+                self.one_handed_right
+                    .get_or_insert_with(|| Box::new(OrientationCalibration::default())),
+            ),
+        }
+    }
+
+    fn observations_for_posture(&self, posture: GlidePosture) -> u32 {
+        match posture {
+            GlidePosture::Portrait => self.total_observations,
+            other => self
+                .extra_bucket(other)
+                .map_or(0, |b| b.total_observations),
+        }
     }
 
     /// 是否有尚未落盘的新校准更新。
@@ -322,13 +372,21 @@ impl GlideKeyCalibrator {
         self.effective_offset_for(letter_idx, false)
     }
 
-    /// 按竖屏/横屏姿态计算第 `letter_idx` 个字母键此刻应施加的有效偏移（归一化键宽/键高单位）。
+    /// 按竖屏/横屏姿态计算第 `letter_idx` 个字母键此刻应施加的有效偏移（兼容既有调用）。
     pub fn effective_offset_for(&self, letter_idx: usize, landscape: bool) -> (f32, f32) {
-        if landscape {
+        self.effective_offset_for_posture(letter_idx, GlidePosture::from_landscape(landscape))
+    }
+
+    /// 按四握姿分桶计算第 `letter_idx` 个字母键此刻应施加的有效偏移（归一化键宽/键高单位）。
+    pub fn effective_offset_for_posture(
+        &self,
+        letter_idx: usize,
+        posture: GlidePosture,
+    ) -> (f32, f32) {
+        if posture != GlidePosture::Portrait {
             return self
-                .landscape
-                .as_deref()
-                .map_or((0.0, 0.0), |l| l.effective_offset(letter_idx));
+                .extra_bucket(posture)
+                .map_or((0.0, 0.0), |b| b.effective_offset(letter_idx));
         }
         if self.total_observations < MIN_TOTAL_OBSERVATIONS || letter_idx >= 26 {
             return (0.0, 0.0);
@@ -352,20 +410,17 @@ impl GlideKeyCalibrator {
     /// 一次性导出当前姿态（竖屏或横屏）26 个字母键的有效归一化偏移（键宽/键高单位），供外部滑行引擎（如 GlideBeam）同步施加；
     /// 尚未达到起效样本门槛或所有偏移接近 0 时返回 `None`。
     pub fn effective_offsets_for_all(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
-        let obs = if landscape {
-            self.landscape
-                .as_deref()
-                .map_or(0, |l| l.total_observations)
-        } else {
-            self.total_observations
-        };
-        if obs < MIN_TOTAL_OBSERVATIONS {
+        self.effective_offsets_for_posture(GlidePosture::from_landscape(landscape))
+    }
+
+    pub fn effective_offsets_for_posture(&self, posture: GlidePosture) -> Option<[(f32, f32); 26]> {
+        if self.observations_for_posture(posture) < MIN_TOTAL_OBSERVATIONS {
             return None;
         }
         let mut offsets = [(0.0f32, 0.0f32); 26];
         let mut any_nonzero = false;
         for (idx, slot) in offsets.iter_mut().enumerate() {
-            let (ox, oy) = self.effective_offset_for(idx, landscape);
+            let (ox, oy) = self.effective_offset_for_posture(idx, posture);
             if ox.abs() > 1e-4 || oy.abs() > 1e-4 {
                 any_nonzero = true;
             }
@@ -374,21 +429,15 @@ impl GlideKeyCalibrator {
         any_nonzero.then_some(offsets)
     }
 
-    /// 返回叠加了当前姿态（竖屏或横屏）学习偏移后的虚拟键盘坐标，供 `GlideMatcher` / `ShuangpinGlideMatcher` 解码使用。
+    /// 返回叠加了当前握姿学习偏移后的虚拟键盘坐标，供 `GlideMatcher` / `ShuangpinGlideMatcher` 解码使用。
     pub fn apply(&self, keyboard: &GlideKeyboard) -> GlideKeyboard {
-        let obs = if keyboard.landscape {
-            self.landscape
-                .as_deref()
-                .map_or(0, |l| l.total_observations)
-        } else {
-            self.total_observations
-        };
-        if obs < MIN_TOTAL_OBSERVATIONS || !keyboard.is_valid() {
+        let posture = keyboard.resolved_posture();
+        if self.observations_for_posture(posture) < MIN_TOTAL_OBSERVATIONS || !keyboard.is_valid() {
             return keyboard.clone();
         }
         let mut calibrated = keyboard.clone();
         for (idx, center) in calibrated.centers.iter_mut().enumerate() {
-            let (ox, oy) = self.effective_offset_for(idx, keyboard.landscape);
+            let (ox, oy) = self.effective_offset_for_posture(idx, posture);
             center.0 += ox * keyboard.key_width;
             center.1 += oy * keyboard.key_height;
         }
@@ -402,20 +451,32 @@ impl GlideKeyCalibrator {
         aligned: &[(usize, f32, f32)],
         raw_centers: &[(f32, f32); 26],
     ) -> bool {
-        self.observe_alignment_for(aligned, raw_centers, false)
+        self.observe_alignment_for_posture(aligned, raw_centers, GlidePosture::Portrait)
     }
 
-    /// 用一次已确认上屏词的对齐结果按竖屏/横屏分桶更新偏移模型。
+    /// 用一次已确认上屏词的对齐结果按竖屏/横屏分桶更新偏移模型（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn observe_alignment_for(
         &mut self,
         aligned: &[(usize, f32, f32)],
         raw_centers: &[(f32, f32); 26],
         landscape: bool,
     ) -> bool {
-        if landscape {
-            let bucket = self
-                .landscape
-                .get_or_insert_with(|| Box::new(OrientationCalibration::default()));
+        self.observe_alignment_for_posture(
+            aligned,
+            raw_centers,
+            GlidePosture::from_landscape(landscape),
+        )
+    }
+
+    /// 用一次已确认上屏词的对齐结果按四握姿分桶更新偏移模型。
+    pub fn observe_alignment_for_posture(
+        &mut self,
+        aligned: &[(usize, f32, f32)],
+        raw_centers: &[(f32, f32); 26],
+        posture: GlidePosture,
+    ) -> bool {
+        if let Some(bucket) = self.extra_bucket_mut(posture) {
             if bucket.observe_alignment(aligned, raw_centers) {
                 self.dirty_updates = self.dirty_updates.saturating_add(1);
                 return true;
@@ -487,13 +548,18 @@ impl GlideKeyCalibrator {
         true
     }
 
-    /// 返回当前姿态下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期严格收敛在 `[0.82, 1.20]`）。
+    /// 返回当前姿态下的自适应 `LM_SCALE`（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn adaptive_lm_scale(&self, landscape: bool) -> f32 {
-        if landscape {
-            self.landscape
-                .as_deref()
-                .filter(|l| l.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
-                .map_or(1.0, |l| l.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
+        self.adaptive_lm_scale_for_posture(GlidePosture::from_landscape(landscape))
+    }
+
+    /// 返回指定握姿分桶下的自适应 `LM_SCALE`（冷启动期恒为 `1.0`，成熟期严格收敛在 `[0.82, 1.20]`）。
+    pub fn adaptive_lm_scale_for_posture(&self, posture: GlidePosture) -> f32 {
+        if posture != GlidePosture::Portrait {
+            self.extra_bucket(posture)
+                .filter(|b| b.total_observations >= MIN_LM_SCALE_OBSERVATIONS)
+                .map_or(1.0, |b| b.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX))
         } else if self.total_observations >= MIN_LM_SCALE_OBSERVATIONS {
             self.lm_scale.clamp(LM_SCALE_MIN, LM_SCALE_MAX)
         } else {
@@ -518,13 +584,16 @@ impl GlideKeyCalibrator {
         }
     }
 
-    /// 记录一次 26 键滑行确认结果（首位确认 vs 改选次选），按空间离散度与撤回率温和回调 `LM_SCALE`。
+    /// 记录一次 26 键滑行确认结果（兼容既有调用）。
+    #[allow(dead_code)]
     pub fn observe_outcome(&mut self, landscape: bool, reverted: bool) {
+        self.observe_outcome_for_posture(GlidePosture::from_landscape(landscape), reverted);
+    }
+
+    /// 记录一次 26 键滑行在指定握姿下的确认或撤回结果，按空间离散度与撤回率温和回调 `LM_SCALE`。
+    pub fn observe_outcome_for_posture(&mut self, posture: GlidePosture, reverted: bool) {
         let step = if reverted { 0.025 } else { 0.0 };
-        if landscape {
-            let bucket = self
-                .landscape
-                .get_or_insert_with(|| Box::new(OrientationCalibration::default()));
+        if let Some(bucket) = self.extra_bucket_mut(posture) {
             update_adaptive_lm_scale(
                 &mut bucket.lm_scale,
                 &mut bucket.revert_ewma,
@@ -674,6 +743,12 @@ impl GlideKeyCalibrator {
         if let Some(landscape) = self.landscape.as_mut() {
             landscape.sanitize();
         }
+        if let Some(left) = self.one_handed_left.as_mut() {
+            left.sanitize();
+        }
+        if let Some(right) = self.one_handed_right.as_mut() {
+            right.sanitize();
+        }
         self.word_counts.retain(|key, count| {
             *count > 0
                 && !key.is_empty()
@@ -712,4 +787,47 @@ fn normalize_learned_reading(reading: &str) -> String {
         out.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod posture_tests {
+    use super::*;
+
+    #[test]
+    fn one_handed_left_and_right_buckets_stay_isolated_from_portrait_and_round_trip() {
+        let mut cal = GlideKeyCalibrator::default();
+        let raw_centers = [(0.0f32, 0.0f32); 26];
+        // 左单手偏左 (-0.30)，右单手偏右 (+0.30)，竖屏不偏。
+        for _ in 0..4 {
+            assert!(cal.observe_alignment_for_posture(
+                &[(0, -0.30, 0.0), (1, -0.30, 0.0)],
+                &raw_centers,
+                GlidePosture::OneHandedLeft,
+            ));
+            assert!(cal.observe_alignment_for_posture(
+                &[(0, 0.30, 0.0), (1, 0.30, 0.0)],
+                &raw_centers,
+                GlidePosture::OneHandedRight,
+            ));
+        }
+        let (lx, _) = cal.effective_offset_for_posture(0, GlidePosture::OneHandedLeft);
+        let (rx, _) = cal.effective_offset_for_posture(0, GlidePosture::OneHandedRight);
+        let (px, _) = cal.effective_offset_for_posture(0, GlidePosture::Portrait);
+        assert!(lx < -0.05, "左单手应学到左偏，实际 {lx}");
+        assert!(rx > 0.05, "右单手应学到右偏，实际 {rx}");
+        assert_eq!(px, 0.0, "全宽竖屏不应被单手样本污染");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glide_cal.json");
+        cal.save(&path);
+        let loaded = GlideKeyCalibrator::load(&path);
+        assert_eq!(
+            loaded.effective_offset_for_posture(0, GlidePosture::OneHandedLeft),
+            cal.effective_offset_for_posture(0, GlidePosture::OneHandedLeft)
+        );
+        assert_eq!(
+            loaded.effective_offset_for_posture(0, GlidePosture::OneHandedRight),
+            cal.effective_offset_for_posture(0, GlidePosture::OneHandedRight)
+        );
+    }
 }

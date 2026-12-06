@@ -1809,6 +1809,21 @@ impl<E: InputEngine> Runtime<E> {
                 .take(page_len)
                 .map(|(index, text)| self.candidate_row(index, text, reserve_translation)),
         );
+        let next_key_weights = if scheme_type(self.cached.scheme) == Some(SchemeType::Quanpin)
+            && !self.cached.nine_key
+            && !self.cached.grid_composing
+            && !self.cached.dedicated_english
+            && self.cached.local_mode == "none"
+        {
+            msime_engine::next_key::quanpin_next_key_weights(
+                &self.cached.editing_text,
+                self.cached.prediction,
+                &self.cached.candidate_codes,
+            )
+            .map(|weights| weights.to_vec())
+        } else {
+            None
+        };
         View {
             requires_candidate_selection: self.engine.requires_candidate_selection(),
             prediction: self.cached.prediction,
@@ -1861,6 +1876,7 @@ impl<E: InputEngine> Runtime<E> {
             page_count: visible.div_ceil(self.page_size),
             candidate_list_open: self.cached.candidate_list_open,
             candidates,
+            next_key_weights,
         }
     }
 
