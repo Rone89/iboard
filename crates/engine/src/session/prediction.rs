@@ -175,7 +175,20 @@ impl Prediction {
         let text_end = self.rows.len().saturating_sub(self.emoji_count);
         let dict_count = text_end.saturating_sub(self.personal) + self.spare.len();
         let context = format!("{before}{committed}");
-        let proposed = scorer.propose_next_tokens(&context, 6);
+        let path = &self.path;
+        let database = self.database.as_ref();
+        let offensive = &self.offensive;
+        let mut expand = |starter: &str, max_items: usize| -> Vec<String> {
+            let Some(database) = database else {
+                return Vec::new();
+            };
+            database
+                .query_short_words_starting_with(path, starter, max_items)
+                .into_iter()
+                .filter(|word| !offensive.is_offensive(word))
+                .collect()
+        };
+        let proposed = scorer.propose_next_tokens_with_expansions(&context, 6, &mut expand);
         if proposed.is_empty() && dict_count < 2 {
             return false;
         }

@@ -352,3 +352,24 @@ fn generative_next_tokens_runs_within_budget_and_gates_on_calibration() {
         assert!(pair[0].1 >= pair[1].1, "{proposed:?}");
     }
 }
+
+#[test]
+fn open_domain_expansions_invokes_callback_and_ranks_cleanly() {
+    let mut scorer = scorer();
+    assert!(scorer.fits_keystroke_budget(f64::MAX));
+    scorer.prime_context("我们今天一起去");
+    let mut seen_starters = Vec::new();
+    let mut expand = |starter: &str, limit: usize| -> Vec<String> {
+        seen_starters.push(starter.to_owned());
+        assert!(limit > 0);
+        vec![format!("{starter}一下"), format!("{starter}的")]
+    };
+    let proposed = scorer.propose_next_tokens_with_expansions("我们今天一起去", 6, &mut expand);
+    assert!(!seen_starters.is_empty(), "应向词典回调请求开放域首字展开");
+    assert!(seen_starters.len() <= 6, "{seen_starters:?}");
+    assert!(proposed.len() <= 6);
+    for pair in proposed.windows(2) {
+        assert!(pair[0].1.is_finite() && pair[1].1.is_finite());
+        assert!(pair[0].1 >= pair[1].1, "{proposed:?}");
+    }
+}

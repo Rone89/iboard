@@ -294,6 +294,66 @@ impl PinyinDatabase {
         result
     }
 
+    /// 给定开放域联想首字，利用缓存单字读音在 `tbl_2_*` 与 `tbl_3_*` 的拼音前缀索引区间内取高频 2–3 字完整词。
+    pub fn query_short_words_starting_with(
+        &self,
+        main_db: &std::path::Path,
+        first_char: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Vec::new();
+        };
+        if limit == 0 || first_char.chars().count() != 1 || !crate::text::is_all_han(first_char) {
+            return Vec::new();
+        }
+        let Some(first_pinyin) =
+            crate::dictionary::hanzi::single_hanzi_pinyin_with_connection(connection, main_db, first_char)
+        else {
+            return Vec::new();
+        };
+        let segments = vec![first_pinyin];
+        if !has_only_complete_pinyin_segments(&segments) {
+            return Vec::new();
+        }
+        let prefix = longer_phrase_prefix(&segments);
+        let upper = key_prefix_upper_bound(&prefix);
+        let initial = segments[0].as_bytes()[0];
+        let capped = limit.min(8);
+        let mut rows = Vec::new();
+        for size in 2..=3 {
+            let Some(table) = quanpin_table(size, initial) else {
+                continue;
+            };
+            let sql = format!(
+                "SELECT MIN(key), value, MAX(weight) FROM \"{table}\" \
+                 WHERE key>=?1 AND key<?2 AND substr(value,1,1)=?3 \
+                 GROUP BY value ORDER BY MAX(weight) DESC, value LIMIT ?4"
+            );
+            for row in self.rows(
+                &sql,
+                rusqlite::params![prefix, upper, first_char, capped as i64],
+                Some(capped),
+            ) {
+                if row.value.starts_with(first_char)
+                    && row.value.chars().count() >= 2
+                    && crate::text::is_all_han(&row.value)
+                {
+                    rows.push(row);
+                }
+            }
+        }
+        rows.sort_by(|left, right| {
+            right
+                .weight
+                .cmp(&left.weight)
+                .then_with(|| left.value.cmp(&right.value))
+        });
+        deduplicate_by_value(&mut rows);
+        rows.truncate(capped);
+        rows.into_iter().map(|row| row.value).collect()
+    }
+
     /// Exact-key batch lookup of complete segmentations, one `IN (...)` statement per table in table-name order, stable-sorted by weight; no value dedup (QQ:1268-1303).
     pub fn query_exact_segmentations_keyed_flat(
         &self,

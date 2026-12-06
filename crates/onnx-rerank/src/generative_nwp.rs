@@ -1,13 +1,16 @@
-//! 基于已预热 64 字 ONNX KV-Cache 的两阶段轻量生成式中文续写。
+//! 基于已预热 64 字 ONNX KV-Cache 的两阶段开放域轻量生成式中文续写。
 //!
 //! 原理：
-//! 1. 第一阶段在已编码的 `cache_h` 末位上批量评估 ~90 个高频续写首字：
+//! 1. 第一阶段在已编码的 `cache_h` 末位上批量评估全词表频次前 600 个常用汉字（并覆盖静态口语首字表）：
 //!    由于单字候选不新增任何前缀节点（`prefix.rs::single_character_pages_need_no_new_node`），
-//!    整个阶段运行零层 Transformer 前向、零 KV-Cache 增长，耗时 < 0.4ms。
-//! 2. 第二阶段仅对得分最高的 6 个首字展开高频口语 2–3 字短语（共享 ≤ 6 个首字节点），
-//!    一次批量打分即可得到上下文强相关的整词/短语续写，额外模型内存占用为 0。
+//!    整个阶段运行零层 Transformer 前向、零 KV-Cache 增长，耗时 < 0.6ms。
+//! 2. 第二阶段对得分最高的 6 个首字融合「静态口语短语 + 词典索引查出的高频 2–3 字真实词」（共享 ≤ 6 个首字节点），
+//!    一次批量打分并按对数总分门槛严格过滤，兼顾开放域覆盖面与零生造词，额外模型内存占用为 0。
 
-use crate::OnnxScorer;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::{OnnxScorer, Vocabulary};
 use msime_engine::ordering::CandidateScorer;
 
 /// 第一阶段首字探测表：每个条目 `(首字, 该字开头的高频口语续写短语)`。
@@ -115,32 +118,88 @@ const STANDALONE_CHARS: &[&str] = &[
     "这", "那", "也", "都", "就", "还", "再", "好", "对", "行",
 ];
 
+const STAGE1_VOCAB_HANZI: usize = 600;
 const TOP_STARTERS: usize = 6;
-const MAX_STAGE2_PHRASES: usize = 24;
-/// 单字独立续写门槛：仅在模型非常确信（概率 > e^-3.1 ≈ 4.5%）时才直接给出单字。
+const MAX_OPEN_EXPANSIONS_PER_STARTER: usize = 4;
+const MAX_STAGE2_PHRASES: usize = 32;
+/// 虚词与高频语气单字独立续写门槛（概率 > e^-3.1 ≈ 4.5%）。
 const STANDALONE_LOGP_FLOOR: f32 = -3.1;
-/// 多字短语总分门槛（按整词总对数概率计）。
+/// 开放域实词单字（如「今天天气真」→「冷/热」）独立续写高置信门槛（概率 > e^-2.2 ≈ 11%）。
+const OPEN_STANDALONE_LOGP_FLOOR: f32 = -2.2;
+/// 多字短语总分门槛（按整词总对数概率计），严格剔除词典展开中的低相关词。
 const PHRASE_TOTAL_FLOOR: f32 = -6.2;
 
-/// 两阶段轻量生成式续写：返回按上下文匹配度降序排列的 `(候选文本, 排序分)`。
+fn is_cjk_hanzi(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+/// 启动加载模型时按词表频次一次性构造高频单汉字探测池（前 `STAGE1_VOCAB_HANZI` 个汉字并集静态首字表）。
+pub(crate) fn build_open_starters(vocabulary: &Vocabulary) -> Arc<[String]> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(STAGE1_VOCAB_HANZI + STARTERS.len());
+    let mut out: Vec<String> = Vec::with_capacity(STAGE1_VOCAB_HANZI + STARTERS.len());
+    for ch in vocabulary.characters() {
+        if out.len() >= STAGE1_VOCAB_HANZI {
+            break;
+        }
+        if !is_cjk_hanzi(ch) {
+            continue;
+        }
+        let s = ch.to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    for &(starter, _) in STARTERS {
+        let s = starter.to_owned();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    Arc::from(out)
+}
+
+fn static_expansions(ch: &str) -> &'static [&'static str] {
+    STARTERS
+        .iter()
+        .find_map(|&(starter, expansions)| (starter == ch).then_some(expansions))
+        .unwrap_or(&[])
+}
+
+/// 两阶段开放域生成式续写（无外部词典回调版本）。
 pub(crate) fn propose_next_tokens(
     scorer: &mut OnnxScorer,
     context: &str,
     limit: usize,
 ) -> Vec<(String, f32)> {
-    if context.is_empty() || limit == 0 || !scorer.scores_prediction_pool_within_keystroke_budget() {
+    let mut no_expand = |_starter: &str, _max_items: usize| Vec::new();
+    propose_next_tokens_with_expansions(scorer, context, limit, &mut no_expand)
+}
+
+/// 两阶段开放域生成式续写：阶段一对全词表高频首字零层打分，阶段二融合口语表与词典短词展开后一次性批打分。
+pub(crate) fn propose_next_tokens_with_expansions(
+    scorer: &mut OnnxScorer,
+    context: &str,
+    limit: usize,
+    expand_starter: &mut dyn FnMut(&str, usize) -> Vec<String>,
+) -> Vec<(String, f32)> {
+    if context.is_empty() || limit == 0 || !scorer.scores_prediction_pool_within_keystroke_budget()
+    {
         return Vec::new();
     }
-    let starters: Vec<&str> = STARTERS.iter().map(|&(ch, _)| ch).collect();
-    let stage1 = scorer.log_probabilities(context, &starters);
-    if stage1.len() != starters.len() {
+    let open_starters = scorer.open_starters();
+    if open_starters.is_empty() {
+        return Vec::new();
+    }
+    let starter_refs: Vec<&str> = open_starters.iter().map(String::as_str).collect();
+    let stage1 = scorer.log_probabilities(context, &starter_refs);
+    if stage1.len() != starter_refs.len() {
         return Vec::new();
     }
 
     let mut ranked: Vec<(usize, f32)> = stage1
         .into_iter()
         .enumerate()
-        .filter(|&(_, score)| score.is_finite() && score > -5.4)
+        .filter(|&(_, score)| score.is_finite() && score > -5.2)
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(TOP_STARTERS);
@@ -149,35 +208,50 @@ pub(crate) fn propose_next_tokens(
     }
 
     let mut proposals: Vec<(String, f32)> = Vec::with_capacity(limit + 8);
-    let mut phrases: Vec<&'static str> = Vec::with_capacity(MAX_STAGE2_PHRASES);
+    let mut phrases: Vec<String> = Vec::with_capacity(MAX_STAGE2_PHRASES);
+    let mut seen_phrases: HashSet<String> = HashSet::with_capacity(MAX_STAGE2_PHRASES * 2);
+
     for &(idx, score) in &ranked {
-        let (ch, expansions) = STARTERS[idx];
-        if score >= STANDALONE_LOGP_FLOOR && STANDALONE_CHARS.contains(&ch) {
+        let ch = open_starters[idx].as_str();
+        let allow_standalone = (STANDALONE_CHARS.contains(&ch) && score >= STANDALONE_LOGP_FLOOR)
+            || score >= OPEN_STANDALONE_LOGP_FLOOR;
+        if allow_standalone {
             proposals.push((ch.to_owned(), score));
         }
-        for &phrase in expansions {
+        for &phrase in static_expansions(ch) {
             if phrases.len() >= MAX_STAGE2_PHRASES {
                 break;
             }
-            if !phrases.contains(&phrase) {
-                phrases.push(phrase);
+            if seen_phrases.insert(phrase.to_owned()) {
+                phrases.push(phrase.to_owned());
+            }
+        }
+        if phrases.len() < MAX_STAGE2_PHRASES {
+            for word in expand_starter(ch, MAX_OPEN_EXPANSIONS_PER_STARTER) {
+                if phrases.len() >= MAX_STAGE2_PHRASES {
+                    break;
+                }
+                if word.chars().count() >= 2 && seen_phrases.insert(word.clone()) {
+                    phrases.push(word);
+                }
             }
         }
     }
 
     if !phrases.is_empty() {
-        let stage2 = scorer.log_probabilities(context, &phrases);
+        let phrase_refs: Vec<&str> = phrases.iter().map(String::as_str).collect();
+        let stage2 = scorer.log_probabilities(context, &phrase_refs);
         if stage2.len() == phrases.len() {
-            for (&phrase, mean_logp) in phrases.iter().zip(stage2) {
+            for (phrase, mean_logp) in phrases.into_iter().zip(stage2) {
                 if !mean_logp.is_finite() {
                     continue;
                 }
                 let chars = phrase.chars().count() as f32;
                 let total = mean_logp * chars;
                 if total >= PHRASE_TOTAL_FLOOR {
-                    // 温和偏好完整多字口语短语（如「太好了」「没问题」），避免总被单字语气词压过。
+                    // 温和偏好完整多字短语（如「太好了」「火锅」「没问题」），避免总被单字语气词压过。
                     let rank_score = total + 0.35 * (chars - 1.0);
-                    proposals.push((phrase.to_owned(), rank_score));
+                    proposals.push((phrase, rank_score));
                 }
             }
         }

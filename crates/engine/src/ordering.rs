@@ -87,6 +87,18 @@ pub trait CandidateScorer: Send {
         Vec::new()
     }
 
+    /// 开放域两阶段生成式续写：阶段一对全词表高频单字零层打分后，结合调用方按首字提供的词典短词展开表一次性批打分。
+    /// 默认退回 [`Self::propose_next_tokens`]，保持对既有打分器实现的零破坏兼容。
+    fn propose_next_tokens_with_expansions(
+        &mut self,
+        context: &str,
+        limit: usize,
+        expand_starter: &mut dyn FnMut(&str, usize) -> Vec<String>,
+    ) -> Vec<(String, f32)> {
+        let _ = expand_starter;
+        self.propose_next_tokens(context, limit)
+    }
+
     /// 内存吃紧时按等级裁剪运行时临时缓存（level 1 释放评分备忘；level ≥ 2 释放 KV-Cache 与前缀缓存）。
     /// 模型权重本身保持不动，不打断正在进行的组字，默认无操作。
     fn trim_memory(&mut self, _level: u8) {}

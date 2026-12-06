@@ -285,6 +285,19 @@ fn cached_single_hanzi_map(connection: &Connection, path: &Path) -> Arc<HanziRea
     Arc::clone(cache.get(path).expect("inserted hanzi cache entry"))
 }
 
+/// 复用进程级单字读音缓存与已有词库连接查询单个汉字的主读音，供开放域联想首字展开在 O(1) 内定位 `tbl_2_*`/`tbl_3_*` 索引区间。
+pub(crate) fn single_hanzi_pinyin_with_connection(
+    connection: &Connection,
+    main_db: &Path,
+    hanzi: &str,
+) -> Option<String> {
+    if hanzi.chars().count() != 1 || !hanzi.chars().all(is_bridge_han) {
+        return None;
+    }
+    let singles = cached_single_hanzi_map(connection, main_db);
+    singles.get(hanzi).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

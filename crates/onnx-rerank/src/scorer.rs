@@ -5,7 +5,7 @@ use crate::{ModelInfo, Vocabulary};
 use msime_engine::ordering::CandidateScorer;
 use ort::session::Session;
 use ort::value::{DynValue, Tensor};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// 上文留给候选的字数：[`CandidateScorer::context_length`] 报上文字数加这么多，`rerank_context` 据此在候选不太长时把上文完整交过来，又在候选很长时提前截短。
 const CANDIDATE_ROOM: usize = 16;
@@ -64,6 +64,8 @@ pub struct OnnxScorer {
     within_keystroke_budget: bool,
     /// [`CandidateScorer::sentence_pool`] 报的条数，默认 [`msime_engine::ordering::SENTENCE_POOL`]；宿主按这台机器量出的速度用 [`Self::set_sentence_pool`] 改。
     sentence_pool: usize,
+    /// 从词表按频次预抽的高频单汉字探测池，供开放域零层首字续写零拷贝复用。
+    open_starters: Arc<[String]>,
 }
 
 /// 建 ONNX Runtime 会话：`threads` 是一次图运行用几个线程；`memory_arena` 为假时关掉 CPU 内存池，每次运行完把张量的内存还给系统。
@@ -122,6 +124,7 @@ impl OnnxScorer {
     }
 
     fn with_session(session: Session, info: ModelInfo, vocabulary: Vocabulary) -> Self {
+        let open_starters = crate::generative_nwp::build_open_starters(&vocabulary);
         Self {
             session,
             vocabulary,
@@ -131,7 +134,12 @@ impl OnnxScorer {
             context: None,
             within_keystroke_budget: false,
             sentence_pool: msime_engine::ordering::SENTENCE_POOL,
+            open_starters,
         }
+    }
+
+    pub(crate) fn open_starters(&self) -> Arc<[String]> {
+        Arc::clone(&self.open_starters)
     }
 
     /// 让引擎每条切分至少解出 `paths` 条整句读法交给这个打分器比较（[`CandidateScorer::sentence_pool`]），最多 [`msime_engine::ordering::MAX_SENTENCE_POOL`]。比较的条数越多越准，模型的耗时也随之增长，所以由宿主按自测速度定（host-api 的 `sentence_pool_for`）。
@@ -367,6 +375,20 @@ impl CandidateScorer for OnnxScorer {
 
     fn propose_next_tokens(&mut self, context: &str, limit: usize) -> Vec<(String, f32)> {
         crate::generative_nwp::propose_next_tokens(self, context, limit)
+    }
+
+    fn propose_next_tokens_with_expansions(
+        &mut self,
+        context: &str,
+        limit: usize,
+        expand_starter: &mut dyn FnMut(&str, usize) -> Vec<String>,
+    ) -> Vec<(String, f32)> {
+        crate::generative_nwp::propose_next_tokens_with_expansions(
+            self,
+            context,
+            limit,
+            expand_starter,
+        )
     }
 
     fn trim_memory(&mut self, level: u8) {

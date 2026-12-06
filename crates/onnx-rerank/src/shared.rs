@@ -160,6 +160,16 @@ impl CandidateScorer for SharedOnnxScorer {
         self.lock().propose_next_tokens(context, limit)
     }
 
+    fn propose_next_tokens_with_expansions(
+        &mut self,
+        context: &str,
+        limit: usize,
+        expand_starter: &mut dyn FnMut(&str, usize) -> Vec<String>,
+    ) -> Vec<(String, f32)> {
+        self.lock()
+            .propose_next_tokens_with_expansions(context, limit, expand_starter)
+    }
+
     fn trim_memory(&mut self, level: u8) {
         if level >= 1 {
             let mut memo = lock(&self.memo);
