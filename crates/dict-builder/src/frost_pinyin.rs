@@ -215,7 +215,16 @@ fn parse_rime_dict_file(path: &Path) -> Result<Vec<(String, String, i64)>> {
         {
             continue;
         }
-        let key = syllables.join("'");
+        // 水杉全拼表统一用 `lve`/`nve`（与引擎音节规范一致），规整白霜里少量 `lue`/`nue`（如 `策略`/`疟疾`/`助纣为虐`）。
+        let key = syllables
+            .into_iter()
+            .map(|s| match s {
+                "lue" => "lve",
+                "nue" => "nve",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join("'");
         if msime::pinyin_table(&key).is_none() {
             continue;
         }
@@ -380,9 +389,18 @@ pub(crate) fn build_frost_pinyin(args: &FrostPinyinArgs) -> Result<FrostBuildSta
                     continue;
                 }
                 let id = (key, value);
-                if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(id) {
-                    slot.insert((weight.max(0), 1));
-                    stats.base_single_backfilled += 1;
+                match entries.entry(id) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((weight.max(0), 1));
+                        stats.base_single_backfilled += 1;
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        // 白霜 41448 里标 0 权的罕见单字（如 `fiao->覅`、`nun->黁`），若基线有正权重则承接，保证音节频度表覆盖全部标准音节。
+                        if slot.get().0 == 0 && weight > 0 {
+                            *slot.get_mut() = (weight, 1);
+                            stats.base_single_backfilled += 1;
+                        }
+                    }
                 }
             }
         }

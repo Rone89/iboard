@@ -56,4 +56,4 @@ Status: implemented
 
 - `fork/iboard` 的 iOS 词库与滑行索引体积一次净减 **37.22 MB**，同时修好历史单字权重畸变、繁体重复首屏、粗俗碎片曝光与 `must-outrank` 全量通过。
 - 日后上游 `gaboolic/rime-frost` 更新时，只需拉取最新提交并执行 `msime-dict-build frost-pinyin` 即可一键复现重编；原有 `msime-dict-build` 主发布流程与桌面锁契约不受影响。
-- 本改动仅影响 `fork/iboard` 本地构建产物（`target/ios/` 被 `.gitignore` 忽略），仓库提交仅包含 `frost_pinyin.rs`、`main.rs` 接线、`convert_eval` 可选 `--gram-model` 参数及本决策笔记。
+- 本改动同时同步更新 `resources/desktop-dictionary.lock.json`、各组件/版本锁（`scripts/editions.py gen-locks`）及 `crates/engine/src/nine_key/syllable_frequency.tsv`（并将白霜里 20 条 `lue`/`nue` 如 `策略`/`疟疾`/`助纣为虐` 统一规整为引擎规范 `lve`/`nve`），确保 iOS `MSIMEHostAPI.framework` 编译期嵌入的资源锁与包内 `msime-pinyin.db`、`msime-dictionary-manifest.json` 逐字节一致。
