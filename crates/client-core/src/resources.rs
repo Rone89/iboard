@@ -43,14 +43,24 @@ pub const ON_DEMAND_JAPANESE_ARTIFACTS: [&str; 3] = [
 /// macOS、Android、鸿蒙和 iOS 瘦包可以不内置、改为按需下载的五笔码表（见 [`on_demand_artifacts`]）。拼音用户用不到它：五笔反查编码只在五笔方案里显示，设置页的五笔查码只在五笔可用时出现；缺少它时五笔方案像缺词库的粤拼一样回退到别的方案，日志里的五笔行在准备代次时跳过。五笔是默认方案的版本（五笔版）的发布包始终带着它，这由打包脚本保证（macOS 的 `stage-resources.sh`，Android 的 `build-apk.sh` 只给 full 和拼音版打瘦包），运行时的校验只容许它缺席。
 pub const ON_DEMAND_WUBI_ARTIFACTS: [&str; 1] = ["msime-wubi.db"];
 
-/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android、鸿蒙和 iOS 都是日文词典那一组和五笔码表，其余平台照旧全部内置，返回空列表。当目录里实际带着 `msime-wubi.db` 时仍按完整锁文件校验长度与哈希，只有整个文件缺席时才允许按子集通过。
+/// iOS 瘦包可省略的旧版纯 Rust 句子模型（`sentence-model.safetensors`，约 4.3 MB）：
+/// iOS 键盘扩展已统一挂载 `rerank-model-small/`（6x256 ONNX `lm_step.ort`）承担逐键重排、束搜索前缀打分、26/九键滑行 PMI 与开放域续写，
+/// 不再触发该旧模型加载；目录里保留该文件时仍照旧严格校验哈希，仅在整体缺席时放行，完成 iOS 单神经模型归一。
+pub const ON_DEMAND_SENTENCE_MODEL_ARTIFACTS: [&str; 1] = ["sentence-model.safetensors"];
+
+/// 目标系统 `target_os`（取值同 `std::env::consts::OS`）的发布包可以不内置的资源文件，按组列出：每组整体出现或缺席（见 [`ResourceSet::as_shipped_in_groups`]）。macOS、Android、鸿蒙为日文词典组与五笔码表；iOS 额外允许省略旧版 `sentence-model.safetensors`（单神经模型归一至 ONNX）；其余平台照旧全部内置，返回空列表。
 ///
 /// 按参数判断而不是只写 `cfg!`，测试在任何一台主机上都能检查每个目标的规则；宿主按 `std::env::consts::OS` 取本平台的那一份。
 pub const fn on_demand_artifacts(target_os: &str) -> &'static [&'static [&'static str]] {
-    if same_text(target_os, "macos")
+    if same_text(target_os, "ios") {
+        &[
+            &ON_DEMAND_JAPANESE_ARTIFACTS,
+            &ON_DEMAND_WUBI_ARTIFACTS,
+            &ON_DEMAND_SENTENCE_MODEL_ARTIFACTS,
+        ]
+    } else if same_text(target_os, "macos")
         || same_text(target_os, "android")
         || same_text(target_os, "ohos")
-        || same_text(target_os, "ios")
     {
         &[&ON_DEMAND_JAPANESE_ARTIFACTS, &ON_DEMAND_WUBI_ARTIFACTS]
     } else {
@@ -1118,10 +1128,10 @@ mod tests {
             .is_err());
     }
 
-    /// macOS、Android、鸿蒙和 iOS 的发布包都可以不带日文词典组和五笔码表；Linux、Windows 以及其他目标照旧要求带齐。
+    /// macOS、Android 和鸿蒙的发布包可不带日文词典组与五笔码表；iOS 额外允许省略旧版 `sentence-model.safetensors`（单神经模型归一至 ONNX）；Linux、Windows 以及其他目标照旧要求带齐。
     #[test]
     fn only_macos_android_and_ios_ship_without_the_japanese_group() {
-        for target in ["macos", "android", "ohos", "ios"] {
+        for target in ["macos", "android", "ohos"] {
             assert_eq!(
                 on_demand_artifacts(target),
                 [
@@ -1131,6 +1141,14 @@ mod tests {
                 "{target}"
             );
         }
+        assert_eq!(
+            on_demand_artifacts("ios"),
+            [
+                ON_DEMAND_JAPANESE_ARTIFACTS.as_slice(),
+                ON_DEMAND_WUBI_ARTIFACTS.as_slice(),
+                ON_DEMAND_SENTENCE_MODEL_ARTIFACTS.as_slice(),
+            ]
+        );
         for target in [
             "linux", "windows", "", "androi", "android ", "ohos ", "ios ", "macos ",
         ] {
@@ -1195,6 +1213,45 @@ mod tests {
         assert!(names(&linux).contains(&"msime-wubi.db"));
         assert!(ResourceStore::new(directory.path())
             .verify(directory.path(), &linux)
+            .is_err());
+    }
+
+    #[test]
+    fn ios_allows_omitting_sentence_model_while_hashing_it_when_present() {
+        let mut spec = desktop_specification();
+        spec.artifacts.push(fixture_artifact(
+            ON_DEMAND_SENTENCE_MODEL_ARTIFACTS[0],
+            b"legacy-safetensors",
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        write_core(directory.path());
+
+        // iOS 缺席 sentence-model.safetensors 时按子集校验通过。
+        let ios_shipped = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("ios"));
+        assert!(!names(&ios_shipped).contains(&"sentence-model.safetensors"));
+        assert!(ResourceStore::new(directory.path())
+            .verify(directory.path(), &ios_shipped)
+            .is_ok());
+
+        // macOS / Android 仍要求保留 sentence-model.safetensors。
+        for other in ["macos", "android"] {
+            let shipped = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts(other));
+            assert!(names(&shipped).contains(&"sentence-model.safetensors"), "{other}");
+            assert!(ResourceStore::new(directory.path())
+                .verify(directory.path(), &shipped)
+                .is_err());
+        }
+
+        // iOS 目录中若存在篡改后的 sentence-model.safetensors，依然严格校验失败。
+        fs::write(
+            directory.path().join("sentence-model.safetensors"),
+            b"corrupted-bytes",
+        )
+        .unwrap();
+        let ios_corrupt = spec.as_shipped_in_groups(directory.path(), on_demand_artifacts("ios"));
+        assert!(names(&ios_corrupt).contains(&"sentence-model.safetensors"));
+        assert!(ResourceStore::new(directory.path())
+            .verify(directory.path(), &ios_corrupt)
             .is_err());
     }
 

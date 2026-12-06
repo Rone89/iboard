@@ -255,7 +255,7 @@ pub fn suggest_context_emojis(context: &str, limit: usize) -> Vec<&'static str> 
 
     // 2. 英文词边界匹配（忽略末尾常见标点）。
     let ascii_tail = trimmed
-        .trim_end_matches(|c: char| matches!(c, '!' | '.' | '?' | ',' | '~' | ';' | ' '))
+        .trim_end_matches(['!', '.', '?', ',', '~', ';', ' '])
         .to_ascii_lowercase();
     let mut best_en: Option<(usize, &'static [&'static str])> = None;
     for &(phrase, emojis) in EN_PHRASE_EMOJIS {
