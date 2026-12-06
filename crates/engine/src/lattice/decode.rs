@@ -360,16 +360,24 @@ impl TypoSentence {
 pub const FUNCTION_WORD_BONUS: f64 = 8.0;
 
 /// 读轻声的结构助词和时态助词，连同它们在这里的读音。
+///
+/// 不收 `('着', "zhe")`：`de` 的「的 / 得 / 地」与 `le` 的「了」本来就是该音节词频榜首，
+/// 加分不会翻转同音节内的字频次序；而 `zhe` 的榜首是高频代词「这」（955 万），「着」（61.8 万）仅排第三，
+/// 给「着」单独加 8.0 会让它在所有单字边上反超「这」近 193 倍，把未收整词的「这不去」「这太贵」全部压成「着不去」「着太贵」。
 const FUNCTION_WORDS: &[(char, &str)] = &[
     ('的', "de"),
     ('地', "de"),
     ('得', "de"),
     ('了', "le"),
-    ('着', "zhe"),
 ];
 
-/// 单字助词那条边的加分 [`FUNCTION_WORD_BONUS`]，其余为 0。读音要对得上：「了」读 liao、「着」读 zhao、「的」读 di 时不是助词。
-fn function_word_bonus(word: &str, span: &[String]) -> f64 {
+/// 非首音节（`start > 0`）单字助词那条边的加分 [`FUNCTION_WORD_BONUS`]，其余为 0。
+/// 首音节（`start == 0`）左边没有前字，不可能存在跨过 0 的「前字 + 助词」吞并竞争，且后附轻声助词不作词首。
+/// 读音要对得上：「了」读 liao、「的」读 di 时不是助词。
+fn function_word_bonus(word: &str, span: &[String], start: usize) -> f64 {
+    if start == 0 {
+        return 0.0;
+    }
     let mut chars = word.chars();
     let single = match (chars.next(), chars.next(), span) {
         (Some(c), None, [reading]) => FUNCTION_WORDS.iter().any(|&(f, r)| f == c && r == reading),
@@ -499,11 +507,16 @@ pub(super) fn build_graph(
                     let cached = entry.get();
                     edges.reserve(cached.reserve);
                     for edge in &earlier[cached.column][cached.edges.clone()] {
+                        let bonus = if cached.column == 0 && start > 0 {
+                            function_word_bonus(&edge.word, span, start)
+                        } else {
+                            0.0
+                        };
                         edges.push(Edge {
                             end,
                             word: edge.word.clone(),
                             key: edge.key.clone(),
-                            log_prob: edge.log_prob,
+                            log_prob: edge.log_prob + bonus,
                             typo: false,
                         });
                     }
@@ -527,7 +540,7 @@ pub(super) fn build_graph(
                             row.weight,
                             bonus_syllables(&row.value, end - start),
                             options,
-                        ) + function_word_bonus(&row.value, span);
+                        ) + function_word_bonus(&row.value, span, start);
                         edges.push(Edge {
                             end,
                             word: row.value,
@@ -580,11 +593,16 @@ pub(super) fn build_graph_borrowed<'rows>(
                     let cached = entry.get();
                     edges.reserve(cached.reserve);
                     for edge in &earlier[cached.column][cached.edges.clone()] {
+                        let bonus = if cached.column == 0 && start > 0 {
+                            function_word_bonus(&edge.word, span, start)
+                        } else {
+                            0.0
+                        };
                         edges.push(Edge {
                             end,
                             word: edge.word.clone(),
                             key: edge.key.clone(),
-                            log_prob: edge.log_prob,
+                            log_prob: edge.log_prob + bonus,
                             typo: false,
                         });
                     }
@@ -615,7 +633,7 @@ pub(super) fn build_graph_borrowed<'rows>(
                                 row.weight,
                                 bonus_syllables(&row.value, end - start),
                                 options,
-                            ) + function_word_bonus(&row.value, span),
+                            ) + function_word_bonus(&row.value, span, start),
                             typo: false,
                         });
                     }
@@ -2033,14 +2051,64 @@ pub(super) mod tests {
         let split = score("高铁票了", 2);
         assert!((swallowed - split).abs() < 1.0, "{swallowed} vs {split}");
         let span = |reading: &str| reading.split('\'').map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(function_word_bonus("了", &span("le")), FUNCTION_WORD_BONUS);
-        assert_eq!(function_word_bonus("的", &span("de")), FUNCTION_WORD_BONUS);
+        assert_eq!(
+            function_word_bonus("了", &span("le"), 1),
+            FUNCTION_WORD_BONUS
+        );
+        assert_eq!(
+            function_word_bonus("的", &span("de"), 1),
+            FUNCTION_WORD_BONUS
+        );
+        // 首音节（start == 0）没有前字吞并竞争，不加分；「着」读 zhe 会压倒榜首代词「这」，不加分。
+        assert_eq!(function_word_bonus("了", &span("le"), 0), 0.0);
+        assert_eq!(function_word_bonus("的", &span("de"), 0), 0.0);
+        assert_eq!(function_word_bonus("着", &span("zhe"), 1), 0.0);
         // 读音不是轻声助词时不加：「了」读 liao、「的」读 di、「着」读 zhao。
-        assert_eq!(function_word_bonus("了", &span("liao")), 0.0);
-        assert_eq!(function_word_bonus("的", &span("di")), 0.0);
-        assert_eq!(function_word_bonus("着", &span("zhao")), 0.0);
+        assert_eq!(function_word_bonus("了", &span("liao"), 1), 0.0);
+        assert_eq!(function_word_bonus("的", &span("di"), 1), 0.0);
+        assert_eq!(function_word_bonus("着", &span("zhao"), 1), 0.0);
         // 只加给单独成边的助词，多字条目照旧。
-        assert_eq!(function_word_bonus("飘了", &span("piao'le")), 0.0);
+        assert_eq!(function_word_bonus("飘了", &span("piao'le"), 1), 0.0);
+    }
+
+    /// 锁定词库里 `zhe'bu'qu` 没有三字整词，「这不去」靠词网格拼装：
+    /// 无论在句首（`zhe'bu'qu`）还是句中（`ming'tian'zhe'bu'qu`），单字「着」（618630）都不能凭助词补贴反超「这」（9559633）；
+    /// 首尾同音节（如 `le` 先在列 0 缓存、再在末列复用）时，列 0 不加分而末列仍补上 `FUNCTION_WORD_BONUS`。
+    #[test]
+    fn function_word_bonus_does_not_invert_zhe_or_corrupt_opening_syllable() {
+        let rows = table(&[
+            ("ming'tian", &[("明天", 1_500_000)]),
+            ("zhe", &[("这", 9_559_633), ("者", 631_262), ("着", 618_630)]),
+            ("bu", &[("不", 4_807_412), ("部", 600_930)]),
+            ("qu", &[("去", 9_884_736), ("曲", 35_014), ("屈", 12_887)]),
+            ("zhe'bu", &[("这不", 360_318)]),
+            ("bu'qu", &[("不去", 269_643), ("不屈", 15_336), ("部曲", 9_586)]),
+        ]);
+        let opening = decode("zhe'bu'qu", &rows, &LatticeOptions::default());
+        assert_eq!(opening[0].sentence, "这不去", "{opening:?}");
+
+        let medial = decode("ming'tian'zhe'bu'qu", &rows, &LatticeOptions::default());
+        assert_eq!(medial[0].sentence, "明天这不去", "{medial:?}");
+
+        // 列 0 与列 3 都是 `le`：列 0 缓存时不加分，列 3 走 `span_cache` 命中分支时仍补齐 `FUNCTION_WORD_BONUS`。
+        let repeated = table(&[
+            ("le", &[("了", 52_009_647), ("乐", 6_501_204)]),
+            ("le'bu'si", &[("乐不思", 3_413)]),
+            ("le'bu", &[("乐不", 60_812)]),
+            ("si'le", &[("撕了", 17_738)]),
+        ]);
+        let cached_paths = decode("le'bu'si'le", &repeated, &LatticeOptions::default());
+        let score_of = |sentence: &str| {
+            cached_paths
+                .iter()
+                .find(|p| p.sentence == sentence)
+                .map(|p| p.log_prob)
+                .unwrap_or_else(|| panic!("{sentence} missing from {cached_paths:?}"))
+        };
+        assert!(
+            (score_of("乐不撕了") - score_of("乐不思了")).abs() < 1.0,
+            "{cached_paths:?}"
+        );
     }
 
     /// 只认「下周四上线」这一句的打分器：它的前缀每字 -1，别的每字 -6。数一数被要了几条文字的分，看备忘有没有用上。

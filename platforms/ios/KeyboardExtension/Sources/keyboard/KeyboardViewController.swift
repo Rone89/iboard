@@ -1493,6 +1493,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 第一次出现之前会话还不在（#10634），`viewDidLoad` 里取到的键面提示表是空的；会话建好了再取一次。以后每次出现重建的会话方案不变，表相同，不重画。
       refreshShuangpinKeyHints()
       updateLetterCaseControls()
+      // 异步恢复期间 UIKit 的 `textDidChange` 因 `dictionarySessionSuspended` 早退，会话就绪后补一次光标前上文同步。
+      syncSurroundingContext()
     }
     // The Tauri settings app writes the shared PreferencesStore rather than the
     // legacy App Group UserDefaults used by the old SwiftUI settings page.
