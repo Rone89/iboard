@@ -1997,3 +1997,43 @@ fn long_word_binary_bucket_and_compositional_two_part_recall_four_char_compounds
         comp.iter().map(|h| &h.letters).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn glide_syllable_keys_and_dictionary_ranking_normalize_lue_and_nue_aliases() {
+    assert_eq!(quanpin_syllable_keys("lue", 4), vec!["lve", "lu'e"]);
+    assert_eq!(quanpin_syllable_keys("nue", 4), vec!["nve", "nu'e"]);
+    assert_eq!(quanpin_syllable_keys("celue", 4), vec!["ce'lve", "ce'lu'e"]);
+    assert_eq!(quanpin_syllable_keys("lu", 4), vec!["lu"]);
+    assert_eq!(quanpin_syllable_keys("lv", 4), vec!["lv"]);
+
+    // 词库仅以规范键 `lve` 存「略」时，滑行解码出的 `lue` 必须拿到 `lve` 权重，不能因为未规整而被同轨迹的 `lie` 反超。
+    let hypotheses = vec![
+        GlideHypothesis {
+            letters: "lue".to_owned(),
+            cost: 1.0,
+        },
+        GlideHypothesis {
+            letters: "lie".to_owned(),
+            cost: 1.4,
+        },
+    ];
+    let ranked = rank_by_dictionary(hypotheses, |keys| {
+        let mut weights = HashMap::new();
+        if keys.iter().any(|k| k == "lve") {
+            weights.insert("lve".to_owned(), 165_323);
+        }
+        if keys.iter().any(|k| k == "lie") {
+            weights.insert("lie".to_owned(), 154_792);
+        }
+        weights
+    });
+    assert_eq!(ranked[0].letters, "lue", "{ranked:?}");
+
+    // 模糊音 `n=l` 下 `lue` 应与 `nve` 互为模糊等价，且不混淆 `lu`/`lv`。
+    let nl = crate::types::FuzzyPinyinOptions {
+        rules: crate::types::fuzzy_rule::N_L,
+    };
+    assert!(canonical_matches_spelling_fuzzy("nve", "lue", nl));
+    assert!(canonical_matches_spelling_fuzzy("lve", "nue", nl));
+    assert!(!canonical_matches_spelling_fuzzy("lv", "lu", nl));
+}

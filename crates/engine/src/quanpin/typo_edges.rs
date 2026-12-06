@@ -263,9 +263,11 @@ fn canonical_intact_syllable(candidate: &str) -> Option<&'static str> {
 
 /// 26 键全拼带触点时，按每个按键在 `KeyGeometry` 上的真实落点给单音节变体计价：
 /// - 邻键替换若对应位置带有触点，按 `KeyGeometry::penalty` 计算各向异性空间罚分（手指偏靠目标邻键时罚分从 20 降至 ~4–8，按在键心仍保持 ~20）；
+/// - 若存在 `lue -> lve` / `nue -> nve` 等 ü 别名规范化，按键几何与单音节邻键表仍按原始键入字母 `raw` 计价，避免把 `u` 键触点错算到 `v` 键上；
 /// - 同时补入真实键位下罚分不超过 `tuning.cut` 的斜邻键合法音节；
 /// - 个人纠错接受次数按原有折扣曲线扣减，并钳位到 `tuning.min_penalty` 以上。
 pub(crate) fn priced_quanpin_variants(
+    raw: &str,
     segments: &[String],
     touches: &[Option<KeyTouch>],
     geometry: &KeyGeometry,
@@ -276,6 +278,7 @@ pub(crate) fn priced_quanpin_variants(
     let mut offset = 0usize;
     let mut all_variants = Vec::with_capacity(segments.len());
     let mut edited = Vec::with_capacity(8);
+    let raw_bytes = (!raw.contains('\'') && raw.len() == touches.len()).then_some(raw.as_bytes());
 
     for segment in segments {
         let seg_len = segment.len();
@@ -284,9 +287,14 @@ pub(crate) fn priced_quanpin_variants(
         } else {
             &[]
         };
+        let raw_segment = raw_bytes
+            .and_then(|bytes| bytes.get(offset..offset + seg_len))
+            .and_then(|slice| std::str::from_utf8(slice).ok())
+            .filter(|s| s.bytes().all(|b| b.is_ascii_lowercase()))
+            .unwrap_or(segment.as_str());
         offset += seg_len;
 
-        let typed_bytes = segment.as_bytes();
+        let typed_bytes = raw_segment.as_bytes();
         let mut variants: Vec<PricedTypo<'static>> = Vec::new();
         let mut upsert = |syllable: &'static str, penalty: f64| {
             if let Some(existing) = variants.iter_mut().find(|item| item.syllable == syllable) {
@@ -298,7 +306,7 @@ pub(crate) fn priced_quanpin_variants(
             }
         };
 
-        for typo in syllable_typos(segment) {
+        for typo in syllable_typos(raw_segment) {
             if autocorrect_types & autocorrect_bit(typo.kind) == 0 {
                 continue;
             }
@@ -815,6 +823,7 @@ mod tests {
         let lean_right = geometry.touch(b'g', keys[(b'g' - b'a') as usize][0] + 13.0, keys[(b'g' - b'a') as usize][1]);
         let center = geometry.touch(b'g', keys[(b'g' - b'a') as usize][0], keys[(b'g' - b'a') as usize][1]);
         let leaned = priced_quanpin_variants(
+            "nigao",
             &segments,
             &[None, None, lean_right, None, None],
             &geometry,
@@ -823,6 +832,7 @@ mod tests {
             autocorrect_type::NEIGHBOR | autocorrect_type::TRANSPOSITION,
         );
         let centered = priced_quanpin_variants(
+            "nigao",
             &segments,
             &[None, None, center, None, None],
             &geometry,
@@ -843,6 +853,43 @@ mod tests {
             !touch_supports_correction(&centered, &tuning, &segments, "ni'hao"),
             "键心明确点击 g 不应支持 ni'hao 纠错"
         );
+
+        // 键入 `lue`（规范音节 `lve`）时，`u` 键落点必须按实际按下的 `u` 键而非规范化后的 `v` 键计算到邻键 `i`（`lie`）的罚分。
+        let lve_segments = vec!["lve".to_owned()];
+        let u_rect = keys[(b'u' - b'a') as usize];
+        let u_lean_i = geometry.touch(b'u', u_rect[0] + 13.0, u_rect[1]);
+        let u_center = geometry.touch(b'u', u_rect[0], u_rect[1]);
+        let lue_leaned = priced_quanpin_variants(
+            "lue",
+            &lve_segments,
+            &[None, u_lean_i, None],
+            &geometry,
+            &tuning,
+            &profile,
+            autocorrect_type::NEIGHBOR | autocorrect_type::TRANSPOSITION,
+        );
+        let lue_centered = priced_quanpin_variants(
+            "lue",
+            &lve_segments,
+            &[None, u_center, None],
+            &geometry,
+            &tuning,
+            &profile,
+            autocorrect_type::NEIGHBOR | autocorrect_type::TRANSPOSITION,
+        );
+        let lie_leaned = lue_leaned[0]
+            .iter()
+            .find(|v| v.syllable == "lie")
+            .expect("lue 偏靠 i 键应产生 lie 邻键变体")
+            .penalty;
+        let lie_centered = lue_centered[0]
+            .iter()
+            .find(|v| v.syllable == "lie")
+            .expect("lue 键心点击也应基于 u 键保留 lie 变体")
+            .penalty;
+        assert!(lie_leaned < 14.0, "u 偏靠 i 罚分应显著下降，实际 {lie_leaned}");
+        assert!(lie_centered > 20.0, "u 键心点击罚分应保持高位，实际 {lie_centered}");
+        assert!(lie_leaned + 10.0 < lie_centered);
     }
 
     #[test]

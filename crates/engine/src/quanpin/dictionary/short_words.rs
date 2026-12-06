@@ -60,6 +60,7 @@ impl QuanpinDictionary {
 
         let tuning = self.touch_tuning;
         let variants = priced_quanpin_variants(
+            raw,
             segments,
             &self.key_touches,
             geometry,
@@ -486,5 +487,40 @@ mod tests {
         );
         assert!(leaned[0].confident_correction && leaned[0].touch_supported);
         assert!(leaned[1..].iter().all(|row| !row.confident_correction));
+    }
+
+    #[test]
+    fn centered_tap_on_lue_keeps_canonical_lve_at_first_and_uses_u_geometry() {
+        let fixture = Fixture::new();
+        fixture
+            .insert("lve", "略", 165_323)
+            .insert("lve", "掠", 5_384)
+            .insert("lie", "列", 154_792)
+            .insert("lu", "路", 200_000)
+            .insert("e", "额", 80_000);
+        let mut dict = QuanpinDictionary::new(&fixture.paths);
+        let (geometry, keys) = test_geometry();
+        let tuning = TouchTuning::default();
+        let types = autocorrect_type::NEIGHBOR
+            | autocorrect_type::TRANSPOSITION
+            | autocorrect_type::MISSING_OR_EXTRA;
+
+        let center = |b: u8| {
+            let k = keys[(b - b'a') as usize];
+            geometry.touch(b, k[0], k[1])
+        };
+        // 键心点击 `lue`：必须保持「略」为第 0 位，不能因为 `lue -> lve` 规范化误注入「列」。
+        dict.set_key_touches(
+            &[center(b'l'), center(b'u'), center(b'e')],
+            "lue",
+            Some(&geometry),
+            tuning,
+        );
+        let centered = dict.query("lue", "", types, FuzzyPinyinOptions::default());
+        assert_eq!(centered[0].word.as_str(), "略", "{centered:?}");
+        assert!(
+            centered.iter().all(|row| row.word != "列"),
+            "键心点击 lue 时不应把「列」注入候选: {centered:?}"
+        );
     }
 }

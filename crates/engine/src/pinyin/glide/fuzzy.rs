@@ -4,17 +4,18 @@
 //! - 词典重排阶段把读音的模糊等价键一并查频，按模糊替换音节数施加温和罚分（确保精确滑行始终优先，模糊滑行也能命中高频整词）；
 //! - 候选完整覆盖判定放行与滑行拼写音节数相同且逐音节模糊等价的词典行（例如开启 `z/zh` 时 `zongguo` 完整匹配「中国」`zhong'guo`）。
 
-use crate::pinyin::syllables::{is_intact, MAX_SYLLABLE_LENGTH};
+use crate::pinyin::syllables::{canonical_lattice_syllable, is_intact, MAX_SYLLABLE_LENGTH};
 use crate::types::{fuzzy_rule, FuzzyPinyinOptions};
 
 /// 词典重排时每个发生模糊替换的音节施加的温和罚分（对数权重域）。
 pub(crate) const FUZZY_SYLLABLE_WEIGHT_PENALTY: f32 = 0.75;
 
-/// 列出单个合法全拼音节在给定模糊音开关下的所有合法模糊等价音节（不含自身，去重）。
+/// 列出单个合法全拼音节在给定模糊音开关下的所有合法模糊等价音节（不含自身，去重，输出词库规范拼写）。
 pub(crate) fn fuzzy_syllable_variants(syl: &str, options: FuzzyPinyinOptions) -> Vec<String> {
     if options.rules == 0 || syl.is_empty() {
         return Vec::new();
     }
+    let syl = canonical_lattice_syllable(syl);
     let mut initial_variants: Vec<String> = vec![syl.to_owned()];
     let push_unique = |list: &mut Vec<String>, candidate: String| {
         if !list.iter().any(|existing| existing == &candidate) {
@@ -110,10 +111,17 @@ pub(crate) fn fuzzy_syllable_variants(syl: &str, options: FuzzyPinyinOptions) ->
         }
     }
 
-    all_variants
-        .into_iter()
-        .filter(|candidate| candidate != syl && is_intact(candidate))
-        .collect()
+    let mut canonicalized: Vec<String> = Vec::with_capacity(all_variants.len());
+    for candidate in all_variants {
+        if !is_intact(&candidate) {
+            continue;
+        }
+        let norm = canonical_lattice_syllable(&candidate);
+        if norm != syl && !canonicalized.iter().any(|existing| existing == norm) {
+            canonicalized.push(norm.to_owned());
+        }
+    }
+    canonicalized
 }
 
 /// 生成 `'` 分隔全拼词典键的模糊等价键列表 `(fuzzy_key, fuzzy_syllable_count)`，至多返回 `max_variants` 条（优先单音节变换，再双音节组合，限制组合爆炸）。
@@ -197,8 +205,10 @@ pub(crate) fn fuzzy_key_variants(
     out
 }
 
-/// 判断两个单音节在开启 `options` 时是否精确相等或互为模糊音。
+/// 判断两个单音节在开启 `options` 时是否精确相等（含 `lue`/`lve` 等 ü 别名规范等价）或互为模糊音。
 pub(crate) fn syllables_fuzzy_equivalent(a: &str, b: &str, options: FuzzyPinyinOptions) -> bool {
+    let a = canonical_lattice_syllable(a);
+    let b = canonical_lattice_syllable(b);
     if a == b {
         return true;
     }

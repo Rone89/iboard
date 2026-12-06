@@ -23,6 +23,7 @@ use crate::pinyin::glide::{
     GlideLexiconBin, GlideMatcher, GlidePoint, GlideRankOptions, GlideRankSource,
     ShuangpinGlideMatcher, MAX_GLIDE_LETTERS,
 };
+use crate::pinyin::syllables::canonical_lattice_syllable;
 use crate::types::{
     CandidateSource, FuzzyPinyinOptions, KeyResult, LocalInputMode, SchemeType, WordItem,
 };
@@ -144,7 +145,43 @@ fn sanitize_external_readings_with_scores(
     (mapped, true)
 }
 
+/// 判断候选读音（`row.pinyin` 或 `row.canonical_pinyin`，可含 `'` 分隔符）是否与滑行拼写 `spelling`
+/// 精确逐音节等价：兼容 `lue`/`lve`、`nue`/`nve`、`j/q/x/y+v` 等 ü 别名，绝不混淆 `lu`/`lv` 与 `nu`/`nv`，
+/// 也不放行未读满的前缀或更长的补全词。
+fn reading_matches_glide_spelling(reading: &str, spelling: &str) -> bool {
+    if reading
+        .bytes()
+        .filter(|&letter| letter != b'\'')
+        .eq(spelling.bytes().filter(|&letter| letter != b'\''))
+    {
+        return true;
+    }
+    let reading_len = reading.bytes().filter(|&letter| letter != b'\'').count();
+    let spelling_len = spelling.bytes().filter(|&letter| letter != b'\'').count();
+    if reading_len == 0 || reading_len != spelling_len {
+        return false;
+    }
+    let mut rest = spelling;
+    for syllable in reading.split('\'').filter(|s| !s.is_empty()) {
+        rest = rest.trim_start_matches('\'');
+        let seg_len = syllable.len();
+        if rest.len() < seg_len || !rest.is_char_boundary(seg_len) {
+            return false;
+        }
+        let piece = &rest[..seg_len];
+        if piece.contains('\'') {
+            return false;
+        }
+        if canonical_lattice_syllable(piece) != canonical_lattice_syllable(syllable) {
+            return false;
+        }
+        rest = &rest[seg_len..];
+    }
+    rest.trim_start_matches('\'').is_empty()
+}
+
 /// 词典行的 `pinyin` 可以只是匹配前缀；整笔必须覆盖完整读音，不能替用户补出未滑过的字母。
+/// 精确匹配同时兼容 `lue`/`lve`、`nue`/`nve` 等 ü 别名（避免滑行 `lue` 把词库里的规范 `lve` 词条全部滤掉）；
 /// 开启模糊音时，允许 `canonical_pinyin` 与滑行拼写音节数一致且逐音节模糊等价（如 `zongguo` 完整匹配「中国」`zhong'guo`）。
 fn complete_chinese_glide_candidate(
     row: &WordItem,
@@ -154,23 +191,16 @@ fn complete_chinese_glide_candidate(
     if row.word.is_ascii() {
         return false;
     }
-    let exact = [&row.pinyin, &row.canonical_pinyin].iter().all(|reading| {
-        reading
-            .bytes()
-            .filter(|&letter| letter != b'\'')
-            .eq(spelling.bytes().filter(|&letter| letter != b'\''))
-    });
+    let exact = [&row.pinyin, &row.canonical_pinyin]
+        .iter()
+        .all(|reading| reading_matches_glide_spelling(reading, spelling));
     if exact {
         return true;
     }
     if fuzzy.rules == 0 {
         return false;
     }
-    let pinyin_covers = row
-        .pinyin
-        .bytes()
-        .filter(|&letter| letter != b'\'')
-        .eq(spelling.bytes().filter(|&letter| letter != b'\''));
+    let pinyin_covers = reading_matches_glide_spelling(&row.pinyin, spelling);
     pinyin_covers && canonical_matches_spelling_fuzzy(&row.canonical_pinyin, spelling, fuzzy)
 }
 
@@ -772,13 +802,23 @@ impl InputSession {
             for syl in syllables {
                 letters.push_str(syl);
             }
-            if !(2..=MAX_GLIDE_LETTERS).contains(&letters.len()) {
+            // 若用户滑过 `lue`/`nue`（轨迹落在 `u` 键），而选中词规范读音为 `lve`/`nve`，
+            // 按等价的原始滑行拼写对齐轨迹，避免把 `u` 键采样错记成 `v` 键偏移。
+            let joined_canonical = syllables.join("'");
+            let aligned_letters = if !stroke.chosen_spelling.contains('\'')
+                && reading_matches_glide_spelling(&joined_canonical, &stroke.chosen_spelling)
+            {
+                stroke.chosen_spelling.as_str()
+            } else {
+                letters.as_str()
+            };
+            if !(2..=MAX_GLIDE_LETTERS).contains(&aligned_letters.len()) {
                 return;
             }
             let Some(raw_matcher) = GlideMatcher::new(&stroke.raw_keyboard, &stroke.points) else {
                 return;
             };
-            let Some(pairs) = raw_matcher.align_letters(&letters) else {
+            let Some(pairs) = raw_matcher.align_letters(aligned_letters) else {
                 return;
             };
             pairs
@@ -892,9 +932,13 @@ impl InputSession {
         if !user_entries.is_empty() {
             lexicon_hits.extend(matcher.score_lexicon_with_mode(user_entries, 12, mode));
         }
-        // 对纯由束搜索产出的 Top-16 超长假设（>= 11 字母，3–4 字词）补做 SHARK2 双通道同尺度重标定，避免其停留在纯位置 DP 高代价被词典直评的次优词反超。
-        for hyp in hypotheses.iter_mut().take(16) {
-            if hyp.letters.len() >= 11 {
+        // 对纯由束搜索产出的 Top-16 超长假设（>= 11 字母，3–4 字词）以及全部含 `lue`/`nue` ü 别名的假设
+        // （离线词表与 `msime-glide.bin` 按 `lve`/`nve` 建桶，直评扫不到 `u` 别名）补做 SHARK2 双通道同尺度重标定，
+        // 避免其停留在含音节先验的纯位置 DP 高代价而被词典直评的次优词（如 `lie`/`lijie`）反超。
+        for (idx, hyp) in hypotheses.iter_mut().enumerate() {
+            let is_long = idx < 16 && hyp.letters.len() >= 11;
+            let is_umlaut_alias = hyp.letters.contains("lue") || hyp.letters.contains("nue");
+            if is_long || is_umlaut_alias {
                 if let Some(dual) = matcher.score_pinyin_dual_bounded(&hyp.letters, mode, hyp.cost) {
                     hyp.cost = hyp.cost.min(dual);
                 }

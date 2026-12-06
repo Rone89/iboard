@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use super::syllables::{intact_pinyin_list, is_intact, MAX_SYLLABLE_LENGTH};
+use super::syllables::{
+    canonical_lattice_syllable, intact_pinyin_list, is_intact, MAX_SYLLABLE_LENGTH,
+};
 
 mod binary;
 mod calibration;
@@ -587,11 +589,20 @@ fn syllable_trie() -> &'static SyllableTrie {
             min_subtree_prior: vec![f32::INFINITY],
             masks: Vec::new(),
         };
+        let canonical_ids: HashMap<&'static str, u16> = intact_pinyin_list()
+            .iter()
+            .enumerate()
+            .map(|(i, &syl)| (syl, i as u16))
+            .collect();
+
         for (idx, &syllable) in intact_pinyin_list().iter().enumerate() {
             if is_redundant_v_alias(syllable) {
                 continue;
             }
-            let freq = freqs.get(syllable).copied().unwrap_or(1).max(1) as f64;
+            // `lue`/`nue` 在频度表、`421×421` 音节二元表与 `WordTrie` 中统一按规范拼写 `lve`/`nve` 建索引，
+            // 复用规范音节的频度与 `syl_id` 可避免滑行 `lue`/`celue`/`nuedai` 吃满生僻罚分并漏掉整词奖励。
+            let canonical = canonical_lattice_syllable(syllable);
+            let freq = freqs.get(canonical).copied().unwrap_or(1).max(1) as f64;
             let rarity = ((max_freq / freq).ln() as f32 * SYLLABLE_PRIOR_SCALE)
                 .clamp(0.0, SYLLABLE_PRIOR_MAX_RARITY);
             let prior = SYLLABLE_PRIOR_BASE + rarity;
@@ -611,7 +622,7 @@ fn syllable_trie() -> &'static SyllableTrie {
                 trie.min_subtree_prior[node] = trie.min_subtree_prior[node].min(prior);
             }
             trie.intact[node] = true;
-            trie.syl_id[node] = idx as u16;
+            trie.syl_id[node] = canonical_ids.get(canonical).copied().unwrap_or(idx as u16);
             trie.intact_prior[node] = prior;
         }
         trie.min_subtree_prior[0] = SYLLABLE_PRIOR_BASE;
@@ -1342,8 +1353,10 @@ fn syllable_splits(letters: &str, limit: usize) -> SyllableSplits<'_> {
             return;
         }
         for end in (1..=rest.len().min(MAX_SYLLABLE_LENGTH)).rev() {
-            if is_intact(&rest[..end]) {
-                split.push(&rest[..end]);
+            let piece = &rest[..end];
+            if is_intact(piece) {
+                // 统一将 `lue`/`nue` 等 ü 别名转为词库规范键（`lve`/`nve`），确保查词、重排与跨笔词网格命中词典条。
+                split.push(canonical_lattice_syllable(piece));
                 walk(&rest[end..], split, found, limit);
                 split.pop();
             }

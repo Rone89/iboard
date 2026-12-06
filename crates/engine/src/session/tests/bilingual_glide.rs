@@ -558,3 +558,113 @@ fn english_glide_bucket_cache_serves_repeated_bilingual_strokes_without_rescanni
     assert!(second.contains(&"HELLO".to_owned()), "{second:?}");
 }
 
+#[test]
+fn quanpin_glide_lue_and_nue_keep_canonical_lve_nve_words_ahead_of_secondary_readings() {
+    use crate::pinyin::glide::tests::{keyboard, stroke};
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_l(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_l VALUES('lve','l','略',165323),('lve','l','畧',6245),('lve','l','掠',5384);\
+         INSERT INTO tbl_1_l VALUES('lie','l','列',154792),('lie','l','咧',24285),('lie','l','猎',10885),('lie','l','裂',10649);\
+         INSERT INTO tbl_1_l VALUES('lu','l','路',200000),('lv','l','绿',180000);\
+         CREATE TABLE tbl_1_e(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_e VALUES('e','e','额',80000);\
+         CREATE TABLE tbl_1_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_r VALUES('re','r','热',80000);\
+         CREATE TABLE tbl_1_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_n VALUES('nve','n','虐',90000),('nu','n','怒',90000);\
+         CREATE TABLE tbl_2_l(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_l VALUES('li''jie','lj','理解',2475499),('li''jie','lj','李姐',21924),('li''jie','lj','力竭',21859),('li''jie','lj','礼节',13947);\
+         CREATE TABLE tbl_2_c(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_c VALUES('ce''lve','cl','策略',250000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session();
+
+    // 1. 复现真机场景：外部滑行解码给出 `lue` 领先于 `lie`/`lure`/`lijie`，`lve` 词条（略/畧/掠）必须排在首位，不能被滤掉让 `列`/`路额`/`路热`/`理解` 抢位。
+    let lue_pts = stroke("lue", 0.0, &[]);
+    let ext_readings = vec![
+        "lue".to_owned(),
+        "lie".to_owned(),
+        "lure".to_owned(),
+        "lijie".to_owned(),
+    ];
+    let ext_scores = vec![-0.2f32, -0.45, -0.7, -1.1];
+    assert!(
+        session
+            .glide_with_readings_and_scores(&kb, &lue_pts, &ext_readings, &ext_scores)
+            .handled
+    );
+    let list = words(&session);
+    assert_eq!(list.first().map(String::as_str), Some("略"), "{list:?}");
+    let lve_pos = list.iter().position(|w| w == "略").unwrap();
+    let lue_second_pos = list.iter().position(|w| w == "畧").unwrap();
+    let lue_third_pos = list.iter().position(|w| w == "掠").unwrap();
+    assert!(lue_second_pos < 6 && lue_third_pos < 6, "{list:?}");
+    if let Some(lie_pos) = list.iter().position(|w| w == "列") {
+        assert!(lve_pos < lie_pos, "「略」应排在「列」前: {list:?}");
+    }
+
+    // 2. 内置纯几何单笔滑行 `lue` 与双语滑行 `lue`（独立会话，避免上一步取消触发重滑避让罚分）同样以「略」为首位。
+    let mut geom_session = fixture.session();
+    assert!(geom_session.glide(&kb, &lue_pts).handled);
+    let geom_list = words(&geom_session);
+    assert_eq!(geom_list.first().map(String::as_str), Some("略"), "{geom_list:?}");
+
+    let mut bi_session = fixture.session();
+    assert!(bi_session.bilingual_glide(&kb, &lue_pts).handled);
+    let bi_list = words(&bi_session);
+    assert_eq!(bi_list.first().map(String::as_str), Some("略"), "{bi_list:?}");
+
+    // 3. 多音节含 `lue`（`celue -> 策略`）与 `nue`（`nue -> 虐`）同样正常命中规范键，而 `lu` 绝不误匹配 `lv`（「绿」）。
+    let mut extra_session = fixture.session();
+    assert!(
+        extra_session
+            .glide_with_readings_and_scores(
+                &kb,
+                &stroke("celue", 0.0, &[]),
+                &["celue".to_owned()],
+                &[-0.1f32],
+            )
+            .handled
+    );
+    assert_eq!(
+        words(&extra_session).first().map(String::as_str),
+        Some("策略"),
+        "{:?}",
+        words(&extra_session)
+    );
+
+    let mut nue_session = fixture.session();
+    assert!(
+        nue_session
+            .glide_with_readings_and_scores(
+                &kb,
+                &stroke("nue", 0.0, &[]),
+                &["nue".to_owned()],
+                &[-0.1f32],
+            )
+            .handled
+    );
+    assert_eq!(
+        words(&nue_session).first().map(String::as_str),
+        Some("虐"),
+        "{:?}",
+        words(&nue_session)
+    );
+
+    let mut lu_session = fixture.session();
+    assert!(
+        lu_session
+            .glide_with_readings_and_scores(
+                &kb,
+                &stroke("lu", 0.0, &[]),
+                &["lu".to_owned()],
+                &[-0.1f32],
+            )
+            .handled
+    );
+    let lu_words = words(&lu_session);
+    assert_eq!(lu_words.first().map(String::as_str), Some("路"), "{lu_words:?}");
+    assert!(!lu_words.contains(&"绿".to_owned()), "lu 不得误匹配 lv: {lu_words:?}");
+}
+

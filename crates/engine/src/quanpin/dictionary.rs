@@ -1776,6 +1776,7 @@ impl QuanpinDictionary {
             Some((touches, geometry)) => {
                 let variants = priced_variants.get_or_insert_with(|| {
                     priced_quanpin_variants(
+                        raw,
                         segments,
                         touches,
                         geometry,
@@ -1986,6 +1987,7 @@ impl QuanpinDictionary {
         // 触点模式：提取字面与多条纠错候选的联合特征，经全拼双头纠错网络（Ranker + Trigger）择优并门控。
         let variants = priced_variants.get_or_insert_with(|| {
             priced_quanpin_variants(
+                raw,
                 segments,
                 touches,
                 geometry,
