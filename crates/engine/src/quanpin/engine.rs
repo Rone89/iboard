@@ -214,9 +214,12 @@ impl QuanpinEngine {
         self.dictionary.set_rescoring_context(context);
     }
 
-    pub fn create_word_from_canonical_pinyin(&mut self, pinyin: &str, word: &str) -> Result<()> {
-        self.dictionary
-            .create_word_from_canonical_pinyin(pinyin, word)
+    pub(crate) fn create_word_tracking_insert(
+        &mut self,
+        pinyin: &str,
+        word: &str,
+    ) -> Result<Option<(String, String)>> {
+        self.dictionary.create_word_tracking_insert(pinyin, word)
     }
 
     pub fn conversion_rows(&mut self, span: &[String], limit: usize) -> Vec<DictRow> {

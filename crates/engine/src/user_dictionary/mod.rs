@@ -14,6 +14,7 @@ pub mod ranking;
 pub mod removal;
 pub mod replay;
 pub mod reset;
+pub(crate) mod rollback;
 pub mod state;
 pub mod typo_profile;
 pub(crate) mod wubi_learning;

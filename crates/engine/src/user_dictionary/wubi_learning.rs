@@ -52,9 +52,19 @@ fn learned_kinds(profile: WubiProfileKind) -> &'static [PersonalDictionaryKind] 
 }
 
 /// 只补缺失词，不覆盖已有编码、权重或删除决定。`profile` 是会话当前的五笔版本，决定学不学新世纪（[`learned_kinds`]）。返回是否改变了工作词库。
+#[cfg(test)]
 pub(crate) fn learn(paths: &RuntimePaths, word: &str, profile: WubiProfileKind) -> Result<bool> {
+    learn_tracking_inserts(paths, word, profile).map(|inserted| !inserted.is_empty())
+}
+
+/// 同 [`learn`]，并逐条返回本次实际新插入的五笔词条，供误上屏秒删时一并回滚。
+pub(crate) fn learn_tracking_inserts(
+    paths: &RuntimePaths,
+    word: &str,
+    profile: WubiProfileKind,
+) -> Result<Vec<super::rollback::InsertedUserWord>> {
     if word.chars().count() < 2 || !word.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut connection = open_dictionary_for_writing(&paths.dictionary(assets::MAIN_DICTIONARY))?;
     let mut entries = Vec::new();
@@ -74,13 +84,13 @@ pub(crate) fn learn(paths: &RuntimePaths, word: &str, profile: WubiProfileKind) 
         }
     }
     if entries.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let journal = paths.user(assets::USER_JOURNAL);
     ensure_user_database(&journal)?;
     attach(&connection, &journal, "wubi_phrase_journal")?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut changed = false;
+    let mut inserted = Vec::new();
     for (kind, table, code) in entries {
         let existing: bool = transaction.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE value=?1)"),
@@ -111,10 +121,14 @@ pub(crate) fn learn(paths: &RuntimePaths, word: &str, profile: WubiProfileKind) 
             "INSERT INTO wubi_phrase_journal.user_dictionary_operations(dictionary,key,value,operation,weight,display,user_inserted) VALUES(?1,?2,?3,'upsert',?4,'',1) ON CONFLICT(dictionary,key,value) DO UPDATE SET operation='upsert',weight=excluded.weight,user_inserted=1,updated_at=unixepoch()",
             params![kind.journal_name(), code, word, weight],
         )?;
-        changed = true;
+        inserted.push(super::rollback::InsertedUserWord {
+            kind,
+            key: code,
+            value: word.to_owned(),
+        });
     }
     transaction.commit()?;
-    Ok(changed)
+    Ok(inserted)
 }
 
 #[cfg(test)]

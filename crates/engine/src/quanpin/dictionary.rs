@@ -1001,7 +1001,17 @@ impl QuanpinDictionary {
     }
 
     /// Umlaut-normalised canonical key, one complete syllable per Han character, no re-cut; an existing row is OK without a journal write (QD:1215-1268).
+    #[cfg(test)]
     pub fn create_word_from_canonical_pinyin(&mut self, pinyin: &str, word: &str) -> Result<()> {
+        self.create_word_tracking_insert(pinyin, word).map(|_| ())
+    }
+
+    /// 同 [`Self::create_word_from_canonical_pinyin`]，当词条原本不在主词库而本次实际新插入时返回 `Some((normalized_key, word))`。
+    pub(crate) fn create_word_tracking_insert(
+        &mut self,
+        pinyin: &str,
+        word: &str,
+    ) -> Result<Option<(String, String)>> {
         // Online rows arrive with the typed spelling; they are stored under the nve/lve/ju keys queries resolve to.
         let mut segments = split_segments(pinyin);
         normalize_umlaut_aliases(&mut segments);
@@ -1014,7 +1024,9 @@ impl QuanpinDictionary {
         {
             return Err(EngineError::invalid(ENTRY_REJECTED));
         }
-        self.insert_new_word(&join_segments(&segments), word)
+        let key = join_segments(&segments);
+        let inserted = self.insert_new_word(&key, word)?;
+        Ok(inserted.then(|| (key, word.to_owned())))
     }
 
     /// A change clears the row and series caches.
@@ -2230,13 +2242,13 @@ impl QuanpinDictionary {
         .1
     }
 
-    /// Insert a row that is not there yet and journal it as the user's own (QD:1200-1212, QD:1234-1266). A row already present is success without a journal write.
-    fn insert_new_word(&mut self, key: &str, word: &str) -> Result<()> {
+    /// Insert a row that is not there yet and journal it as the user's own (QD:1200-1212, QD:1234-1266). A row already present is success without a journal write; returns `true` only when a new row was inserted.
+    fn insert_new_word(&mut self, key: &str, word: &str) -> Result<bool> {
         if !self.database.is_open() {
             return Err(EngineError::failed(DICTIONARY_UNAVAILABLE));
         }
         if self.database.find_weight(key, word).is_some() {
-            return Ok(());
+            return Ok(false);
         }
         self.database.insert_word(key, word)?;
         // The reference ignored a failed journal write. The row is in the working dictionary either way, so the caches are reset first; the error still reaches the caller, because a row missing from the journal is lost at the next generation.
@@ -2249,7 +2261,7 @@ impl QuanpinDictionary {
             "",
         );
         self.reset_cache();
-        journaled
+        journaled.map(|()| true)
     }
 
     /// QD:1409-1432.

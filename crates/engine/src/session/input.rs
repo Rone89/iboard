@@ -58,11 +58,12 @@ pub(super) struct CreatingWordProgress {
     pub can_store: bool,
 }
 
-/// 26 键最近一次选词上屏产生的自动学习快照，供秒删时回滚权重与个人二元/三元转移。
+/// 26 键最近一次选词上屏产生的自动学习快照，供秒删时回滚权重、新造词与个人二元/三元转移。
 #[derive(Debug, Clone, Default)]
 pub(super) struct LastSessionLearning {
     pub committed_word: String,
     pub weight_rollback: Option<(crate::types::PersonalDictionaryKind, String, String, i64)>,
+    pub inserted_words: Vec<crate::user_dictionary::rollback::InsertedUserWord>,
     pub personal_transitions: Vec<crate::lattice::personal::PersonalTransition>,
 }
 

@@ -232,6 +232,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let timestamp: Date
   }
   private var chineseCommitUndo: ChineseCommitUndoRecord?
+  /// 记录最近一次中文完整上屏，紧接着按退格回删时调用引擎 `undoLastLearning` 撤销误学的新造词与词频。
+  private var commitLearningUndo = CommitLearningUndoTracker()
   private var activeChineseRawKeys = ""
   /// 记录九键最近一笔滑行落地后的编辑态，供单按 ⌫ 经引擎 `segmentBackspace()` 原子逐笔撤销（兼容多笔词网格跨笔回溯）。
   private var nineKeyLastGlideUndo: NineKeyGlideUndoRecord?
@@ -1780,6 +1782,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if glossCard != nil, document != glossCardDocument { closeGlossCard() }
     if let undo = undoDeleteRecord, undo.document != document { clearUndoDeleteShortcut() }
     if let commitUndo = chineseCommitUndo, commitUndo.document != document { chineseCommitUndo = nil }
+    commitLearningUndo.clearIfDocumentChanged(document)
     synchronizeInputContext()
     syncSurroundingContext()
     // 宿主可能把焦点换到了凭据输入框，诊断日志跟着当前输入框开关；只在闸门的判断变了时重新配置，不必每次按键都去读偏好。
@@ -7275,6 +7278,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     englishCorrectionRejectedPrefix = ""
     lastEnglishGlideWord = nil
     chineseCommitUndo = nil
+    commitLearningUndo.clear()
     nineKeyLastGlideUndo = nil
     activeChineseRawKeys = ""
     if rememberChoice { playInputClick() }
@@ -11199,10 +11203,27 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       ? session.segmentBackspace()
       : session.handleBackspace()
     if !snapshot.isHandled {
+      undoCommittedLearningIfDeleting()
       deleteOwnBackward()
       syncSurroundingContext()
     }
     render(snapshot)
+  }
+
+  /// 误上屏后紧接着回删正文时，通知引擎撤销该次上屏的新造词、调频与个人计数（不留墓碑）。
+  private func undoCommittedLearningIfDeleting(deletesWholeChunk: Bool = false) {
+    guard isChineseMode else {
+      commitLearningUndo.clear()
+      return
+    }
+    if let undone = commitLearningUndo.consumeBeforeBackspace(
+      beforeCursor: textDocumentProxy.documentContextBeforeInput,
+      document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+      now: ProcessInfo.processInfo.systemUptime,
+      deletesWholeChunk: deletesWholeChunk
+    ) {
+      _ = session.undoLastLearning(expectedText: undone)
+    }
   }
 
   /// Touch down counts the press once; the repeat a held key starts is the same press.
@@ -11318,6 +11339,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     clearUndoDeleteShortcut()
     playInputClick(.backspace)
     pairedPunctuation.clear()
+    undoCommittedLearningIfDeleting(deletesWholeChunk: true)
     let count = BackspaceRepeatPolicy.wordDeleteCount(beforeCursor: textDocumentProxy.documentContextBeforeInput)
     for _ in 0..<count {
       textDocumentProxy.deleteBackward()
@@ -11379,6 +11401,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       granularity: granularity
     ), !chunk.isEmpty else { return }
     pairedPunctuation.clear()
+    undoCommittedLearningIfDeleting(deletesWholeChunk: true)
     showInlineComposition("")
     for _ in 0..<chunk.count {
       textDocumentProxy.deleteBackward()
@@ -12454,6 +12477,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       // 确认候选词上屏后不再记录回退重组字快照，按删除键直接删除输入框正文。
       chineseCommitUndo = nil
+      if let engineCommit = snapshot.commitText, !engineCommit.isEmpty,
+         snapshot.preedit.isEmpty, isChineseMode, source != .japanese {
+        commitLearningUndo.record(
+          committedWordInDocument: commit,
+          trailingLiteral: appendingLiteral ?? "",
+          engineCommittedText: engineCommit,
+          document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+          now: ProcessInfo.processInfo.systemUptime)
+      } else if !snapshot.preedit.isEmpty {
+        commitLearningUndo.clear()
+      }
     }
     let wasComposing = renderedComposition
     let wasKoreanHanjaListOpen = koreanHanjaListOpen
@@ -12469,6 +12503,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       activeChineseRawKeys = ""
     } else {
       chineseCommitUndo = nil
+      commitLearningUndo.clear()
       if isChineseMode {
         if inputScheme == .nineKey {
           let raw = snapshot.editingText.isEmpty ? snapshot.preedit : snapshot.editingText

@@ -176,6 +176,9 @@ impl InputSession {
         }
         let main_db = self.paths.dictionary(assets::MAIN_DICTIONARY);
         let user_db = self.journal_path();
+        let previous_weight = selected.weight;
+        let saved_entry_key = entry_key.to_owned();
+        let saved_word = selected.word.to_string();
         let adjusted = adjust_candidate_ranking(&RankingRequest {
             main_db: &main_db,
             user_db,
@@ -193,6 +196,13 @@ impl InputSession {
             Ok(changed) => {
                 if changed {
                     self.engine.reset_cache();
+                    let slot = self.last_learning.get_or_insert_with(Default::default);
+                    slot.weight_rollback = Some((
+                        PersonalDictionaryKind::Pinyin,
+                        saved_entry_key,
+                        saved_word,
+                        previous_weight,
+                    ));
                 }
                 None
             }
@@ -800,7 +810,7 @@ impl InputSession {
         }
     }
 
-    /// 撤销 26 键最近一次选词上屏产生的自动学习（词频权重与个人二元/三元计数）。
+    /// 撤销 26 键最近一次选词上屏产生的自动学习（词频权重、新造词与个人二元/三元计数）。
     pub(super) fn undo_last_learning(&mut self, expected_text: &str) -> bool {
         let matches = self.last_learning.as_ref().is_some_and(|record| {
             expected_text.is_empty() || record.committed_word == expected_text
@@ -811,9 +821,9 @@ impl InputSession {
         let Some(record) = self.last_learning.take() else {
             return false;
         };
+        let main_db = self.paths.dictionary(assets::MAIN_DICTIONARY);
         let mut rolled_back = false;
         if let Some((kind, entry_key, word, previous_weight)) = record.weight_rollback {
-            let main_db = self.paths.dictionary(assets::MAIN_DICTIONARY);
             if crate::user_dictionary::ranking::restore_candidate_weight(
                 &main_db,
                 self.journal_path(),
@@ -827,6 +837,20 @@ impl InputSession {
                 self.engine.reset_cache();
                 rolled_back = true;
             }
+        }
+        if !record.inserted_words.is_empty()
+            && crate::user_dictionary::rollback::rollback_inserted_user_words(
+                &main_db,
+                self.journal_path(),
+                &record.inserted_words,
+            )
+            .unwrap_or(false)
+        {
+            self.engine.reset_cache();
+            if let Some(phrase_engine) = self.canonical_phrase_engine.as_mut() {
+                phrase_engine.reset_cache();
+            }
+            rolled_back = true;
         }
         if !record.personal_transitions.is_empty()
             && self

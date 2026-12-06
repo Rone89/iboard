@@ -514,11 +514,12 @@ impl Drop for NineKeySession {
     }
 }
 
-/// 九键最近一次选词的自动学习快照（只记录非手动置顶的自动权重/槽位/个人计数变更）。
+/// 九键最近一次选词的自动学习快照（只记录非手动置顶的自动权重/槽位/新造词/个人计数变更）。
 struct LastNineKeyLearning {
     committed_word: String,
     weight_rollback: Option<(String, String, i64)>,
     recent_positions: Vec<(String, String, String)>,
+    inserted_words: Vec<crate::user_dictionary::rollback::InsertedUserWord>,
     personal_transitions: Vec<PersonalTransition>,
 }
 
@@ -1312,10 +1313,12 @@ impl NineKeySession {
             self.last_committed_glide = None;
         }
         let mut personal_transitions = Vec::new();
+        let mut inserted_words = Vec::new();
         if self.learning {
-            let (learned, stored) =
+            let (learned, stored, inserted) =
                 self.learn_selection(selected_source, &selected_canonical_pinyin, &selected_word);
             diagnostic = diagnostic.or(learned);
+            inserted_words = inserted;
             let (recorded, transitions) =
                 self.record_personal_use_tracked(selected_source, &selected_word, stored);
             personal_transitions = transitions;
@@ -1325,24 +1328,30 @@ impl NineKeySession {
         }
         self.last_learning = (weight_rollback.is_some()
             || !recent_positions.is_empty()
+            || !inserted_words.is_empty()
             || !personal_transitions.is_empty())
         .then(|| LastNineKeyLearning {
             committed_word: selected_word.to_string(),
             weight_rollback,
             recent_positions,
+            inserted_words,
             personal_transitions,
         });
         self.refresh();
         KeyResult::committed(selected_word).with_diagnostic(diagnostic)
     }
 
-    /// 选中一行之后的造词，与全拼键盘的规则相同：选掉一部分数字时记下这一段；选完全部数字时，前面有选过的段就把各段连成一个词存起来（「我滴」+「个天呐」），没有就只在选中的是整句行（词库里没有的句子）时把整句存起来，最多 `MAX_LEARNED_SENTENCE_SYLLABLES` 个音节。词库里本来就有的词不再写。返回诊断，以及这次存进（或词库里本来就有）的词。
+    /// 选中一行之后的造词，与全拼键盘的规则相同：选掉一部分数字时记下这一段；选完全部数字时，前面有选过的段就把各段连成一个词存起来（「我滴」+「个天呐」），没有就只在选中的是整句行（词库里没有的句子）时把整句存起来，最多 `MAX_LEARNED_SENTENCE_SYLLABLES` 个音节。词库里本来就有的词不再写。返回诊断、这次存进（或词库里本来就有）的词，以及本次实际新写入词库的用户词列表。
     fn learn_selection(
         &mut self,
         selected_source: CandidateSource,
         selected_canonical_pinyin: &str,
         selected_word: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Vec<crate::user_dictionary::rollback::InsertedUserWord>,
+    ) {
         let reading = if selected_source.is_dictionary() || selected_source.is_sentence_learning() {
             selected_canonical_pinyin
         } else {
@@ -1358,7 +1367,7 @@ impl NineKeySession {
                 self.phrase_pinyin.push_str(reading);
             }
             self.phrase_word.push_str(selected_word);
-            return (None, None);
+            return (None, None, Vec::new());
         }
         let phrase = !self.phrase_word.is_empty();
         let stored = if phrase {
@@ -1376,19 +1385,37 @@ impl NineKeySession {
         };
         self.reset_phrase();
         let Some((pinyin, word)) = stored else {
-            return (None, None);
+            return (None, None, Vec::new());
         };
-        // 写入前由 `create_word_from_canonical_pinyin` 核对一字一个完整音节（与全拼键盘存词前的检查相同）；读不出的词（夹着英文或符号）被它拒绝，这不是写入失败，不报诊断。
+        // 写入前由 `create_word_tracking_insert` 核对一字一个完整音节（与全拼键盘存词前的检查相同）；读不出的词（夹着英文或符号）被它拒绝，这不是写入失败，不报诊断。
         let options = self.dictionary_options();
         match self
             .dictionary
             .get_or_insert_with(|| open_dictionary(&self.paths, options))
-            .create_word_from_canonical_pinyin(&pinyin, &word)
+            .create_word_tracking_insert(&pinyin, &word)
         {
-            Ok(()) => (None, Some(word)),
-            Err(EngineError::InvalidArgument(_)) => (None, None),
-            Err(_) if phrase => (Some(diagnostics::PHRASE_NOT_PERSISTED.to_string()), None),
-            Err(_) => (Some(diagnostics::SENTENCE_NOT_PERSISTED.to_string()), None),
+            Ok(inserted) => {
+                let tracked = inserted
+                    .into_iter()
+                    .map(|(key, value)| crate::user_dictionary::rollback::InsertedUserWord {
+                        kind: PersonalDictionaryKind::Pinyin,
+                        key,
+                        value,
+                    })
+                    .collect();
+                (None, Some(word), tracked)
+            }
+            Err(EngineError::InvalidArgument(_)) => (None, None, Vec::new()),
+            Err(_) if phrase => (
+                Some(diagnostics::PHRASE_NOT_PERSISTED.to_string()),
+                None,
+                Vec::new(),
+            ),
+            Err(_) => (
+                Some(diagnostics::SENTENCE_NOT_PERSISTED.to_string()),
+                None,
+                Vec::new(),
+            ),
         }
     }
 
@@ -1479,6 +1506,19 @@ impl NineKeySession {
                 rolled_back = true;
             }
         }
+        if !record.inserted_words.is_empty()
+            && crate::user_dictionary::rollback::rollback_inserted_user_words(
+                &main_db,
+                &user_db,
+                &record.inserted_words,
+            )
+            .unwrap_or(false)
+        {
+            if let Some(dictionary) = self.dictionary.as_mut() {
+                dictionary.reset_cache();
+            }
+            rolled_back = true;
+        }
         if !record.personal_transitions.is_empty()
             && crate::user_dictionary::ngram_store::PersonalNgramStore::for_journal(&user_db)
                 .unrecord(&record.personal_transitions)
@@ -1541,6 +1581,11 @@ impl NineKeySession {
         }
         self.active_glide_stroke = None;
         self.rejected_glide.clear();
+        if !commit.is_empty() {
+            if let Some(record) = self.last_learning.as_mut() {
+                record.committed_word.clone_from(&commit);
+            }
+        }
         self.command(Command::Cancel);
         KeyResult::committed(commit).with_diagnostic(diagnostic)
     }

@@ -171,6 +171,9 @@ impl InputSession {
                 result.diagnostic = part.diagnostic;
             }
         }
+        if let (Some(full_commit), Some(record)) = (&result.commit, self.last_learning.as_mut()) {
+            record.committed_word.clone_from(full_commit);
+        }
         // Hosts flush a composition when focus moves or they insert text themselves, so what follows is rarely the next word of the same phrase.
         self.chain.last_pick = None;
         result
@@ -202,6 +205,7 @@ impl InputSession {
             }
             // 纯中文滑行候选上屏：补齐拇指偏移校准、个人词频调频、个人二元上下文与连词造词，
             // 与正常点按上屏（`commit_plain` + `commit_selection`）保持一致。
+            self.last_learning = None;
             let mut diagnostic = self.learn_glide_chinese_candidate(&selected);
             let has_dictionary_reading = selected.source.is_dictionary();
             let learned_sentence_word = has_dictionary_reading
@@ -244,9 +248,13 @@ impl InputSession {
             self.chain.last_pick = pick;
             self.rejected_glide_readings = None;
             self.reset_composition();
+            let committed_text = text.to_string();
+            if let Some(record) = self.last_learning.as_mut() {
+                record.committed_word.clone_from(&committed_text);
+            }
             return KeyResult {
                 handled: true,
-                commit: Some(text.to_string()),
+                commit: Some(committed_text),
                 diagnostic,
             };
         }
@@ -517,11 +525,25 @@ impl InputSession {
         pinyin: &str,
         word: &str,
     ) -> Result<()> {
-        self.canonical_phrase_engine()
-            .create_word_from_canonical_pinyin(pinyin, word)?;
+        if let Some((key, value)) = self
+            .canonical_phrase_engine()
+            .create_word_tracking_insert(pinyin, word)?
+        {
+            let slot = self.last_learning.get_or_insert_with(Default::default);
+            slot.inserted_words
+                .push(crate::user_dictionary::rollback::InsertedUserWord {
+                    kind: PersonalDictionaryKind::Pinyin,
+                    key,
+                    value,
+                });
+        }
         let profile = self.engine.wubi_input_options().profile;
-        if crate::user_dictionary::wubi_learning::learn(&self.paths, word, profile)? {
+        let wubi_inserted =
+            crate::user_dictionary::wubi_learning::learn_tracking_inserts(&self.paths, word, profile)?;
+        if !wubi_inserted.is_empty() {
             self.engine.reset_cache();
+            let slot = self.last_learning.get_or_insert_with(Default::default);
+            slot.inserted_words.extend(wubi_inserted);
         }
         Ok(())
     }
