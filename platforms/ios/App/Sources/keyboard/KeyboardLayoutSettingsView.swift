@@ -116,12 +116,14 @@ struct KeyboardLayoutSettingsView: View {
     .reloadOnAppearAndActive(readPreferences)
     .onAppear {
       if hapticsEnabled { previewHapticsEngine.warmUp(profile: currentHapticProfile) }
-      if soundEnabled { previewSoundPlayer.want(KeySoundPackPolicy.defaultPack) }
+      if soundEnabled { previewSoundPlayer.want(keySoundPack) }
     }
     .onDisappear {
       previewHapticsEngine.stop()
       previewSoundPlayer.release()
     }
+    // 目录要读每个包的清单，放到主线程之外；页面消失时任务随之取消。
+    .task { keySoundPacks = await Task.detached(priority: .userInitiated) { Self.installedKeySoundPacks() }.value }
   }
 
   // MARK: - 预览
@@ -330,18 +332,27 @@ struct KeyboardLayoutSettingsView: View {
         .accessibilityIdentifier("keyboardSoundToggle")
         .onChange(of: soundEnabled) { _, enabled in
           if enabled {
-            previewSoundPlayer.want(KeySoundPackPolicy.defaultPack) {
+            previewSoundPlayer.want(keySoundPack) {
               previewSound(keyClass: .standard, throttle: false)
             }
           } else {
             previewSoundPlayer.release()
           }
         }
+      DesignDivider()
+      DesignSelectRow(
+        title: "音效",
+        options: keySoundPackOptions,
+        selection: Binding(get: { keySoundPack }, set: { _ in }),
+        sheetTitle: "按键音效", sheetMessage: "支持分键音与旋律包，选中后即刻试听", identifier: "keyboardSoundPackPicker",
+        onSelect: selectKeySoundPack)
+      .disabled(!soundEnabled)
+      .opacity(soundEnabled ? 1 : 0.45)
       if soundEnabled {
         DesignDivider()
         DesignSliderRow(
           title: "按键音量",
-          info: "0%–200%；超过 100% 时启用软件增益放大（最高 +6dB），让按键声在嘈杂环境下也清晰可闻。",
+          info: "0%–200%；超过 100% 时启用软件增益放大（最高 +6dB），让柔和或机械轴音色在嘈杂环境下也清晰可闻。",
           value: soundVolumeSlider,
           range: Double(KeyboardSoundTuning.minVolumePercent)...Double(KeyboardSoundTuning.maxVolumePercent),
           step: 5,
@@ -350,7 +361,7 @@ struct KeyboardLayoutSettingsView: View {
         DesignDivider()
         DesignSliderRow(
           title: "按键音调",
-          info: "以半音为单位整体升高或降低音调（-12 到 +12 半音）。",
+          info: "以半音为单位整体升高或降低音调（-12 到 +12 半音）；对旋律包会自动整首移调。",
           value: soundPitchSlider,
           range: KeyboardSoundTuning.minPitchSemitones...KeyboardSoundTuning.maxPitchSemitones,
           step: 1,
@@ -362,16 +373,20 @@ struct KeyboardLayoutSettingsView: View {
         DesignDivider()
         DesignSliderRow(
           title: "音高随机变化",
-          info: "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
+          info: currentSoundPackIsMelody
+            ? "当前为旋律包：演奏时保持原调准确，不叠加随机偏音。"
+            : "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
           value: soundPitchSpreadSlider,
           range: 0...100,
           step: 5,
           identifier: "keyboardSoundPitchSpreadSlider"
         ) { "\(Int($0.rounded()))%" }
+        .disabled(currentSoundPackIsMelody)
+        .opacity(currentSoundPackIsMelody ? 0.45 : 1)
         DesignDivider()
         DesignInlineButtonRow(
-          title: "音效预览",
-          buttonTitle: "试听按键音",
+          title: currentSoundPackIsMelody ? "试弹旋律" : "音效预览",
+          buttonTitle: currentSoundPackIsMelody ? "弹下一个音" : "试听按键音",
           identifier: "previewKeyboardSound",
           action: { previewNextSoundSample() }
         )
@@ -1077,7 +1092,7 @@ struct KeyboardLayoutSettingsView: View {
     boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
     spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
-    keySoundPack = KeySoundPackPolicy.defaultPack
+    keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
     if soundEnabled { previewSoundPlayer.want(keySoundPack) }
     // The document is what the keyboard will use, including a value synced from another device that no keyboard has mirrored into the App Group yet.
     guard let preferences else { return }

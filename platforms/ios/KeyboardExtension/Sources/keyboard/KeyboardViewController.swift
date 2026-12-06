@@ -16130,8 +16130,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 按当前的按键音开关、完全访问和共享偏好（`plugins.key_sound.pack`）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
   private func synchronizeKeySoundPack() {
+    let preferences = session.sharedPreferences
     wantedKeySoundPack = KeySoundPackPolicy.wantedPack(
-      soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: nil)
+      soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: preferences)
     keySounds.want(wantedKeySoundPack)
   }
 

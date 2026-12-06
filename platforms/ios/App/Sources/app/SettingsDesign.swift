@@ -69,7 +69,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .phrases: return ["短语", "快捷回复"]
     case .dictionary: return ["词库", "自造词", "学习", "语法", "语法模型", "万象", "八股文"]
     case .plugins: return []
-    case .layout: return ["键盘", "高度", "键盘调整", "底部高度", "键盘宽度", "间距", "按键布局", "数字行", "长空格", "表情键", "中/英键放在空格左边", NineKeySidebar.letterTitle, NineKeySidebar.digitTitle, "按键音", "按键预览", "按键动效", "按压动效", "动效", "果冻", "玻璃微光", "邻键微推", "振动", "触控", "命中容差", "触点学习", "手势", "滑行", "中英混合滑行", "光标灵敏度", "下滑收起"]
+    case .layout: return ["键盘", "高度", "键盘调整", "底部高度", "键盘宽度", "间距", "按键布局", "数字行", "长空格", "表情键", "中/英键放在空格左边", NineKeySidebar.letterTitle, NineKeySidebar.digitTitle, "按键音", "音效", "音效包", "旋律", "按键预览", "按键动效", "按压动效", "动效", "果冻", "玻璃微光", "邻键微推", "振动", "触控", "命中容差", "触点学习", "手势", "滑行", "中英混合滑行", "光标灵敏度", "下滑收起"]
     case .voice: return []
     case .handwriting: return ["手写"]
     case .developer: return ["日志", "诊断", "重置", "九键滑行轨迹", "轨迹"]

@@ -25,7 +25,7 @@ Status: implemented
 - **主应用去底栏化与离线沙盒替换（[MetasequoiaImeApp.swift](../../../../platforms/ios/App/Sources/MetasequoiaImeApp.swift)、[SettingsDesign.swift](../../../../platforms/ios/App/Sources/app/SettingsDesign.swift)、[KeyboardSandboxView.swift](../../../../platforms/ios/App/Sources/keyboard/KeyboardSandboxView.swift)、[FeatureSettingsViews.swift](../../../../platforms/ios/App/Sources/settings/FeatureSettingsViews.swift)、[DictionarySettingsView.swift](../../../../platforms/ios/App/Sources/settings/DictionarySettingsView.swift)、[KeyboardLayoutSettingsView.swift](../../../../platforms/ios/App/Sources/keyboard/KeyboardLayoutSettingsView.swift)）**：
   - 移除主应用四栏 `TabView`（社区、统计、我的）及启动/前台的匿名账号、云同步、WebDAV 同步、词库轮询与遥测上传任务，改为纯净单栈设置首页，并将应用主题与图标入口收入「关于」页。
   - 新增纯本地 `KeyboardSandboxView`（含常规多行输入框与 `.numberPad` 纯数字输入框）替代原 AI 对话式试用页。
-  - 皮肤页仅保留「内置」与「我的」（含基于原生定制新皮肤与自由设计器）；词库页移除网盘同步、在线更新、社区发现与背单词；键盘页移除旋律音效包选择器（固定使用清脆默认按键音并保留音量/音调调节）与 GlideBeam 引擎切换器。
+  - 皮肤页仅保留「内置」与「我的」（含基于原生定制新皮肤与自由设计器）；词库页移除网盘同步、在线更新、社区发现与背单词；键盘页保留分键音与旋律音效包选择器及音量/音调调节，移除 GlideBeam 引擎切换器。
 - **键盘扩展运行时减负（[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
   - 强制关闭 `spaceVoiceEnabled`（长按空格始终移动光标）、在线候选、候选释义 `0.12s` 定时器、在线翻译、离线读音表后台探测、生词本与朗读长按菜单、使用遥测及 `30s` 按键统计落盘定时器。
   - 键盘剪贴板面板固定传入 `cloud: nil` 仅展示本机历史；扩展工具面板移除「反馈」「本地输入」「宣传」磁贴。
