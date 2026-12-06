@@ -2,7 +2,10 @@ import SwiftUI
 import UIKit
 
 /// 顶部「全程离线」状态徽章：强调本机推理与零云端上传属性，对比度符合 WCAG AA/AAA。
+/// 放进 iOS 26/27 原生导航栏 `ToolbarItem` 时，传入 `inToolbar: true` 复用系统液态玻璃底座，避免出现「胶囊套胶囊」。
 struct OfflineStatusBadge: View {
+  var inToolbar = false
+
   var body: some View {
     HStack(spacing: 5) {
       Circle()
@@ -13,9 +16,13 @@ struct OfflineStatusBadge: View {
         .font(.caption2.weight(.semibold))
         .foregroundStyle(MetasequoiaTheme.signal)
     }
-    .padding(.horizontal, 9)
-    .padding(.vertical, 4)
-    .background(MetasequoiaTheme.signalSoft, in: Capsule())
+    .padding(.horizontal, inToolbar ? 4 : 9)
+    .padding(.vertical, inToolbar ? 2 : 4)
+    .background {
+      if !inToolbar {
+        Capsule().fill(MetasequoiaTheme.signalSoft)
+      }
+    }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("本地离线运行")
   }

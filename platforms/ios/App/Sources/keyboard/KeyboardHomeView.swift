@@ -83,7 +83,7 @@ struct SettingsView: View {
     .navigationBarTitleDisplayMode(.large)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
-        OfflineStatusBadge()
+        OfflineStatusBadge(inToolbar: true)
       }
     }
     // 从搜索结果进去时把命中的关键词带给页面，页面从它所在的分段开始；查询为空（首页那一行、深链）时没有目标。

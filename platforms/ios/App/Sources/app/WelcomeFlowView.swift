@@ -82,8 +82,14 @@ struct WelcomeFlowView: View {
     // 图标、眉标、标题、正文和步骤区之间统一间隔 14pt，全部文本支持 Dynamic Type。
     return VStack(alignment: .leading, spacing: 14) {
       if page == 0 {
-        AppMark(box: 72)
-          .shadow(color: MetasequoiaTheme.accent.opacity(0.22), radius: 14, y: 6)
+        // 图标与下方眉标、标题和卡片保持精确左对齐，不叠加额外外框缩进。
+        Image("MSIMELogo")
+          .resizable()
+          .scaledToFit()
+          .frame(width: 64, height: 64)
+          .clipShape(RoundedRectangle(cornerRadius: 14.5, style: .continuous))
+          .shadow(color: MetasequoiaTheme.accent.opacity(0.22), radius: 12, y: 5)
+          .accessibilityHidden(true)
       } else {
         Image(systemName: step.symbol).font(.title.weight(.semibold)).foregroundStyle(MetasequoiaTheme.accent)
           .frame(width: 64, height: 64)
