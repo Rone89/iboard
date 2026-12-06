@@ -402,6 +402,14 @@ impl QuanpinDictionary {
             &self.pinyin_segmentation,
             &self.alternative_segmentations,
         );
+        super::cross_syllable::merge_cross_syllable_transpositions(
+            &self.database,
+            &self.typo_profile,
+            raw,
+            segmentation,
+            autocorrect_types,
+            &mut result,
+        );
         result
     }
 

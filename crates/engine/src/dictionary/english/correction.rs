@@ -69,6 +69,32 @@ struct Path {
     edits: usize,
     words: usize,
     cost: f64,
+    /// 当前位置刚跳过了一枚疑似误触空格的底排字母（`b/n/v/c/m`），等待紧随其后的下一个词落地。
+    pending_space_sub: bool,
+}
+
+/// 拇指想按空格却误戳底排相邻字母（`b/n/v` 正对空格上方，`c/m` 靠边缘）时的词间空格替代代价。
+/// 若携带触点且明显偏下贴近空格（`dy > 0.12`），进一步减免代价；明显偏上（`dy < -0.18`）则抬高代价避免误拆。
+fn bottom_row_space_sub_cost(byte: u8, touch: Option<(f32, f32)>) -> Option<f64> {
+    let base = match byte {
+        b'b' | b'n' | b'v' => 7.5,
+        b'c' | b'm' => 9.0,
+        _ => return None,
+    };
+    let Some((_, dy)) = touch else {
+        return Some(base);
+    };
+    if !dy.is_finite() {
+        return Some(base);
+    }
+    let factor = if dy > 0.12 {
+        (1.0 - f64::from((dy - 0.12).min(0.45)) * 1.0).clamp(0.55, 1.0)
+    } else if dy < -0.18 {
+        1.35
+    } else {
+        1.0
+    };
+    Some(base * factor)
 }
 
 impl Path {
@@ -139,12 +165,47 @@ impl EnglishDictionary {
         }
         // 仅当触点切片与输入字节等长时启用逐键空间偏移，避免长度错位时错配字符。
         let touches = (context.touches.len() == input.len()).then_some(context.touches);
+        let slot_stride = (MAX_WORDS + 1) * 2;
         let mut paths =
-            vec![vec![None::<Path>; (MAX_EDITS + 1) * (MAX_WORDS + 1)]; input.len() + 1];
+            vec![vec![None::<Path>; (MAX_EDITS + 1) * slot_stride]; input.len() + 1];
         paths[0][0] = Some(Path::default());
         for start in 0..input.len() {
             if paths[start].iter().all(Option::is_none) {
                 continue;
+            }
+            // 词间底排字母误触成空格（如 `thanknyou` -> `thank you`、`goodbmorning` -> `good morning`）：
+            // 仅在已有前序完整词、后续至少还有 2 个字符且未连续跳过时生效。
+            if start > 0 && start + 2 <= input.len() {
+                let touch_here = touches.and_then(|slice| slice.get(start).copied().flatten());
+                if let Some(sub_cost) =
+                    bottom_row_space_sub_cost(input.as_bytes()[start], touch_here)
+                {
+                    let active_paths: Vec<Path> = paths[start]
+                        .iter()
+                        .flatten()
+                        .filter(|p| {
+                            !p.text.is_empty()
+                                && !p.pending_space_sub
+                                && p.edits < MAX_EDITS
+                                && p.words < MAX_WORDS
+                        })
+                        .cloned()
+                        .collect();
+                    for path in active_paths {
+                        let next = Path {
+                            text: path.text,
+                            edits: path.edits + 1,
+                            words: path.words,
+                            cost: path.cost + sub_cost,
+                            pending_space_sub: true,
+                        };
+                        let slot = next.edits * slot_stride + next.words * 2 + 1;
+                        let destination = &mut paths[start + 1][slot];
+                        if destination.as_ref().is_none_or(|old| next.better_than(old)) {
+                            *destination = Some(next);
+                        }
+                    }
+                }
             }
             let remaining = &input[start..];
             let remaining_touches = touches.map(|slice| &slice[start..]).unwrap_or(&[]);
@@ -220,11 +281,12 @@ impl EnglishDictionary {
                             - (choice.weight.max(0) as f64 + 1.0).ln().min(22.0)
                             + choice.edit_cost
                             - context_bonus,
+                        pending_space_sub: false,
                     };
                     if next.edits > MAX_EDITS {
                         continue;
                     }
-                    let slot = next.edits * (MAX_WORDS + 1) + next.words;
+                    let slot = next.edits * slot_stride + next.words * 2;
                     let destination = &mut paths[start + choice.consumed][slot];
                     if destination.as_ref().is_none_or(|old| next.better_than(old)) {
                         *destination = Some(next);
@@ -232,16 +294,18 @@ impl EnglishDictionary {
                 }
             }
         }
-        let best =
-            paths.pop()?.into_iter().flatten().reduce(
-                |a, b| {
-                    if a.better_than(&b) {
-                        a
-                    } else {
-                        b
-                    }
-                },
-            )?;
+        let best = paths
+            .pop()?
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.pending_space_sub)
+            .reduce(|a, b| {
+                if a.better_than(&b) {
+                    a
+                } else {
+                    b
+                }
+            })?;
         capitalize(best.text)
     }
 
@@ -1408,5 +1472,33 @@ mod tests {
         assert!(!corrected);
         assert_eq!(items.first().map(String::as_str), Some("y"));
         assert_eq!(items.get(1).map(String::as_str), Some("you"));
+    }
+
+    #[test]
+    fn bottom_row_space_substitution_splits_accidental_bnv_between_words() {
+        let (_root, dictionary) = weighted(&[
+            ("thank", "thank", 800_000_000),
+            ("you", "you", 2_000_000_000),
+            ("good", "good", 1_200_000_000),
+            ("morning", "morning", 700_000_000),
+            ("see", "see", 1_000_000_000),
+            ("subnet", "subnet", 120_000_000),
+            ("sub", "sub", 400_000_000),
+            ("net", "net", 500_000_000),
+        ]);
+        assert_eq!(
+            dictionary.correct_mobile_english("thanknyou").as_deref(),
+            Some("thank you")
+        );
+        assert_eq!(
+            dictionary.correct_mobile_english("goodbmorning").as_deref(),
+            Some("good morning")
+        );
+        assert_eq!(
+            dictionary.correct_mobile_english("seevyou").as_deref(),
+            Some("see you")
+        );
+        // 真实词典完整词绝不因底排字母被拆开。
+        assert_eq!(dictionary.correct_mobile_english("subnet"), None);
     }
 }

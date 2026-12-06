@@ -504,6 +504,8 @@ pub struct NineKeySession {
     glide_preview_cache: glide_stream::NineKeyPreviewCache,
     /// 与 `digits` 等长的九键点按外圈擦边邻键记录（用于 `tap_touch` 软纠错，无触点时恒为 `None`）。
     tap_neighbors: Vec<Option<tap_touch::TapNeighbor>>,
+    /// 当前组字会话中是否收到过触屏落点（用于门控相邻倒序与重复键去抖，确保无触点桌面/回归路径零改动）。
+    has_tap_touch: bool,
 }
 
 impl Drop for NineKeySession {
@@ -662,6 +664,7 @@ impl NineKeySession {
             prefer_exact_readings: false,
             glide_preview_cache: glide_stream::NineKeyPreviewCache::default(),
             tap_neighbors: Vec::new(),
+            has_tap_touch: false,
         }
     }
 
@@ -919,6 +922,9 @@ impl NineKeySession {
             self.auto_glide_split = prev_auto_split;
         }
         self.digits.insert(caret, char::from(digit));
+        if touch.is_some() {
+            self.has_tap_touch = true;
+        }
         let grazed = (self.grid == KeyGrid::NineKey)
             .then(|| touch.and_then(|t| tap_touch::detect_grazed_neighbor(digit, t)))
             .flatten();
@@ -2011,6 +2017,7 @@ impl NineKeySession {
             self.single_character = false;
             self.strokes.clear();
             self.tap_neighbors.clear();
+            self.has_tap_touch = false;
             return;
         }
         if self.english_only || !self.pinyin {
