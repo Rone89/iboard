@@ -34,32 +34,58 @@ struct SettingsView: View {
 
   var body: some View {
     let groups = SettingsPage.matching(query)
-    ScrollView {
-      VStack(spacing: 20) {
-        SettingsSearchPill(query: $query)
-        if query.isEmpty {
-          KeyboardStatusCard(scheme: scheme, tryout: navigation.openChat)
+    List {
+      if query.isEmpty {
+        Section {
+          LiveKeycapStageCard(scheme: scheme, skin: skin, skinName: skinName, tryout: navigation.openChat)
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 10, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+          KeyboardSetupGuideCard()
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
         }
-        ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-          DesignCard(radius: MetasequoiaTheme.cardRadius) {
-            ForEach(group) { page in
-              SettingsCardRow(page: page, value: value(for: page), isLast: page == group.last, selection: $selectedPage)
+      }
+      ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+        Section {
+          ForEach(group) { page in
+            Button { selectedPage = page } label: {
+              HStack(spacing: 8) {
+                SettingsNavLabel(title: page.title, symbol: page.symbol, value: value(for: page), iconColor: .primary)
+                DesignChevron()
+              }
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(page.linkIdentifier)
+            .accessibilityValue(value(for: page) ?? "")
+            .designRow()
+          }
+        } header: {
+          if query.isEmpty, index < SettingsPage.groupTitles.count {
+            SettingsGroupHeader(title: SettingsPage.groupTitles[index])
           }
         }
       }
-      .padding(.horizontal, 16)
-      .padding(.bottom, 20)
     }
+    .listStyle(.insetGrouped)
+    .scrollContentBackground(.hidden)
+    .background(MetasequoiaTheme.canvas.ignoresSafeArea())
+    .listSectionSpacing(20)
+    .environment(\.defaultMinListRowHeight, 52)
     .scrollDismissesKeyboard(.interactively)
-    .designCanvasBackground()
+    // 使用原生 `.searchable` 取代内容层手绘搜索胶囊：iOS 26/27 自动呈现浮动液态玻璃搜索栏与滚动边缘渐隐，并原生适配 iPhone Duo 侧边轴。
+    .searchable(text: $query, prompt: "搜索设置、布局或词库")
     .overlay {
       if groups.isEmpty { ContentUnavailableView.search(text: query) }
     }
-    // 「首页」标签的根页以应用名作大标题，与共享设置组件的 `mobilePageTitle("home")` 一致。
     .navigationTitle("iBoard")
     .navigationBarTitleDisplayMode(.large)
-    // 不按当前选中的标签页过滤：切走时读到 nil 会把推入的页面弹掉，切回来再重新推入，页面里更深一层的导航就丢了。
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        OfflineStatusBadge()
+      }
+    }
     // 从搜索结果进去时把命中的关键词带给页面，页面从它所在的分段开始；查询为空（首页那一行、深链）时没有目标。
     .navigationDestination(item: $selectedPage) { $0.destination(searchAnchor: $0.searchAnchor(for: query)) }
     .onAppear { refresh(); consumeRequestedPage() }

@@ -54,10 +54,10 @@ struct MetasequoiaImeApp: App {
   }
 
   private func applyAppearance() {
-    let style = AppAppearancePreference.style(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
+    // 遵循 Apple Dark Mode HIG：宿主 App 始终自动跟随系统深浅外观，仅同步品牌强调色；键盘本体外观由皮肤页单独控制。
     for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
       for window in scene.windows {
-        window.overrideUserInterfaceStyle = style
+        window.overrideUserInterfaceStyle = .unspecified
         window.tintColor = MetasequoiaTheme.accentUIColor
       }
     }
@@ -117,15 +117,14 @@ private struct FirstRunContainer: View {
   @Binding var hasSeenOnboarding: Bool
   let navigation: AppNavigation
   let router: SettingsRouter
-  @State private var showsSplash = true
   @Environment(\.horizontalSizeClass) private var widthClass
 
-  private var isTablet: Bool { UIDevice.current.userInterfaceIdiom == .pad && widthClass == .regular }
+  /// 按 `horizontalSizeClass` 判断宽屏（覆盖 iPad 与 iPhone Duo 展开内屏），不硬编码设备类型。
+  private var isRegularWidth: Bool { widthClass == .regular }
 
   var body: some View {
-    if !hasSeenOnboarding && showsSplash {
-      SplashView { showsSplash = false }
-    } else if hasSeenOnboarding || isTablet {
+    // 移除人为 2.8 秒开屏动画延迟，启动后直接进入首次引导或主页。
+    if hasSeenOnboarding || isRegularWidth {
       MainRootView(navigation: navigation, router: router)
         .accessibilityHidden(!hasSeenOnboarding)
         .overlay {
@@ -137,7 +136,7 @@ private struct FirstRunContainer: View {
   }
 }
 
-/// 单根设置容器：移除原社区、统计、账号底栏标签页，直接进入纯净本地设置界面。
+/// 单根设置容器：移除原社区、统计、账号底栏标签页，直接进入纯净本地设置界面；宽屏（iPad 与 iPhone Duo 内屏）自动切入分栏。
 private struct MainRootView: View {
   @ObservedObject var navigation: AppNavigation
   @ObservedObject var router: SettingsRouter
@@ -159,7 +158,7 @@ private struct MainRootView: View {
   }
 
   @ViewBuilder private var rootContent: some View {
-    if UIDevice.current.userInterfaceIdiom == .pad && widthClass == .regular {
+    if widthClass == .regular {
       TabletSettingsView().id(navigation.settingsRoot).id(navigation.settingsReselection)
     } else {
       NavigationStack {

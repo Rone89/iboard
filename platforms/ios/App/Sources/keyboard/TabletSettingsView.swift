@@ -71,30 +71,31 @@ struct TabletSettingsView: View {
   private var sidebar: some View {
     let groups = SettingsPage.matching(query)
     return List(selection: $navigation.tabletSettingsSelection) {
-      Section {
-        SettingsSearchPill(query: $query)
-          .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-          .listRowBackground(Color.clear)
-          .listRowSeparator(.hidden)
-        if query.isEmpty {
+      if query.isEmpty {
+        Section {
           KeyboardStatusCard(scheme: scheme, tryout: navigation.openChat)
-            .listRowInsets(EdgeInsets(top: 20, leading: 0, bottom: 0, trailing: 0))
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
       }
-      ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+      ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
         Section {
           ForEach(group) { page in row(page) }
+        } header: {
+          if query.isEmpty, index < SettingsPage.groupTitles.count {
+            SettingsGroupHeader(title: SettingsPage.groupTitles[index])
+          }
         }
       }
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
     .designCanvasBackground()
-    .listSectionSpacing(20)
-    .environment(\.defaultMinListRowHeight, 44)
+    .listSectionSpacing(18)
+    .environment(\.defaultMinListRowHeight, 48)
     .scrollDismissesKeyboard(.interactively)
+    .searchable(text: $query, placement: .sidebar, prompt: "搜索设置")
     .overlay {
       if groups.isEmpty { ContentUnavailableView.search(text: query) }
     }

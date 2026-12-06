@@ -21,6 +21,13 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     [.developer, .about],
   ]
 
+  /// 与 `groups` 对应的分组标题，用于原生分组列表传达清晰的信息层级。
+  static let groupTitles: [String] = [
+    "外观与手感",
+    "输入与词库",
+    "系统",
+  ]
+
   var title: String {
     switch self {
     case .skin: return "皮肤"
@@ -133,49 +140,81 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   }
 }
 
-/// iOS 设计稿里的设置行标签：29pt 无填充图标框，图标用 sub 色（iPad 侧栏传入文字色），17pt 标题，右侧可选的值。箭头由 `NavigationLink` 提供。
+/// 设置行标签：克制的键帽图标井（Keycap Icon Well）、支持动态字体的 `.body` 标题与行尾当前值；辅助特大字号（AX1+）自动切换垂直堆叠。
 struct SettingsNavLabel: View {
   let title: String
   let symbol: String
   var value: String? = nil
-  var iconColor: Color = MetasequoiaTheme.sub
+  var iconColor: Color = .primary
+  @ScaledMetric(relativeTo: .body) private var iconBoxSize: CGFloat = 30
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     HStack(spacing: 12) {
-      Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(iconColor)
-        .frame(width: 29, height: 29).accessibilityHidden(true)
-      Text(title).font(.system(size: 17)).foregroundStyle(.primary)
-      Spacer(minLength: 8)
-      if let value {
-        Text(value).font(.system(size: 17)).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+      Image(systemName: symbol)
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(iconColor)
+        .frame(width: iconBoxSize, height: iconBoxSize)
+        .background(MetasequoiaTheme.keyWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityHidden(true)
+      if dynamicTypeSize.isAccessibilitySize {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.body).foregroundStyle(.primary)
+          if let value {
+            Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub)
+          }
+        }
+      } else {
+        Text(title).font(.body).foregroundStyle(.primary)
+        Spacer(minLength: 8)
+        if let value {
+          Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+        }
       }
     }
     .contentShape(Rectangle())
   }
 }
 
-/// 手机上 设置 分组卡片中的一行：图标框、标题、值和箭头，按下时的填充横跨整张卡片。分隔线只在标题下方，从 x=61 到卡片边缘前 20pt，卡片最后一行下方不画。
+/// 手机上 设置 分组卡片中的一行：键帽图标井、动态标题、当前值与箭头。
 struct SettingsCardRow: View {
   let page: SettingsPage
   let value: String?
   let isLast: Bool
-  /// 所在标签页的导航状态（见 `SettingsView.Stack`）。导航栈用 `navigationDestination(item:)` 呈现它，状态保存在视图树之外，app 因新的 app 主题或季节重建内容时页面会恢复。
+  /// 所在标签页的导航状态（见 `SettingsView`）。状态保存在视图树之外，应用主题变化重建时页面可恢复。
   @Binding var selection: SettingsPage?
   @Environment(\.displayScale) private var displayScale
+  @ScaledMetric(relativeTo: .body) private var iconBoxSize: CGFloat = 30
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     Button { selection = page } label: {
       HStack(spacing: 12) {
-        Image(systemName: page.symbol).font(.system(size: 20)).foregroundStyle(MetasequoiaTheme.sub)
-          .frame(width: 29, height: 29).accessibilityHidden(true)
+        Image(systemName: page.symbol)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(.primary)
+          .frame(width: iconBoxSize, height: iconBoxSize)
+          .background(MetasequoiaTheme.keyWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .accessibilityHidden(true)
         HStack(spacing: 8) {
-          Text(page.title).font(.system(size: 17)).foregroundStyle(.primary)
-          Spacer(minLength: 8)
-          if let value {
-            Text(value).font(.system(size: 17)).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+          if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(page.title).font(.body).foregroundStyle(.primary)
+              if let value {
+                Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub)
+              }
+            }
+            Spacer(minLength: 8)
+          } else {
+            Text(page.title).font(.body).foregroundStyle(.primary)
+            Spacer(minLength: 8)
+            if let value {
+              Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+            }
           }
-          DesignChevron(fontSize: 14).padding(.trailing, 2)
+          DesignChevron().padding(.trailing, 2)
         }
+        .padding(.vertical, 8)
         .frame(minHeight: 52)
         .overlay(alignment: .bottom) {
           if !isLast {
@@ -183,7 +222,7 @@ struct SettingsCardRow: View {
           }
         }
       }
-      .padding(.horizontal, 20)
+      .padding(.horizontal, 16)
     }
     .buttonStyle(PressFillButtonStyle())
     .accessibilityIdentifier(page.linkIdentifier)
@@ -191,7 +230,7 @@ struct SettingsCardRow: View {
   }
 }
 
-/// 设置 根页面的搜索框：大标题下内容里的 40pt 胶囊，随页面滚动，而不是放在导航栏里。
+/// 搜索框兼容封装（保留供历史引用调用；首页与侧栏已迁移至原生 `.searchable`）。
 struct SettingsSearchPill: View {
   @Binding var query: String
 
@@ -201,10 +240,10 @@ struct SettingsSearchPill: View {
 
   var body: some View {
     HStack(spacing: 8) {
-      Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub)
+      Image(systemName: "magnifyingglass").font(.callout).foregroundStyle(MetasequoiaTheme.sub)
         .accessibilityHidden(true)
       TextField("搜索", text: $query, prompt: Text("搜索").foregroundStyle(MetasequoiaTheme.sub))
-        .font(.system(size: 17))
+        .font(.body)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .submitLabel(.search)
@@ -212,8 +251,10 @@ struct SettingsSearchPill: View {
         .accessibilityAddTraits(.isSearchField)
       if !query.isEmpty {
         Button { query = "" } label: {
-          Image(systemName: "xmark.circle.fill").font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub)
+          Image(systemName: "xmark.circle.fill").font(.callout).foregroundStyle(MetasequoiaTheme.sub)
+            .frame(minWidth: 44, minHeight: 44)
         }
+        .padding(-10)
         .buttonStyle(.plain)
         .accessibilityLabel("清除搜索")
       }
@@ -222,15 +263,9 @@ struct SettingsSearchPill: View {
   }
 }
 
-/// 首页顶部的卡片：app 标志、当前方案、两个设置步骤和 试用键盘 按钮。应用名已经是页面的大标题，卡片不再写一遍。
-///
-/// 宿主 app 无法判断键盘是否已添加、是否已获得完全访问权限 —— iOS 对这两者都没有公开 API，而由键盘写入的标记在用户撤销权限后仍会保留 —— 所以每一步都显示中性的序号标记，而不是设计稿的 ✓ / ! 状态，两个 去开启 链接也始终显示。
+/// 侧栏与兼容调用使用的状态卡：提供紧凑的「立即试用键盘」入口与可折叠的系统键盘启用指引，取代旧版重复 Logo 与永久展开的免责墙。
 struct KeyboardStatusCard: View {
-  @State private var choicesPending = OnboardingChoices.shared.hasPending
-  @State private var resourcesReady: Bool?
-  @State private var preparingResources = false
   let scheme: ChineseInputScheme
-  /// 试用键盘 的行为。试用页是设置导航栈里的 AI 对话二级页，手机和 iPad 都由 `AppNavigation.openChat` 压入。
   let tryout: () -> Void
 
   init(scheme: ChineseInputScheme, tryout: @escaping () -> Void) {
@@ -239,92 +274,38 @@ struct KeyboardStatusCard: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(spacing: 12) {
-        AppMark(box: 52)
-        // 宿主 app 判断不了键盘是否已启用（见上），首行不写「已启用」这类状态，只写当前方案，与共享设置组件没有设置客户端时的卡片一样。
-        Text(scheme.shortLabel).font(.system(size: 17, weight: .semibold))
-          .accessibilityIdentifier("keyboardStatusScheme")
+    VStack(alignment: .leading, spacing: 12) {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 8) {
+          Text(scheme.shortLabel)
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .accessibilityIdentifier("keyboardStatusScheme")
+          Spacer(minLength: 8)
+          OfflineStatusBadge()
+        }
+        Button(action: tryout) {
+          HStack(spacing: 6) {
+            Image(systemName: "keyboard").font(.subheadline.weight(.semibold)).accessibilityHidden(true)
+            Text("立即试用键盘").font(.subheadline.weight(.semibold))
+          }
+          .foregroundStyle(MetasequoiaTheme.onAccent)
+          .frame(maxWidth: .infinity, minHeight: 44)
+          .background(MetasequoiaTheme.accent, in: Capsule())
+          .contentShape(Capsule())
+        }
+        .buttonStyle(DimOnPressButtonStyle())
+        .accessibilityIdentifier("keyboardTryoutLink")
       }
-      Text("请在系统设置中完成以下两步；iOS 无法自动确认键盘列表和完全访问状态。")
-        .font(.system(size: 13))
-        .foregroundStyle(MetasequoiaTheme.sub)
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityIdentifier("keyboardStatusManualCheckNotice")
-      VStack(alignment: .leading, spacing: 8) {
-        setupRow(1, "添加到键盘列表", identifier: "openKeyboardSettingsButton", hint: "设置 → 通用 → 键盘 → 键盘 → 添加新键盘")
-        setupRow(2, "允许完全访问", identifier: "openFullAccessSettingsButton", hint: "按键音效、振动与剪贴板历史需要它，全程离线运行")
+      .padding(14)
+      .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: MetasequoiaTheme.cardRadius, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: MetasequoiaTheme.cardRadius, style: .continuous)
+          .strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1)
       }
-      tryoutButton.padding(.top, 4)
-      if resourcesReady == false {
-        Button("运行资源准备失败，重试准备") { prepareResources() }
-          .disabled(preparingResources)
-          .accessibilityIdentifier("retryOnboardingResources")
-      } else if preparingResources {
-        ProgressView("正在准备运行资源")
-      }
-      if choicesPending {
-        Button("引导选择尚未保存，重试保存") {
-          choicesPending = !OnboardingChoices.shared.sync()
-        }.accessibilityIdentifier("retryPendingOnboardingChoices")
-      }
-    }
-    .padding(.vertical, 18)
-    .padding(.horizontal, 20)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: MetasequoiaTheme.cardRadius, style: .continuous))
-    .reloadOnAppearAndActive { prepareResources() }
-  }
 
-  private func prepareResources() {
-    guard !preparingResources else { return }
-    preparingResources = true
-    Task { @MainActor in
-      resourcesReady = await Task.detached(priority: .userInitiated) {
-        MetasequoiaInputSessionBridge.prepareOnboardingResources()
-      }.value
-      preparingResources = false
-      choicesPending = !OnboardingChoices.shared.sync()
+      KeyboardSetupGuideCard()
     }
-  }
-
-  private func setupRow(_ number: Int, _ label: String, identifier: String, hint: String) -> some View {
-    HStack(spacing: 10) {
-      Text("\(number)").font(.system(size: 12, weight: .semibold)).foregroundStyle(MetasequoiaTheme.accent)
-        .frame(width: 20, height: 20).background(MetasequoiaTheme.accentSoft, in: Circle())
-        .accessibilityHidden(true)
-      // 下面的链接为 VoiceOver 提供标签，这样每一步只朗读一次。
-      Text(label).font(.system(size: 14)).accessibilityHidden(true)
-      Spacer(minLength: 8)
-      Button {
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
-      } label: {
-        Text("去开启").font(.system(size: 14)).foregroundStyle(MetasequoiaTheme.accent)
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("去开启：\(label)")
-      .accessibilityIdentifier(identifier)
-      .accessibilityHint(hint)
-    }
-  }
-
-  private var tryoutLabel: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "keyboard").font(.system(size: 14)).accessibilityHidden(true)
-      Text("试用键盘").font(.system(size: 15, weight: .semibold))
-    }
-    .foregroundStyle(MetasequoiaTheme.accent)
-    .frame(maxWidth: .infinity)
-    .frame(minHeight: 40)
-    .background(MetasequoiaTheme.accentSoft, in: Capsule())
-    .contentShape(Capsule())
-  }
-
-  private var tryoutButton: some View {
-    Button(action: tryout) { tryoutLabel }
-      .buttonStyle(DimOnPressButtonStyle())
-      .accessibilityIdentifier("keyboardTryoutLink")
   }
 }
 
