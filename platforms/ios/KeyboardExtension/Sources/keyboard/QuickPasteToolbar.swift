@@ -3,6 +3,7 @@ import UIKit
 /// 工具栏「一键粘贴」按钮的剪贴板预览内容。
 enum QuickPastePreview: Equatable {
   case text(preview: String, fullText: String)
+  case smart(preview: String, pasteText: String, fullText: String, iconSystemName: String)
   case image(UIImage)
 }
 
@@ -66,6 +67,8 @@ final class QuickPasteToolbarButton: UIButton {
   let dismissButton = UIButton(type: .system)
   /// 点按右侧关闭按钮时回调，由控制器标记当前剪贴板内容已忽略并隐藏胶囊。
   var onDismiss: (() -> Void)?
+  /// 当胶囊展示智能提取片段（如验证码/URL）时，长按胶囊可改为粘贴完整原文。
+  var onLongPressPasteFull: (() -> Void)?
   private var skin = KeyboardTheme.current
   private var preview: QuickPastePreview?
 
@@ -107,6 +110,10 @@ final class QuickPasteToolbarButton: UIButton {
     dismissButton.addAction(UIAction { [weak self] _ in self?.onDismiss?() }, for: .primaryActionTriggered)
     addSubview(dismissButton)
 
+    let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+    longPress.minimumPressDuration = 0.45
+    addGestureRecognizer(longPress)
+
     setContentHuggingPriority(.required, for: .horizontal)
     setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
@@ -118,22 +125,41 @@ final class QuickPasteToolbarButton: UIButton {
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+  @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+    guard gesture.state == .began else { return }
+    if case let .smart(_, pasteText, fullText, _) = preview, pasteText != fullText {
+      onLongPressPasteFull?()
+    }
+  }
+
   func configure(preview: QuickPastePreview?) {
     self.preview = preview
+    let symbolConfig = UIImage.SymbolConfiguration(pointSize: Self.iconSide, weight: .medium)
     switch preview {
     case let .text(summary, _):
+      iconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: symbolConfig)
+      previewLabel.text = summary
+      previewLabel.isHidden = summary.isEmpty
+      previewImageView.image = nil
+      previewImageView.isHidden = true
+      accessibilityValue = summary
+    case let .smart(summary, _, _, iconSystemName):
+      iconView.image = UIImage(systemName: iconSystemName, withConfiguration: symbolConfig)
+        ?? UIImage(systemName: "doc.on.clipboard", withConfiguration: symbolConfig)
       previewLabel.text = summary
       previewLabel.isHidden = summary.isEmpty
       previewImageView.image = nil
       previewImageView.isHidden = true
       accessibilityValue = summary
     case let .image(image):
+      iconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: symbolConfig)
       previewLabel.text = nil
       previewLabel.isHidden = true
       previewImageView.image = image
       previewImageView.isHidden = false
       accessibilityValue = "图片"
     case nil:
+      iconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: symbolConfig)
       previewLabel.text = nil
       previewLabel.isHidden = true
       previewImageView.image = nil
@@ -148,6 +174,8 @@ final class QuickPasteToolbarButton: UIButton {
     var width = Self.leadingPadding + Self.iconSide + Self.dismissSpacing + Self.dismissButtonWidth + Self.trailingPadding
     switch preview {
     case let .text(summary, _) where !summary.isEmpty:
+      width += Self.previewSpacing + ceil(previewLabel.intrinsicContentSize.width)
+    case let .smart(summary, _, _, _) where !summary.isEmpty:
       width += Self.previewSpacing + ceil(previewLabel.intrinsicContentSize.width)
     case .image:
       width += Self.previewSpacing + Self.thumbnailSide

@@ -245,6 +245,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   private let systemLexicon = SystemLexiconStore.shared
   private var visibleLexiconOverrides: [Int: String] = [:]
   private var clipboardPanel: KeyboardClipboardView?
+  private var textEditPanel: KeyboardTextEditPanelView?
+  private var cursorVerticalStepper = SpaceCursorVerticalStepper()
+  /// 当前正在候选栏展示的中文选区同音重选目标；用户点选候选项后直接替换选区并清空。
+  private var reconversionTarget: (original: String, document: UUID?)?
+  private var reconversionGeneration: UInt64 = 0
   private var skinPicker: KeyboardSkinPickerView?
   private var schemePicker: KeyboardSchemePickerView?
   private var phrasesPanel: KeyboardPhrasesView?
@@ -1807,6 +1812,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     syncSurroundingContext()
     // 光标移到了 `xxx@` 后面，或者从那里移开。
     refreshEmailSuffixes()
+    // 空闲态光标回点英文单词末尾或框选 1–4 字汉字时，触发对应同音/纠错重选。
+    refreshReconversionCandidates()
   }
 
   /// 在空闲态把光标前文档文本同步到引擎重排上下文，密码框或隐私场景下清零。
@@ -3051,7 +3058,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     default: return
     }
-    handleSpaceCursorMovement(pan.state, at: pan.translation(in: view).x,
+    let translation = pan.translation(in: view)
+    handleSpaceCursorMovement(pan.state, at: translation.x, verticalPosition: translation.y,
                               velocity: pan.velocity(in: view).x, space: nil)
     if cursorMovement.isActive { updateKeyHitSuppression() }
     else { endKeyboardCursorSwipe() }
@@ -4625,6 +4633,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     quickPasteShortcut.isHidden = true
     quickPasteShortcut.addAction(UIAction { [weak self] _ in self?.performQuickPaste() }, for: .primaryActionTriggered)
     quickPasteShortcut.onDismiss = { [weak self] in self?.dismissQuickPaste() }
+    quickPasteShortcut.onLongPressPasteFull = { [weak self] in self?.performQuickPaste(forceFullText: true) }
     shortcutBar.addArrangedSubview(quickPasteShortcut)
     undoDeleteShortcut.isHidden = true
     undoDeleteShortcut.addAction(UIAction { [weak self] _ in self?.performUndoDelete() }, for: .primaryActionTriggered)
@@ -4846,9 +4855,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
       var preview: QuickPastePreview?
       if hasStrings, let text = pasteboard.string {
-        let summary = QuickPasteToolbarPolicy.truncatedTextPreview(text)
-        if !summary.isEmpty {
-          preview = .text(preview: summary, fullText: text)
+        if let smart = QuickPasteSmartExtractor.extract(from: text) {
+          preview = .smart(
+            preview: smart.displayLabel,
+            pasteText: smart.pasteText,
+            fullText: text,
+            iconSystemName: smart.iconSystemName
+          )
+        } else {
+          let summary = QuickPasteToolbarPolicy.truncatedTextPreview(text)
+          if !summary.isEmpty {
+            preview = .text(preview: summary, fullText: text)
+          }
         }
       }
       Self.cachedQuickPasteChangeCount = changeCount
@@ -4863,8 +4881,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     quickPasteShortcut.isHidden = false
   }
 
-  /// 点按「一键粘贴」：文本直接上屏，图片保留在剪贴板并提示长按输入框粘贴，随后标记当前 `changeCount` 已处理并隐藏按钮。
-  private func performQuickPaste() {
+  /// 点按「一键粘贴」：智能提取场景优先粘贴验证码/URL/邮箱/手机号（长按可粘贴完整原文），普通文本直接上屏，随后标记当前 `changeCount` 已处理并隐藏按钮。
+  private func performQuickPaste(forceFullText: Bool = false) {
     playInputClick()
     let pasteboard = UIPasteboard.general
     QuickPasteToolbarPolicy.markHandled(changeCount: pasteboard.changeCount)
@@ -4876,6 +4894,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     switch preview {
     case let .text(_, fullText):
       insertDirectText(fullText)
+    case let .smart(_, pasteText, fullText, _):
+      insertDirectText(forceFullText ? fullText : pasteText)
     case .image:
       break
     case nil:
@@ -5052,6 +5072,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       },
       KeyboardTool(id: "clipboardHistory", title: "剪贴板历史", face: .icon(.clipboardHistory)) { [weak self] in
         self?.showClipboardHistory()
+      },
+      KeyboardTool(id: "textEdit", title: "文本编辑", face: .glyph("↕")) { [weak self] in
+        self?.showTextEditPanel()
       },
       // Windows 用 Ctrl+Shift+Alt+C 清除候选缓存。iOS 不把硬件按键交给第三方键盘，这里按不出这个组合键，所以菜单把它做成一个磁贴。
       KeyboardTool(id: "clearCandidateCache", title: "清除候选缓存", face: .glyph("清")) { [weak self] in
@@ -7295,6 +7318,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     nineKeyLastGlideUndo = nil
     activeChineseRawKeys = ""
     activeEngineNextKeyWeights = nil
+    reconversionTarget = nil
     if rememberChoice { playInputClick() }
     let snapshot = isChineseMode ? endComposition(at: .modeSwitch) : session.cancel()
     render(snapshot)
@@ -8756,7 +8780,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
     }
     if spaceHoldMovesCursor {
-      handleSpaceCursorMovement(hold.state, at: hold.location(in: view).x,
+      let location = hold.location(in: view)
+      handleSpaceCursorMovement(hold.state, at: location.x, verticalPosition: location.y,
                                 velocity: 0, space: hold.view as? UIButton)
     } else if let dictation = voiceDictation, let originY = voiceHoldOriginY {
       // 按住说话：松开结束，上滑超过键盘高度的四分之一后松开取消（Android 的 `VoiceHoldPolicy`）。
@@ -11761,13 +11786,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   @objc private func handleSpacePan(_ pan: UIPanGestureRecognizer) {
-    let position = pan.translation(in: view).x
+    let translation = pan.translation(in: view)
+    let position = translation.x
     let space = pan.view as? UIButton
     if spaceCandidateSwipe.isActive || (pan.state == .began && canStartSpaceCandidateSwipe) {
       handleSpaceCandidateSwipe(pan.state, at: position, space: space)
       return
     }
-    handleSpaceCursorMovement(pan.state, at: position, velocity: pan.velocity(in: view).x, space: space)
+    handleSpaceCursorMovement(
+      pan.state,
+      at: position,
+      verticalPosition: translation.y,
+      velocity: pan.velocity(in: view).x,
+      space: space
+    )
   }
 
   private func handleSpaceCandidateSwipe(_ state: UIGestureRecognizer.State, at position: CGFloat, space: UIButton?) {
@@ -11873,11 +11905,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return displayedItems[nextDisplayed].title
   }
 
-  /// 拖动和长按共用步进、文档身份检查与结束清理，慢速编辑始终按字母移动拼音光标。
+  /// 拖动和长按共用步进、文档身份检查与结束清理，慢速编辑始终按字母移动拼音光标；文档光标态支持温和的 2D 纵向换行移动。
   private func handleSpaceCursorMovement(_ state: UIGestureRecognizer.State, at position: CGFloat,
+                                         verticalPosition: CGFloat? = nil,
                                          velocity: CGFloat, space: UIButton?) {
     guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
       cursorMovement.cancel()
+      cursorVerticalStepper.cancel()
       setSpaceCursorDimmed(false)
       updateSpaceKeyTitle()
       return
@@ -11890,6 +11924,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       // 14 键、18 键（全拼、双拼、五笔）的拼写是各组的组码字母（`editing_text`），读音行显示的是引擎给的读音，光标走进组码会把读音换成 `bug|ao` 这样的组码，所以与 Android 一样先结束组字（上屏首选），再移动文档光标。
       spaceDragEditsComposition = hasComposition && inputScheme.hasSpellingCaret && !typesLetterGrid
       if hasComposition && !spaceDragEditsComposition { render(session.finishComposition()) }
+      if !spaceDragEditsComposition, let verticalPosition {
+        cursorVerticalStepper.begin(at: verticalPosition, document: document, sensitivity: spaceCursorSensitivity)
+      } else {
+        cursorVerticalStepper.cancel()
+      }
       // 分离式键盘有两个空格，只给正在拖的那个换标题；结束时 updateSpaceKeyTitle 把两个及原生九键空格都还原。
       // 拖动时的标签单独显示、不带麦克风，与 Android 的临时空格标签一致。
       let cursorTitle = spaceDragEditsComposition ? "移动拼音光标" : "移动光标"
@@ -11910,27 +11949,53 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
     case .changed:
       let steps = cursorMovement.advance(to: position, document: document)
+      var movedAny = steps != 0
       if spaceDragEditsComposition && hasComposition {
         moveCompositionCaret(
           by: steps,
           bySegment: inputScheme.editsBySyllable && SpaceCursorMovement.movesBySegment(velocity: velocity))
       } else {
         moveCursor(by: steps)
+        if let verticalPosition {
+          let vSteps = cursorVerticalStepper.advance(to: verticalPosition, document: document)
+          if vSteps != 0 {
+            moveCursorVertically(byLines: vSteps)
+            movedAny = true
+          }
+        }
       }
-      if steps != 0 && hapticsEnabled {
+      if movedAny && hapticsEnabled {
         if !hapticsEngine.play(profile: hapticProfile, event: .cursorTick) {
           cursorSelectionFeedback.selectionChanged()
         }
       }
       if !cursorMovement.isActive {
+        cursorVerticalStepper.cancel()
         setSpaceCursorDimmed(false)
         updateSpaceKeyTitle()
       }
     case .ended, .cancelled, .failed:
       cursorMovement.cancel()
+      cursorVerticalStepper.cancel()
       setSpaceCursorDimmed(false)
       updateSpaceKeyTitle()
     default: break
+    }
+  }
+
+  /// 按 `TextCursorEditingPolicy` 逐行上下移动文档光标（正数向下、负数向上）。
+  private func moveCursorVertically(byLines lines: Int) {
+    guard lines != 0 else { return }
+    let stepCount = min(abs(lines), 6)
+    let downward = lines > 0
+    for _ in 0..<stepCount {
+      let before = textDocumentProxy.documentContextBeforeInput ?? ""
+      let after = textDocumentProxy.documentContextAfterInput ?? ""
+      let offset = downward
+        ? TextCursorEditingPolicy.moveDownOffset(beforeCursor: before, afterCursor: after)
+        : TextCursorEditingPolicy.moveUpOffset(beforeCursor: before)
+      guard offset != 0 else { break }
+      moveCursor(by: offset)
     }
   }
 
@@ -12539,6 +12604,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let wasComposing = renderedComposition
     let wasKoreanHanjaListOpen = koreanHanjaListOpen
     hasComposition = !snapshot.preedit.isEmpty
+    if hasComposition || snapshot.commitText != nil {
+      reconversionTarget = nil
+    }
     if !hasComposition {
       if !committingFromGlide { glideUndoTracker.clearActiveGlideComposition() }
       glideOriginTracker.clear()
@@ -13666,6 +13734,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     }
     if inputScheme == .handwriting, !handwritingResults.isEmpty {
       if handwritingView?.use(at: index) == true { handwritingResults = [] }
+      return
+    }
+    if let target = reconversionTarget {
+      let replacement = visibleCandidates[index]
+      let doc = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      reconversionTarget = nil
+      reconversionGeneration &+= 1
+      if doc == target.document, textDocumentProxy.selectedText == target.original {
+        insertDirectText(replacement)
+      }
+      updateCandidateStrip(preedit: "", candidates: [])
       return
     }
     if !isChineseMode {
@@ -15088,6 +15167,113 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     installPanel(panel)
   }
 
+  /// 空闲态回点重选：英文模式光标回到单词末尾时自动刷新纠错/补全；中文模式框选 1–4 字汉字时通过只读同音预览提供就地替换候选。
+  private func refreshReconversionCandidates() {
+    guard !hasComposition, !isInLocalMode, !isCredentialField,
+          visibleEmailSuffixes.isEmpty, nineKeyQuickSymbols.isEmpty else {
+      reconversionTarget = nil
+      return
+    }
+    if !isChineseMode {
+      reconversionTarget = nil
+      if englishCorrectionsEnabled {
+        refreshEnglishSuggestions()
+      }
+      return
+    }
+    guard inputScheme == .quanpin || inputScheme == .nineKey else {
+      reconversionTarget = nil
+      return
+    }
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    guard let selected = ReconversionPolicy.selectedHanziToReconvert(textDocumentProxy.selectedText),
+          let pinyin = ReconversionPolicy.mandarinPinyin(for: selected),
+          let request = GlideTyping.request(
+            frames: ReconversionPolicy.synthetic26Frames,
+            samples: ReconversionPolicy.syntheticSamples,
+            bilingual: false,
+            readings: [pinyin],
+            preview: true,
+            landscape: isLandscape,
+            posture: currentTouchPosture
+          ) else {
+      if reconversionTarget != nil {
+        reconversionTarget = nil
+        reconversionGeneration &+= 1
+        updateCandidateStrip(preedit: "", candidates: [])
+      }
+      return
+    }
+    reconversionGeneration &+= 1
+    let generation = reconversionGeneration
+    session.previewGlideAsync(request, maxCandidates: 9) { [weak self] preview in
+      guard let self,
+            generation == self.reconversionGeneration,
+            !self.hasComposition,
+            self.isChineseMode,
+            document == KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy),
+            self.textDocumentProxy.selectedText == selected else { return }
+      let alternatives = ReconversionPolicy.filterHomophones(
+        candidates: preview?.candidates ?? [],
+        original: selected
+      )
+      guard !alternatives.isEmpty else {
+        self.reconversionTarget = nil
+        return
+      }
+      self.reconversionTarget = (original: selected, document: document)
+      self.updateCandidateStrip(preedit: "", candidates: alternatives)
+    }
+  }
+
+  /// 打开原生文本编辑面板（方向键、行首/行尾、粘贴、退格与撤销删除）。
+  private func showTextEditPanel() {
+    closeKeyboardService()
+    closeKeyboardPicker()
+    let panel = KeyboardTextEditPanelView(
+      skin: KeyboardTheme.current,
+      canUndoDelete: undoDeleteRecord != nil
+    ) { [weak self] action in
+      self?.handleTextEditAction(action)
+    }
+    textEditPanel = panel
+    installPanel(panel)
+  }
+
+  private func handleTextEditAction(_ action: KeyboardTextEditPanelView.Action) {
+    playInputClick()
+    switch action {
+    case .moveLeft:
+      moveCursor(by: -1)
+    case .moveRight:
+      moveCursor(by: 1)
+    case .moveUp:
+      moveCursorVertically(byLines: -1)
+    case .moveDown:
+      moveCursorVertically(byLines: 1)
+    case .lineStart:
+      let offset = TextCursorEditingPolicy.lineStartOffset(
+        beforeCursor: textDocumentProxy.documentContextBeforeInput ?? "")
+      moveCursor(by: offset)
+    case .lineEnd:
+      let offset = TextCursorEditingPolicy.lineEndOffset(
+        afterCursor: textDocumentProxy.documentContextAfterInput ?? "")
+      moveCursor(by: offset)
+    case .backspace:
+      handleBackspace()
+      textEditPanel?.updateUndoAvailable(undoDeleteRecord != nil)
+    case .paste:
+      if let text = UIPasteboard.general.string, !text.isEmpty {
+        insertDirectText(text)
+      }
+    case .undoDelete:
+      performUndoDelete()
+      textEditPanel?.updateUndoAvailable(undoDeleteRecord != nil)
+    case .close:
+      closeKeyboardPicker()
+    }
+  }
+
   /// 常用语：已存储的短语，每次打开面板时在主线程之外读取，再显示在键区。点一条会在已组的内容之后发出它；「添加常用语」打开 app 的常用语页面，因为键盘只列出已存储的内容。
   private func showPhrasesPanel() {
     closeKeyboardService()
@@ -15614,6 +15800,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       panel.removeFromSuperview()
       clipboardPanel = nil
       UIAccessibility.post(notification: .layoutChanged, argument: clipboardShortcut.isHidden ? moreShortcut : clipboardShortcut)
+    }
+    if let panel = textEditPanel {
+      panel.removeFromSuperview()
+      textEditPanel = nil
+      UIAccessibility.post(notification: .layoutChanged, argument: moreShortcut)
     }
     if let picker = emojiPicker {
       picker.removeFromSuperview()
