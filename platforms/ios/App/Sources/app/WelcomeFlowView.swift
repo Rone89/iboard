@@ -62,29 +62,38 @@ struct WelcomeFlowView: View {
 
   private var topBar: some View {
     HStack {
-      Text("\(page + 1) / \(Self.pageCount)").font(.system(size: 13).monospacedDigit()).foregroundStyle(MetasequoiaTheme.sub)
+      Text("\(page + 1) / \(Self.pageCount)")
+        .font(.footnote.monospacedDigit().weight(.semibold))
+        .foregroundStyle(MetasequoiaTheme.sub)
         .accessibilityIdentifier("onboardingProgress")
       Spacer()
-      Button("跳过") { finish() }.font(.system(size: 15)).foregroundStyle(MetasequoiaTheme.accent)
+      Button("跳过") { finish() }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(MetasequoiaTheme.accent)
+        .frame(minHeight: 44)
         .accessibilityIdentifier("skipOnboardingButton")
     }
-    .frame(height: 32)
-    .padding(.horizontal, isCard ? 28 : 24).padding(.top, isCard ? 24 : 16)
+    .frame(minHeight: 44)
+    .padding(.horizontal, isCard ? 28 : 24).padding(.top, isCard ? 20 : 12)
   }
 
   private var content: some View {
     let step = steps[page]
-    // 图标、眉标、标题、正文和步骤区之间统一间隔 14pt，步骤区再往下多 6pt。步骤切换不带动画；`.id(page)` 会重建内容，让每一步都从头开始。
+    // 图标、眉标、标题、正文和步骤区之间统一间隔 14pt，全部文本支持 Dynamic Type。
     return VStack(alignment: .leading, spacing: 14) {
-      Image(systemName: step.symbol).font(.system(size: 36)).foregroundStyle(MetasequoiaTheme.accent)
-        .frame(width: 72, height: 72)
-        .background(MetasequoiaTheme.accentSoft, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .accessibilityHidden(true)
-      Text(step.kicker).font(.system(size: 13, weight: .semibold)).tracking(0.52).foregroundStyle(MetasequoiaTheme.accent)
-      // 用行距把 28pt 标题调到设计稿的 1.25 倍行高，把 15pt 正文调到 1.6 倍。
-      Text(step.title).font(.system(size: 28, weight: .bold)).lineSpacing(2)
+      if page == 0 {
+        AppMark(box: 72)
+          .shadow(color: MetasequoiaTheme.accent.opacity(0.22), radius: 14, y: 6)
+      } else {
+        Image(systemName: step.symbol).font(.title.weight(.semibold)).foregroundStyle(MetasequoiaTheme.accent)
+          .frame(width: 64, height: 64)
+          .background(MetasequoiaTheme.accentSoft, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+          .accessibilityHidden(true)
+      }
+      Text(step.kicker).font(.footnote.weight(.semibold)).tracking(0.4).foregroundStyle(MetasequoiaTheme.accent)
+      Text(step.title).font(.largeTitle.weight(.bold)).lineSpacing(2)
         .accessibilityAddTraits(.isHeader).accessibilityIdentifier("onboardingTitle")
-      Text(step.body).font(.system(size: 15)).lineSpacing(6).foregroundStyle(MetasequoiaTheme.sub)
+      Text(step.body).font(.subheadline).lineSpacing(5).foregroundStyle(MetasequoiaTheme.sub)
         .fixedSize(horizontal: false, vertical: true)
       Group {
         switch page {
@@ -94,9 +103,10 @@ struct WelcomeFlowView: View {
       }.padding(.top, 6)
       if choicesPending {
         Text("引导选择尚未保存，已保留；离开后也可在首页重试。")
-          .font(.footnote).foregroundStyle(.red)
+          .font(.footnote).foregroundStyle(MetasequoiaTheme.danger)
           .accessibilityIdentifier("onboardingPendingChoices")
         Button("重试保存") { retryChoices() }
+          .frame(minHeight: 44)
           .accessibilityIdentifier("retryOnboardingChoices")
       }
     }
@@ -107,16 +117,18 @@ struct WelcomeFlowView: View {
     VStack(alignment: .leading, spacing: 12) {
       if resourcesReady == false {
         Text("运行资源准备失败，可以重试；系统键盘配置与资源准备是独立步骤。")
-          .font(.footnote).foregroundStyle(.red)
+          .font(.footnote).foregroundStyle(MetasequoiaTheme.danger)
         Button("重试准备资源") { prepareResources() }.disabled(preparingResources)
+          .frame(minHeight: 44)
           .accessibilityIdentifier("retryOnboardingResources")
       } else if preparingResources {
         ProgressView("正在准备运行资源")
+          .font(.footnote)
       }
       card {
         VStack(alignment: .leading, spacing: 12) {
-          instruction(1, "打开「设置 → 通用 → 键盘 → 键盘」，选择「添加新键盘」里的iBoard")
-          instruction(2, "点进iBoard，打开「允许完全访问」")
+          instruction(1, "打开「设置 → 通用 → 键盘 → 键盘」，选择「添加新键盘」里的 iBoard")
+          instruction(2, "点进 iBoard，打开「允许完全访问」以启用本机音效与振动")
           instruction(3, "在输入框长按地球键，切换到 iBoard")
         }
       }
@@ -124,40 +136,43 @@ struct WelcomeFlowView: View {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
         UIApplication.shared.open(url)
       } label: {
-        Text("打开系统设置").font(.system(size: 15, weight: .semibold)).foregroundStyle(MetasequoiaTheme.accent)
-          .frame(maxWidth: .infinity).frame(height: 44)
+        Text("打开系统设置").font(.headline).foregroundStyle(MetasequoiaTheme.accent)
+          .frame(maxWidth: .infinity, minHeight: 48)
           .background(MetasequoiaTheme.accentSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .accessibilityIdentifier("openKeyboardSettingsButton")
-      .accessibilityHint("打开iBoard的系统设置页面")
+      .accessibilityHint("打开 iBoard 的系统设置页面")
     }
   }
 
   private var schemeStep: some View {
     VStack(alignment: .leading, spacing: 10) {
       ForEach(Self.schemeChoices, id: \.scheme) { choice in
+        let isSelected = scheme == choice.scheme
         Button { select(choice.scheme) } label: {
           HStack(spacing: 12) {
+            schemeGeometryBadge(for: choice.scheme, selected: isSelected)
             VStack(alignment: .leading, spacing: 2) {
-              Text(choice.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary)
+              Text(choice.title).font(.headline).foregroundStyle(.primary)
               Text(choice.scheme == .wubi ? WubiProfilePreference.Version(known: wubiProfile).onboardingDetail : choice.detail)
                 .designSubtext()
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
-            radio(selected: scheme == choice.scheme)
+            Spacer(minLength: 8)
+            radio(selected: isSelected)
           }
           .padding(.vertical, 14).padding(.horizontal, 16)
-          .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-          .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(scheme == choice.scheme ? MetasequoiaTheme.accent : .clear, lineWidth: 2))
-          .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(isSelected ? MetasequoiaTheme.accent : MetasequoiaTheme.cardStroke, lineWidth: isSelected ? 2 : 1))
+          .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("welcomeScheme_\(choice.scheme.rawValue)")
-        .accessibilityValue(scheme == choice.scheme ? "已选择" : "未选择")
-        .accessibilityAddTraits(scheme == choice.scheme ? [.isSelected] : [])
+        .accessibilityValue(isSelected ? "已选择" : "未选择")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
       }
     }
     .onAppear {
@@ -167,6 +182,22 @@ struct WelcomeFlowView: View {
       wubiProfile = WubiProfilePreference.profile
       scheme = OnboardingChoices.shared.scheme ?? InputSchemePreference.scheme
     }
+  }
+
+  /// 触感键帽几何徽章：直观区分 26 键、9 键与手写方案。
+  private func schemeGeometryBadge(for scheme: ChineseInputScheme, selected: Bool) -> some View {
+    let badgeText: String = {
+      if scheme.isMandarinNineKey { return "3×3" }
+      if scheme == .handwriting { return "手写" }
+      return "26键"
+    }()
+    return Text(badgeText)
+      .font(.caption.weight(.bold))
+      .foregroundStyle(selected ? MetasequoiaTheme.accent : MetasequoiaTheme.sub)
+      .frame(width: 48, height: 38)
+      .background(selected ? MetasequoiaTheme.accentSoft : MetasequoiaTheme.keyWell,
+                  in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .accessibilityHidden(true)
   }
 
   private var translationStep: some View {
@@ -237,10 +268,10 @@ struct WelcomeFlowView: View {
 
   private func primaryButton(_ title: String, identifier: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Text(title).font(.system(size: 17, weight: .semibold)).foregroundStyle(MetasequoiaTheme.onAccent)
-        .frame(maxWidth: .infinity).frame(height: 50)
-        .background(MetasequoiaTheme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      Text(title).font(.headline).foregroundStyle(MetasequoiaTheme.onAccent)
+        .frame(maxWidth: .infinity, minHeight: 50)
+        .background(MetasequoiaTheme.accent, in: Capsule())
+        .contentShape(Capsule())
     }
     .buttonStyle(.plain)
     .accessibilityIdentifier(identifier)
@@ -248,7 +279,11 @@ struct WelcomeFlowView: View {
 
   private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     content().padding(16).frame(maxWidth: .infinity, alignment: .leading)
-      .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+          .strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1)
+      }
   }
 
   /// 设计稿的单选圆点：选中时是 6pt 强调色圆环包着白色（浅色）或黑色（深色）圆心，未选中时是次要色的 1.5pt 圆环。
@@ -262,9 +297,9 @@ struct WelcomeFlowView: View {
 
   private func instruction(_ number: Int, _ text: String) -> some View {
     HStack(alignment: .top, spacing: 10) {
-      Text("\(number)").font(.system(size: 13, weight: .semibold)).foregroundStyle(MetasequoiaTheme.accent)
+      Text("\(number)").font(.caption.weight(.semibold)).foregroundStyle(MetasequoiaTheme.accent)
         .frame(width: 22, height: 22).background(MetasequoiaTheme.accentSoft, in: Circle())
-      Text(text).font(.system(size: 15)).fixedSize(horizontal: false, vertical: true)
+      Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true)
     }
     .accessibilityElement(children: .combine)
   }

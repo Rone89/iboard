@@ -2,61 +2,64 @@ import AudioToolbox
 import SwiftUI
 import UIKit
 
-/// 皮肤：与 Android `SkinsPage` 一样，标题下固定一排「内置 / 我的 / 社区」分类，页面打开期间记住所选分类。「内置」是设计稿里键盘缩略图的两列网格（dc.html 主题页），每个目录主题一格，下面是外观页入口；「我的」先是 AI 设计皮肤一格，再是本机皮肤库里保存的设计，下面是自定义设计器入口；「社区」直接嵌入完整的皮肤社区列表（搜索、分类、详情、评分、举报和发布）。
+/// 皮肤画廊：合并精简后失衡的「内置 / 我的」双分段为统一画廊——顶部通栏「当前生效皮肤」英雄舞台（含浅/深色实时预览切换与原生微调入口），中部为「我的皮肤」2 列网格，底部直达键盘外观与候选栏配色。
 struct SkinSettingsView: View {
-  private enum Tab: CaseIterable {
-    case builtin, mine
-
-    var title: String {
-      switch self {
-      case .builtin: "内置"
-      case .mine: "我的"
-      }
-    }
-  }
-
   @Environment(\.colorScheme) private var colorScheme
-  @State private var tab = Tab.builtin
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @AppStorage(CustomKeyboardSkinStore.key, store: KeyboardFeedbackPreference.defaults)
   private var customSkinData = Data()
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
   private var skin = GlobalThemeCatalog.defaultId
-  /// 内置分类仅保留「原生」皮肤（已移除其余内置皮肤，自定义皮肤在「我的 / 社区」管理）。
+  /// 内置分类仅保留「原生」皮肤（已移除其余内置皮肤，自定义皮肤在下方「我的皮肤」管理）。
   @State private var themeCards: [KeyboardTheme] = GlobalThemeCatalog.builtinIds.map { KeyboardTheme.resolve($0, document: nil) }
   @State private var customBase = GlobalThemeCatalog.defaultId
   /// 「键盘明暗」偏好；跟随时键盘的明暗取应用外观，与 `CandidatePreviewCard` 相同。
   @State private var keyboardStyle = UIUserInterfaceStyle.unspecified
   @State private var savedDesigns = CustomSkinLibrary.designs.count
   @State private var skinSaveFailed = false
-  /// 本地皮肤库（「我的」分类列出的设计）。
+  /// 本地皮肤库（「我的皮肤」列出的设计）。
   @State private var library: [SavedKeyboardSkin] = CustomSkinLibrary.designs
-  /// 在「我的」分类长按皮肤进入原生参数定制页时选中的皮肤项。
+  /// 长按皮肤进入原生参数定制页时选中的皮肤项。
   @State private var editingNativeSkin: SavedKeyboardSkin? = nil
-  /// 缩略图画用户正在用的那一类键盘（`KeyboardPreviewFace`）：九键一族连同笔画画九宫格外框，14/18 键画字母格，与 Android `SkinsPage` 相同；共享文档读回来之前按 App Group 镜像画。
+  /// 缩略图画用户正在用的那一类键盘（`KeyboardPreviewFace`）。
   @State private var previewFace = KeyboardPreviewFace.mirrored
+  /// 舞台上就地预览浅色或深色键盘；nil 时跟随当前系统外观。
+  @State private var previewDarkOverride: Bool? = nil
 
   private static let columns = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
   /// 设计稿中的键盘缩略图是 390 × 292。
   private static let tileAspect: CGFloat = 390 / 292
 
-  var body: some View {
-    Group {
-      switch tab {
-      case .builtin: builtinTab
-      case .mine: mineTab
-      }
+  private var previewDark: Bool { previewDarkOverride ?? (colorScheme == .dark) }
+  private var nativeTheme: KeyboardTheme { themeCards.first ?? KeyboardTheme.resolve(GlobalThemeCatalog.nativeId, document: nil) }
+  private var isNativeActive: Bool { GlobalThemeCatalog.effectiveId(skin, dark: keyboardDark) == GlobalThemeCatalog.nativeId }
+  private var activeSkinTheme: KeyboardTheme {
+    if let active = activeDesign { return .designed(active) }
+    return nativeTheme
+  }
+  private var activeSkinTitle: String {
+    if let active = activeDesign {
+      return library.first { $0.design == active }?.name ?? "自定义皮肤"
     }
-    .designPinnedSegments {
-      DesignSegmentedControl(items: Tab.allCases.map { ($0.title, $0) }, selection: $tab, style: .rounded,
-                             identifierPrefix: "skinTab")
-        .padding(.horizontal, 16).padding(.vertical, 8)
+    return "原生 · Liquid Glass"
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 24) {
+        activeHeroStage
+        saveFailure
+        mySkinsSection
+        appearanceSection
+      }
+      .padding(.horizontal, 16)
+      .padding(.top, 12)
+      .padding(.bottom, 32)
     }
     .designCanvasBackground()
     .navigationTitle("皮肤")
     .navigationBarTitleDisplayMode(.inline)
     .reloadOnAppearAndActive({ reloadLibrary(); reloadThemes() })
-    // 在「社区」里刚获取的皮肤，切到「我的」时就要列出来。
-    .onChange(of: tab) { reloadLibrary() }
     .navigationDestination(item: $editingNativeSkin) { item in
       NativeSkinStudioView(editingSkin: item) {
         reloadLibrary()
@@ -65,98 +68,196 @@ struct SkinSettingsView: View {
     }
   }
 
-  // MARK: - 分类
+  // MARK: - 当前生效皮肤英雄舞台
 
-  private var builtinTab: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 28) {
-        VStack(alignment: .leading, spacing: 7) {
-          LazyVGrid(columns: Self.columns, spacing: 18) {
-            // 只列键盘当前明暗下的主题：浅色键盘不提供深色主题，反之亦然。
-            ForEach(themeCards.filter { GlobalThemeCatalog.fits($0.id, dark: keyboardDark) }, id: \.id) { themeTile($0) }
-          }
-          .padding(4)
-          saveFailure
+  private var activeHeroStage: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(activeSkinTitle)
+            .font(.headline)
+            .foregroundStyle(.primary)
+          Text(isNativeActive ? "当前生效 · 自动透出系统液态玻璃底板" : "当前生效 · 我的自定义方案")
+            .font(.caption)
+            .foregroundStyle(MetasequoiaTheme.sub)
         }
-        DesignGroup {
-          NavigationLink(destination: NativeSkinStudioView {
-            reloadLibrary()
-            reloadThemes()
-            tab = .mine
-          }) {
-            DesignNavRowLabel(
-              title: "基于原生定制新皮肤",
-              info: "在原生皮肤基础上调整按键透明度、圆角、行距、高度与候选栏效果，保存为独立新皮肤。",
-              symbol: "slider.horizontal.3"
-            )
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("nativeSkinStudioLink")
-          DesignDivider()
-          NavigationLink(destination: SkinAppearanceSettingsView()) {
-            DesignNavRowLabel(title: "明暗与候选颜色")
-          }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("skinAppearanceLink")
-        }
-      }
-      .padding(.horizontal, 16)
-      .padding(.top, 8)
-      .padding(.bottom, 32)
-    }
-  }
-
-  private var mineTab: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 28) {
-        VStack(alignment: .leading, spacing: 7) {
-          let active = activeDesign
-          if !library.isEmpty {
-            LazyVGrid(columns: Self.columns, spacing: 18) {
-              ForEach(library) { designTile($0, active: active) }
-            }
-            .padding(4)
+        Spacer(minLength: 8)
+        Button {
+          if reduceMotion {
+            previewDarkOverride = !previewDark
           } else {
-            Text("还没有保存的皮肤。可基于原生皮肤定制，或自由设计我的皮肤。")
-              .font(.system(size: 14)).foregroundStyle(MetasequoiaTheme.sub)
-              .padding(.horizontal, 20)
-              .accessibilityIdentifier("savedSkinsEmpty")
+            withAnimation(.easeInOut(duration: 0.2)) { previewDarkOverride = !previewDark }
           }
-          saveFailure
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: previewDark ? "moon.fill" : "sun.max.fill")
+              .font(.caption)
+            Text(previewDark ? "深色预览" : "浅色预览")
+              .font(.caption.weight(.semibold))
+          }
+          .foregroundStyle(.primary)
+          .padding(.horizontal, 10)
+          .frame(minHeight: 32)
+          .background(MetasequoiaTheme.keyWell, in: Capsule())
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
         }
-        DesignGroup {
-          NavigationLink(destination: NativeSkinStudioView {
-            reloadLibrary()
-            reloadThemes()
-          }) {
-            DesignNavRowLabel(
-              title: "基于原生定制新皮肤",
-              info: "在原生皮肤基础上调整按键透明度、圆角、行距、高度与候选栏效果，保存为独立新皮肤。",
-              symbol: "slider.horizontal.3"
-            )
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换浅色与深色皮肤预览")
+      }
+
+      ZStack {
+        LinearGradient(
+          colors: previewDark
+            ? [Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255), Color(red: 30 / 255, green: 41 / 255, blue: 59 / 255)]
+            : [Color(red: 219 / 255, green: 234 / 255, blue: 254 / 255), Color(red: 239 / 255, green: 246 / 255, blue: 255 / 255)],
+          startPoint: .topLeading,
+          endPoint: .bottomTrailing
+        )
+        tilePreview(skin: activeSkinTheme)
+          .id(isNativeActive ? Data() : customSkinData)
+          .environment(\.colorScheme, previewDark ? .dark : .light)
+          .padding(8)
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(MetasequoiaTheme.hair, lineWidth: 0.5)
+      }
+
+      HStack(spacing: 10) {
+        NavigationLink(destination: NativeSkinStudioView {
+          reloadLibrary()
+          reloadThemes()
+        }) {
+          HStack(spacing: 6) {
+            Image(systemName: "slider.horizontal.3").font(.subheadline.weight(.semibold))
+            Text("微调原生皮肤").font(.subheadline.weight(.semibold))
           }
-          .buttonStyle(PressFillButtonStyle())
-          .accessibilityIdentifier("mineNativeSkinStudioLink")
-          DesignDivider()
+          .foregroundStyle(MetasequoiaTheme.onAccent)
+          .frame(maxWidth: .infinity, minHeight: 44)
+          .background(MetasequoiaTheme.accent, in: Capsule())
+          .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("nativeSkinStudioLink")
+
+        if !isNativeActive {
+          Button {
+            skinSaveFailed = !GlobalThemePreference.save(GlobalThemeCatalog.nativeId)
+            if !skinSaveFailed { reloadThemes() }
+          } label: {
+            Text("用回原生")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.primary)
+              .padding(.horizontal, 16)
+              .frame(minHeight: 44)
+              .background(MetasequoiaTheme.keyWell, in: Capsule())
+              .contentShape(Capsule())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("skin_native")
+        } else {
           NavigationLink(destination: CustomSkinEditorView()) {
-            DesignNavRowLabel(title: "设计我的皮肤",
-                              subtitle: savedDesigns == 0 ? "还没有命名保存的方案" : "本机保存了 \(savedDesigns) 套方案")
+            Text("自由创作")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.primary)
+              .padding(.horizontal, 16)
+              .frame(minHeight: 44)
+              .background(MetasequoiaTheme.keyWell, in: Capsule())
+              .contentShape(Capsule())
           }
-          .buttonStyle(PressFillButtonStyle())
+          .buttonStyle(.plain)
           .accessibilityIdentifier("customSkinEditorLink")
         }
       }
+    }
+    .padding(14)
+    .background(MetasequoiaTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .overlay {
+      RoundedRectangle(cornerRadius: 20, style: .continuous)
+        .strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1)
+    }
+  }
+
+  // MARK: - 我的皮肤
+
+  private var mySkinsSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        SettingsGroupHeader(title: "我的皮肤")
+        Spacer()
+        if savedDesigns > 0 {
+          Text("长按可编辑或删除")
+            .font(.caption)
+            .foregroundStyle(MetasequoiaTheme.sub)
+        }
+      }
       .padding(.horizontal, 16)
-      .padding(.top, 8)
-      .padding(.bottom, 32)
+
+      if !library.isEmpty {
+        let active = activeDesign
+        LazyVGrid(columns: Self.columns, spacing: 16) {
+          ForEach(library) { designTile($0, active: active) }
+        }
+        .padding(.horizontal, 4)
+      } else {
+        DesignCard {
+          VStack(alignment: .leading, spacing: 10) {
+            Text("还没有保存的自定义皮肤")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(.primary)
+              .accessibilityIdentifier("savedSkinsEmpty")
+            Text("可点上方「微调原生皮肤」调整透明度、圆角与间距，或进入自由编辑器配色与设背景图。")
+              .designSubtext()
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .padding(16)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+    }
+  }
+
+  private var appearanceSection: some View {
+    DesignGroup(title: "外观与配色") {
+      if !isNativeActive {
+        NavigationLink(destination: CustomSkinEditorView()) {
+          DesignNavRowLabel(
+            title: "自由创作皮肤",
+            subtitle: savedDesigns == 0 ? "还没有命名保存的方案" : "本机保存了 \(savedDesigns) 套方案",
+            symbol: "paintbrush.pointed"
+          )
+        }
+        .buttonStyle(PressFillButtonStyle())
+        .accessibilityIdentifier("customSkinEditorLink")
+        DesignDivider()
+      }
+      NavigationLink(destination: SkinAppearanceSettingsView()) {
+        DesignNavRowLabel(
+          title: "键盘外观与候选颜色",
+          value: keyboardAppearanceSummary,
+          symbol: "circle.lefthalf.filled"
+        )
+      }
+      .buttonStyle(PressFillButtonStyle())
+      .accessibilityIdentifier("skinAppearanceLink")
+    }
+  }
+
+  private var keyboardAppearanceSummary: String {
+    switch keyboardStyle {
+    case .light: "浅色"
+    case .dark: "深色"
+    default: "跟随系统"
     }
   }
 
   @ViewBuilder private var saveFailure: some View {
     if skinSaveFailed {
       Text("主题没有保存，键盘可能正在写入同一份设置，请再试一次。")
-        .font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.danger)
-        .padding(.horizontal, 20)
+        .font(.footnote).foregroundStyle(MetasequoiaTheme.danger)
+        .padding(.horizontal, 16)
     }
   }
 
@@ -234,8 +335,8 @@ struct SkinSettingsView: View {
           }
         }
       HStack(spacing: 4) {
-        if selected { Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)) }
-        Text(title).font(.system(size: 15, weight: selected ? .semibold : .regular)).lineLimit(1)
+        if selected { Image(systemName: "checkmark").font(.footnote.weight(.semibold)) }
+        Text(title).font(.subheadline.weight(selected ? .semibold : .regular)).lineLimit(1)
       }
       .foregroundStyle(selected ? MetasequoiaTheme.accent : Color.primary)
     }

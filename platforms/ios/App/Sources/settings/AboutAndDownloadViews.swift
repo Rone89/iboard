@@ -61,7 +61,7 @@ struct AboutView: View {
     let resolved = AppThemePalette.resolved(dark: false)
     let id = resolved?.id ?? AppThemePalette.selectedID
     let entry = appThemeCatalog.first { $0.id == id }
-    if entry?.seasonal ?? (id == AppThemePalette.defaultID), let season = resolved?.season {
+    if entry?.seasonal ?? (id == AppThemePalette.sijiID), let season = resolved?.season {
       return "四季 · " + AppThemePalette.seasonTitle(season)
     }
     return entry?.title
@@ -69,8 +69,9 @@ struct AboutView: View {
 
   private var appThemeOptions: [DesignOption<String>] {
     appThemeCatalog.map { entry in
-      DesignOption(title: entry.seasonal ? entry.title + "（自动）" : entry.title, value: entry.id,
-                   identifier: "appTheme_\(entry.id)")
+      let label = entry.id == AppThemePalette.opticalID ? entry.title + "（默认）"
+        : entry.seasonal ? entry.title + "（自动）" : entry.title
+      return DesignOption(title: label, value: entry.id, identifier: "appTheme_\(entry.id)")
     }
   }
 
@@ -132,7 +133,7 @@ struct AboutView: View {
           }
         }
         Text("© 2026 iBoard · 输入内容默认只在本机处理")
-          .font(.system(size: 12)).foregroundStyle(MetasequoiaTheme.sub)
+          .font(.caption).foregroundStyle(MetasequoiaTheme.sub)
           .multilineTextAlignment(.center)
       }
       .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 28)
@@ -141,7 +142,8 @@ struct AboutView: View {
     }
     .designCanvasBackground()
     .navigationTitle("关于").navigationBarTitleDisplayMode(.inline)
-    .designOptionSheet(isPresented: $showsAppTheme, title: "应用主题", message: "四季会随季节自动更换配色",
+    .designOptionSheet(isPresented: $showsAppTheme, title: "应用主题",
+                       message: "默认使用与图标一致的原生蓝玻，也可切换水杉四季随月份变色",
                        options: appThemeOptions, selected: AppThemePalette.selectedID) { id in
       AppThemePalette.select(id)
     }
@@ -169,7 +171,7 @@ struct AboutView: View {
   private var hero: some View {
     VStack(spacing: 0) {
       AppMark(box: 116)
-      Text("iBoard").font(.system(size: 22, weight: .bold)).padding(.top, 16)
+      Text("iBoard").font(.title2.weight(.bold)).padding(.top, 16)
       Text(version).designSubtext()
         .padding(.top, 6)
         .accessibilityIdentifier("aboutAppVersion")
@@ -190,7 +192,7 @@ struct AboutView: View {
     case .idle: DesignPillLabel(title: "检查更新", style: .filled, size: .page)
     case .checking: DesignPillLabel(title: "正在检查…", style: .filled, size: .page).opacity(0.7)
     case .latest:
-      Text("✓ 已是最新版本").font(.system(size: 13, weight: .semibold)).foregroundStyle(MetasequoiaTheme.accent)
+      Text("✓ 已是最新版本").font(.footnote.weight(.semibold)).foregroundStyle(MetasequoiaTheme.accent)
         .padding(.vertical, 6)
     case .available: DesignPillLabel(title: "有新版本 ›", style: .filled, size: .page)
     }
