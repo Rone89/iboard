@@ -1070,6 +1070,17 @@ impl InputSession {
         english
     }
 
+    /// 提取上文末尾最多两个英文单词 `(prev2, prev)`，供独立英文滑行二元/三元上下文重排使用。
+    fn trailing_english_context_words(context: &str) -> (Option<&str>, Option<&str>) {
+        let mut iter = context
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '\''))
+            .filter(|tok| !tok.is_empty() && tok.bytes().any(|b| b.is_ascii_alphabetic()))
+            .rev();
+        let prev = iter.next();
+        let prev2 = iter.next();
+        (prev2, prev)
+    }
+
     /// 只读独立纯英文 26 键滑行解码（供英文键盘模式实时预览与抬手直出候选，绝不改动中文会话组字状态）。
     pub(super) fn decode_standalone_english_glide(
         &mut self,
@@ -1082,6 +1093,21 @@ impl InputSession {
         let mut english = self.decode_english_words(&matcher, mode);
         if english.is_empty() {
             return None;
+        }
+        // 叠加轻量英文二元/三元上下文重排（零外部分配与模型开销），精准消歧近邻滑行词（如 `thank you/your`、`come from/form`）。
+        let context = self.engine.rescoring_context().trim();
+        let (prev2, prev) = Self::trailing_english_context_words(context);
+        if prev.is_some() {
+            for (_, row, cost) in &mut english {
+                let bonus = crate::dictionary::english::context_lm::english_context_bonus(
+                    prev,
+                    prev2,
+                    row.word.as_ref(),
+                );
+                if bonus > 0.0 {
+                    *cost -= (bonus as f32 * 0.42).min(1.80);
+                }
+            }
         }
         english.sort_by(|a, b| {
             a.2.total_cmp(&b.2)

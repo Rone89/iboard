@@ -3067,8 +3067,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 异步 GlideBeam/英文滑行解码代次，防止键盘收起或新输入到来后过期的异步结果覆盖当前会话。
   private var glideDecodeGeneration: UInt64 = 0
-  /// 纯英文 26 键滑行刚上屏的词与文档身份，供点击候选栏备选词时就地替换（支持缩略词与关闭自动纠错场景）。
-  private var lastEnglishGlideWord: (word: String, document: UUID?)?
+  /// 纯英文 26 键滑行刚上屏的词、是否附带自动前置空格及文档身份，供点击候选栏备选词替换并延续一键退格整词撤回。
+  private var lastEnglishGlideWord: (word: String, leadingSpace: Bool, document: UUID?)?
 
   /// 为 GlideBeam 外部引擎叠加当前姿态（竖屏/横屏）学到的个人键心偏移：
   /// 优先采用 Rust `GlideKeyCalibrator` 学到的滑行专用偏移（与内置滑行引擎完全同源），尚未起效时退回点按 `touchOffsetTrainer` 补偿，并限幅在 ±0.35 键宽/键高内避免过偏。
@@ -3237,7 +3237,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     recordNineKeyGlideUndo(snapshot)
   }
 
-  /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。
+  /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持上文二元/三元语境重排、智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。
   private func typeEnglishGlide(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
     guard englishGlideArmed,
           let request = GlideTyping.request(
@@ -3250,6 +3250,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       stopGlideLivePreview()
       return
     }
+    syncSurroundingContext()
     if asynchronousInputEnabled {
       glideDecodeGeneration &+= 1
       let generation = glideDecodeGeneration
@@ -3314,14 +3315,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       text: writtenText,
       stillComposing: false,
       document: document)
-    lastEnglishGlideWord = (committedWord, document)
+    lastEnglishGlideWord = (committedWord, needsLeadingSpace, document)
     englishSuggestionPrefix = committedWord
     englishSuggestionDocument = document
     englishSuggestionCorrected = false
     updateCandidateStrip(preedit: "", candidates: alternatives)
   }
 
-  /// 点击纯英文滑行候选栏中的备选词，就地替换刚滑入的英文词。
+  /// 点击纯英文滑行候选栏中的备选词，就地替换刚滑入的英文词，并保留单键 ⌫ 整词撤回能力。
   private func useEnglishGlideCandidate(at index: Int) -> Bool {
     guard let tracked = lastEnglishGlideWord else { return false }
     lastEnglishGlideWord = nil
@@ -3335,6 +3336,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if chosen != tracked.word {
       for _ in 0..<tracked.word.count { deleteOwnBackward() }
       insertDirectText(chosen)
+      // 备选词替换后继续保留滑后单键 ⌫ 整词撤回（含原本自动补入的前置空格）。
+      let replacedText = (tracked.leadingSpace ? " " : "") + chosen
+      glideUndoTracker.markGlideDecoded()
+      glideUndoTracker.recordCommittedIfFromGlide(
+        text: replacedText,
+        stillComposing: false,
+        document: tracked.document)
     }
     updateCandidateStrip(preedit: "", candidates: [])
     return true

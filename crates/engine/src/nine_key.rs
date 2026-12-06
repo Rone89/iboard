@@ -13,6 +13,7 @@ mod glide_stream;
 mod glide_user_words;
 mod grid_helpcode;
 mod syllable_edit;
+mod tap_adapt;
 mod tap_touch;
 
 pub(crate) use glide::is_nine_key_geometry;
@@ -506,12 +507,19 @@ pub struct NineKeySession {
     tap_neighbors: Vec<Option<tap_touch::TapNeighbor>>,
     /// 当前组字会话中是否收到过触屏落点（用于门控相邻倒序与重复键去抖，确保无触点桌面/回归路径零改动）。
     has_tap_touch: bool,
+    /// 九键点按个人误触习惯矩阵（按需懒加载，仅存 `2..=9` 脱敏计数）。
+    tap_adapt: Option<tap_adapt::NineKeyTapAdapt>,
+    /// 最近一次退格删掉的未锁定数字及其位置 `(wrong_digit, pos)`，用于识别紧接着的同位邻键改按。
+    last_backspaced_digit: Option<(u8, usize)>,
 }
 
 impl Drop for NineKeySession {
     fn drop(&mut self) {
         if let Some(cal) = self.glide_calibrator.as_mut() {
             cal.save_if_dirty(&self.paths.user("nine_key_glide_calibration.json"));
+        }
+        if let Some(adapt) = self.tap_adapt.as_mut() {
+            adapt.save_if_dirty(&self.paths.user(tap_adapt::TAP_ADAPT_FILE));
         }
     }
 }
@@ -665,6 +673,8 @@ impl NineKeySession {
             glide_preview_cache: glide_stream::NineKeyPreviewCache::default(),
             tap_neighbors: Vec::new(),
             has_tap_touch: false,
+            tap_adapt: None,
+            last_backspaced_digit: None,
         }
     }
 
@@ -921,13 +931,43 @@ impl NineKeySession {
         } else if prev_auto_split.is_some_and(|s| s < caret) && caret == self.digits.len() {
             self.auto_glide_split = prev_auto_split;
         }
+        // 若用户刚退格删掉同位置数字 `wrong` 并紧接着改按相邻九键 `digit`，记录脱敏个人误触习惯。
+        if let Some((wrong_digit, deleted_pos)) = self.last_backspaced_digit.take() {
+            if self.learning
+                && self.grid == KeyGrid::NineKey
+                && !self.english_only
+                && self.pinyin
+                && self.strokes.is_empty()
+                && deleted_pos == caret
+            {
+                let path = self.paths.user(tap_adapt::TAP_ADAPT_FILE);
+                let adapt = self
+                    .tap_adapt
+                    .get_or_insert_with(|| tap_adapt::NineKeyTapAdapt::load(&path));
+                if adapt.observe_correction(wrong_digit, digit) {
+                    adapt.save_if_dirty(&path);
+                }
+            }
+        }
         self.digits.insert(caret, char::from(digit));
         if touch.is_some() {
             self.has_tap_touch = true;
         }
-        let grazed = (self.grid == KeyGrid::NineKey)
+        let mut grazed = (self.grid == KeyGrid::NineKey)
             .then(|| touch.and_then(|t| tap_touch::detect_grazed_neighbor(digit, t)))
             .flatten();
+        if let Some(ref mut neighbor) = grazed {
+            if self.learning {
+                let path = self.paths.user(tap_adapt::TAP_ADAPT_FILE);
+                let adapt = self
+                    .tap_adapt
+                    .get_or_insert_with(|| tap_adapt::NineKeyTapAdapt::load(&path));
+                let boost = adapt.confidence_boost(neighbor.digit, neighbor.alt_digit);
+                if boost > 0.0 {
+                    neighbor.confidence = (neighbor.confidence + boost).min(1.0);
+                }
+            }
+        }
         if self.tap_neighbors.len() + 1 == self.digits.len() && caret <= self.tap_neighbors.len() {
             self.tap_neighbors.insert(caret, grazed);
         } else {
@@ -1644,6 +1684,13 @@ impl NineKeySession {
                     self.splits.remove(at);
                 } else if caret > 0 {
                     let prev_auto_split = self.auto_glide_split;
+                    let deleted_digit = self.digits.as_bytes().get(caret - 1).copied();
+                    let was_tap_digit = self.grid == KeyGrid::NineKey
+                        && !self.english_only
+                        && self.pinyin
+                        && self.strokes.is_empty()
+                        && self.active_glide_stroke.is_none()
+                        && caret > self.locked_length();
                     if self.digits.len() == 1 {
                         if let Some(stroke) = self.active_glide_stroke.take() {
                             rejected_candidate = Some((stroke.top_word, stroke.top_reading));
@@ -1651,6 +1698,11 @@ impl NineKeySession {
                     }
                     self.remove_digit(caret - 1);
                     self.set_caret(caret - 1);
+                    self.last_backspaced_digit = if was_tap_digit {
+                        deleted_digit.map(|d| (d, caret - 1))
+                    } else {
+                        None
+                    };
                     if at_end && prev_auto_split == Some(caret - 1) {
                         if let Some(pos) = self.splits.iter().position(|&s| s == caret - 1) {
                             self.splits.remove(pos);
@@ -1682,6 +1734,7 @@ impl NineKeySession {
                     _ => self.digits.len(),
                 };
                 self.set_caret(target);
+                self.last_backspaced_digit = None;
                 return KeyResult::handled();
             }
             _ => return KeyResult::unhandled(),

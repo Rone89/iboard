@@ -329,6 +329,35 @@ impl NineKeySession {
 
         let mut swaps = collect_graze_swaps(tail_digits, tail_neighbors);
         if self.has_tap_touch && raw_full_weight.is_none() {
+            // 若用户存在显著个人误触习惯（同位删改 >= 3 次且占优），主串无真实词库整词时补充最多 2 条脱敏习惯替代。
+            if self.learning {
+                let path = self.paths.user(super::tap_adapt::TAP_ADAPT_FILE);
+                let adapt = self
+                    .tap_adapt
+                    .get_or_insert_with(|| super::tap_adapt::NineKeyTapAdapt::load(&path));
+                let mut habit_added = 0usize;
+                let tail_bytes = tail_digits.as_bytes();
+                for (pos, &digit) in tail_bytes.iter().enumerate() {
+                    if habit_added >= 2 {
+                        break;
+                    }
+                    let Some((alt_digit, conf)) = adapt.preferred_alt(digit) else {
+                        continue;
+                    };
+                    let mut bytes = tail_bytes.to_vec();
+                    bytes[pos] = alt_digit;
+                    if let Ok(alt) = String::from_utf8(bytes) {
+                        if !swaps.iter().any(|c| c.alt_digits == alt) {
+                            swaps.push(DigitSwapCandidate {
+                                alt_digits: alt,
+                                confidence: conf,
+                                kind: SwapKind::Graze,
+                            });
+                            habit_added += 1;
+                        }
+                    }
+                }
+            }
             let structural = collect_structural_swaps(tail_digits, &swaps);
             swaps.extend(structural);
         }
@@ -788,5 +817,67 @@ mod tests {
             session.character_with_touch(d, None);
         }
         assert!(!session.candidates.iter().any(|c| c.word.as_ref() == "你好"));
+    }
+
+    #[test]
+    fn nine_key_tap_adapt_learns_repeated_adjacent_backspace_correction_and_rescues_word() {
+        let (_dir, paths) = test_paths_with_sql(
+            "CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',600000);",
+        );
+        // 关闭学习（learning = false）时绝不记录个人误触习惯。
+        let mut no_learn = NineKeySession::new(
+            &paths,
+            false,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            true,
+            false,
+        );
+        for _ in 0..3 {
+            no_learn.character_with_touch(b'5', Some(make_touch(0.0, 0.0)));
+            no_learn.command(crate::types::Command::Backspace);
+            no_learn.character_with_touch(b'6', Some(make_touch(0.0, 0.0)));
+            no_learn.command(crate::types::Command::Cancel);
+        }
+        for &d in b"54426" {
+            no_learn.character_with_touch(d, Some(make_touch(0.0, 0.0)));
+        }
+        assert!(!no_learn.candidates.iter().any(|c| c.word.as_ref() == "你好"));
+
+        // 开启学习（learning = true）后，连续 3 次在首位误按 `5` -> 退格 -> 改按相邻键 `6`，建立 `5 -> 6` 个人误触习惯。
+        let mut session = NineKeySession::new(
+            &paths,
+            true,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            true,
+            false,
+        );
+        for _ in 0..3 {
+            session.character_with_touch(b'5', Some(make_touch(0.0, 0.0)));
+            session.command(crate::types::Command::Backspace);
+            session.character_with_touch(b'6', Some(make_touch(0.0, 0.0)));
+            session.command(crate::types::Command::Cancel);
+        }
+        // 56% 键心区本身仍严格不生成外圈擦边邻键。
+        assert!(detect_grazed_neighbor(b'5', make_touch(0.10, 0.0)).is_none());
+
+        // 随后在触屏模式下误输 `54426`（主串无词典整词），依靠学习到的 `5 -> 6` 习惯救回「你好」。
+        for &d in b"54426" {
+            session.character_with_touch(d, Some(make_touch(0.0, 0.0)));
+        }
+        assert!(
+            session.candidates.iter().take(2).any(|c| c.word.as_ref() == "你好"),
+            "已学习的 5->6 习惯应在主串失配时救回「你好」，实际: {:?}",
+            session
+                .candidates
+                .iter()
+                .take(4)
+                .map(|c| c.word.as_ref())
+                .collect::<Vec<_>>()
+        );
     }
 }

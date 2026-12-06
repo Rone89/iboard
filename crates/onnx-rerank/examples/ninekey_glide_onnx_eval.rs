@@ -247,6 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut top10 = 0usize;
     let mut commit_ms = Vec::new();
     let mut preview_ms = Vec::new();
+    let print_daily_misses = std::env::var_os("PRINT_DAILY_MISSES").is_some();
+    let mut daily_misses = Vec::new();
     for &(reading, expected) in DAILY_WORDS {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -264,6 +266,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             top1 += 1;
+        } else if print_daily_misses {
+            let top5: Vec<&str> = snap.candidates.iter().take(5).map(String::as_str).collect();
+            daily_misses.push(format!("{reading} ({expected}): got={top5:?} (rank={rank:?})"));
         }
         if rank.is_some_and(|r| r < 3) {
             top3 += 1;
@@ -282,6 +287,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         percentile(&commit_ms, 0.50), percentile(&commit_ms, 0.95),
         percentile(&preview_ms, 0.50), percentile(&preview_ms, 0.95),
     );
+    for m in &daily_misses {
+        println!("  daily miss: {m}");
+    }
 
     // 2. Context/24 (模拟 iOS onBegan 预热上文 KV-cache)
     let mut ctx_top1 = 0usize;

@@ -1862,15 +1862,31 @@ pub(super) fn rank_joint_nine_key_candidates(
             0.0
         };
         let is_fuzzy = extras.fuzzy_flags.get(idx).copied().unwrap_or(false);
+        // 零上文起句（无前文语境加成）时，以纯结构/语气助词起头的多字后缀词（如「的时候」「的话」「的人」「的是」）
+        // 几乎不会作为独立句首输入；仅限绝非实词首字的纯助词（排除「地/得/过」等兼类实词如「地址」「得到」「过去」），
+        // 取消其多音节加分并施加句首罚分，有前文时零影响。
+        let is_bos_particle_phrase = context_bonuses.is_empty()
+            && item.word.chars().count() >= 2
+            && matches!(
+                item.word.chars().next(),
+                Some('的' | '了' | '着' | '吗' | '呢' | '吧' | '啊' | '呀')
+            );
+        let effective_phrase_bonus = if is_bos_particle_phrase {
+            0.0
+        } else {
+            phrase_bonus
+        };
+        let bos_particle_pen = if is_bos_particle_phrase { 1.15 } else { 0.0 };
         let lm_scale = if extras.lm_scale > 0.0 && extras.lm_scale.is_finite() {
             extras.lm_scale.clamp(0.82, 1.20)
         } else {
             1.0
         };
         let joint_score = item.geom_cost
-            + (rel_freq - phrase_bonus - ctx_bonus) * lm_scale
+            + (rel_freq - effective_phrase_bonus - ctx_bonus) * lm_scale
             - personal_bonus
-            + rejected_pen;
+            + rejected_pen
+            + bos_particle_pen;
         let replace = match best_by_word.get(item.word) {
             None => true,
             Some(existing) => joint_score < existing.joint_score,

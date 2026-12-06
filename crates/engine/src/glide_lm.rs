@@ -22,7 +22,7 @@ pub(crate) const PMI_UNCOND_FLOOR: f32 = -6.2;
 /// 单笔语境消歧的 PMI 相对差值权重与封顶。
 pub(crate) const NEURAL_PMI_WEIGHT: f32 = 1.18;
 pub(crate) const NEURAL_PMI_MAX_PEN: f32 = 3.80;
-/// 多笔连滑整句流畅度（每字平均对数概率差 × 字长补偿）权重与封顶。
+/// 多笔连滑整句流畅度（每字平均对数概率差 × 句长补偿）权重与封顶。
 pub(crate) const NEURAL_SENTENCE_WEIGHT: f32 = 1.35;
 pub(crate) const NEURAL_SENTENCE_MAX_PEN: f32 = 5.20;
 /// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）支持的打分池上限：共享前缀只算一次，扩容到 20 槽开销极低且显著减少长句截断。
@@ -195,9 +195,10 @@ pub(crate) fn score_neural_penalties(
     } else if !has_context && leader_chars <= 2 {
         (0.32, 1.20)
     } else {
+        // 长句单字差异会被逐字平均稀释 1/N，按 N^0.50 温和补偿使 5–6 字长句维持语义分辨力，同时护住几何首位。
         let len_gain = ((leader_chars.max(2) as f32) / 2.5)
-            .powf(0.45)
-            .clamp(1.0, 1.50);
+            .powf(0.50)
+            .clamp(1.0, 1.62);
         (NEURAL_SENTENCE_WEIGHT * len_gain, NEURAL_SENTENCE_MAX_PEN)
     };
 
