@@ -378,6 +378,23 @@ impl ProviderRegistry {
             })
     }
 
+    /// 复用已有全拼词网格将完整拼音音节解码为汉字串（供句中中英混拼零额外词库开销调用）。
+    pub fn quanpin_convert_syllables(&mut self, syllables: &[String]) -> Option<String> {
+        if syllables.is_empty() {
+            return None;
+        }
+        let quanpin = self.quanpin.as_mut()?;
+        let spans = quanpin.convert_pinned(syllables, &[]);
+        if spans.first().is_some_and(|span| span.start == 0)
+            && spans.last().is_some_and(|span| span.end == syllables.len())
+            && spans.windows(2).all(|pair| pair[0].end == pair[1].start)
+        {
+            Some(spans.into_iter().map(|span| span.word).collect())
+        } else {
+            None
+        }
+    }
+
     /// 按起手字母借用全拼滑行高频词表缓存。
     pub fn with_quanpin_glide_lexicon(
         &self,

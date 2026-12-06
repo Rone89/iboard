@@ -2,6 +2,7 @@
 
 pub mod correction_gate;
 pub(crate) mod cross_syllable;
+pub(crate) mod inline_english;
 pub mod dictionary;
 pub mod engine;
 #[cfg(test)]

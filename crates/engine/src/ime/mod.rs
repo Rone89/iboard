@@ -771,6 +771,11 @@ impl ImeSession {
             .quanpin_exact_rows_for_keys(keys, per_key_limit)
     }
 
+    /// 复用当前全拼词网格将一组完整拼音音节转为汉字串（句中中英混拼使用）。
+    pub fn quanpin_convert_syllables(&mut self, syllables: &[String]) -> Option<String> {
+        self.registry.quanpin_convert_syllables(syllables)
+    }
+
     /// 当前挂载的宿主共享整句打分器（如 iOS ONNX 模型），供 26 键滑行零额外内存复用。
     pub fn sentence_scorer(&self) -> Option<&dyn crate::ordering::SentenceScorer> {
         self.sentence_scorer.0.as_deref()

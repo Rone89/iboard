@@ -24,6 +24,12 @@ enum KeyboardLayoutPreference {
   static let spaceCursorSensitivityKey = "keyboard.gesture.spaceCursorSensitivity"
   static let boardSwipeDismissKey = "keyboard.gesture.boardSwipeDismiss"
   static let spaceSwipeCandidateKey = "keyboard.gesture.spaceSwipeCandidate"
+  /// 跨次上屏中英文边界自动空格（默认关闭，不改变现有默认手感）。
+  static let autoSpaceCjkLatinKey = "keyboard.autoSpaceCjkLatin"
+  static var autoSpaceCjkLatin: Bool {
+    get { defaults.object(forKey: autoSpaceCjkLatinKey) as? Bool ?? false }
+    set { defaults.set(newValue, forKey: autoSpaceCjkLatinKey) }
+  }
   /// 新增本机触控增强项的偏好键列表，供「重置所有设置」一并清理。
   static let touchEnhancementLocalKeys = [
     touchTargetToleranceKey,
@@ -31,6 +37,7 @@ enum KeyboardLayoutPreference {
     spaceCursorSensitivityKey,
     boardSwipeDismissKey,
     spaceSwipeCandidateKey,
+    autoSpaceCjkLatinKey,
   ]
   enum SwipeDirection: String { case up, down }
   static let quickPunctuationSymbolsKey = "keyboard.quickPunctuationSymbols"

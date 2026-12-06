@@ -12353,26 +12353,41 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
     clearNineKeyQuickSymbols(refreshStrip: true)
+    let isSensitiveOrStructuredField =
+      textDocumentProxy.isSecureTextEntry == true
+      || [.URL, .emailAddress, .webSearch, .numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad]
+        .contains(inputContext.keyboardType)
+      || [.password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL]
+        .contains(textDocumentProxy.textContentType ?? .init(rawValue: ""))
+    let outputText = cursorSuffix == nil
+      ? PanguSpacingPolicy.apply(
+        inserting: text,
+        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        inlineMarkedText: replacingComposition ? inlineMarkedText : "",
+        enabled: KeyboardLayoutPreference.autoSpaceCjkLatin,
+        isSensitiveOrStructuredField: isSensitiveOrStructuredField
+      )
+      : text
     let cursor = cursorSuffix.flatMap { suffix -> Int? in
-      guard !suffix.isEmpty, text.utf16.suffix(suffix.utf16.count).elementsEqual(suffix.utf16) else { return nil }
-      return text.utf16.count - suffix.utf16.count
+      guard !suffix.isEmpty, outputText.utf16.suffix(suffix.utf16.count).elementsEqual(suffix.utf16) else { return nil }
+      return outputText.utf16.count - suffix.utf16.count
     }
     if replacingComposition && (!inlineMarkedText.isEmpty || cursor != nil) {
       // 正文与 UTF-16 选区一起交给 UIKit，避免方向移动在 emoji、组合字符或双向文本里猜错单位。
       inlineMarkedText = ""
       if cursor == nil && continuesComposition {
         // 部分选词：直接提交替换标记区；先重标记再 unmark、紧接着又标记剩余组字的跨进程调用，会让剩余组字覆盖已选汉字（#10284）。
-        textDocumentProxy.insertText(text)
+        textDocumentProxy.insertText(outputText)
       } else {
         // 组字到此结束时用「改标记再取消标记」上屏，不用 insertText：系统文本框的 insertText 会替换标记文本，自绘输入框（如 Flutter 的 FlutterTextInputView）的 insertText 只替换当前选区，而选区是标记末尾的光标，拼音会留在原处、汉字插在后面（#10873）。
         if cursor != nil { pairedPunctuation.clear() }
-        textDocumentProxy.setMarkedText(text, selectedRange: NSRange(location: cursor ?? text.utf16.count, length: 0))
+        textDocumentProxy.setMarkedText(outputText, selectedRange: NSRange(location: cursor ?? outputText.utf16.count, length: 0))
         textDocumentProxy.unmarkText()
       }
       noteOwnEdit()
     } else {
       showInlineComposition("")
-      textDocumentProxy.insertText(text)
+      textDocumentProxy.insertText(outputText)
       noteOwnEdit()
     }
     recordTypingStatistics(text, source: source ?? typingSource)

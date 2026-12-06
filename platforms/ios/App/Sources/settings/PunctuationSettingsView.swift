@@ -16,6 +16,8 @@ struct PunctuationSettingsView: View {
   @State private var quoteStyle = "curly"
   @State private var bracketStyle = "solid"
   @State private var saveFailed = false
+  @AppStorage(KeyboardLayoutPreference.autoSpaceCjkLatinKey, store: KeyboardLayoutPreference.defaults)
+  private var crossCommitCjkLatinSpace = false
 
   var body: some View {
     Form {
@@ -76,8 +78,11 @@ struct PunctuationSettingsView: View {
         Toggle(isOn: stored("chinese_english_spacing", $spacing)) {
           SettingsOptionLabel(title: "中英文之间加空格", info: "一次上屏的文字里，汉字与英文字母、数字相邻处自动加一个空格，如「用Rust写」上屏为「用 Rust 写」")
         }.accessibilityIdentifier("chineseEnglishSpacing")
+        Toggle(isOn: $crossCommitCjkLatinSpace) {
+          SettingsOptionLabel(title: "跨次上屏中英文自动空格", info: "连续两次上屏落在汉字与英文字母边界时，自动在前方补齐一个半角空格；密码、网址、邮箱和路径输入框自动跳过")
+        }.accessibilityIdentifier("crossCommitCjkLatinSpace")
       } footer: {
-        Text("两次上屏之间不加；网址、日期等快捷模式和全角输入不受影响，译文和释义上屏、常用语、剪贴板和语音结果也不加。")
+        Text("网址、日期等快捷模式和全角输入不受影响，译文和释义上屏、常用语、剪贴板和语音结果也不加。")
       }
       .designRow()
       Section {

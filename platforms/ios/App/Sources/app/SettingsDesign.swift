@@ -65,7 +65,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case .candidate: return ["候选", "字号", "候选栏大小", "候选混输", "中英混输", "首页英文候选数", "动效", "候选动效", "首位候选标识", "选中效果", "下划线", "绞绳", "圆角底色", "描边", "隔断"]
     case .toolbar: return ["工具栏", "按钮"]
     case .input: return ["方案", "拼音", "九键", "模糊音", "简繁", "剪贴板"]
-    case .ai: return ["标点", "联想", "整句联想", "语法", "语法模型", "万象", "八股文", "英文", "空格"]
+    case .ai: return ["标点", "联想", "整句联想", "语法", "语法模型", "万象", "八股文", "英文", "空格", "中英文自动空格", "盘古空格"]
     case .phrases: return ["短语", "快捷回复"]
     case .dictionary: return ["词库", "自造词", "学习", "语法", "语法模型", "万象", "八股文"]
     case .plugins: return []

@@ -173,6 +173,7 @@ impl InputSession {
         // 日文整段转换只算一次：个人上下文重排生效时下面要混排两张表。
         let japanese = self.mixed_japanese_conversion();
         self.multilingual_conversion = self.query_multilingual();
+        let inline_english = self.query_inline_english();
         // 提交链起点没有上下文，候选偏好由词频设置负责。
         let reordered = match self.chain.previous.as_deref() {
             Some(previous) if self.personal_context_applies() => {
@@ -216,12 +217,17 @@ impl InputSession {
                 // 先复制原始行到可复用的显示缓冲，再按索引原地重排，避免重新分配每个字符串。
                 clone_candidate_rows(&decoded, &mut reranked);
                 order.reorder(&mut reranked);
-                self.mixed_candidates = self.mixed_from(reranked, japanese.as_ref());
+                self.mixed_candidates =
+                    self.mixed_from(reranked, japanese.as_ref(), &inline_english);
                 // 学习使用字典给出的顺序，因此另存未重排的混排列表。
-                self.ranking_candidates = Some(self.mixed_from(decoded, japanese.as_ref()));
+                self.ranking_candidates =
+                    Some(self.mixed_from(decoded, japanese.as_ref(), &inline_english));
                 self.personal_reranked = true;
             }
-            None => self.mixed_candidates = self.mixed_from(decoded, japanese.as_ref()),
+            None => {
+                self.mixed_candidates =
+                    self.mixed_from(decoded, japanese.as_ref(), &inline_english)
+            }
         }
     }
 
@@ -758,11 +764,33 @@ impl InputSession {
         }
     }
 
+    /// 只在全串普通全拼里合成句中中英混拼候选（复用已有全拼词网格，零额外词库开销）。
+    fn query_inline_english(&mut self) -> Vec<crate::quanpin::inline_english::InlineMixedCandidate> {
+        if !self.mixed_candidates_enabled
+            || !self.english_options.mixed_candidates
+            || self.scheme() != SchemeType::Quanpin
+            || self.local_mode != LocalInputMode::None
+            || self.dedicated_english
+            || self.prefix_active
+            || self.caret_edit.active
+            || self.has_active_helpcode()
+            || self.single_character_only
+            || self.wubi_grid_composing()
+        {
+            return Vec::new();
+        }
+        let raw = self.engine.request().raw_input.clone();
+        crate::quanpin::inline_english::synthesize_for_quanpin(&raw, |syllables| {
+            self.engine.quanpin_convert_syllables(syllables)
+        })
+    }
+
     /// 对一份解码结果混排并应用固定位置。
     fn mixed_from(
         &mut self,
         mut decoded: Vec<WordItem>,
         japanese: Option<&MixedJapaneseConversion>,
+        inline_english: &[crate::quanpin::inline_english::InlineMixedCandidate],
     ) -> Vec<WordItem> {
         // 粗俗词不当首选，前缀、部分候选和简拼查出来的不进首屏（`offensive_placement`）。在混入英文、日文和固定位置之前挪：混入的行坐的是首选之后的位置，挪动不能把它们推上首选；用户固定的位置照旧生效。英文粗俗词由 `CandidateQueries::mixed` 接在末尾。
         let scheme = self.scheme();
@@ -868,6 +896,10 @@ impl InputSession {
             if let Some(input) = input {
                 self.queries.append_contact_candidates(&input, &mut mixed);
             }
+        }
+        if !inline_english.is_empty() {
+            let raw = self.engine.request().raw_input.as_str();
+            crate::quanpin::inline_english::insert_synthesized(raw, inline_english, &mut mixed);
         }
         self.insert_multilingual_row(&mut mixed);
         mixed
