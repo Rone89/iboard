@@ -114,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fuzzy_all = false;
     let mut mixed_english = false;
     let mut onnx_model: Option<PathBuf> = None;
+    let mut gram_model: Option<PathBuf> = None;
     let mut onnx_threads = 2usize;
     let mut sentence_pool: Option<usize> = None;
 
@@ -175,6 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 打开中英混输（产品出厂开着）：九键第 2 位和全拼候选里的英文词只在它开着时出现。默认关，现有基线逐字节不变；`scripts/must_outrank.py` 和 `scripts/vulgar_exposure.py` 量用户实际看到的首屏时加它。只支持全拼。
             "--mixed-english" => mixed_english = true,
             "--onnx-model" => onnx_model = Some(PathBuf::from(take(&mut index)?)),
+            "--gram-model" => gram_model = Some(PathBuf::from(take(&mut index)?)),
             "--onnx-threads" => onnx_threads = take(&mut index)?.parse()?,
             "--sentence-pool" => sentence_pool = Some(take(&mut index)?.parse()?),
             "--max-syllables" => max_syllables = Some(take(&mut index)?.parse()?),
@@ -339,6 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let models = Models::load(
         &resources,
         onnx_model.as_deref(),
+        gram_model.as_deref(),
         OnnxSettings {
             threads: onnx_threads,
             sentence_pool,
@@ -555,6 +558,8 @@ struct Models {
     keystroke: Option<Arc<SentenceModel>>,
     /// `--onnx-model <目录>`：逐键重排改挂 ONNX Runtime 后端（`lm_step.ort`、`model.json`、`vocab.json`），不挂 `keystroke`。每个 Runtime 各建一个打分器，前缀缓存跟着会话走。
     onnx: Option<(OnnxModelFiles, OnnxSettings)>,
+    /// `--gram-model <文件路径>`：启用 octagram `.gram` 语法搭配模型（按出厂 `collocation_weight = 1.0` 配置）。
+    gram: Option<PathBuf>,
 }
 
 /// `--onnx-threads`（一次图运行的线程数）和 `--sentence-pool`（打分器报的整句池，不给时用后端的默认值），像宿主按自测速度定下的那样。
@@ -610,8 +615,17 @@ impl Models {
     fn load(
         resources: &Path,
         onnx_model: Option<&Path>,
+        gram_model: Option<&Path>,
         settings: OnnxSettings,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let gram = match gram_model {
+            Some(path) => {
+                let resolved = std::fs::canonicalize(path)?;
+                eprintln!("collocation with gram model {}", resolved.display());
+                Some(resolved)
+            }
+            None => None,
+        };
         // The settled model, when the resource set ships one. Attaching it is what lets the eval measure the shipped pair rather than either model alone: the fast one ranks every keystroke and this one ranks once at the end, which is exactly what a host does with its settle timer.
         let settled_path = resources.join("sentence-model-desktop.safetensors");
         let settled = match std::fs::read(&settled_path) {
@@ -639,6 +653,7 @@ impl Models {
                 settled,
                 keystroke: None,
                 onnx: Some((files, settings)),
+                gram,
             });
         }
         let model_path = resources.join("sentence-model.safetensors");
@@ -660,6 +675,7 @@ impl Models {
             settled,
             keystroke,
             onnx: None,
+            gram,
         })
     }
 }
@@ -717,6 +733,12 @@ fn open_runtime(
     // Measure the shipped path: the host asks for every reading and crops the list itself.
     options.sentence_alternatives = true;
     options.sentence_association.neural_keyboard = keyboard_neural;
+    if let Some(gram_path) = &models.gram {
+        let defaults = msime_client_core::preferences::Preferences::default().sentence_association;
+        options.sentence_association.collocation_model = gram_path.clone();
+        options.sentence_association.collocation_rerank = true;
+        options.sentence_association.collocation_weight = defaults.sentence_collocation_weight;
+    }
     // 每页候选数和宿主一样同时是引擎的首屏门槛和 runtime 的分页（`Runtime::new` 会把它交给引擎，这里先写进选项，建会话时就是同一个数）。不给 `--first-page-rows` 时取共享偏好的出厂值，桌面三端、Android 和鸿蒙都用它；iOS 和网页引擎每页 9 个，用 `--first-page-rows 9` 量。
     let page_size = first_page_rows.unwrap_or(usize::from(
         msime_client_core::preferences::Preferences::default().candidate_page_size,

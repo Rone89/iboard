@@ -29,6 +29,7 @@ mod curation;
 mod custom_ceiling;
 mod english;
 mod english_supplement;
+mod frost_pinyin;
 mod hanja;
 mod hkcancor;
 mod hong_kong_places;
@@ -220,6 +221,8 @@ enum Command {
     SyllableFrequency(SyllableFrequency),
     /// 对移动端拼音词库执行去繁杂/去论坛模板/口语重加权，回补被贪心最长匹配吞掉的口语二元搭配并重建 msime-glide.bin。
     MobileCleanse(mobile_cleanse::MobileCleanseArgs),
+    /// 从白霜词库（gaboolic/rime-frost）编译权重对齐、精简去噪的 msime-pinyin.db，并可选同步重建 msime-glide.bin。
+    FrostPinyin(frost_pinyin::FrostPinyinArgs),
 }
 
 #[derive(Args)]
@@ -2089,6 +2092,9 @@ fn main() -> Result<()> {
     }
     if let Some(Command::MobileCleanse(cleanse)) = &arguments.command {
         return mobile_cleanse::run(cleanse);
+    }
+    if let Some(Command::FrostPinyin(frost)) = &arguments.command {
+        return frost_pinyin::run(frost);
     }
     if let Some(Command::CleanseReport(report)) = &arguments.command {
         return build_cleanse_report(report);
