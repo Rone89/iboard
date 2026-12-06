@@ -3973,7 +3973,11 @@ fn reading_syllable_count(canonical: &str) -> usize {
 }
 
 fn comparable_weight_for_reading(item: &WordItem, canonical: &str) -> i64 {
-    if item.source != CandidateSource::Generated || canonical.is_empty() {
+    if !matches!(
+        item.source,
+        CandidateSource::Generated | CandidateSource::Collocation
+    ) || canonical.is_empty()
+    {
         return item.weight;
     }
     let syllables = reading_syllable_count(canonical);

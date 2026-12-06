@@ -141,7 +141,8 @@ impl PinyinDatabase {
         if self.connection.is_none() || segments.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let rows = self.query_single_cut_keyed(segments, limit, source);
+        let mut rows = self.query_single_cut_keyed(segments, limit, source);
+        super::colloquial::append_single_cut_rows(self, segments, limit, &mut rows);
         finish_flat_rows(rows, limit)
     }
 
@@ -154,7 +155,8 @@ impl PinyinDatabase {
         if self.connection.is_none() || segments.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let rows = self.query_fixed_tail_single_cut_keyed(segments, limit);
+        let mut rows = self.query_fixed_tail_single_cut_keyed(segments, limit);
+        super::colloquial::append_single_cut_rows(self, segments, limit, &mut rows);
         finish_flat_rows(rows, limit)
     }
 
@@ -332,7 +334,17 @@ impl PinyinDatabase {
             rows.extend(page);
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
+        super::colloquial::append_exact_rows(self, segmentations, limit, &mut rows);
         rows
+    }
+
+    pub(super) fn batch_rows_for_colloquial(
+        &self,
+        table: &str,
+        keys: &[&str],
+        limit: usize,
+    ) -> Vec<DictRow> {
+        self.batch_rows(table, keys, limit)
     }
 
     /// 按起手字母加载 1–4 音节高频全拼键用于 26 键滑行词典直评缓存；每张分表按 `MAX(weight)` 降序取前若干条并去重，缺表静默跳过。
@@ -572,6 +584,7 @@ impl PinyinDatabase {
         }
         // 唯一跨度没有分组与去重需求，直接接管 SQL 页，避免复制同一份行存储。
         let mut rows = self.batch_rows(&table, &[key.as_str()], span_limit);
+        super::colloquial::append_span_rows(self, &table, span, span_limit, &mut rows);
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
         rows
     }
