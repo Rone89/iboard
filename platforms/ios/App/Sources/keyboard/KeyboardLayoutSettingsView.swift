@@ -168,10 +168,10 @@ struct KeyboardLayoutSettingsView: View {
 
   private var grip: some View {
     Capsule()
-      .fill(MetasequoiaTheme.accent.opacity(0.35))
+      .fill(MetasequoiaTheme.accent.opacity(0.45))
       .frame(width: 44, height: 5)
       .frame(maxWidth: .infinity)
-      .frame(height: 26)
+      .frame(minHeight: 44)
       .contentShape(Rectangle())
       .gesture(heightDrag)
       .accessibilityIdentifier("keyboardHeightGrip")
@@ -342,12 +342,11 @@ struct KeyboardLayoutSettingsView: View {
       DesignDivider()
       DesignSelectRow(
         title: "音效",
+        enabled: soundEnabled,
         options: keySoundPackOptions,
         selection: Binding(get: { keySoundPack }, set: { _ in }),
         sheetTitle: "按键音效", sheetMessage: "支持分键音与旋律包，选中后即刻试听", identifier: "keyboardSoundPackPicker",
         onSelect: selectKeySoundPack)
-      .disabled(!soundEnabled)
-      .opacity(soundEnabled ? 1 : 0.45)
       if soundEnabled {
         DesignDivider()
         DesignSliderRow(
@@ -376,13 +375,12 @@ struct KeyboardLayoutSettingsView: View {
           info: currentSoundPackIsMelody
             ? "当前为旋律包：演奏时保持原调准确，不叠加随机偏音。"
             : "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
+          enabled: !currentSoundPackIsMelody,
           value: soundPitchSpreadSlider,
           range: 0...100,
           step: 5,
           identifier: "keyboardSoundPitchSpreadSlider"
         ) { "\(Int($0.rounded()))%" }
-        .disabled(currentSoundPackIsMelody)
-        .opacity(currentSoundPackIsMelody ? 0.45 : 1)
         DesignDivider()
         DesignInlineButtonRow(
           title: currentSoundPackIsMelody ? "试弹旋律" : "音效预览",
@@ -423,10 +421,9 @@ struct KeyboardLayoutSettingsView: View {
         info: currentPressStyle.supportsNeighborNudge
           ? "按下键帽时左右紧邻按键轻微外推再弹簧回位，模拟实体键帽联动。"
           : "「极速无形变」模式下自动关闭邻键微推。",
+        enabled: currentPressStyle.supportsNeighborNudge,
         isOn: $neighborNudgeEnabled.markingSettingsChange()
       )
-      .disabled(!currentPressStyle.supportsNeighborNudge)
-      .opacity(currentPressStyle.supportsNeighborNudge ? 1 : 0.45)
       .accessibilityIdentifier("keyboardNeighborNudgeToggle")
       DesignDivider()
       KeyboardPressMotionPreviewStrip(

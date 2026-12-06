@@ -28,8 +28,7 @@ struct ExpressionSettingsView: View {
     ScrollView {
       VStack(spacing: 28) {
         DesignGroup(title: "标点", footer: failedGroup == .punctuation ? SettingsSaveFailure.message : nil) {
-          DesignToggleRow(title: "使用英文标点", subtitle: lockSubtitle, isOn: englishPunctuation)
-            .disabled(lock != "follow")
+          DesignToggleRow(title: "使用英文标点", subtitle: lockSubtitle, enabled: lock == "follow", isOn: englishPunctuation)
             .accessibilityIdentifier("englishPunctuationToggle")
           DesignDivider()
           DesignToggleRow(title: "自动补全成对标点", info: "输入左侧括号或引号时同时补上右侧",

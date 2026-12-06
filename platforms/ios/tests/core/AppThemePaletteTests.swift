@@ -69,18 +69,20 @@ final class AppThemePaletteTests: XCTestCase {
     XCTAssertEqual(AppThemePalette.version, before + 1)
   }
 
-  func testCatalogComesFromClientCore() {
+  func testCatalogPlacesOpticalDefaultBeforeSeasonalThemes() {
     let catalog = AppThemePalette.catalog()
-    XCTAssertEqual(catalog.first?.id, "siji")
-    XCTAssertEqual(catalog.first?.seasonal, true)
-    XCTAssertEqual(Set(catalog.map(\.id)), ["siji", "chunya", "xiayin", "qiushan", "dongxue"])
+    XCTAssertEqual(catalog.first?.id, AppThemePalette.opticalID)
+    XCTAssertEqual(catalog.first?.seasonal, false)
+    XCTAssertEqual(Set(catalog.map(\.id)), [AppThemePalette.opticalID, "siji", "chunya", "xiayin", "qiushan", "dongxue"])
     XCTAssertTrue(catalog.allSatisfy { !$0.title.isEmpty })
   }
 
   func testAccentFallsBackToTheStoredDefaultForAnUnknownTheme() {
     UserDefaults(suiteName: MSIMEAppEdition.appGroupIdentifier)?.set("no-such-theme", forKey: AppThemePalette.storageKey)
     AppThemePalette.refresh(month: 10)
-    XCTAssertEqual(AppThemePalette.resolved(dark: false)?.id, "siji")
+    XCTAssertEqual(AppThemePalette.resolved(dark: false)?.id, AppThemePalette.opticalID)
+    XCTAssertEqual(AppThemePalette.resolved(dark: false).map { hex($0.accent) }, "#0A5DC8FF")
+    XCTAssertEqual(AppThemePalette.resolved(dark: true).map { hex($0.accent) }, "#6EB5FFFF")
   }
 
   private func color(_ value: String) throws -> UIColor {

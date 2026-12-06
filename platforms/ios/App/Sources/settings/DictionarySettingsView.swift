@@ -242,10 +242,9 @@ struct DictionarySettingsView: View {
     DesignToggleRow(title: "学习常用词", isOn: habit(\.learning))
       .accessibilityIdentifier("dictionaryLearningToggle")
     DesignDivider(leading: 20)
-    DesignSelectRow(title: "调频方式", options: FrequencyAdjustmentMode.allCases.map { DesignOption(title: $0.title, value: $0) },
+    DesignSelectRow(title: "调频方式", enabled: habits.learning,
+                    options: FrequencyAdjustmentMode.allCases.map { DesignOption(title: $0.title, value: $0) },
                     selection: habit(\.frequencyMode), sheetTitle: "调频方式", identifier: "frequencyAdjustmentModePicker")
-      .disabled(!habits.learning)
-      .opacity(habits.learning ? 1 : 0.45)
     DesignDivider(leading: 20)
     let triggerEnabled = habits.learning && habits.frequencyMode != .disabled
     DesignSelectRow(title: "触发频次", options: Self.countOptions, selection: habit(\.triggerCount),

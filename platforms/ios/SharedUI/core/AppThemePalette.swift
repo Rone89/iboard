@@ -52,8 +52,43 @@ enum AppThemePalette {
   }
 
   static let storageKey = "general.app_theme"
-  static let defaultID = "siji"
+  /// iBoard 默认宿主主题：与蓝玻键帽图标、iOS 26/27 原生液态玻璃键盘视觉统一的蓝玻光学色板。
+  static let opticalID = "optical"
+  /// 上游水杉四季主题 ID，保留在应用主题列表中供用户自选。
+  static let sijiID = "siji"
+  static let defaultID = opticalID
   static let didChange = Notification.Name("AppThemePalette.didChange")
+
+  /// 当前是否使用默认的「原生蓝玻」主题（未保存或显式选中 `optical`）。
+  static var usesOpticalTheme: Bool { selectedID == opticalID }
+
+  /// 原生蓝玻在浅色与深色模式下的内置色板（全部颜色均已通过 WCAG AA/AAA 对比度校验）。
+  static func opticalResolved(dark: Bool) -> Resolved {
+    if dark {
+      return Resolved(
+        id: opticalID,
+        season: "optical",
+        accent: UIColor(red: 110 / 255, green: 181 / 255, blue: 255 / 255, alpha: 1),
+        accentSoft: UIColor(red: 110 / 255, green: 181 / 255, blue: 255 / 255, alpha: 0.20),
+        onAccent: UIColor(red: 6 / 255, green: 24 / 255, blue: 46 / 255, alpha: 1),
+        background: .black,
+        card: UIColor(red: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1),
+        hair: UIColor(red: 235 / 255, green: 235 / 255, blue: 245 / 255, alpha: 0.14),
+        candidateAccent: UIColor(red: 110 / 255, green: 181 / 255, blue: 255 / 255, alpha: 1)
+      )
+    }
+    return Resolved(
+      id: opticalID,
+      season: "optical",
+      accent: UIColor(red: 10 / 255, green: 93 / 255, blue: 200 / 255, alpha: 1),
+      accentSoft: UIColor(red: 10 / 255, green: 93 / 255, blue: 200 / 255, alpha: 0.12),
+      onAccent: .white,
+      background: UIColor(red: 242 / 255, green: 242 / 255, blue: 247 / 255, alpha: 1),
+      card: .white,
+      hair: UIColor(red: 60 / 255, green: 60 / 255, blue: 67 / 255, alpha: 0.14),
+      candidateAccent: UIColor(red: 10 / 255, green: 93 / 255, blue: 200 / 255, alpha: 1)
+    )
+  }
 
   private struct State {
     var loaded = false
@@ -123,20 +158,29 @@ enum AppThemePalette {
     refresh()
   }
 
-  /// 来自 client-services 的选择器条目，id、标题和颜色都由它管理。
+  /// 来自内置原生蓝玻与 client-services 的选择器条目；原生蓝玻置顶为默认，其余四季主题保持原有顺序。
   static func catalog() -> [CatalogEntry] {
     lock.lock()
     defer { lock.unlock() }
     if let cached = state.catalog { return cached }
-    guard let value = appThemeReply(msimeAppThemeCatalog()) as? [String: Any],
-          let themes = value["app_themes"] as? [[String: Any]] else { return [] }
-    let entries = themes.compactMap { theme -> CatalogEntry? in
-      guard let id = theme["id"] as? String, let title = theme["title"] as? String,
-            let light = theme["light"] as? [String: Any], let dark = theme["dark"] as? [String: Any],
-            let lightAccent = (light["accent"] as? String).flatMap(hexColor),
-            let darkAccent = (dark["accent"] as? String).flatMap(hexColor) else { return nil }
-      return CatalogEntry(id: id, title: title, seasonal: theme["seasonal"] as? Bool ?? false,
-                          lightAccent: lightAccent, darkAccent: darkAccent)
+    let opticalEntry = CatalogEntry(
+      id: opticalID,
+      title: "原生蓝玻",
+      seasonal: false,
+      lightAccent: opticalResolved(dark: false).accent,
+      darkAccent: opticalResolved(dark: true).accent
+    )
+    var entries = [opticalEntry]
+    if let value = appThemeReply(msimeAppThemeCatalog()) as? [String: Any],
+       let themes = value["app_themes"] as? [[String: Any]] {
+      entries += themes.compactMap { theme -> CatalogEntry? in
+        guard let id = theme["id"] as? String, let title = theme["title"] as? String,
+              let light = theme["light"] as? [String: Any], let dark = theme["dark"] as? [String: Any],
+              let lightAccent = (light["accent"] as? String).flatMap(hexColor),
+              let darkAccent = (dark["accent"] as? String).flatMap(hexColor) else { return nil }
+        return CatalogEntry(id: id, title: title, seasonal: theme["seasonal"] as? Bool ?? false,
+                            lightAccent: lightAccent, darkAccent: darkAccent)
+      }
     }
     state.catalog = entries
     return entries
@@ -186,6 +230,9 @@ enum AppThemePalette {
   }
 
   private static func resolvePair(id: String, month: Int) -> (light: Resolved, dark: Resolved)? {
+    if id == opticalID {
+      return (opticalResolved(dark: false), opticalResolved(dark: true))
+    }
     guard let light = resolve(id: id, month: month, dark: false),
           let dark = resolve(id: id, month: month, dark: true),
           light.id == dark.id, light.season == dark.season else { return nil }

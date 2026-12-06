@@ -20,9 +20,9 @@ extension View {
     background(MetasequoiaTheme.canvas.ignoresSafeArea())
   }
 
-  /// Applies the standard compact secondary text treatment used by design-kit surfaces.
+  /// 为设计组件副文本统一应用支持动态字体的 `.footnote` 样式。
   func designSubtext() -> some View {
-    font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.sub)
+    font(.footnote).foregroundStyle(MetasequoiaTheme.sub)
   }
 }
 
@@ -87,14 +87,16 @@ struct DesignInfoTip: View {
   }
 
   var body: some View {
-    // 无边框按钮：放在 List 行或整行可点的导航行里时只响应「?」本身，不会让整行一起触发。
+    // 无边框按钮：放在 List 行或整行可点的导航行里时只响应「?」本身，不会让整行一起触发。视觉保持紧凑，透明命中热区扩展到 44×44 pt 以满足 Apple HIG 触控下限。
     Button { presented = true } label: {
       Image(systemName: "questionmark.circle")
-        .font(.system(size: 15))
+        .font(.subheadline)
         .foregroundStyle(MetasequoiaTheme.sub)
-        .frame(width: 26, height: 26)
+        .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
     }
+    .padding(.vertical, -10)
+    .padding(.horizontal, -8)
     .buttonStyle(.borderless)
     .accessibilityLabel(Self.accessibilityName(subject: subject, text: text))
     .accessibilityIdentifier("designInfoTip")
@@ -108,42 +110,44 @@ struct DesignInfoTip: View {
 
 /// 「?」弹出的气泡内容。
 ///
-/// popover 按内容不给宽度时的理想尺寸定气泡大小。旧写法 `frame(maxWidth: 280)` 在那时让 Text 按一行量高度，长说明实际折成多行，气泡却只有几行高，上下被裁掉、也不能滚动（#10708 在 iPhone XR 上「语音标点」的说明只露出中间三行）。所以先按文字量出宽度并固定下来，Text 在这个宽度下自己算高度。
+/// popover 按内容不给宽度时的理想尺寸定气泡大小。先按文字量出宽度并固定下来，Text 在这个宽度下自己算高度；同时经 `@ScaledMetric` 响应系统动态字体缩放。
 struct DesignInfoBubble: View {
   let text: String
+  @ScaledMetric(relativeTo: .subheadline) private var scaledFontSize: CGFloat = DesignInfoBubble.fontSize
 
   static let fontSize: CGFloat = 14
   /// 气泡里文字的最大宽度。
   static let maxTextWidth: CGFloat = 280
 
   /// 气泡里文字的宽度：一行放得下的短说明按它自己的宽度（多留 1pt，免得 SwiftUI 排版比这里量的宽一点就把最后一个字挤到下一行），放不下的固定为最大宽度、折行显示。
-  static func textWidth(for text: String) -> CGFloat {
+  static func textWidth(for text: String, fontSize: CGFloat = Self.fontSize) -> CGFloat {
+    let limit = fontSize > Self.fontSize ? min(320, maxTextWidth * (fontSize / Self.fontSize)) : maxTextWidth
     let measured = (text as NSString).boundingRect(
-      with: CGSize(width: maxTextWidth, height: .greatestFiniteMagnitude),
+      with: CGSize(width: limit, height: .greatestFiniteMagnitude),
       options: [.usesLineFragmentOrigin, .usesFontLeading],
       attributes: [.font: UIFont.systemFont(ofSize: fontSize)],
       context: nil
     ).width
-    return min(maxTextWidth, ceil(measured) + 1)
+    return min(limit, ceil(measured) + 1)
   }
 
   var body: some View {
     Text(text)
-      .font(.system(size: Self.fontSize))
+      .font(.system(size: scaledFontSize))
       .foregroundStyle(.primary)
       .multilineTextAlignment(.leading)
       .fixedSize(horizontal: false, vertical: true)
-      .frame(width: Self.textWidth(for: text), alignment: .leading)
+      .frame(width: Self.textWidth(for: text, fontSize: scaledFontSize), alignment: .leading)
       .padding(.horizontal, 14)
       .padding(.vertical, 12)
   }
 }
 
-/// 标题和它后面的「?」排在一行；没有说明时只有标题。
+/// 标题和它后面的「?」排在一行；没有说明时只有标题。默认使用支持动态字体的 `.body`。
 struct DesignInfoTitle: View {
   let title: String
   var info: String?
-  var font: Font = .system(size: 17)
+  var font: Font = .body
 
   var body: some View {
     HStack(spacing: 4) {
@@ -181,16 +185,16 @@ extension DesignSectionHeader where Title == Text {
 
 // MARK: - 卡片与分组
 
-/// Section header shared by settings lists and design cards.
+/// 设置列表与卡片共用的分组标题，使用支持动态字体的 `.footnote`。
 struct SettingsGroupHeader: View {
   let title: String
   var body: some View {
-    Text(title).font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.groupTitle).textCase(nil)
+    Text(title).font(.footnote).foregroundStyle(MetasequoiaTheme.groupTitle).textCase(nil)
       .accessibilityAddTraits(.isHeader)
   }
 }
 
-/// 分组卡片：季节卡片色的连续圆角矩形，无阴影、无边框。卡片里的行之间没有间距，行与行之间放一个 `DesignDivider`。
+/// 分组卡片：连续圆角矩形，高对比度模式下自动叠加清晰细描边。卡片里的行之间没有间距，行与行之间放一个 `DesignDivider`。
 struct DesignCard<Content: View>: View {
   var radius: CGFloat
   private let content: Content
@@ -205,12 +209,13 @@ struct DesignCard<Content: View>: View {
     VStack(spacing: 0) { content }
       .frame(maxWidth: .infinity)
       .background(MetasequoiaTheme.surface, in: shape)
+      .overlay { shape.strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1) }
       .clipShape(shape)
       .accessibilityElement(children: .contain)
   }
 }
 
-/// 带标题的分组：13pt 的分组标题，其下 7pt 是卡片，另有可选的 13pt 脚注。页面上的分组之间相隔 28pt。`info` 是分组的解释性说明：有组名时收进组名旁的「?」；没有组名时不单画「?」，说明照旧作为脚注画在卡片下面，排在 `footer` 前面。`footer` 只用于要一眼看到的状态或提示，照旧画在卡片下面。
+/// 带标题的分组：`.footnote` 动态分组标题，其下 7pt 是卡片，另有可选脚注。页面上的分组之间相隔 28pt。
 struct DesignGroup<Content: View>: View {
   var title: String?
   var info: String?
@@ -231,11 +236,11 @@ struct DesignGroup<Content: View>: View {
     VStack(alignment: .leading, spacing: 7) {
       if let title {
         HStack(spacing: 4) {
-          Text(title).font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.groupTitle)
+          Text(title).font(.footnote).foregroundStyle(MetasequoiaTheme.groupTitle)
             .accessibilityAddTraits(.isHeader)
           if let info { DesignInfoTip(text: info, subject: title) }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
       }
       DesignCard(radius: radius) { content }
       if title == nil, let info { footerText(info) }
@@ -246,7 +251,7 @@ struct DesignGroup<Content: View>: View {
   private func footerText(_ text: String) -> some View {
     Text(text).designSubtext()
       .fixedSize(horizontal: false, vertical: true)
-      .padding(.horizontal, 20)
+      .padding(.horizontal, 16)
   }
 }
 
@@ -267,7 +272,7 @@ struct DesignDivider: View {
 
 // MARK: - 行
 
-/// Shared tinted capsule label used for compact status and action pills.
+/// 紧凑状态与操作胶囊标签，全部字号遵循 iOS 11 pt 最小下限并支持动态字体。
 struct DesignPillLabel: View {
   enum Style { case filled, tonal, neutral }
   enum Size { case micro, compact, regular, page }
@@ -276,15 +281,22 @@ struct DesignPillLabel: View {
   var style: Style = .tonal
   var size: Size = .compact
 
+  private var labelFont: Font {
+    switch size {
+    case .micro: .caption2.weight(.medium)
+    case .compact: .caption.weight(.semibold)
+    case .regular, .page: .footnote.weight(.semibold)
+    }
+  }
+
   var body: some View {
     Text(title)
-      .font(.system(size: size == .micro ? 10 : size == .compact ? 12 : 13,
-        weight: size == .micro ? .medium : .semibold))
+      .font(labelFont)
       .foregroundStyle(foreground)
       .lineLimit(1)
       .fixedSize()
       .padding(.vertical, size == .micro ? 2 : size == .compact ? 4 : size == .regular ? 5 : 6)
-      .padding(.horizontal, size == .micro ? 6 : size == .compact ? 12 : 14)
+      .padding(.horizontal, size == .micro ? 7 : size == .compact ? 12 : 14)
       .background(background, in: Capsule())
       .contentShape(Capsule())
   }
@@ -306,13 +318,14 @@ struct DesignPillLabel: View {
   }
 }
 
-/// 所有行共用的布局：最小高度 52pt，内边距 8/20，17pt 标题，其下 2pt 处是可选的 13pt 副标题，再加上行尾的内容。
+/// 所有行共用的布局：最小高度 52pt，动态字体放大到辅助特大尺寸（AX1+）时自动切换为垂直堆叠，防止标题与行尾值相互挤压裁切。
 private struct DesignRowLayout<Leading: View, Trailing: View>: View {
   let title: String
   let subtitle: String?
   var info: String?
   private let leading: Leading
   private let trailing: Trailing
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   init(title: String, subtitle: String?, info: String? = nil, @ViewBuilder leading: () -> Leading,
        @ViewBuilder trailing: () -> Trailing) {
@@ -324,15 +337,29 @@ private struct DesignRowLayout<Leading: View, Trailing: View>: View {
   }
 
   var body: some View {
-    HStack(spacing: 12) {
-      leading
-      DesignRowLabel(title: title, subtitle: subtitle, info: info)
-        .multilineTextAlignment(.leading)
-      Spacer(minLength: 8)
-      trailing
+    Group {
+      if dynamicTypeSize.isAccessibilitySize {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 12) {
+            leading
+            DesignRowLabel(title: title, subtitle: subtitle, info: info)
+              .multilineTextAlignment(.leading)
+          }
+          trailing
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      } else {
+        HStack(spacing: 12) {
+          leading
+          DesignRowLabel(title: title, subtitle: subtitle, info: info)
+            .multilineTextAlignment(.leading)
+          Spacer(minLength: 8)
+          trailing
+        }
+      }
     }
     .padding(.vertical, 8)
-    .padding(.horizontal, 20)
+    .padding(.horizontal, 16)
     .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
     .contentShape(Rectangle())
   }
@@ -344,47 +371,52 @@ private extension DesignRowLayout where Leading == EmptyView {
   }
 }
 
-/// 导航行和选择行行尾的箭头。
-/// Shared trailing chevron for compact navigation rows.
+/// 导航行和选择行行尾的箭头，按高对比语义次要色绘制。
 struct DesignChevron: View {
   var fontSize: CGFloat = 13
-  var opacity: Double = 0.55
+  var opacity: Double = 0.85
 
   var body: some View {
-    Image(systemName: "chevron.right").font(.system(size: fontSize, weight: .semibold))
+    Image(systemName: "chevron.right")
+      .font(fontSize == 13 ? .footnote.weight(.semibold) : .system(size: fontSize, weight: .semibold))
       .foregroundStyle(MetasequoiaTheme.sub.opacity(opacity))
       .accessibilityHidden(true)
   }
 }
 
-/// Shared trailing icon for links that leave the current settings surface.
+/// 跳转外部页面的行尾图标。
 struct DesignExternalLinkIcon: View {
   var body: some View {
     Image(systemName: "arrow.up.right")
-      .font(.system(size: 13, weight: .semibold))
-      .foregroundStyle(MetasequoiaTheme.sub.opacity(0.55))
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(MetasequoiaTheme.sub.opacity(0.85))
       .accessibilityHidden(true)
   }
 }
 
-/// 推入新页面的行的标签：可选的 29pt 图标框、标题和副标题、可选的值，以及箭头。放在 `NavigationLink` 里并加上 `.buttonStyle(PressFillButtonStyle())`。
+/// 推入新页面的行的标签：可选的键帽图标井、动态标题和副标题、可选值及箭头。
 struct DesignNavRowLabel: View {
   let title: String
   var subtitle: String? = nil
   var info: String? = nil
   var value: String? = nil
   var symbol: String? = nil
+  @ScaledMetric(relativeTo: .body) private var iconBoxSize: CGFloat = 30
 
   var body: some View {
     DesignRowLayout(title: title, subtitle: subtitle, info: info) {
       if let symbol {
-        Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(MetasequoiaTheme.sub)
-          .frame(width: 29, height: 29).accessibilityHidden(true)
+        Image(systemName: symbol)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(.primary)
+          .frame(width: iconBoxSize, height: iconBoxSize)
+          .background(MetasequoiaTheme.keyWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .accessibilityHidden(true)
       }
     } trailing: {
       HStack(spacing: 8) {
         if let value {
-          Text(value).font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+          Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
         }
         DesignChevron()
       }
@@ -460,20 +492,20 @@ private struct DesignRowLabel: View {
   }
 }
 
-/// 只读行：标题，右侧是 16pt 的值。
+/// 只读行：标题，右侧是动态 `.callout` 的值。
 struct DesignValueRow: View {
   let title: String
   let value: String
 
   var body: some View {
     DesignRowLayout(title: title, subtitle: nil) {
-      Text(value).font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+      Text(value).font(.callout).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
     }
     .accessibilityElement(children: .combine)
   }
 }
 
-/// 右侧带一个 13pt 强调色纯文字按钮的行，例如「试一下振动」。给了 `doneTitle` 时，点按后按钮会显示它 1.6 秒。
+/// 右侧带强调色操作按钮的行，例如「试一下振动」。按钮命中区保证 ≥ 44pt。给了 `doneTitle` 时，点按后按钮会显示它 1.6 秒。
 struct DesignInlineButtonRow: View {
   let title: String
   var subtitle: String? = nil
@@ -510,8 +542,9 @@ struct DesignInlineButtonRow: View {
         }
       } label: {
         Text(showsDone ? doneTitle ?? buttonTitle : buttonTitle)
-          .font(.system(size: 13)).foregroundStyle(MetasequoiaTheme.accent)
-          .padding(.vertical, 6)
+          .font(.subheadline.weight(.medium)).foregroundStyle(MetasequoiaTheme.accent)
+          .padding(.horizontal, 4)
+          .frame(minHeight: 44)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -522,12 +555,13 @@ struct DesignInlineButtonRow: View {
   }
 }
 
-/// 右侧带短滑块的行（紧凑宽度下 110pt，常规宽度下 160pt），格式化后的值放在 46pt 宽的一列里。
+/// 右侧带短滑块的行（紧凑宽度下 110pt，常规宽度下 160pt），格式化后的值放在 46pt 宽的一列里。`enabled` 为 false 时仅禁用滑块本体并降低整行不透明度，保留标题旁「?」可点。
 struct DesignSliderRow: View {
   let title: String
   /// 标题下的状态行；缺省不画。解释性说明用 `info`。
   var subtitle: String? = nil
   var info: String? = nil
+  var enabled = true
   @Binding var value: Double
   let range: ClosedRange<Double>
   let step: Double
@@ -535,11 +569,12 @@ struct DesignSliderRow: View {
   var identifier: String? = nil
   @Environment(\.horizontalSizeClass) private var widthClass
 
-  init(title: String, subtitle: String? = nil, info: String? = nil, value: Binding<Double>, range: ClosedRange<Double>,
-       step: Double, identifier: String? = nil, format: @escaping (Double) -> String) {
+  init(title: String, subtitle: String? = nil, info: String? = nil, enabled: Bool = true, value: Binding<Double>,
+       range: ClosedRange<Double>, step: Double, identifier: String? = nil, format: @escaping (Double) -> String) {
     self.title = title
     self.subtitle = subtitle
     self.info = info
+    self.enabled = enabled
     _value = value
     self.range = range
     self.step = step
@@ -553,7 +588,8 @@ struct DesignSliderRow: View {
         Slider(value: $value, in: range, step: step) { Text(title) }
           .tint(MetasequoiaTheme.accent)
           .frame(width: widthClass == .regular ? 160 : 110)
-          .accessibilityValue(format(value))
+          .disabled(!enabled)
+          .accessibilityValue(enabled ? format(value) : "\(format(value))，不可用")
           .designIdentifier(identifier)
         // 数值列按最大值的读数撑开、至少 46pt：拖动时轨道不会移动，「1500 毫秒」这类长读数也不会截成「1500…」。fixedSize 必须在 frame 之后：放在前面时外层的 minWidth 框没有上限、可以被行压窄到 46pt，里面固定宽度的读数就从框的左边溢出，盖到滑条上（iPhone XR 上「1500 毫秒」压住了轨道末端）。
         ZStack(alignment: .trailing) {
@@ -567,6 +603,7 @@ struct DesignSliderRow: View {
         .accessibilityHidden(true)
       }
     }
+    .opacity(enabled ? 1 : DesignToggleRow.disabledOpacity)
   }
 }
 
@@ -606,7 +643,7 @@ struct DesignSelectRow<Value: Hashable>: View {
   private var rowLabel: some View {
     DesignRowLayout(title: title, subtitle: subtitle, info: info) {
       HStack(spacing: 8) {
-        Text(valueTitle).font(.system(size: 16)).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
+        Text(valueTitle).font(.callout).foregroundStyle(MetasequoiaTheme.sub).lineLimit(1)
           // 不可用时整行不再是被禁用的按钮，读屏不会自己报出「不可用」，补在当前值上；不给整行加禁用特征，免得「?」也被当成不可用。
           .accessibilityLabel(enabled ? valueTitle : "\(valueTitle)，不可用")
         DesignChevron()
@@ -705,7 +742,6 @@ private struct DesignOptionSheetModifier<Value: Hashable>: ViewModifier {
   let selected: Value?
   let onSelect: (Value) -> Void
   @Environment(\.horizontalSizeClass) private var widthClass
-  @State private var coverShown = false
 
   private var isRegular: Bool { widthClass == .regular }
 
@@ -717,24 +753,42 @@ private struct DesignOptionSheetModifier<Value: Hashable>: ViewModifier {
           onSelect(value)
         }
       }
-      // 覆盖层本身出现时不用 UIKit 的滑入动画，这样面板才能自己画出设计稿的遮罩淡入和 .28s 上滑。
-      .fullScreenCover(isPresented: $coverShown) {
-        DesignOptionSheetView(title: title, message: message, options: options, selected: selected) { value in
-          setCover(false)
+      // 紧凑宽度下使用原生 `.sheet`（含系统拖柄、自适应 detent、动态字体与 iPhone Duo 折叠区自动避让），取代旧版固定行高的 `.fullScreenCover`。
+      .sheet(isPresented: Binding(get: { isPresented && !isRegular }, set: { if !$0 { isPresented = false } })) {
+        DesignOptionNativeSheet(title: title, message: message, options: options, selected: selected,
+                                onDismiss: { isPresented = false }) { value in
           isPresented = false
-          if let value { onSelect(value) }
+          onSelect(value)
         }
-        .presentationBackground(.clear)
       }
-      .onChange(of: isPresented) { _, shown in setCover(shown && !isRegular) }
-      .onAppear { if isPresented && !isRegular { setCover(true) } }
   }
+}
 
-  private func setCover(_ shown: Bool) {
-    guard coverShown != shown else { return }
-    var transaction = Transaction()
-    transaction.disablesAnimations = true
-    withTransaction(transaction) { coverShown = shown }
+/// 紧凑宽度下的原生选项弹窗：使用 `NavigationStack` + `List(.insetGrouped)` 承载动态字体选项，并带系统拖柄与「取消」按钮。
+private struct DesignOptionNativeSheet<Value: Hashable>: View {
+  let title: String?
+  let message: String?
+  let options: [DesignOption<Value>]
+  let selected: Value?
+  let onDismiss: () -> Void
+  let pick: (Value) -> Void
+
+  var body: some View {
+    NavigationStack {
+      DesignOptionPopoverList(title: title == nil ? nil : nil, message: message, options: options, selected: selected,
+                              pick: pick, fit: { _ in })
+        .navigationTitle(title ?? "")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("取消", action: onDismiss)
+              .accessibilityIdentifier("designOptionSheetCancel")
+          }
+        }
+    }
+    .tint(MetasequoiaTheme.accent)
+    .presentationDetents(options.count <= 6 ? [.medium, .large] : [.large])
+    .presentationDragIndicator(.visible)
   }
 }
 
@@ -748,149 +802,6 @@ enum DesignOptionSheetMetrics {
     guard rows > 0 else { return 0 }
     let content = CGFloat(rows) * rowHeight + CGFloat(rows - 1) * hairline
     return min(content.rounded(.up), max(limit, 0))
-  }
-}
-
-/// 紧凑宽度下的面板。出现时自己做入场动画，调用 `finish` 前先做完退场动画，再由 `finish` 无动画地移除覆盖层。
-private struct DesignOptionSheetView<Value: Hashable>: View {
-  let title: String?
-  let message: String?
-  let options: [DesignOption<Value>]
-  let selected: Value?
-  let finish: (Value?) -> Void
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var shown = false
-  @State private var level: (title: String?, message: String?, options: [DesignOption<Value>])?
-  @State private var closing = false
-
-  private static var cardFill: Color {
-    dynamicColor(light: UIColor(red: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.96),
-                 dark: UIColor(red: 44 / 255, green: 44 / 255, blue: 46 / 255, alpha: 0.96))
-  }
-
-  private var current: (title: String?, message: String?, options: [DesignOption<Value>]) {
-    level ?? (title, message, options)
-  }
-
-  var body: some View {
-    GeometryReader { proxy in
-      ZStack(alignment: .bottom) {
-        Color.black.opacity(shown ? 0.35 : 0)
-          .ignoresSafeArea()
-          .contentShape(Rectangle())
-          .onTapGesture { close(nil) }
-          .accessibilityHidden(true)
-        if shown {
-          VStack(spacing: 8) {
-            optionsCard(maxListHeight: proxy.size.height * 0.6)
-            Button { close(nil) } label: {
-              Text("取消").font(.system(size: 19, weight: .semibold)).foregroundStyle(MetasequoiaTheme.accent)
-                .frame(maxWidth: .infinity, minHeight: 56)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFillButtonStyle())
-            .background(Self.cardFill)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .accessibilityIdentifier("designOptionSheetCancel")
-          }
-          .padding(.horizontal, 8)
-          .padding(.bottom, 8)
-          .transition(reduceMotion ? .opacity : .move(edge: .bottom))
-          .accessibilityElement(children: .contain)
-          .accessibilityAddTraits(.isModal)
-          .accessibilityAction(.escape) { close(nil) }
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    }
-    .onAppear { withAnimation(.easeOut(duration: 0.28)) { shown = true } }
-  }
-
-  private func optionsCard(maxListHeight: CGFloat) -> some View {
-    let level = current
-    return VStack(spacing: 0) {
-      if let title = level.title {
-        VStack(spacing: 4) {
-          Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(MetasequoiaTheme.sub)
-          if let message = level.message {
-            Text(message).designSubtext()
-          }
-        }
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-        Rectangle().fill(MetasequoiaTheme.hair).frame(height: 0.5).accessibilityHidden(true)
-      }
-      // 列表的高度按选项行数算出来，卡片贴着选项；超过上限才滚动。原来用 `ViewThatFits` 加 `maxHeight`，卡片总是撑满上限，四个选项也画成六成屏高、选项居中、标题下空一大段。
-      ScrollView { optionList(level.options) }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(height: DesignOptionSheetMetrics.listHeight(rows: level.options.count, limit: maxListHeight))
-    }
-    .background(Self.cardFill)
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-  }
-
-  private func optionList(_ options: [DesignOption<Value>]) -> some View {
-    VStack(spacing: 0) {
-      ForEach(options.indices, id: \.self) { index in
-        if index > 0 {
-          Rectangle().fill(MetasequoiaTheme.hair).frame(height: DesignOptionSheetMetrics.hairline).accessibilityHidden(true)
-        }
-        optionRow(options[index])
-      }
-    }
-  }
-
-  private func optionRow(_ option: DesignOption<Value>) -> some View {
-    let isSelected = option.contains(selected)
-    return Button { pick(option) } label: {
-      Text(option.children == nil ? option.title : option.title + " ›")
-        .font(.system(size: 19, weight: isSelected ? .semibold : .regular))
-        .foregroundStyle(option.isDestructive ? MetasequoiaTheme.danger : MetasequoiaTheme.accent)
-        .lineLimit(1).minimumScaleFactor(0.7)
-        .padding(.horizontal, 48)
-        .frame(maxWidth: .infinity)
-        .frame(height: DesignOptionSheetMetrics.rowHeight)
-        .overlay(alignment: .trailing) {
-          if isSelected {
-            Image(systemName: "checkmark").font(.system(size: 18, weight: .semibold))
-              .foregroundStyle(MetasequoiaTheme.accent)
-              .padding(.trailing, 20)
-              .accessibilityHidden(true)
-          }
-        }
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(PressFillButtonStyle())
-    .accessibilityLabel(option.title)
-    .accessibilityAddTraits(isSelected ? .isSelected : [])
-    .designIdentifier(option.identifier)
-  }
-
-  private func pick(_ option: DesignOption<Value>) {
-    guard !closing else { return }
-    if let children = option.children {
-      // 链式面板：先把这一层滑出，再把子项滑入，以父选项作为标题。
-      closing = true
-      withAnimation(.easeIn(duration: 0.2)) { shown = false } completion: {
-        level = (option.title, nil, children)
-        closing = false
-        withAnimation(.easeOut(duration: 0.28)) { shown = true }
-      }
-    } else {
-      close(option.value)
-    }
-  }
-
-  private func close(_ value: Value?) {
-    guard !closing else { return }
-    closing = true
-    withAnimation(.easeIn(duration: 0.2)) { shown = false } completion: { finish(value) }
   }
 }
 
@@ -952,10 +863,10 @@ private struct DesignOptionPopoverList<Value: Hashable>: View {
       Section {
         ForEach(options.indices, id: \.self) { index in row(options[index]) }
       } header: {
-        if let title {
+        if title != nil || message != nil {
           VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 13, weight: .semibold))
-            if let message { Text(message).font(.system(size: 13)) }
+            if let title { Text(title).font(.footnote.weight(.semibold)) }
+            if let message { Text(message).font(.footnote) }
           }
           .foregroundStyle(MetasequoiaTheme.sub)
           .textCase(nil)
@@ -1039,7 +950,7 @@ struct ToastOverlay: View {
         Spacer(minLength: 0)
         if let message = center.message {
           Text(message)
-            .font(.system(size: 14))
+            .font(.subheadline)
             .foregroundStyle(Self.text)
             .multilineTextAlignment(.center)
             .lineLimit(3)
@@ -1074,6 +985,8 @@ struct DesignSegmentedControl<Value: Hashable>: View {
   let identifierPrefix: String
   let itemIdentifier: ((Value) -> String)?
   @Namespace private var thumbSpace
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   init(items: [(title: String, value: Value)], selection: Binding<Value>, style: Style = .capsule, identifierPrefix: String,
        itemIdentifier: ((Value) -> String)? = nil) {
@@ -1101,13 +1014,13 @@ struct DesignSegmentedControl<Value: Hashable>: View {
   }
 
   var body: some View {
-    if #available(iOS 26, *) {
+    if #available(iOS 26, *), !reduceTransparency {
       HStack(spacing: 0) {
         ForEach(items.indices, id: \.self) { index in glassItem(index) }
       }
       .padding(4)
       .glassEffect(.regular.interactive(), in: Capsule())
-      .animation(.spring(response: 0.32, dampingFraction: 0.82), value: selection)
+      .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82), value: selection)
     } else {
       HStack(spacing: 2) {
         ForEach(items.indices, id: \.self) { index in item(index) }
@@ -1115,11 +1028,16 @@ struct DesignSegmentedControl<Value: Hashable>: View {
       .padding(2)
       .background {
         switch style {
-        case .capsule: Capsule().fill(MetasequoiaTheme.segBg)
-        case .rounded: RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Self.roundedTrack)
+        case .capsule:
+          Capsule().fill(reduceTransparency ? MetasequoiaTheme.surface : MetasequoiaTheme.segBg)
+            .overlay { Capsule().strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1) }
+        case .rounded:
+          RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(reduceTransparency ? MetasequoiaTheme.surface : Self.roundedTrack)
+            .overlay { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1) }
         }
       }
-      .animation(.easeInOut(duration: 0.2), value: selection)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selection)
     }
   }
 
@@ -1128,12 +1046,12 @@ struct DesignSegmentedControl<Value: Hashable>: View {
     let isSelected = item.value == selection
     return Button { selection = item.value } label: {
       Text(item.title)
-        .font(.system(size: style == .capsule ? 13 : 14, weight: style == .rounded && isSelected ? .semibold : .regular))
+        .font(style == .capsule ? .footnote : .subheadline.weight(isSelected ? .semibold : .regular))
         .foregroundStyle(foreground(isSelected))
         .lineLimit(1).minimumScaleFactor(0.8)
         .padding(.vertical, style == .capsule ? 6 : 0)
         .frame(maxWidth: .infinity)
-        .frame(height: style == .rounded ? 32 : nil)
+        .frame(minHeight: style == .rounded ? 32 : 28)
         .background { if isSelected { thumb } }
         .contentShape(Rectangle())
     }
@@ -1142,18 +1060,18 @@ struct DesignSegmentedControl<Value: Hashable>: View {
     .accessibilityAddTraits(isSelected ? .isSelected : [])
   }
 
-  /// iOS 26 的一项：选中的滑块用 `matchedGeometryEffect` 在各项之间滑动，而不是在旧位置淡出、新位置淡入。
+  /// iOS 26 的一项：选中的滑块用 `matchedGeometryEffect` 在各项之间滑动，开启减弱动态效果时直接切换。
   @available(iOS 26, *)
   private func glassItem(_ index: Int) -> some View {
     let item = items[index]
     let isSelected = item.value == selection
     return Button { selection = item.value } label: {
       Text(item.title)
-        .font(.system(size: style == .capsule ? 13 : 15, weight: isSelected ? .semibold : .medium))
+        .font(style == .capsule ? .footnote.weight(isSelected ? .semibold : .medium) : .subheadline.weight(isSelected ? .semibold : .medium))
         .foregroundStyle(foreground(isSelected))
         .lineLimit(1).minimumScaleFactor(0.8)
         .frame(maxWidth: .infinity)
-        .frame(height: style == .capsule ? 28 : 34)
+        .frame(minHeight: style == .capsule ? 28 : 34)
         .background {
           if isSelected {
             Capsule().fill(Self.thumbFill)
@@ -1208,12 +1126,22 @@ extension View {
     }
   }
 
-  /// 搜索框的外形，设置首页和社区列表共用：44pt 高的胶囊。iOS 26 起是可交互的玻璃胶囊，与分段控件、标签栏同一种材质；更早的系统填设计稿的分段底色。
-  @ViewBuilder func designSearchFieldBackground() -> some View {
-    if #available(iOS 26, *) {
-      padding(.horizontal, 14).frame(minHeight: 44).glassEffect(.regular.interactive(), in: Capsule())
+  /// 搜索框的外形：44pt 高胶囊。iOS 26 起且未开启降低透明度时使用可交互玻璃胶囊；开启降低透明度或更早系统使用高对比不透明胶囊。
+  func designSearchFieldBackground() -> some View {
+    modifier(DesignSearchFieldBackgroundModifier())
+  }
+}
+
+private struct DesignSearchFieldBackgroundModifier: ViewModifier {
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  func body(content: Content) -> some View {
+    if #available(iOS 26, *), !reduceTransparency {
+      content.padding(.horizontal, 14).frame(minHeight: 44).glassEffect(.regular.interactive(), in: Capsule())
     } else {
-      padding(.horizontal, 14).frame(minHeight: 44).background(MetasequoiaTheme.segBg, in: Capsule())
+      content.padding(.horizontal, 14).frame(minHeight: 44)
+        .background(reduceTransparency ? MetasequoiaTheme.surface : MetasequoiaTheme.segBg, in: Capsule())
+        .overlay { Capsule().strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1) }
     }
   }
 }
