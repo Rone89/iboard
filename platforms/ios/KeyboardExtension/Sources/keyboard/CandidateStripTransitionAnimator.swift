@@ -20,6 +20,8 @@ final class CandidateSelectionPillView: UIView {
     let shadowRadius: CGFloat
     let shadowOffset: CGSize
     let ropeColor: UIColor?
+    /// `iBoard` 光学胶囊底部居中的 2pt 蓝宝石焦点短杠色；nil 时不绘制。
+    let focusBarColor: UIColor?
 
     init(
       backgroundColor: UIColor?,
@@ -32,7 +34,8 @@ final class CandidateSelectionPillView: UIView {
       shadowColor: UIColor? = nil,
       shadowRadius: CGFloat = 0,
       shadowOffset: CGSize = .zero,
-      ropeColor: UIColor? = nil
+      ropeColor: UIColor? = nil,
+      focusBarColor: UIColor? = nil
     ) {
       self.backgroundColor = backgroundColor
       self.cornerRadius = cornerRadius
@@ -45,6 +48,7 @@ final class CandidateSelectionPillView: UIView {
       self.shadowRadius = shadowRadius
       self.shadowOffset = shadowOffset
       self.ropeColor = ropeColor
+      self.focusBarColor = focusBarColor
     }
 
     static let hidden = Style(
@@ -67,6 +71,7 @@ final class CandidateSelectionPillView: UIView {
 
   private(set) var appliedStyle: Style = .hidden
   private var barView: CandidateSelectionBarView?
+  private var focusIndicatorLayer: CALayer?
   private var lastRopeRenderKey: RopeRenderKey?
   private var lastTraits: UITraitCollection = .current
 
@@ -108,6 +113,7 @@ final class CandidateSelectionPillView: UIView {
       layer.shadowOffset = .zero
     }
     updateRopeContents(traits: traits)
+    updateFocusIndicator(traits: traits)
     if barChanged {
       barView?.removeFromSuperview()
       if let barColor = style.barColor {
@@ -126,10 +132,47 @@ final class CandidateSelectionPillView: UIView {
     super.layoutSubviews()
     updateResolvedCornerRadius()
     updateRopeContents(traits: traitCollection)
+    updateFocusIndicatorFrame()
     if let barView, barView.frame != bounds {
       barView.frame = bounds
       barView.setNeedsDisplay()
     }
+  }
+
+  /// 更新 `iBoard` 光学胶囊底部 14×2pt 居中焦点短杠（非色彩+形状双重焦点提示）。
+  private func updateFocusIndicator(traits: UITraitCollection) {
+    guard let focusBarColor = appliedStyle.focusBarColor else {
+      focusIndicatorLayer?.removeFromSuperlayer()
+      focusIndicatorLayer = nil
+      return
+    }
+    let indicator = focusIndicatorLayer ?? {
+      let layer = CALayer()
+      layer.cornerRadius = IBoardKeyboardTokens.candidateFocusBarSize.height * 0.5
+      self.layer.addSublayer(layer)
+      focusIndicatorLayer = layer
+      return layer
+    }()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    indicator.backgroundColor = focusBarColor.resolvedColor(with: traits).withAlphaComponent(0.88).cgColor
+    CATransaction.commit()
+    updateFocusIndicatorFrame()
+  }
+
+  private func updateFocusIndicatorFrame() {
+    guard let indicator = focusIndicatorLayer, bounds.width > 0.5, bounds.height > 0.5 else { return }
+    let barSize = IBoardKeyboardTokens.candidateFocusBarSize
+    let width = min(barSize.width, max(8, bounds.width - 12))
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    indicator.frame = CGRect(
+      x: (bounds.width - width) * 0.5,
+      y: max(0, bounds.height - barSize.height - 2),
+      width: width,
+      height: barSize.height
+    )
+    CATransaction.commit()
   }
 
   private func updateRopeContents(traits: UITraitCollection) {

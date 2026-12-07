@@ -625,14 +625,25 @@ final class IOSNativeNineKeyView: UIView {
     UIView.performWithoutAnimation {
       applyTypography()
       let customDesign = skin.design
+      let isIBoard = skin.isIBoard
       let usesCustomSurface = customDesign.map {
         ($0.keyShape ?? .rounded) != .rounded || ($0.keyMaterial ?? .flat) != .flat
       } ?? false
-      let radius = customDesign == nil ? Self.nativeCornerRadius : skin.cornerRadius
-      let strokeWidth = customDesign == nil ? 0 : skin.borderWidth
+      let radius: CGFloat = customDesign != nil
+        ? skin.cornerRadius
+        : (isIBoard ? IBoardKeyboardTokens.nineKeyCornerRadius : Self.nativeCornerRadius)
+      let strokeWidth = (customDesign == nil && !isIBoard) ? 0 : skin.resolvedBorderWidth(for: traitCollection)
       let strokeColor = strokeWidth > 0 ? skin.borderColor : .clear
-      let drawsShadow = customDesign != nil && skin.hasShadow && !usesCustomSurface
+      let drawsShadow = (customDesign != nil || isIBoard) && skin.hasShadow && !usesCustomSurface
       let shadowColor = skin.shadowColor.resolvedColor(with: traitCollection).cgColor
+      let sideFunctionKeys: Set<ObjectIdentifier> = [
+        ObjectIdentifier(numbersButton),
+        ObjectIdentifier(symbolsButton),
+        ObjectIdentifier(abcButton),
+        ObjectIdentifier(globeButton),
+        ObjectIdentifier(deleteButton),
+        ObjectIdentifier(kaomojiOrClearButton),
+      ]
       for button in allNativeKeys {
         button.layer.cornerCurve = .continuous
         let shadowOpacity: Float = drawsShadow ? 1 : 0
@@ -653,6 +664,7 @@ final class IOSNativeNineKeyView: UIView {
         }
         guard var config = button.configuration else { continue }
         let isReturn = button === returnButton
+        let isSideFunction = sideFunctionKeys.contains(ObjectIdentifier(button))
         if usesCustomSurface, let design = customDesign {
           let surface = config.background.customView as? SkinKeySurfaceView ?? SkinKeySurfaceView()
           if surface.design != design { surface.design = design }
@@ -671,9 +683,11 @@ final class IOSNativeNineKeyView: UIView {
           config.cornerStyle = .fixed
           config.background.cornerRadius = radius
           config.background.strokeWidth = strokeWidth
-          config.background.strokeColor = strokeColor
+          config.background.strokeColor = (isIBoard && isReturn)
+            ? UIColor.white.withAlphaComponent(traitCollection.accessibilityContrast == .high ? 0.45 : 0.18)
+            : strokeColor
           if isReturn {
-            if customDesign != nil {
+            if customDesign != nil || isIBoard {
               config.background.backgroundColor = skin.actionBackground
               config.baseForegroundColor = skin.actionForeground
             } else {
@@ -681,7 +695,8 @@ final class IOSNativeNineKeyView: UIView {
               config.baseForegroundColor = skin.keyForeground
             }
           } else {
-            config.background.backgroundColor = skin.keyBackground
+            // `iBoard` 九键采用「中宫明、两翼静」光学分层：左右侧功能列用冷蓝灰功能键底，中央九宫格与空格保持明亮字符键底。
+            config.background.backgroundColor = (isIBoard && isSideFunction) ? skin.functionKeyBackground : skin.keyBackground
             config.baseForegroundColor = skin.keyForeground
           }
         }

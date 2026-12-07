@@ -48,6 +48,10 @@ enum CandidateSelectionRenderer {
       if config.style == .text {
         return tintColor(config: config, skin: skin)
       }
+      // `iBoard` 光学胶囊模式使用高对比蓝宝石首选字色，与胶囊蓝宝石细边和底部 2pt 聚焦条形成同源焦点。
+      if skin.isIBoard && config.style == .capsule && config.capsuleColorMode == .key {
+        return tintColor(config: config, skin: skin)
+      }
       return palette?.text ?? skin.keyForeground
     }
 
@@ -69,9 +73,9 @@ enum CandidateSelectionRenderer {
   }
 
   /// 「圆角底色 · 按键颜色」模式在系统液态玻璃 / 跟随系统底板上的键帽填充色：
-  /// 深色下使用 28% 亮白磨砂叠加（明度贴齐 Y 键盘实机键帽，同时保留毛玻璃通透感，摆脱 17% 偏暗发灰）；
-  /// 浅色下使用纯白键帽底色；自定义/彩色皮肤直接沿用 `skin.keyBackground`。
+  /// `iBoard` 使用同源光学键帽胶囊填充；原生深色下使用 28% 亮白磨砂叠加、浅色下使用纯白键帽底色；自定义/彩色皮肤直接沿用 `skin.keyBackground`。
   static func capsuleKeyBackground(for skin: KeyboardTheme) -> UIColor {
+    if skin.isIBoard { return IBoardKeyboardTokens.candidateCapsuleBackground }
     guard skin.drawsNativeBackground else { return skin.keyBackground }
     switch skin.appearance {
     case .dark: return darkGlassCapsuleFill
@@ -80,8 +84,9 @@ enum CandidateSelectionRenderer {
     }
   }
 
-  /// 「圆角底色 · 按键颜色」模式在原生/跟随系统底板上的轻键帽投影色（仅承载透明度，由 `CandidateSelectionPillView` 转为标准 `shadowOpacity`）。
+  /// 「圆角底色 · 按键颜色」模式在原生/`iBoard`/跟随系统底板上的轻键帽投影色（仅承载透明度，由 `CandidateSelectionPillView` 转为标准 `shadowOpacity`）。
   private static func capsuleKeyShadow(for skin: KeyboardTheme) -> UIColor? {
+    if skin.isIBoard { return IBoardKeyboardTokens.candidateCapsuleShadowColor }
     guard skin.drawsNativeBackground else { return nil }
     switch skin.appearance {
     case .dark: return darkGlassCapsuleShadow
@@ -143,17 +148,19 @@ enum CandidateSelectionRenderer {
       switch config.capsuleColorMode {
       case .key:
         let shadow = capsuleKeyShadow(for: skin)
+        let defaultRadius = skin.isIBoard ? IBoardKeyboardTokens.candidateCapsuleCornerRadius : skinDefaultRadius
         return CandidateSelectionPillView.Style(
           backgroundColor: capsuleKeyBackground(for: skin),
-          cornerRadius: config.nominalCornerRadius(skinDefault: skinDefaultRadius),
-          borderWidth: 0,
-          borderColor: nil,
+          cornerRadius: config.nominalCornerRadius(skinDefault: defaultRadius),
+          borderWidth: skin.isIBoard ? IBoardKeyboardTokens.standardBorderWidth : 0,
+          borderColor: skin.isIBoard ? IBoardKeyboardTokens.candidateCapsuleBorderColor : nil,
           barColor: nil,
           barLayout: nil,
           barFontSize: fontSize,
           shadowColor: shadow,
           shadowRadius: shadow != nil ? 1.5 : 0,
-          shadowOffset: shadow != nil ? CGSize(width: 0, height: 1) : .zero
+          shadowOffset: shadow != nil ? CGSize(width: 0, height: 1) : .zero,
+          focusBarColor: skin.isIBoard ? tint : nil
         )
       case .tint:
         return CandidateSelectionPillView.Style(

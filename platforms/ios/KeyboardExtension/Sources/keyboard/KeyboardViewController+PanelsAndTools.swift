@@ -560,8 +560,17 @@ extension KeyboardViewController {
     configuration.background.customView = nil
     configuration.cornerStyle = .fixed
     configuration.background.cornerRadius = currentKeyCornerRadius
-    configuration.background.strokeWidth = lokeyVisual ? 0 : skin.borderWidth
-    configuration.background.strokeColor = lokeyVisual ? .clear : skin.borderColor
+    let resolvedStrokeWidth = lokeyVisual ? 0 : skin.resolvedBorderWidth(for: button.traitCollection)
+    configuration.background.strokeWidth = resolvedStrokeWidth
+    if lokeyVisual {
+      configuration.background.strokeColor = .clear
+    } else if skin.isIBoard && (button === shiftButton || button === rightShiftButton) && letterCaseState == .shifted {
+      configuration.background.strokeColor = IBoardKeyboardTokens.shiftActiveBorderColor
+    } else if skin.isIBoard && returnKeys.contains(where: { $0 === button }) {
+      configuration.background.strokeColor = UIColor.white.withAlphaComponent(button.traitCollection.accessibilityContrast == .high ? 0.45 : 0.18)
+    } else {
+      configuration.background.strokeColor = skin.borderColor
+    }
     button.configuration = configuration
     let shadowColor = skin.shadowColor.resolvedColor(with: button.traitCollection).cgColor
     let shadowOpacity: Float = lokeyVisual ? 0 : (skin.hasShadow ? 1 : 0)
@@ -691,10 +700,11 @@ extension KeyboardViewController {
     return keyRowSpacing
   }
 
-  /// 当前键帽圆角：自定义设计皮肤优先，否则 iOS 原生九键 10pt、iOS 原生 26 键 9pt（折叠屏 10.5–11.5pt）连续曲率圆角，其余跟随主题默认圆角。
+  /// 当前键帽圆角：自定义设计皮肤与 `iBoard` 专调圆角优先，否则 iOS 原生九键 10pt、iOS 原生 26 键 9pt（折叠屏 10.5–11.5pt）连续曲率圆角，其余跟随主题默认圆角。
   var currentKeyCornerRadius: CGFloat {
     let skin = activeSkin
     if let design = skin.design { return CGFloat(design.cornerRadius) }
+    if skin.isIBoard { return skin.cornerRadius }
     if iosNativeNineKeyActive { return IOSNativeNineKeyView.nativeCornerRadius }
     if lokeyStyleActive { return currentLokeyMetrics.cornerRadius }
     return skin.cornerRadius
@@ -1884,8 +1894,8 @@ extension KeyboardViewController {
               configuration.baseForegroundColor = skin.keyForeground
             }
           }
-          // 只有真正画出来的描边才换成强调色。iOS 27 起每个按钮配置默认带一条透明的 1pt 描边，只看宽度会给拼写和展开箭头加上描边，而设计稿里这两者都不带边框。
-          if !lokeyVisual, configuration.background.strokeWidth > 0, (configuration.background.strokeColor?.cgColor.alpha ?? 0) > 0 {
+          // 只有真正画出来的描边才换成强调色。iOS 27 起每个按钮配置默认带一条透明的 1pt 描边，只看宽度会给拼写和展开箭头加上描边；`iBoard` 走自己的光学细边，跳过这里的通用强调描边覆写。
+          if !lokeyVisual, !skin.isIBoard, configuration.background.strokeWidth > 0, (configuration.background.strokeColor?.cgColor.alpha ?? 0) > 0 {
             configuration.background.strokeColor = skin.accent.withAlphaComponent(0.3)
           }
           button.configuration = configuration

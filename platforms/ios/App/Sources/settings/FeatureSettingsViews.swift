@@ -10,7 +10,7 @@ struct SkinSettingsView: View {
   private var customSkinData = Data()
   @AppStorage(GlobalThemePreference.key, store: KeyboardFeedbackPreference.defaults)
   private var skin = GlobalThemeCatalog.defaultId
-  /// 内置分类仅保留「原生」皮肤（已移除其余内置皮肤，自定义皮肤在下方「我的皮肤」管理）。
+  /// 内置自适应皮肤清单（「原生」与「iBoard」）。
   @State private var themeCards: [KeyboardTheme] = GlobalThemeCatalog.builtinIds.map { KeyboardTheme.resolve($0, document: nil) }
   @State private var customBase = GlobalThemeCatalog.defaultId
   /// 「键盘明暗」偏好；跟随时键盘的明暗取应用外观，与 `CandidatePreviewCard` 相同。
@@ -31,17 +31,26 @@ struct SkinSettingsView: View {
   private static let tileAspect: CGFloat = 390 / 292
 
   private var previewDark: Bool { previewDarkOverride ?? (colorScheme == .dark) }
-  private var nativeTheme: KeyboardTheme { themeCards.first ?? KeyboardTheme.resolve(GlobalThemeCatalog.nativeId, document: nil) }
-  private var isNativeActive: Bool { GlobalThemeCatalog.effectiveId(skin, dark: keyboardDark) == GlobalThemeCatalog.nativeId }
+  private var activeEffectiveId: String { GlobalThemeCatalog.effectiveId(skin, dark: keyboardDark) }
+  private var isNativeActive: Bool { activeEffectiveId == GlobalThemeCatalog.nativeId }
+  private var isIBoardActive: Bool { activeEffectiveId == GlobalThemeCatalog.iboardId }
+  private var isBuiltinActive: Bool { activeDesign == nil && (isNativeActive || isIBoardActive) }
   private var activeSkinTheme: KeyboardTheme {
     if let active = activeDesign { return .designed(active) }
-    return nativeTheme
+    return themeCards.first(where: { $0.id == activeEffectiveId })
+      ?? KeyboardTheme.resolve(activeEffectiveId, document: nil)
   }
   private var activeSkinTitle: String {
     if let active = activeDesign {
       return library.first { $0.design == active }?.name ?? "自定义皮肤"
     }
+    if isIBoardActive { return "iBoard · 光学键帽" }
     return "原生 · Liquid Glass"
+  }
+  private var activeSkinSubtitle: String {
+    if activeDesign != nil { return "当前生效 · 我的自定义方案" }
+    if isIBoardActive { return "当前生效 · 蓝宝石光学分层与液态玻璃透底" }
+    return "当前生效 · 自动透出系统液态玻璃底板"
   }
 
   var body: some View {
@@ -49,6 +58,7 @@ struct SkinSettingsView: View {
       VStack(alignment: .leading, spacing: 24) {
         activeHeroStage
         saveFailure
+        builtinSkinsSection
         mySkinsSection
         appearanceSection
       }
@@ -77,7 +87,7 @@ struct SkinSettingsView: View {
           Text(activeSkinTitle)
             .font(.headline)
             .foregroundStyle(.primary)
-          Text(isNativeActive ? "当前生效 · 自动透出系统液态玻璃底板" : "当前生效 · 我的自定义方案")
+          Text(activeSkinSubtitle)
             .font(.caption)
             .foregroundStyle(MetasequoiaTheme.sub)
         }
@@ -115,7 +125,7 @@ struct SkinSettingsView: View {
           endPoint: .bottomTrailing
         )
         tilePreview(skin: activeSkinTheme)
-          .id(isNativeActive ? Data() : customSkinData)
+          .id(isBuiltinActive ? activeEffectiveId : customSkinData.base64EncodedString())
           .environment(\.colorScheme, previewDark ? .dark : .light)
           .padding(8)
       }
@@ -142,34 +152,17 @@ struct SkinSettingsView: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("nativeSkinStudioLink")
 
-        if !isNativeActive {
-          Button {
-            skinSaveFailed = !GlobalThemePreference.save(GlobalThemeCatalog.nativeId)
-            if !skinSaveFailed { reloadThemes() }
-          } label: {
-            Text("用回原生")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.primary)
-              .padding(.horizontal, 16)
-              .frame(minHeight: 44)
-              .background(MetasequoiaTheme.keyWell, in: Capsule())
-              .contentShape(Capsule())
-          }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("skin_native")
-        } else {
-          NavigationLink(destination: CustomSkinEditorView()) {
-            Text("自由创作")
-              .font(.subheadline.weight(.semibold))
-              .foregroundStyle(.primary)
-              .padding(.horizontal, 16)
-              .frame(minHeight: 44)
-              .background(MetasequoiaTheme.keyWell, in: Capsule())
-              .contentShape(Capsule())
-          }
-          .buttonStyle(.plain)
-          .accessibilityIdentifier("customSkinEditorLink")
+        NavigationLink(destination: CustomSkinEditorView()) {
+          Text("自由创作")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .background(MetasequoiaTheme.keyWell, in: Capsule())
+            .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("customSkinEditorLink")
       }
     }
     .padding(14)
@@ -177,6 +170,19 @@ struct SkinSettingsView: View {
     .overlay {
       RoundedRectangle(cornerRadius: 20, style: .continuous)
         .strokeBorder(MetasequoiaTheme.cardStroke, lineWidth: 1)
+    }
+  }
+
+  // MARK: - 内置皮肤
+
+  private var builtinSkinsSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      SettingsGroupHeader(title: "内置皮肤")
+        .padding(.horizontal, 16)
+      LazyVGrid(columns: Self.columns, spacing: 14) {
+        ForEach(themeCards, id: \.id) { themeTile($0) }
+      }
+      .padding(.horizontal, 4)
     }
   }
 
@@ -221,18 +227,6 @@ struct SkinSettingsView: View {
 
   private var appearanceSection: some View {
     DesignGroup(title: "外观与配色") {
-      if !isNativeActive {
-        NavigationLink(destination: CustomSkinEditorView()) {
-          DesignNavRowLabel(
-            title: "自由创作皮肤",
-            subtitle: savedDesigns == 0 ? "还没有命名保存的方案" : "本机保存了 \(savedDesigns) 套方案",
-            symbol: "paintbrush.pointed"
-          )
-        }
-        .buttonStyle(PressFillButtonStyle())
-        .accessibilityIdentifier("customSkinEditorLink")
-        DesignDivider()
-      }
       NavigationLink(destination: SkinAppearanceSettingsView()) {
         DesignNavRowLabel(
           title: "键盘外观与候选颜色",
@@ -407,18 +401,19 @@ struct SkinSettingsView: View {
 
   private var keyboardDark: Bool { keyboardStyle == .unspecified ? colorScheme == .dark : keyboardStyle == .dark }
 
-  /// 固定模式的主题按该模式预览；`system` 和没有基础主题的自定义主题跟随应用外观。
+  /// 固定模式的主题按该模式预览；`system`、`native`、`iboard` 跟随上方浅/深色预览切换。
   private func tileScheme(_ option: KeyboardTheme) -> ColorScheme {
     switch option.appearance {
     case .dark: .dark
     case .light: .light
-    default: colorScheme
+    default: previewDark ? .dark : .light
     }
   }
 
   private func description(_ theme: KeyboardTheme) -> String {
     if theme.id == GlobalThemeCatalog.systemId { return "跟随系统明暗和应用主题的季节配色" }
     if theme.isNative { return "iOS 自带键盘的样子，跟随系统明暗，不跟季节" }
+    if theme.isIBoard { return "蓝宝石光学分层键帽与液态玻璃透底，自动跟随系统明暗" }
     if theme.isCustom {
       let base = GlobalThemeCatalog.title(customBase)
       return theme.design == nil ? "以「\(base)」为底，候选颜色在「明暗与候选颜色」里调整" : "我的键盘设计，以「\(base)」为底"

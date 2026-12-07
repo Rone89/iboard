@@ -6952,6 +6952,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         configuration.baseForegroundColor = on
           ? LokeyVisualStyle.activeShiftForeground
           : LokeyVisualStyle.foreground
+      } else if skin.isIBoard {
+        switch letterCaseState {
+        case .lowercase:
+          configuration.background.backgroundColor = skin.functionKeyBackground
+          configuration.baseForegroundColor = skin.keyForeground
+        case .shifted:
+          configuration.background.backgroundColor = IBoardKeyboardTokens.shiftActiveBackground
+          configuration.baseForegroundColor = skin.accent
+        case .capsLock:
+          configuration.background.backgroundColor = skin.actionBackground
+          configuration.baseForegroundColor = skin.actionForeground
+        }
       } else {
         configuration.background.backgroundColor = on ? skin.keyBackground : skin.functionKeyBackground
         configuration.baseForegroundColor = on ? skin.accent : skin.keyForeground

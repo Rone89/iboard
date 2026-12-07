@@ -13,16 +13,19 @@ struct KeyboardTheme: Equatable {
   let appearance: UIUserInterfaceStyle?
   /// `custom_theme.keyboard`, only while the custom theme is the one drawn.
   let design: CustomKeyboardSkin?
+  /// 标记当前实例是否已按九键布局解析（供 `iBoard` 等内置双布局皮肤区分 26 键与 9 键几何规格）。
+  let resolvedForNineKey: Bool
 
   init(id: String, palette: ThemeKeyboardPalette?, appearance: UIUserInterfaceStyle?, design: CustomKeyboardSkin?) {
-    self.init(id: id, palette: palette, darkPalette: nil, appearance: appearance, design: design)
+    self.init(id: id, palette: palette, darkPalette: nil, appearance: appearance, design: design, resolvedForNineKey: false)
   }
 
   private init(id: String, palette: ThemeKeyboardPalette?, darkPalette: ThemeKeyboardPalette?,
-               appearance: UIUserInterfaceStyle?, design: CustomKeyboardSkin?) {
+               appearance: UIUserInterfaceStyle?, design: CustomKeyboardSkin?, resolvedForNineKey: Bool = false) {
     self.id = id
     self.appearance = appearance
     self.design = id == GlobalThemeCatalog.customId ? design?.normalized : nil
+    self.resolvedForNineKey = resolvedForNineKey
     let fallback = Self.fallbackPalette(id: id, design: self.design)
     if let darkPalette {
       // 两种明暗各有配色时，没解析出配色的那一边也要有具体颜色才能按 trait 取：季节配色，应用主题也解析不了时为原生 token。
@@ -34,9 +37,10 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 主题没有解析出键盘配色时画的季节配色；原生皮肤、键盘设计或应用主题解析不了时为 nil，即原生 token。
+  /// 主题没有解析出键盘配色时画的季节配色；原生皮肤、`iBoard` 皮肤、键盘设计或应用主题解析不了时为 nil。
   private static func fallbackPalette(id: String, design: CustomKeyboardSkin?) -> ThemeKeyboardPalette? {
-    design == nil && id != GlobalThemeCatalog.nativeId && SeasonKeyboardTokens.isAvailable ? SeasonKeyboardTokens.palette : nil
+    design == nil && id != GlobalThemeCatalog.nativeId && id != GlobalThemeCatalog.iboardId && SeasonKeyboardTokens.isAvailable
+      ? SeasonKeyboardTokens.palette : nil
   }
 
   /// 原生 token 拼成的配色，只用于两种明暗各有配色、其中一边什么都没解析出来的时候。
@@ -65,15 +69,27 @@ struct KeyboardTheme: Equatable {
     KeyboardTheme(id: GlobalThemeCatalog.customId, palette: nil, appearance: nil, design: design)
   }
 
-  /// 按当前键盘布局（26 键或 9 键）解析最终生效的主题：若皮肤未分设布局参数，零开销返回自身。
+  /// 按当前键盘布局（26 键或 9 键）解析最终生效的主题：支持 `iBoard` 26/9 键几何专调与自定义设计分设参数。
   func resolved(forNineKey isNineKey: Bool) -> KeyboardTheme {
+    if isIBoard {
+      guard resolvedForNineKey != isNineKey else { return self }
+      return KeyboardTheme(
+        id: id,
+        palette: palette,
+        darkPalette: darkPalette,
+        appearance: appearance,
+        design: design,
+        resolvedForNineKey: isNineKey
+      )
+    }
     guard let design, design.hasPerLayoutOverrides else { return self }
     return KeyboardTheme(
       id: id,
       palette: palette,
       darkPalette: darkPalette,
       appearance: appearance,
-      design: design.resolved(forNineKey: isNineKey)
+      design: design.resolved(forNineKey: isNineKey),
+      resolvedForNineKey: isNineKey
     )
   }
 
@@ -150,15 +166,17 @@ struct KeyboardTheme: Equatable {
   var isCustom: Bool { id == GlobalThemeCatalog.customId }
   /// 「原生」皮肤：画系统键盘的 token，背景交给系统键盘底板。
   var isNative: Bool { id == GlobalThemeCatalog.nativeId }
+  /// 「iBoard」光学键帽皮肤：跟随系统明暗、透出系统 Liquid Glass 底板，提供蓝宝石焦点与字符/功能键光学分层。
+  var isIBoard: Bool { id == GlobalThemeCatalog.iboardId }
   /// 基于原生皮肤派生的自定义皮肤：配色动态跟随系统浅/深色原生 token，但透明度、圆角、间距、高度与候选栏由设计决定。
   var followsNativePalette: Bool { design?.usesDynamicNativePalette == true }
   /// 原生皮肤在 iOS 26 起画的扁平按键：字母键和功能键同色、没有底边阴影、圆角更大。
   private var drawsLiquidGlassKeys: Bool { isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard }
-  /// 键盘是否把背景交给系统底板：原生皮肤、默认「跟随系统」（`design == nil`）、经典兜底，以及显式或按模板签名启用系统透底的自定义设计都为 `true`。
+  /// 键盘是否把背景交给系统底板：原生皮肤、`iBoard` 皮肤、默认「跟随系统」（`design == nil`）、经典兜底，以及显式或按模板签名启用系统透底的自定义设计都为 `true`。
   /// iOS 26/27 会在第三方键盘窗口之外绘制系统 Liquid Glass 毛玻璃底板；让扩展背景只铺一层 `nativeBackgroundFill` 即可无缝透出系统毛玻璃同时保留触摸命中。
   var drawsNativeBackground: Bool {
     if let design { return design.usesNativeSystemBackdrop }
-    return palette == nil || id == GlobalThemeCatalog.systemId
+    return palette == nil || id == GlobalThemeCatalog.systemId || isIBoard
   }
 
   /// 需要不透明底色（或在其上二次调透明度）时的按键底色：当 `keyBackground` 为半透明叠层（如 iOS 27 深色原生 17% 白）时，
@@ -177,8 +195,9 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 按键弹出气泡的填充底色：原生皮肤及基于原生派生的皮肤在深色下使用 `#6B6B6B`，浅色保持不透明 `#FDFEFF`，确保气泡清晰浮于半透明键帽之上；其余主题沿用 `opaqueKeyBackground`。
+  /// 按键弹出气泡的填充底色：`iBoard` 采用不透明高对比光学气泡；原生皮肤及基于原生派生的皮肤在深色下使用 `#6B6B6B`，浅色保持不透明 `#FDFEFF`；其余主题沿用 `opaqueKeyBackground`。
   var calloutBackground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.calloutBackground }
     let opaque = opaqueKeyBackground
     guard isNative || followsNativePalette else { return opaque }
     let appearance = self.appearance
@@ -190,8 +209,9 @@ struct KeyboardTheme: Equatable {
     }
   }
 
-  /// 按键弹出气泡的细边描边：原生皮肤及基于原生派生的皮肤在深色气泡（`#6B6B6B`）下用轻微亮边、浅色用轻微暗边；其余主题沿用 `hairline`。
+  /// 按键弹出气泡的细边描边：`iBoard` 采用蓝宝石/冰白光学细边；原生皮肤及基于原生派生的皮肤在深色气泡（`#6B6B6B`）下用轻微亮边、浅色用轻微暗边；其余主题沿用 `hairline`。
   var calloutBorder: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.calloutBorder }
     guard isNative || followsNativePalette else { return hairline }
     let appearance = self.appearance
     return UIColor { traits in
@@ -216,12 +236,14 @@ struct KeyboardTheme: Equatable {
   }
 
   var background: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.background }
     if followsNativePalette { return SystemKeyboardTokens.background }
     if let design { return CustomKeyboardSkin.color(design.background) }
     return drawnPalette?.background ?? (isNative ? SystemKeyboardTokens.background : NativeKeyboardTokens.background)
   }
   /// Letter keys and the space bar (`kb.key`).
   var keyBackground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.key }
     if followsNativePalette {
       let alpha = CGFloat(design?.keyOpacity ?? 0.75)
       return UIColor { traits in
@@ -235,56 +257,65 @@ struct KeyboardTheme: Equatable {
   }
   /// Shift, delete, 123, the symbol and language keys (`kb.spec`).
   var functionKeyBackground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.functionKey }
     if design != nil { return keyBackground }
     return drawnPalette?.functionKey ?? (isNative ? SystemKeyboardTokens.functionKey : NativeKeyboardTokens.functionKey)
   }
   var keyForeground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.text }
     if followsNativePalette { return NativeKeyboardTokens.text }
     if let design { return CustomKeyboardSkin.color(design.keyForeground) }
     return drawnPalette?.text ?? NativeKeyboardTokens.text
   }
   /// Key hints, the space bar label, candidate numbers (`kb.sub`).
   var secondary: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.secondary }
     if followsNativePalette { return NativeKeyboardTokens.secondary }
     return drawnPalette?.secondary ?? (design.map { CustomKeyboardSkin.color($0.keyForeground).withAlphaComponent(0.6) } ?? NativeKeyboardTokens.secondary)
   }
   /// 主题强调色：提示和开启态标记；候选条首选的字色另见 `candidateAccent`。
   var accent: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.accent }
     if followsNativePalette { return SystemKeyboardTokens.accent }
     if let design { return CustomKeyboardSkin.color(design.accent) }
     return drawnPalette?.accent ?? (isNative ? SystemKeyboardTokens.accent : NativeKeyboardTokens.accent)
   }
-  /// 候选条首选（空格会上屏的那个）的字色：设计指定候选高亮色时优先采用，否则按配色或原生系统强调色取值。
+  /// 候选条首选（空格会上屏的那个）的字色：设计指定候选高亮色时优先采用，否则按 `iBoard`、配色或原生系统强调色取值。
   var candidateAccent: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.candidateAccent }
     if let rgb = design?.candidateSelectionColor { return CustomKeyboardSkin.color(rgb) }
     if design != nil { return accent }
     if let palette = drawnPalette { return palette.candidateAccent ?? palette.accent }
     return isNative ? SystemKeyboardTokens.accent : NativeKeyboardTokens.candidateAccent
   }
-  /// 回车键使用主题强调色；原生皮肤与原生派生皮肤对齐 iOS 原生蓝色，自定义配色皮肤使用自己的操作色。
+  /// 回车键使用主题强调色；`iBoard` 使用高对比蓝宝石动作色，原生皮肤与原生派生皮肤对齐 iOS 原生蓝色，自定义配色皮肤使用自己的操作色。
   var actionBackground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.actionBackground }
     if followsNativePalette { return SystemKeyboardTokens.actionBackground }
     if let design { return CustomKeyboardSkin.color(design.actionBackground) }
     return drawnPalette?.accent ?? (isNative ? SystemKeyboardTokens.actionBackground : NativeKeyboardTokens.accent)
   }
-  /// `actionBackground` 上的文字：原生与原生派生皮肤固定使用白色，其余皮肤沿用配色或对比度计算。
+  /// `actionBackground` 上的文字：`iBoard`、原生与原生派生皮肤固定使用白色，其余皮肤沿用配色或对比度计算。
   var actionForeground: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.actionForeground }
     if followsNativePalette { return SystemKeyboardTokens.actionForeground }
     if let design { return CustomKeyboardSkin.color(CustomKeyboardSkin.readableText(on: design.actionBackground)) }
     if let palette = drawnPalette { return palette.onAccent }
     if isNative { return SystemKeyboardTokens.actionForeground }
     return UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
   }
-  /// 画在 `accent` 填充上的图形，例如语音面板的麦克风：配色自己的 `on_accent`；键盘设计时为其主色上可读的文字色；经典主色上与 `actionForeground` 一样用白或黑。
+  /// 画在 `accent` 填充上的图形，例如语音面板的麦克风：`iBoard` 走光学蓝宝石高对比前景色，配色用自己的 `on_accent`。
   var onAccent: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.onAccent }
     if followsNativePalette { return SystemKeyboardTokens.onAccent }
     if let design { return CustomKeyboardSkin.color(CustomKeyboardSkin.readableText(on: design.accent)) }
     if let palette = drawnPalette { return palette.onAccent }
     if isNative { return SystemKeyboardTokens.onAccent }
     return UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
   }
-  /// 作为浅色调的主题主色：凡是有配色的主题，浅色下透明度 `22`、深色下 `40`（即设计稿的 `accentSoft`，与 Android 的 `KeyboardSkin` 一致）；什么都没解析出来时为经典的 `.14` / `.26` 绿色；键盘设计时为其主色的 20%。它是候选栏 `selected` 槽位的兜底。
+  /// 作为浅色调的主题主色：凡是有配色的主题，浅色下透明度 `22`、深色下 `40`（即设计稿的 `accentSoft`，与 Android 的 `KeyboardSkin` 一致）；`iBoard` 使用专属蓝宝石柔光底片；什么都没解析出来时为经典的 `.14` / `.26` 绿色；键盘设计时为其主色的 20%。
   var accentSoft: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.accentSoft }
     if followsNativePalette { return SystemKeyboardTokens.accentSoft }
     if design != nil { return accent.withAlphaComponent(0.2) }
     guard let palette = drawnPalette else { return isNative ? SystemKeyboardTokens.accentSoft : NativeKeyboardTokens.accentSoft }
@@ -310,16 +341,18 @@ struct KeyboardTheme: Equatable {
     return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
   }
 
-  /// 滑行输入轨迹的半透明浅灰填充：浅色模式压低不透明度（`white: 0.68, alpha: 0.32`）避免在纯白键帽上发灰发重、遮挡字符；深色模式、固定深色外观与深色皮肤采用更亮的半透银灰（`white: 0.74, alpha: 0.42`），兼顾轻盈透感与轨迹可读性。
+  /// 滑行输入轨迹的半透明填充：`iBoard` 采用蓝宝石光学笔迹；其余皮肤在浅色压低不透明度避免发灰、深色采用透亮银灰。
   var glideTrailColor: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.glideTrailColor }
     let light = UIColor(white: 0.68, alpha: 0.32), dark = UIColor(white: 0.74, alpha: 0.42)
     if let design, !followsNativePalette { return CustomKeyboardSkin.luminance(design.background) < 0.5 ? dark : light }
     let alwaysDark = Self.darkSurfaceIds.contains(id), appearance = self.appearance
     return UIColor { traits in alwaysDark || Self.isDark(traits, appearance) ? dark : light }
   }
 
-  /// 工具栏 logo 的圆底：当前皮肤的强调色混入键盘底色；原生及原生派生皮肤保留系统 token。
+  /// 工具栏 logo 的圆底：当前皮肤的强调色混入键盘底色；`iBoard`、原生及原生派生皮肤使用专属令牌。
   var logoCircle: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.logoCircle }
     if isNative || followsNativePalette { return SystemKeyboardTokens.logoCircle }
     return UIColor { traits in
       AppThemePalette.mix(accent.resolvedColor(with: traits), Self.isDark(traits, appearance) ? 22 : 14,
@@ -328,6 +361,7 @@ struct KeyboardTheme: Equatable {
   }
   /// 圆底里的 logo 图形随皮肤强调色着色，白色笔画保持原样。
   var logoMark: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.logoMark }
     if isNative || followsNativePalette { return SystemKeyboardTokens.logoMark }
     return UIColor { traits in
       AppThemePalette.mix(accent.resolvedColor(with: traits), 82, .black)
@@ -339,20 +373,31 @@ struct KeyboardTheme: Equatable {
     (appearance ?? traits.userInterfaceStyle) == .dark
   }
 
-  /// 设计自带的圆角；未指定设计时统一对齐 KeyboardKit（Liquid Glass）全设备 9pt 连续曲率圆角；经典系统保留旧比例。
+  /// 设计自带的圆角；`iBoard` 按 26 键（9.5pt）/ 9 键（11.5pt）专调连续曲率圆角；未指定设计时统一对齐 KeyboardKit（Liquid Glass）全设备 9pt 圆角。
   var cornerRadius: CGFloat {
+    if isIBoard { return IBoardKeyboardTokens.cornerRadius(forNineKey: resolvedForNineKey) }
     if let design { return CGFloat(design.cornerRadius) }
     if drawsLiquidGlassKeys { return SystemKeyboardTokens.cornerRadius }
     return SystemKeyboardTokens.drawsLiquidGlassKeyboard ? 9 : (UIDevice.current.userInterfaceIdiom == .pad ? 7 : 8.5)
   }
-  var borderWidth: CGFloat { design.map { CGFloat($0.borderWidth) } ?? 0 }
+  var borderWidth: CGFloat {
+    if isIBoard { return IBoardKeyboardTokens.standardBorderWidth }
+    return design.map { CGFloat($0.borderWidth) } ?? 0
+  }
+  /// 响应系统「增强对比度」的动态键帽描边宽：`iBoard` 在高对比度模式下自动加厚至 1.0pt。
+  func resolvedBorderWidth(for traits: UITraitCollection) -> CGFloat {
+    if isIBoard { return IBoardKeyboardTokens.borderWidth(for: traits) }
+    return borderWidth
+  }
   var borderColor: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.borderColor }
     if let rgb = design?.customBorderColor { return CustomKeyboardSkin.color(rgb) }
     if followsNativePalette { return hairline }
     return accent.withAlphaComponent(0.28)
   }
-  /// 按键投影，含透明度：优先用设计自带的，否则为按键边缘 `0 1px 0 rgba(38,62,44,.3)`（浅色）和 `rgba(0,0,0,.55)`（深色）（`NativeKeyboardTokens.keyShadowColor`）。绘制类按键单元格的面板会连同 `shadowOffset` 和 `shadowRadius` 一起复用它。
+  /// 按键投影，含透明度：`iBoard` 使用极微光学落地触感阴影；自定义设计按设计值；其余走原生底边阴影。
   var keyShadowColor: UIColor {
+    if isIBoard { return IBoardKeyboardTokens.keyShadowColor }
     if let design { return UIColor.black.withAlphaComponent(CGFloat(design.shadow)) }
     return isNative ? SystemKeyboardTokens.keyShadowColor : Self.nativeKeyShadowColor
   }
@@ -364,10 +409,19 @@ struct KeyboardTheme: Equatable {
     return NativeKeyboardTokens.keyShadowColor.resolvedColor(with: traits).withAlphaComponent(CGFloat(dark
       ? NativeKeyboardTokens.keyShadowOpacity.dark : NativeKeyboardTokens.keyShadowOpacity.light))
   }
-  /// 设计按自己的阴影；原生皮肤在 iOS 26 起与系统键盘一样没有底边阴影；其余主题都有。
-  var hasShadow: Bool { design.map { $0.shadow > 0 } ?? !drawsLiquidGlassKeys }
-  var shadowRadius: CGFloat { design == nil ? NativeKeyboardTokens.keyShadowRadius : 3 }
-  var shadowOffset: CGFloat { design == nil ? NativeKeyboardTokens.keyShadowOffset : 2 }
+  /// 设计按自己的阴影；`iBoard` 启用极微落地触感投影；原生皮肤在 iOS 26 起没有底边阴影；其余主题都有。
+  var hasShadow: Bool {
+    if isIBoard { return true }
+    return design.map { $0.shadow > 0 } ?? !drawsLiquidGlassKeys
+  }
+  var shadowRadius: CGFloat {
+    if isIBoard { return IBoardKeyboardTokens.keyShadowRadius }
+    return design == nil ? NativeKeyboardTokens.keyShadowRadius : 3
+  }
+  var shadowOffset: CGFloat {
+    if isIBoard { return IBoardKeyboardTokens.keyShadowOffset }
+    return design == nil ? NativeKeyboardTokens.keyShadowOffset : 2
+  }
   var usesMonospacedFont: Bool { design?.monospaced ?? false }
   var pattern: Int { design?.pattern ?? 0 }
 }

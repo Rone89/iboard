@@ -121,7 +121,7 @@ final class KeyboardToolbarButton: UIButton {
       super.layoutSubviews()
     }
     let scale = Self.contentScale(rowHeight: bounds.height, baseline: contentScaleBaseline)
-    let usesGlassPill = skin.isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard
+    let usesGlassPill = (skin.isNative || skin.isIBoard) && SystemKeyboardTokens.drawsLiquidGlassKeyboard
     let baseSide = usesGlassPill ? Self.nativeGlassPadSide : Self.padSide
     let side = min(baseSide * scale, bounds.width, bounds.height)
     pad.bounds = CGRect(x: 0, y: 0, width: side, height: side)
@@ -263,7 +263,7 @@ final class KeyboardToolbarButton: UIButton {
       }
       return
     }
-    let usesGlassBorder = isActive && skin.isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard
+    let usesGlassBorder = isActive && (skin.isNative || skin.isIBoard) && SystemKeyboardTokens.drawsLiquidGlassKeyboard
     pad.layer.borderWidth = usesGlassBorder ? 0.5 : 0
     pad.layer.borderColor = usesGlassBorder ? skin.calloutBorder.resolvedColor(with: traitCollection).cgColor : nil
     pad.layer.shadowOpacity = 0

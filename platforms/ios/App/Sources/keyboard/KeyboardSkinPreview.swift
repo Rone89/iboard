@@ -30,13 +30,21 @@ struct KeyboardSkinPreview: View {
   /// 九键双拼字母层空格后面的 0。
   var nineKeyZero: Bool = false
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+  private var previewTraits: UITraitCollection {
+    UITraitCollection(traitsFrom: [
+      UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light),
+      UITraitCollection(accessibilityContrast: colorSchemeContrast == .increased ? .high : .normal),
+    ])
+  }
 
   private func color(_ value: UIColor) -> Color {
     Color(uiColor: resolved(value))
   }
 
   private func resolved(_ value: UIColor) -> UIColor {
-    value.resolvedColor(with: UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light))
+    value.resolvedColor(with: previewTraits)
   }
 
   var body: some View {
@@ -183,20 +191,41 @@ struct KeyboardSkinPreview: View {
     fontSize: CGFloat,
     radius: CGFloat
   ) -> some View {
+    let usesIBoardCapsule = resolvedSkin.isIBoard && config.style == .capsule && config.capsuleColorMode == .key
     let label = Text(text)
       .font(.system(size: fontSize, weight: .semibold))
-      .foregroundStyle(config.style == .capsule && config.capsuleColorMode == .key ? color(resolvedSkin.keyForeground) : highlight)
+      .foregroundStyle(
+        usesIBoardCapsule
+          ? highlight
+          : (config.style == .capsule && config.capsuleColorMode == .key ? color(resolvedSkin.keyForeground) : highlight)
+      )
     switch config.style {
     case .text:
       label
     case .capsule:
-      let fill = config.capsuleColorMode == .key
-        ? color(resolvedSkin.opaqueKeyBackground)
-        : highlight.opacity(Double(CandidateSelectionConfiguration.capsuleTintAlpha))
+      let fill = usesIBoardCapsule
+        ? color(IBoardKeyboardTokens.candidateCapsuleBackground)
+        : (config.capsuleColorMode == .key
+          ? color(resolvedSkin.opaqueKeyBackground)
+          : highlight.opacity(Double(CandidateSelectionConfiguration.capsuleTintAlpha)))
+      let shape = RoundedRectangle(cornerRadius: max(4, usesIBoardCapsule ? IBoardKeyboardTokens.candidateCapsuleCornerRadius : radius), style: .continuous)
       label
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(fill, in: RoundedRectangle(cornerRadius: max(4, radius), style: .continuous))
+        .background(fill, in: shape)
+        .overlay {
+          if usesIBoardCapsule {
+            shape.stroke(color(IBoardKeyboardTokens.candidateCapsuleBorderColor), lineWidth: resolvedSkin.resolvedBorderWidth(for: previewTraits))
+          }
+        }
+        .overlay(alignment: .bottom) {
+          if usesIBoardCapsule {
+            Capsule()
+              .fill(highlight.opacity(0.88))
+              .frame(width: IBoardKeyboardTokens.candidateFocusBarSize.width, height: IBoardKeyboardTokens.candidateFocusBarSize.height)
+              .padding(.bottom, 1.5)
+          }
+        }
     case .outline:
       label
         .padding(.horizontal, 8)
@@ -430,9 +459,9 @@ struct KeyboardSkinPreview: View {
       let tallHeight = rowHeight * 2 + spacing
       HStack(alignment: .top, spacing: colGap) {
         VStack(spacing: spacing) {
-          key("123").frame(height: rowHeight)
-          key("#@¥").frame(height: rowHeight)
-          key("ABC").frame(height: tallHeight)
+          key("123", function: true).frame(height: rowHeight)
+          key("#@¥", function: true).frame(height: rowHeight)
+          key("ABC", function: true).frame(height: tallHeight)
         }.frame(width: col)
         VStack(spacing: spacing) {
           HStack(spacing: colGap) {
@@ -456,8 +485,8 @@ struct KeyboardSkinPreview: View {
           }
         }.frame(width: col * 3 + colGap * 2)
         VStack(spacing: spacing) {
-          key("⌫").frame(height: rowHeight)
-          key("^_^").frame(height: rowHeight)
+          key("⌫", function: true).frame(height: rowHeight)
+          key("^_^", function: true).frame(height: rowHeight)
           key("↵", emphasized: true).frame(height: tallHeight)
         }.frame(width: col)
       }
@@ -559,10 +588,26 @@ struct KeyboardSkinPreview: View {
       RoundedRectangle(cornerRadius: 9, style: .continuous)
         .fill(color(LokeyVisualStyle.keyFill))
     } else {
-      let effectiveRadius = (keyLayout.twentySixKey == .lokey && !nineKey && letterGrid == nil) ? 9 : resolvedSkin.cornerRadius
-      RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+      let effectiveRadius = (!resolvedSkin.isIBoard && keyLayout.twentySixKey == .lokey && !nineKey && letterGrid == nil)
+        ? 9 : resolvedSkin.cornerRadius
+      let shape = RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+      let strokeWidth = resolvedSkin.resolvedBorderWidth(for: previewTraits)
+      let strokeColor = (resolvedSkin.isIBoard && emphasized)
+        ? Color.white.opacity(colorSchemeContrast == .increased ? 0.45 : 0.18)
+        : color(resolvedSkin.borderColor)
+      shape
         .fill(color(emphasized ? resolvedSkin.actionBackground : function ? resolvedSkin.functionKeyBackground : resolvedSkin.keyBackground))
-        .overlay(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous).stroke(color(resolvedSkin.borderColor), lineWidth: resolvedSkin.borderWidth))
+        .overlay {
+          if resolvedSkin.isIBoard && !emphasized && !UIAccessibility.isReduceTransparencyEnabled {
+            LinearGradient(
+              colors: [color(IBoardKeyboardTokens.topSpecularColor), .clear],
+              startPoint: .top,
+              endPoint: UnitPoint(x: 0.5, y: 0.38)
+            )
+            .clipShape(shape)
+          }
+        }
+        .overlay(shape.stroke(strokeColor, lineWidth: strokeWidth))
         .shadow(color: resolvedSkin.hasShadow ? color(resolvedSkin.shadowColor) : .clear, radius: resolvedSkin.shadowRadius, y: resolvedSkin.shadowOffset)
     }
   }

@@ -42,6 +42,71 @@ extension CustomKeyboardSkin {
         skin.usesSystemBackdrop = true
         return skin
       }()),
+      // iBoard 光学键帽（浅色 / 深色）：工坊可微调模板，与一等内置皮肤共享蓝宝石光学色阶与 26/9 键专调几何。
+      ("iBoard 浅色", {
+        var skin = Self()
+        skin.background = 0xE3E8F0
+        skin.keyBackground = 0xFAFCFF
+        skin.keyForeground = 0x0E1624
+        skin.accent = 0x0A5DC8
+        skin.actionBackground = 0x0A5DC8
+        skin.candidateSelectionColor = 0x0850B2
+        skin.candidateSelectionStyle = CandidateSelectionStyle.capsule.rawValue
+        skin.candidateCapsuleColorMode = CandidateCapsuleColorMode.key.rawValue
+        skin.cornerRadius = Double(IBoardKeyboardTokens.twentySixKeyCornerRadius)
+        skin.borderWidth = Double(IBoardKeyboardTokens.standardBorderWidth)
+        skin.customBorderColor = 0xD2DBE8
+        skin.shadow = 0.08
+        skin.keyOpacity = 0.86
+        skin.pattern = 0
+        skin.monospaced = false
+        skin.keyShape = .rounded
+        skin.keyMaterial = .glass
+        skin.usesSystemBackdrop = true
+        skin.twentySixKey = SkinLayoutOverrides(
+          cornerRadius: Double(IBoardKeyboardTokens.twentySixKeyCornerRadius),
+          rowSpacing: Double(IBoardKeyboardTokens.twentySixRowSpacing),
+          keySpacing: Double(IBoardKeyboardTokens.twentySixKeySpacing)
+        )
+        skin.nineKey = SkinLayoutOverrides(
+          cornerRadius: Double(IBoardKeyboardTokens.nineKeyCornerRadius),
+          rowSpacing: Double(IBoardKeyboardTokens.nineKeyRowSpacing),
+          keySpacing: Double(IBoardKeyboardTokens.nineKeySpacing)
+        )
+        return skin
+      }()),
+      ("iBoard 深色", {
+        var skin = Self()
+        skin.background = 0x1A1D24
+        skin.keyBackground = 0x3B4049
+        skin.keyForeground = 0xF6F9FF
+        skin.accent = 0x74B8FF
+        skin.actionBackground = 0x1464D2
+        skin.candidateSelectionColor = 0x9AD0FF
+        skin.candidateSelectionStyle = CandidateSelectionStyle.capsule.rawValue
+        skin.candidateCapsuleColorMode = CandidateCapsuleColorMode.key.rawValue
+        skin.cornerRadius = Double(IBoardKeyboardTokens.twentySixKeyCornerRadius)
+        skin.borderWidth = Double(IBoardKeyboardTokens.standardBorderWidth)
+        skin.customBorderColor = 0x4E5766
+        skin.shadow = 0.14
+        skin.keyOpacity = 0.84
+        skin.pattern = 0
+        skin.monospaced = false
+        skin.keyShape = .rounded
+        skin.keyMaterial = .glass
+        skin.usesSystemBackdrop = true
+        skin.twentySixKey = SkinLayoutOverrides(
+          cornerRadius: Double(IBoardKeyboardTokens.twentySixKeyCornerRadius),
+          rowSpacing: Double(IBoardKeyboardTokens.twentySixRowSpacing),
+          keySpacing: Double(IBoardKeyboardTokens.twentySixKeySpacing)
+        )
+        skin.nineKey = SkinLayoutOverrides(
+          cornerRadius: Double(IBoardKeyboardTokens.nineKeyCornerRadius),
+          rowSpacing: Double(IBoardKeyboardTokens.nineKeyRowSpacing),
+          keySpacing: Double(IBoardKeyboardTokens.nineKeySpacing)
+        )
+        return skin
+      }()),
       // 薄荷晨光（client-core 的 TouchKeyboardSkinDesign::mint_morning），曾是触屏键盘新装的默认皮肤。
       ("薄荷晨光", {
         var skin = Self()

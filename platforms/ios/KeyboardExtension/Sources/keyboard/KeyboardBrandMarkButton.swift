@@ -110,7 +110,7 @@ final class KeyboardBrandMarkButton: UIButton {
     }
     let activePadFill = skin.toolbarActiveBackground.resolvedColor(with: traitCollection)
     let activePadBorder = skin.calloutBorder.resolvedColor(with: traitCollection)
-    let usesGlassPill = skin.isNative && SystemKeyboardTokens.drawsLiquidGlassKeyboard
+    let usesGlassPill = (skin.isNative || skin.isIBoard) && SystemKeyboardTokens.drawsLiquidGlassKeyboard
     let displayScale = traitCollection.displayScale > 0 ? traitCollection.displayScale : max(UIScreen.main.scale, 2.0)
 
     func glyph(scale: CGFloat) -> UIImage {

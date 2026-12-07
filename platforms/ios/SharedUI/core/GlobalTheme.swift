@@ -297,14 +297,15 @@ struct GlobalThemeEntry: Equatable {
 }
 
 enum GlobalThemeCatalog {
-  /// 有自己规则的三个 id：`system`（保留兼容常量）、`native`（iOS 原生默认皮肤）、`custom`（用户我的/社区自定义皮肤）。iOS 端仅保留 `native` 内置皮肤与 `custom` 自定义入口，移除其他内置皮肤。
+  /// 保留的特殊 id：`system`（兼容常量）、`native`（iOS 原生默认皮肤）、`iboard`（iBoard 光学键帽内置皮肤）、`custom`（用户我的/社区自定义皮肤）。
   static let systemId = "system"
   static let nativeId = "native"
+  static let iboardId = "iboard"
   static let customId = "custom"
   static let defaultId = nativeId
 
   static let entries: [GlobalThemeEntry] = {
-    let allowed: Set<String> = [nativeId, customId]
+    let allowed: Set<String> = [nativeId, iboardId, customId]
     var parsed: [GlobalThemeEntry] = []
     if let value = themeReply(msimeThemeCatalog()) as? [String: Any],
        let themes = value["themes"] as? [[String: Any]] {
@@ -323,6 +324,10 @@ enum GlobalThemeCatalog {
     if !parsed.contains(where: { $0.id == nativeId }) {
       parsed.insert(GlobalThemeEntry(id: nativeId, title: "原生", appearance: nil, preview: nil, keyboard: nil), at: 0)
     }
+    if !parsed.contains(where: { $0.id == iboardId }) {
+      let insertIndex = parsed.firstIndex(where: { $0.id == nativeId }).map { $0 + 1 } ?? 0
+      parsed.insert(GlobalThemeEntry(id: iboardId, title: "iBoard", appearance: nil, preview: nil, keyboard: nil), at: insertIndex)
+    }
     if !parsed.contains(where: { $0.id == customId }) {
       parsed.append(GlobalThemeEntry(id: customId, title: "自定义", appearance: nil, preview: nil, keyboard: nil))
     }
@@ -330,19 +335,26 @@ enum GlobalThemeCatalog {
   }()
 
   static var ids: [String] { entries.map(\.id) }
-  /// 仅含 iOS 保留的内置皮肤（当前只有 `native` 原生皮肤）。
-  static var builtinIds: [String] { [nativeId] }
+  /// iOS 内置自适应皮肤清单：「原生」与「iBoard」（均跟随系统明暗）。
+  static var builtinIds: [String] { [nativeId, iboardId] }
   static func entry(_ id: String) -> GlobalThemeEntry? { entries.first { $0.id == id } }
-  static func title(_ id: String) -> String { entry(id)?.title ?? (id == nativeId ? "原生" : id) }
+  static func title(_ id: String) -> String {
+    if let title = entry(id)?.title { return title }
+    if id == nativeId { return "原生" }
+    if id == iboardId { return "iBoard" }
+    return id
+  }
   static func contains(_ id: String?) -> Bool { id.map { entry($0) != nil } ?? false }
-  /// 自定义主题能画在其上的主题：iOS 端仅剩 `native` 与 `custom`，二者均不作为自定义底色（`custom_theme.base` 留空由系统解析）。
-  static func isBase(_ id: String?) -> Bool { contains(id) && id != customId && id != nativeId }
-  /// 固定明暗的主题只属于那一种明暗；`native` 与 `custom` 均跟随系统明暗，两种模式都提供。
+  /// 自定义主题能画在其上的主题：`native`、`iboard` 与 `custom` 均不作为自定义底色（`custom_theme.base` 留空由系统解析）。
+  static func isBase(_ id: String?) -> Bool {
+    contains(id) && id != customId && id != nativeId && id != iboardId
+  }
+  /// 固定明暗的主题只属于那一种明暗；`native`、`iboard` 与 `custom` 均跟随系统明暗，两种模式都提供。
   static func fits(_ id: String, dark: Bool) -> Bool {
     guard let appearance = entry(id)?.appearance else { return true }
     return (appearance == .dark) == dark
   }
-  /// 某一明暗下提供的内置主题（仅 `native` 原生）。
+  /// 某一明暗下提供的内置主题（「原生」与「iBoard」）。
   static func ids(offeredIn dark: Bool) -> [String] { builtinIds.filter { fits($0, dark: dark) } }
   /// 某一明暗下实际生效的全局主题：不在当前目录或明暗不匹配时回退到默认「原生」皮肤（`native`）。
   static func effectiveId(_ id: String, dark: Bool) -> String {
