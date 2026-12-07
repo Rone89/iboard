@@ -18,7 +18,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   var isRapidTyping: @MainActor () -> Bool = { false }
   /// 距上一次普通字母点按经过的秒数（供 `.smoothDecay` 平滑衰减起滑曲线使用；无近期点按时返回 nil）。
   var timeSinceLastTap: @MainActor () -> TimeInterval? = { nil }
-  /// 起滑阈值曲线策略，出厂默认 `.discrete` 保持既有手感不变，供 A/B 对比切入 `.smoothDecay`。
+  /// 起滑阈值曲线策略。属性默认 `.discrete`，键盘在 `installGlideTyping` 里指定实际用的曲线，A/B 时在那里换。
   var startThresholdCurve: GlideTyping.StartThresholdCurve = .discrete
   /// 按下键是否已触发角标符号或长按弹窗；一旦触发立即放弃滑行判定，避免横移拖选时误抢手势。
   var shouldAbortBeforeStarting: @MainActor (Int) -> Bool = { _ in false }
@@ -47,6 +47,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var startedInGap = false
   private var rapidTypingAtDown = false
   private var timeSinceLastTapAtDown: TimeInterval?
+  /// 手开始移动的那次移动事件的位置与时刻（仅 `.gatedDecay` 使用）：锁存后作为起滑距离与回落时间的原点，之前为 nil。
+  private var moveOrigin: CGPoint?
+  private var moveOriginTime: TimeInterval = 0
+  private var lastEventLocation = CGPoint.zero
+  private var lastEventTime: TimeInterval = 0
   private var frames: [CGRect] = []
   private var semicolon: CGRect?
   private var samples: [GlideTyping.Sample] = []
@@ -130,6 +135,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     downTime = touch.timestamp
     rapidTypingAtDown = isRapidTyping()
     timeSinceLastTapAtDown = timeSinceLastTap()
+    moveOrigin = nil
+    lastEventLocation = location
+    lastEventTime = touch.timestamp
     self.frames = frames
     self.semicolon = semicolonFrame()
     cumulativePathLength = 0
@@ -156,6 +164,17 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       let velocity: CGFloat = elapsed >= 0.014
         ? hypot(current.x - downLocation.x, current.y - downLocation.y) / CGFloat(elapsed)
         : 0
+      // 时长闸策略：相邻两次移动事件间一旦开始移动，就把当前点锁存为原点；没动则把参照点前移。
+      if startThresholdCurve == .gatedDecay, moveOrigin == nil {
+        if GlideTyping.beginsMoving(from: lastEventLocation, to: current, deltaTime: touch.timestamp - lastEventTime,
+                                    keySpan: frames[downKey].width) {
+          moveOrigin = current
+          moveOriginTime = touch.timestamp
+        } else {
+          lastEventLocation = current
+          lastEventTime = touch.timestamp
+        }
+      }
       if GlideTyping.startsGlide(downKey: downKey, down: downLocation, current: current, frames: frames,
                                  allowsVerticalGlide: allowVertical,
                                  rapidTyping: rapidTypingAtDown,
@@ -164,7 +183,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
                                  semicolon: semicolon,
                                  timeSinceLastTap: timeSinceLastTapAtDown,
                                  elapsedSinceDown: elapsed,
-                                 thresholdCurve: startThresholdCurve) {
+                                 thresholdCurve: startThresholdCurve,
+                                 moveOrigin: moveOrigin,
+                                 elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime) {
         state = .began
         unfinished = true
         onBegan()
@@ -216,6 +237,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     tracked = nil
     startedInGap = false
     rapidTypingAtDown = false
+    moveOrigin = nil
     frames = []
     semicolon = nil
     samples = []

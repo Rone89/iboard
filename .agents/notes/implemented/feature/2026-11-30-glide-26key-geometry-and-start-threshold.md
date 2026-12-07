@@ -24,13 +24,31 @@ Status: implemented
    - 在上游 `GlideKeyboard` 固定提交 `14cd7f3`（`feat(ios-bridge): add gk_load_pinyin_trie_only for trie-only glide loading`）新增 `gk_load_pinyin_trie_only(engine, glide, glide_len)`（仅加载 2.38 MiB `glide.wmdict` 并保留 `glide_tuning::pinyin()`、`state.cjk = None`），并通过 `Scripts/build-rust.sh` 重新产出 `GlideEngine.xcframework`。
    - 实测在 72 条实录上与 `gk_load_pinyin_compiled` **72/72 读音与 `f64` 分数逐比特等价**，进程 `phys_footprint` 增量从 `+19.38 MiB` 降到 `+2.42 MiB`（**-16.96 MiB / -87.5%**），加载耗时从 `4.350 ms` 降到 `0.320 ms`（**13.6×**）。
    - 更新 `stage-glide-engine.sh` 锁定 `14cd7f3` 的双切片 SHA-256 并仅暂存 `glide.wmdict`（省去 14.94 MiB `pinyin.wmcd` + `ngrams.wmcn` 打包体积），`GlideBeamEngine.swift` 切换调用 `gk_load_pinyin_trie_only`，`GlideEnginePreference.hasDictionaries` 同步改为仅校验 `glide.wmdict`。
-4. **iOS 起滑阈值平滑衰减策略抽象（[GlideTyping.swift](../../../../platforms/ios/KeyboardExtension/Sources/input/GlideTyping.swift)、[GlideTypingGesture.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/GlideTypingGesture.swift)、[KeyboardViewController.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController.swift)）**：
-   - 新增纯值类型 `GlideTyping.StartThresholdCurve`（`.discrete` / `.smoothDecay`）与 `StartThresholdSpec`，默认严格保持 `.discrete`（出厂手感零变化）。
-   - `.smoothDecay` 在点按后 350ms 窗内以余弦曲线将起滑距离倍数从连打峰值连续回落至常态阈值，并叠加 `22ms → 0ms` 最小防抖按住时长（整键跨度主动滑行自动豁免），供后续 A/B 真机对比。
+4. **iOS 起滑阈值曲线策略抽象（[GlideTyping.swift](../../../../platforms/ios/KeyboardExtension/Sources/input/GlideTyping.swift)、[GlideTypingGesture.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/GlideTypingGesture.swift)、[KeyboardViewController+Glide.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController+Glide.swift)）**：
+   - 纯值类型 `GlideTyping.StartThresholdCurve`（`.discrete` / `.smoothDecay` / `.gatedDecay`）与 `StartThresholdSpec`。接口参数默认 `.discrete`，键盘实际用哪条曲线只在 `installGlideTyping` 里指定一处。
+   - `.smoothDecay` 在点按后 350ms 窗内以余弦曲线将起滑距离倍数从连打峰值连续回落至常态阈值，并叠加 `22ms → 0ms` 最小防抖按住时长（整键跨度主动滑行自动豁免）。它当初按「Gboard 风格」设计，但和 Gboard iOS 2.3.19 键盘扩展的实际判定并不相同（静态分析读出，未运行）：Gboard 是线性衰减，距离 `5.0 → 0.35` 倍键宽，时间从手开始移动算起，另有 `250ms → 20ms` 的最短按住时长。
+   - `.gatedDecay` 按 Gboard 的判定结构另立一条供 A/B，只作用于 26 键（九键靠短距跨排起滑，规格、距离原点与计时都照 `.smoothDecay` 走，不读首次移动点）：最短按住时长与起滑距离联立。按下时距上一次字母点按不足 2 秒的每一笔都从峰值（`250ms`、`4.0` 倍键宽）起，自手开始移动起 350ms 内线性降到稳态（`20ms`、`0.45` 倍键宽）；其余时候恒为稳态值。距离与回落时间都从手开始移动的事件点量起（相邻两次移动事件间的速度超过 1.5 倍键宽每秒即锁存该点），最短按住时长不因走得远而豁免。稳态距离能从 `0.72` 降到 `0.45`，前提就是这道时长闸。
+
+### 起滑阈值：Gboard 出厂值与本仓现值
+
+对齐的验收是能力可达，不是把默认值改成对方出厂值；下表只记录差异，现行手感不动。
+
+| 项 | Gboard iOS 2.3.19 | 本仓现行 `.smoothDecay` | 本仓 `.gatedDecay`（未启用） |
+|---|---|---|---|
+| 稳态起滑距离 | `0.35` 倍键宽 | `0.72`（快滑 `0.56`） | `0.45` |
+| 紧跟点按的距离峰值 | `5.0` 倍键宽 | `0.95` | `4.0` |
+| 衰减 | 线性，350ms，自首次移动起 | 余弦，350ms，自上次点按起 | 线性，350ms，自首次移动起 |
+| 最短按住时长 | `250ms → 20ms`，平时恒 `20ms` | `22ms → 0` | `250ms → 20ms`，平时恒 `20ms` |
+| 紧跟点按的窗口 | 距上次抬手 2.0s | 240ms 连打窗 | 距上次字母点按 2.0s |
+| 距离原点 | 首次移动的事件点 | 按下点 | 首次移动的事件点 |
+
+`.gatedDecay` 与 Gboard 仍有三处差别：Gboard 在一次滑行之后的下一笔同样套闸（按上次抬手计时），这里只认字母点按；Gboard 不要求进入另一枚键，这里保留「进入目标键内部」与角标保护；稳态距离取 `0.45` 而不是 `0.35`，是保守的 A/B 起点，真机上慢划如果仍显得迟滞再往下调。
 
 ## Alternatives considered
 
 - **直接把 iOS 默认起滑曲线从 `.discrete` 切成 `.smoothDecay`**：未获单独产品授权前改动起滑防误触手感会静默影响所有老用户；先抽象策略并保持 `.discrete` 为默认，可在真机验证后再决定是否切换或开放选项。
+- **把 iOS 起滑曲线直接换成 `.gatedDecay`**：它是三条里最贴近 Gboard 实测判定的，点按后的防蹭也最强；但起滑防误触是手感默认值，没有单独授权不切。时长闸还让「点按后立刻滑」最早也要约 150ms、划出约 3 个键宽才出轨迹，必须真机 A/B 之后再定。
+- **不另立曲线，只把 `.smoothDecay` 的峰值和窗口调大**：改动最小，也不给识别器加状态；但它只有距离闸、没有时长闸，点按后 1.2 倍键宽的快蹭在 40ms 内照样起滑，抬手兜底也拦不住（`GlideTypingTests.testGatedDecayHoldsBrushAfterTapUntilBothTimeAndDistanceAreMet` 里有现行曲线的对照）。保护距离和保护时间要联立才起作用，所以另立一条。
 - **直接将未提交的 `GlideKeyboard` 新静态库拷贝进 `iboard/target/ios/`**：违反本仓「不复制相邻仓库未提交内容、上游以固定提交与校验和为准」的约定，因此先在上游固定提交 `14cd7f3` 并通过 `Scripts/build-rust.sh` 与 `verify-xcframework.py` 构建校验后再由 `stage-glide-engine.sh` 按 SHA-256 暂存。
 - **仅在 `Decoder`（位置通道）增加速度/减速谷罚分、不改 `score_shape_channel`**：实测在 72 条实录上 Top1 增量为 `0`（`43 → 43/72`），因为短词跳停顿后被 `t.min(s)` 路由到忽略停顿的形状通道；补齐 `PauseAnchor` 透传与按距排桶后立即跃升至 `55/72`（`+12`，`0` 回退）。
 
@@ -40,8 +58,9 @@ Status: implemented
   - 内置 26 键引擎（同时惠及 iOS 默认、Android 与 HarmonyOS）在 72 条真实人手实录上达到 **Top1 `43 → 55/72 (+12，0 回退)`、Top3 `60 → 64/72 (+4)`、Top10 `69 → 71/72 (+2，98.6%)`**（较初始基线 `30/52/57` 全面跃升，且反超 `GlideBeam` 的 `49/62/67`），`commit_ms` 为 `p50=23.45 ms / p95=48.24 ms`；
   - 6 组切角消融中 `cut15` Top1 `41 → 44/49 (+3)`、Top3 `48 → 49/49`，`cut23` Top3 各 `+1`，标准 4 条件 `center`/`offset` 均保持 `47/49`、`49/49`，`cut_offset` Top3 达 `49/49`；
   - 上游 `gk_load_pinyin_trie_only` 验证可为 iOS 扩展节省 `16.96 MiB` 物理内存与 `14.94 MiB` 打包体积，且读音与打分零差异；
-  - iOS 起滑策略完成无侵入 A/B 抽象。
+  - iOS 起滑策略完成无侵入 A/B 抽象：`.discrete` / `.smoothDecay` / `.gatedDecay` 三条曲线可切换，`.smoothDecay` 与 `.gatedDecay` 的行为分别由 `GlideTypingTests` 锁定，切换只需要改 `installGlideTyping` 里的一行。
 - **代价与后续关注**：
   - `GlideKeyboard` 本地提交 `14cd7f3` 需随上游分支推送后供 CI/协作者复现 `stage-glide-engine.sh`；
   - iOS `.smoothDecay` 曲线已在获得授权后于 [26 键与九键滑行引擎对标并超越 Gboard 的系统升级与消融边界](./2026-12-05-glide-gboard-surpass-engine-upgrade.md) 中正式在 `KeyboardViewController` 启用，原「默认保持 `.discrete`」的暂缓边界被该篇部分取代。
-- **验证**：由 `crates/engine/src/pinyin/glide/geometry.rs` 单元测试、`cargo test -p msime-engine --lib glide`、`cargo test -p msime-host-api --lib glide`、[GlideEngineTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideEngineTests.swift)、[GlideTypingTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideTypingTests.swift)、`GlideKeyboard` `load_pinyin_trie_only_matches_compiled_decode_bit_for_bit` 与 `pnpm run verify-notes` 覆盖验证。
+  - `.gatedDecay` 没有在键盘上启用，`4.0` / `0.45` 倍键宽与 2 秒窗口都只是 A/B 起点；真机对比没有结论之前不换成默认，`StartThresholdSpec` 多出的「远位移是否豁免时长」一栏也只为它服务。识别器为它多记了首次移动的事件点，其余曲线和九键都不读这份状态。
+- **验证**：由 `crates/engine/src/pinyin/glide/geometry.rs` 单元测试、`cargo test -p msime-engine --lib glide`、`cargo test -p msime-host-api --lib glide`、[GlideEngineTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideEngineTests.swift)、[GlideTypingTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideTypingTests.swift)（`.gatedDecay` 的五条：`testGatedDecaySpecFallsBackLinearlyFromPeakAndKeepsFloorWhenNotAfterTap`、`testGatedDecayHoldsBrushAfterTapUntilBothTimeAndDistanceAreMet`、`testGatedDecayMeasuresElapsedTimeAndDistanceFromFirstMovement`、`testGatedDecayLatchesFirstMovementOnSpeedBetweenMoveEvents`、`testGatedDecayLeavesNineKeyOnTheSmoothDecayCurve`，在 iOS 模拟器上用 `xcodebuild test -only-testing:MSIMEKeyboardTests/GlideTypingTests` 跑）、`GlideKeyboard` `load_pinyin_trie_only_matches_compiled_decode_bit_for_bit` 与 `pnpm run verify-notes` 覆盖验证。

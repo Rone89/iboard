@@ -188,6 +188,204 @@ final class GlideTypingTests: XCTestCase {
     ))
   }
 
+  func testGatedDecaySpecFallsBackLinearlyFromPeakAndKeepsFloorWhenNotAfterTap() {
+    let peak = GlideTyping.startThresholdSpec(isNineKey: false, curve: .gatedDecay, timeSinceLastTap: 0.02, elapsedSinceMove: 0)
+    XCTAssertEqual(peak.distanceRatio, GlideTyping.gatedDecayPeakStartThreshold, accuracy: 0.0001)
+    XCTAssertEqual(peak.minimumElapsed, GlideTyping.gatedDecayPeakMinElapsed, accuracy: 0.000001)
+    XCTAssertFalse(peak.exemptsFarMovesFromMinimumElapsed)
+    XCTAssertFalse(peak.fastDeliberateSwipe)
+
+    // 线性回落：窗口中点落在两端的中点上。
+    let middle = GlideTyping.startThresholdSpec(
+      isNineKey: false, curve: .gatedDecay, timeSinceLastTap: 0.37, elapsedSinceMove: GlideTyping.gatedDecayWindow / 2
+    )
+    XCTAssertEqual(middle.distanceRatio, (GlideTyping.gatedDecayPeakStartThreshold + GlideTyping.gatedDecaySteadyStartThreshold) / 2, accuracy: 0.0001)
+    XCTAssertEqual(middle.minimumElapsed, (GlideTyping.gatedDecayPeakMinElapsed + GlideTyping.gatedDecayFloorMinElapsed) / 2, accuracy: 0.000001)
+
+    let settled = GlideTyping.startThresholdSpec(isNineKey: false, curve: .gatedDecay, timeSinceLastTap: 0.02, elapsedSinceMove: 0.5)
+    XCTAssertEqual(settled.distanceRatio, GlideTyping.gatedDecaySteadyStartThreshold, accuracy: 0.0001)
+    XCTAssertEqual(settled.minimumElapsed, GlideTyping.gatedDecayFloorMinElapsed, accuracy: 0.000001)
+
+    // 距上一次点按超过 2 秒（或从没点过）：刚起手也只保留底线时长与稳态距离。
+    for sinceTap in [TimeInterval(2.0), 30, nil] as [TimeInterval?] {
+      let steady = GlideTyping.startThresholdSpec(isNineKey: false, curve: .gatedDecay, timeSinceLastTap: sinceTap, elapsedSinceMove: 0)
+      XCTAssertEqual(steady, settled)
+    }
+    // 没给移动时间时退回按下时间；连打窗口内即使没给点按时间也按紧跟点按算。
+    XCTAssertEqual(
+      GlideTyping.startThresholdSpec(
+        isNineKey: false, curve: .gatedDecay, timeSinceLastTap: 0.02, elapsedSinceDown: 0.35, elapsedSinceMove: nil
+      ),
+      settled
+    )
+    XCTAssertEqual(
+      GlideTyping.startThresholdSpec(isNineKey: false, curve: .gatedDecay, rapidTyping: true, elapsedSinceMove: 0).distanceRatio,
+      GlideTyping.gatedDecayPeakStartThreshold, accuracy: 0.0001
+    )
+    // 键缝起手仍不低于键缝阈值。
+    XCTAssertEqual(
+      GlideTyping.startThresholdSpec(
+        isNineKey: false, curve: .gatedDecay, timeSinceLastTap: 5, startedInGap: true, elapsedSinceMove: 0.5
+      ).distanceRatio,
+      GlideTyping.twentySixKeyGapStartThreshold, accuracy: 0.0001
+    )
+
+    // 稳态距离低于现行常态；其余两条曲线的豁免规则保持原样。
+    XCTAssertLessThan(GlideTyping.gatedDecaySteadyStartThreshold, GlideTyping.twentySixKeyStartThreshold)
+    XCTAssertTrue(GlideTyping.startThresholdSpec(isNineKey: false, curve: .smoothDecay, timeSinceLastTap: 0).exemptsFarMovesFromMinimumElapsed)
+    XCTAssertTrue(GlideTyping.startThresholdSpec(isNineKey: false, curve: .discrete).exemptsFarMovesFromMinimumElapsed)
+
+    // 九键不套时长闸，沿用 `.smoothDecay`。
+    XCTAssertEqual(
+      GlideTyping.startThresholdSpec(isNineKey: true, curve: .gatedDecay, timeSinceLastTap: 0.02, elapsedSinceMove: 0),
+      GlideTyping.startThresholdSpec(isNineKey: true, curve: .smoothDecay, timeSinceLastTap: 0.02)
+    )
+  }
+
+  func testGatedDecayHoldsBrushAfterTapUntilBothTimeAndDistanceAreMet() {
+    let frames = Self.frames
+    let g = GlideTyping.letters.firstIndex(of: "g")!
+    let down = Self.center("g")
+    func starts(_ target: CGPoint, sinceMove: TimeInterval, curve: GlideTyping.StartThresholdCurve,
+                timeSinceLastTap: TimeInterval = 0.02) -> Bool {
+      GlideTyping.startsGlide(downKey: g, down: down, current: target, frames: frames,
+                              timeSinceLastTap: timeSinceLastTap, elapsedSinceDown: sinceMove,
+                              thresholdCurve: curve, elapsedSinceMove: sinceMove)
+    }
+
+    // 点按后 40ms 内蹭过 1.2 倍键宽：现行曲线放行，时长闸曲线拦下（时间和距离都还差得远）。
+    let brush = CGPoint(x: down.x + 36, y: down.y)
+    XCTAssertTrue(frames[GlideTyping.letters.firstIndex(of: "h")!].contains(brush))
+    XCTAssertTrue(starts(brush, sinceMove: 0.04, curve: .smoothDecay))
+    XCTAssertFalse(starts(brush, sinceMove: 0.04, curve: .gatedDecay))
+
+    // 时间够了、距离不够：自移动起 200ms 只走了 1.5 倍键宽，这时要 1.97 倍。
+    XCTAssertFalse(starts(CGPoint(x: down.x + 45, y: down.y), sinceMove: 0.20, curve: .gatedDecay))
+    // 距离够了、时间不够：140ms 走了 3.2 倍键宽，走得再快也要先按满 158ms。
+    XCTAssertFalse(starts(CGPoint(x: down.x + 96, y: down.y), sinceMove: 0.14, curve: .gatedDecay))
+    // 两者都满足：160ms、3.2 倍键宽。
+    XCTAssertTrue(starts(CGPoint(x: down.x + 96, y: down.y), sinceMove: 0.16, curve: .gatedDecay))
+
+    // 点按后停了 400ms 再起手：只要还在 2 秒窗口内，每一笔都从峰值起算；现行曲线此时已回到常态。
+    XCTAssertFalse(starts(brush, sinceMove: 0.05, curve: .gatedDecay, timeSinceLastTap: 0.4))
+    XCTAssertTrue(starts(brush, sinceMove: 0.05, curve: .smoothDecay, timeSinceLastTap: 0.4))
+
+    // 不紧跟点按：按满底线 20ms 后 0.47 倍键宽就能起滑，现行曲线要 0.72 倍。
+    let nearDown = CGPoint(x: 190, y: down.y)
+    let near = CGPoint(x: 204, y: down.y)
+    XCTAssertTrue(frames[g].contains(nearDown))
+    XCTAssertTrue(frames[GlideTyping.letters.firstIndex(of: "h")!].contains(near))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: nearDown, current: near, frames: frames,
+      timeSinceLastTap: 5, thresholdCurve: .gatedDecay, elapsedSinceMove: 0.01
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: nearDown, current: near, frames: frames,
+      timeSinceLastTap: 5, thresholdCurve: .gatedDecay, elapsedSinceMove: 0.03
+    ))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: nearDown, current: near, frames: frames,
+      timeSinceLastTap: 5, thresholdCurve: .smoothDecay, elapsedSinceMove: 0.03
+    ))
+    // 0.43 倍键宽还没到稳态距离。
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: nearDown, current: CGPoint(x: 203, y: down.y), frames: frames,
+      timeSinceLastTap: 5, thresholdCurve: .gatedDecay, elapsedSinceMove: 0.03
+    ))
+  }
+
+  func testGatedDecayMeasuresElapsedTimeAndDistanceFromFirstMovement() {
+    let frames = Self.frames
+    let g = GlideTyping.letters.firstIndex(of: "g")!
+    let down = Self.center("g")
+    let k = GlideTyping.letters.firstIndex(of: "k")!
+    let far = CGPoint(x: 275, y: down.y) // 距按下点 98pt = 3.27 倍键宽，在 k 键内部
+    XCTAssertTrue(frames[k].contains(far))
+
+    // 按下后先停了 0.30s 才动：按下去算已经 0.40s，按移动算才 0.10s，仍在峰值区间。
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: down, current: far, frames: frames, timeSinceLastTap: 0.02,
+      elapsedSinceDown: 0.40, thresholdCurve: .gatedDecay, moveOrigin: down, elapsedSinceMove: 0.10
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: down, current: far, frames: frames, timeSinceLastTap: 0.02,
+      elapsedSinceDown: 0.40, thresholdCurve: .gatedDecay, moveOrigin: down, elapsedSinceMove: 0.20
+    ))
+
+    // 距离从移动原点量起：原点在按下点右侧 84pt，当前点离原点只有 14pt，离按下点却有 98pt。
+    let origin = CGPoint(x: down.x + 84, y: down.y)
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: down, current: far, frames: frames, timeSinceLastTap: 0.02,
+      elapsedSinceDown: 0.50, thresholdCurve: .gatedDecay, moveOrigin: origin, elapsedSinceMove: 0.32
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: g, down: down, current: CGPoint(x: 286, y: down.y), frames: frames, timeSinceLastTap: 0.02,
+      elapsedSinceDown: 0.50, thresholdCurve: .gatedDecay, moveOrigin: origin, elapsedSinceMove: 0.32
+    ))
+    // 其余曲线不认移动原点，同样的输入仍从按下点量。
+    for curve in [GlideTyping.StartThresholdCurve.discrete, .smoothDecay] {
+      XCTAssertTrue(GlideTyping.startsGlide(
+        downKey: g, down: down, current: far, frames: frames, timeSinceLastTap: 5,
+        elapsedSinceDown: 0.30, thresholdCurve: curve, moveOrigin: origin, elapsedSinceMove: 0.30
+      ))
+    }
+  }
+
+  func testGatedDecayLatchesFirstMovementOnSpeedBetweenMoveEvents() {
+    let rest = CGPoint(x: 100, y: 100)
+    // 60Hz 两帧间走了 3pt：187pt/s，远超 1.5 倍键宽每秒（45pt/s）。
+    XCTAssertTrue(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 103, y: 100), deltaTime: 1.0 / 60, keySpan: 30))
+    // 同样的两帧只挪了 0.3pt：19pt/s，不算移动。
+    XCTAssertFalse(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 100.3, y: 100), deltaTime: 1.0 / 60, keySpan: 30))
+    // 240Hz 的采样间隔短，门槛随之变低。
+    XCTAssertTrue(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 101, y: 100), deltaTime: 1.0 / 240, keySpan: 30))
+    // 同一时刻的重复回调、倒退的时间差和无效键宽都不判定。
+    XCTAssertFalse(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 140, y: 100), deltaTime: 0, keySpan: 30))
+    XCTAssertFalse(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 140, y: 100), deltaTime: -0.01, keySpan: 30))
+    XCTAssertFalse(GlideTyping.beginsMoving(from: rest, to: CGPoint(x: 140, y: 100), deltaTime: 0.016, keySpan: 0))
+  }
+
+  func testGatedDecayLeavesNineKeyOnTheSmoothDecayCurve() throws {
+    var digitRects: [Int: CGRect] = [:]
+    for digit in 2...9 {
+      let row = (digit - 1) / 3
+      let col = (digit - 1) % 3
+      digitRects[digit] = CGRect(x: CGFloat(col) * 86, y: CGFloat(row) * 56, width: 80, height: 49)
+    }
+    let frames = GlideTyping.nineKeyFrames(from: digitRects)
+    let down7 = try XCTUnwrap(GlideTyping.nineKeyRepresentativeIndex(forDigit: 7))
+    let r7 = try XCTUnwrap(digitRects[7])
+    let r4 = try XCTUnwrap(digitRects[4])
+    let center7 = CGPoint(x: r7.midX, y: r7.midY)
+    let center4 = CGPoint(x: r4.midX, y: r4.midY)
+
+    // 点按后停够了防抖时长再跨排 56pt：`.smoothDecay` 起滑。换成 `.gatedDecay` 并声称手刚在目标键中心开始移动
+    // （若认这个原点，距离为 0、时间也才起手）——九键不读这份状态，判定不变。
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: down7, down: center7, current: center4, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.30, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: down7, down: center7, current: center4, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.30, thresholdCurve: .gatedDecay,
+      moveOrigin: center4, elapsedSinceMove: 0
+    ))
+
+    // 点按后 5ms 蹭过 22pt：`.smoothDecay` 拦下。换成 `.gatedDecay` 并给出一个远在 200pt 外的原点和 0.5s 的移动时间
+    // ——九键同样不读，照样拦下。
+    let shortFrom7 = CGPoint(x: r7.midX, y: r7.minY + 6)
+    let shortTo4 = CGPoint(x: r4.midX, y: r4.maxY - 9)
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: down7, down: shortFrom7, current: shortTo4, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.005, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: down7, down: shortFrom7, current: shortTo4, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.005, thresholdCurve: .gatedDecay,
+      moveOrigin: CGPoint(x: shortTo4.x - 200, y: shortTo4.y), elapsedSinceMove: 0.5
+    ))
+  }
+
   func testKeyIndexSkipsHiddenKeysAndGaps() {
     var frames = Self.frames
     XCTAssertEqual(GlideTyping.keyIndex(at: Self.center("q"), in: frames), GlideTyping.letters.firstIndex(of: "q"))

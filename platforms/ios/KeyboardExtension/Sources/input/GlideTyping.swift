@@ -100,13 +100,28 @@ enum GlideTyping {
   static let smoothDecayWindow: TimeInterval = 0.35
   /// 平滑衰减曲线在紧接点按时刻（`t = 0`）的最小按住防抖时长（秒），随衰减因子回落至 0。
   static let smoothDecayPeakMinElapsed: TimeInterval = 0.022
+  /// 时长闸曲线（`.gatedDecay`）的衰减窗口（秒）：最短按住时长与起滑距离都从手开始移动起在这段时间内线性回落。
+  static let gatedDecayWindow: TimeInterval = 0.35
+  /// 时长闸曲线判定“紧跟点按”的窗口（秒）：按下时距上一次字母点按不足这么久，这一笔就从峰值起算。
+  static let gatedDecayAfterTapWindow: TimeInterval = 2.0
+  /// 时长闸曲线的最短按住时长峰值与底线（秒）：底线对不紧跟点按的每一笔同样生效。
+  static let gatedDecayPeakMinElapsed: TimeInterval = 0.25
+  static let gatedDecayFloorMinElapsed: TimeInterval = 0.02
+  /// 时长闸曲线的起滑距离峰值与稳态值（键宽倍数）。稳态值低于 `twentySixKeyStartThreshold`：点按后的保护改由时长闸承担，平时可以让慢划更早出轨迹。
+  static let gatedDecayPeakStartThreshold: CGFloat = 4.0
+  static let gatedDecaySteadyStartThreshold: CGFloat = 0.45
+  /// 相邻两次移动事件间的速度超过它（键宽/秒）即认为手开始移动。门槛很低，作用是找到移动的起点，不是筛速度。
+  static let gatedDecayFastMoveRate: CGFloat = 1.5
 
-  /// 点按后的起滑阈值曲线策略（供 A/B 对比；出厂默认保持 `.discrete`，不静默改变既有手感）。
+  /// 点按后的起滑阈值曲线策略。接口参数默认 `.discrete`，键盘实际用哪条只在 `installGlideTyping` 里指定一处。
   enum StartThresholdCurve: String, Equatable, CaseIterable {
-    /// 现行默认策略：240ms 连打窗口内阶跃切换至连打起滑距离。
+    /// 阶跃策略：240ms 连打窗口内阶跃切换至连打起滑距离。
     case discrete
-    /// Gboard 风格平滑衰减策略：点按后 350ms 内按余弦曲线连续降低起滑距离与最小按住时长，消除窗口边界跳变。
+    /// 平滑衰减策略：点按后 350ms 内按余弦曲线连续降低起滑距离与最小按住时长，消除窗口边界跳变。
     case smoothDecay
+    /// 时长闸策略：最短按住时长与起滑距离联立，都从手开始移动起线性回落；点按后 2 秒内的每一笔都从峰值起算。
+    /// 仅作用于 26 键，九键沿用 `.smoothDecay`。
+    case gatedDecay
   }
 
   /// 单次触摸移动时评估出的起滑阈值规格（纯值类型，便于单测和 A/B 对比）。
@@ -114,9 +129,12 @@ enum GlideTyping {
     let distanceRatio: CGFloat
     let minimumElapsed: TimeInterval
     let fastDeliberateSwipe: Bool
+    /// 最短按住时长是否只拦短距位移：`.discrete` 与 `.smoothDecay` 走够 1.15 倍键宽（九键 0.85 倍短边）就豁免，时长闸策略对任何位移都不豁免。
+    let exemptsFarMovesFromMinimumElapsed: Bool
   }
 
   /// 按所选曲线计算本次触摸的起滑距离比例、最小按住时长及是否允许快滑直出。
+  /// `elapsedSinceMove` 是自手开始移动起经过的秒数，只有时长闸策略使用；没给时退回 `elapsedSinceDown`。
   static func startThresholdSpec(
     isNineKey: Bool,
     curve: StartThresholdCurve = .discrete,
@@ -124,8 +142,12 @@ enum GlideTyping {
     timeSinceLastTap: TimeInterval? = nil,
     startedInGap: Bool = false,
     allowsVerticalGlide: Bool = true,
-    velocity: CGFloat = 0
+    velocity: CGFloat = 0,
+    elapsedSinceDown: TimeInterval? = nil,
+    elapsedSinceMove: TimeInterval? = nil
   ) -> StartThresholdSpec {
+    // 九键靠短距跨排起滑（如 7→4），不套时长闸。
+    let selected: StartThresholdCurve = curve == .gatedDecay && isNineKey ? .smoothDecay : curve
     let normalRatio = isNineKey ? horizontalThreshold : twentySixKeyStartThreshold
     let rapidRatio = isNineKey ? nineKeyRapidTypingThreshold : twentySixKeyRapidTypingThreshold
     let gapRatio = isNineKey ? nineKeyGapStartThreshold : twentySixKeyGapStartThreshold
@@ -133,7 +155,7 @@ enum GlideTyping {
     let fastVelocity = isNineKey ? nineKeyFastVelocity : twentySixKeyFastVelocity
     let hasFastVelocity = allowsVerticalGlide && velocity.isFinite && velocity >= fastVelocity
 
-    switch curve {
+    switch selected {
     case .discrete:
       let fastSwipe = !rapidTyping && !startedInGap && hasFastVelocity
       let ratio: CGFloat
@@ -146,7 +168,12 @@ enum GlideTyping {
       } else {
         ratio = normalRatio
       }
-      return StartThresholdSpec(distanceRatio: ratio, minimumElapsed: 0, fastDeliberateSwipe: fastSwipe)
+      return StartThresholdSpec(
+        distanceRatio: ratio,
+        minimumElapsed: 0,
+        fastDeliberateSwipe: fastSwipe,
+        exemptsFarMovesFromMinimumElapsed: true
+      )
 
     case .smoothDecay:
       let decay: Double
@@ -171,9 +198,40 @@ enum GlideTyping {
       return StartThresholdSpec(
         distanceRatio: ratio,
         minimumElapsed: smoothDecayPeakMinElapsed * decay,
-        fastDeliberateSwipe: fastSwipe
+        fastDeliberateSwipe: fastSwipe,
+        exemptsFarMovesFromMinimumElapsed: true
+      )
+
+    case .gatedDecay:
+      let progress = gatedDecayProgress(elapsedSinceMove ?? elapsedSinceDown)
+      let sinceTap = timeSinceLastTap ?? .infinity
+      let afterTap = rapidTyping || (sinceTap.isFinite && sinceTap >= 0 && sinceTap < gatedDecayAfterTapWindow)
+      // 线性回落：两道闸同用一条进度，紧跟点按时都要先满足各自的峰值，再一起降到稳态值。
+      let remaining = CGFloat(1 - progress)
+      let ratio = gatedDecaySteadyStartThreshold
+        + (gatedDecayPeakStartThreshold - gatedDecaySteadyStartThreshold) * (afterTap ? remaining : 0)
+      let minimumElapsed = gatedDecayFloorMinElapsed
+        + (gatedDecayPeakMinElapsed - gatedDecayFloorMinElapsed) * (afterTap ? remaining : 0)
+      return StartThresholdSpec(
+        distanceRatio: startedInGap ? max(twentySixKeyGapStartThreshold, ratio) : ratio,
+        minimumElapsed: minimumElapsed,
+        fastDeliberateSwipe: false,
+        exemptsFarMovesFromMinimumElapsed: false
       )
     }
+  }
+
+  /// 时长闸曲线的回落进度（0 为刚起手，1 为衰减完毕）：没有可用的时间信息时按刚起手算。
+  private static func gatedDecayProgress(_ elapsed: TimeInterval?) -> CGFloat {
+    guard let elapsed, elapsed.isFinite, elapsed > 0 else { return 0 }
+    return CGFloat(min(elapsed / gatedDecayWindow, 1))
+  }
+
+  /// 相邻两次移动事件之间手是否开始移动（时长闸策略据此定下起滑距离与回落时间的原点，取当前这个点）。
+  /// 时间差为 0 或不是有限数时不判定，首帧同一时刻的重复回调不会误锁存。
+  static func beginsMoving(from previous: CGPoint, to current: CGPoint, deltaTime: TimeInterval, keySpan: CGFloat) -> Bool {
+    guard deltaTime.isFinite, deltaTime > 0, keySpan.isFinite, keySpan > 0 else { return false }
+    return hypot(current.x - previous.x, current.y - previous.y) > gatedDecayFastMoveRate * keySpan * CGFloat(deltaTime)
   }
 
   /// `point` 落在哪个字母键的布局矩形里；落在键距里或键区外时为 nil。空矩形（隐藏的键）不参与。
@@ -274,7 +332,8 @@ enum GlideTyping {
 
   /// 在 `downKey` 上按下、从 `down` 移到 `current` 的一根手指是否开始滑行：手指此刻在另一个字母键上，且满足位移与防误触门槛。
   /// - 九键按 `min(键宽, 键高)` 区分常态（`0.42`）、主动快滑（`0.36`）、键缝起手（`0.55`）与连打节律（`0.62`），并对短距跨键施加轻度目标键内缩过滤 1–4pt 边缘蹭键，兼顾短距竖滑跟手与快打防误触；
-  /// - 26 键提高起滑距离（常态 `0.72`、键缝起手 `0.85`、连打节律 `0.95` 倍键宽），短距跨键时要求进入目标键内部（避开贴边 1–3pt 蹭键误触），同向角标保护时要求横向明显占优，防止斜滑角标被误抢。
+  /// - 26 键提高起滑距离（常态 `0.72`、键缝起手 `0.85`、连打节律 `0.95` 倍键宽），短距跨键时要求进入目标键内部（避开贴边 1–3pt 蹭键误触），同向角标保护时要求横向明显占优，防止斜滑角标被误抢；
+  /// - 时长闸策略（`.gatedDecay`）下，距离从 `moveOrigin`（手开始移动的点）量起、回落时间取 `elapsedSinceMove`，并且最短按住时长对任何位移都不豁免：走得再快也要先满足时长。
   static func startsGlide(downKey: Int, down: CGPoint, current: CGPoint, frames: [CGRect],
                           allowsVerticalGlide: Bool = true,
                           rapidTyping: Bool = false,
@@ -283,7 +342,9 @@ enum GlideTyping {
                           semicolon: CGRect? = nil,
                           timeSinceLastTap: TimeInterval? = nil,
                           elapsedSinceDown: TimeInterval? = nil,
-                          thresholdCurve: StartThresholdCurve = .discrete) -> Bool {
+                          thresholdCurve: StartThresholdCurve = .discrete,
+                          moveOrigin: CGPoint? = nil,
+                          elapsedSinceMove: TimeInterval? = nil) -> Bool {
     guard frames.indices.contains(downKey), !frames[downKey].isEmpty else { return false }
     let targetRect: CGRect
     if let key = keyIndex(at: current, in: frames), key != downKey {
@@ -294,11 +355,15 @@ enum GlideTyping {
     } else {
       return false
     }
-    let dx = abs(current.x - down.x)
-    let dy = abs(current.y - down.y)
     let rect = frames[downKey]
-    let distance = hypot(dx, dy)
     let nineKey = isNineKeyFrames(frames)
+    // 时长闸只作用于 26 键：九键沿用 `.smoothDecay`，距离与时间照旧从按下点算。
+    let gated = thresholdCurve == .gatedDecay && !nineKey
+    // 时长闸策略从手开始移动的点量距离，其余曲线从按下点量。
+    let origin = gated ? (moveOrigin ?? down) : down
+    let dx = abs(current.x - origin.x)
+    let dy = abs(current.y - origin.y)
+    let distance = hypot(dx, dy)
     let spec = startThresholdSpec(
       isNineKey: nineKey,
       curve: thresholdCurve,
@@ -306,14 +371,19 @@ enum GlideTyping {
       timeSinceLastTap: timeSinceLastTap,
       startedInGap: startedInGap,
       allowsVerticalGlide: allowsVerticalGlide,
-      velocity: velocity
+      velocity: velocity,
+      elapsedSinceDown: elapsedSinceDown,
+      elapsedSinceMove: elapsedSinceMove
     )
+    // 最短按住时长：其余两条曲线只拦短距位移，走够一定距离就放行；时长闸策略不论走多远都要先满足时长，没有时间信息按刚起手算。
+    let gateElapsed: TimeInterval? = gated ? (elapsedSinceMove ?? elapsedSinceDown ?? 0) : elapsedSinceDown
+    let exemptSpan = nineKey ? min(rect.width, rect.height) * 0.85 : rect.width * 1.15
+    if spec.minimumElapsed > 0, let gateElapsed, gateElapsed < spec.minimumElapsed,
+       !spec.exemptsFarMovesFromMinimumElapsed || distance < exemptSpan {
+      return false
+    }
     if nineKey {
       let minSide = min(rect.width, rect.height)
-      if spec.minimumElapsed > 0, let elapsedSinceDown, elapsedSinceDown < spec.minimumElapsed,
-         distance < minSide * 0.85 {
-        return false
-      }
       let insetRatioX: CGFloat = spec.fastDeliberateSwipe ? 0.05 : 0.08
       let insetRatioY: CGFloat = spec.fastDeliberateSwipe ? 0.06 : 0.10
       let coreInsetX = min(targetRect.width * insetRatioX, 5)
@@ -325,10 +395,6 @@ enum GlideTyping {
         return distance >= minSide * spec.distanceRatio
       }
       return dx >= rect.width * spec.distanceRatio || dy >= rect.height * 1.45
-    }
-    if spec.minimumElapsed > 0, let elapsedSinceDown, elapsedSinceDown < spec.minimumElapsed,
-       distance < rect.width * 1.15 {
-      return false
     }
     let minDistance = rect.width * spec.distanceRatio
     // 短距跨入邻键时，慢速滚滑要求进入目标键内部（16% 内缩）过滤贴边蹭键；主动快滑放宽至 8% 内缩保证出轨跟手。
