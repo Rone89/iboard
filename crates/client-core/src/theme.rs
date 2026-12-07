@@ -14,6 +14,8 @@ pub enum GlobalTheme {
     System,
     /// 原生：不带调色板，只画宿主系统自带键盘的 token，不跟季节。只在 [`GlobalTheme::platforms`] 列出的宿主上提供，其他宿主收到它时按 `system` 绘制。
     Native,
+    /// iBoard 光学键帽皮肤：不带共享静态调色板，由 iOS 宿主绘制蓝宝石光学分层与 Liquid Glass 透底自适应令牌。只在 iOS 提供，其他宿主按 `system` 绘制。
+    Iboard,
     Shuishan,
     Light,
     Paper,
@@ -24,9 +26,10 @@ pub enum GlobalTheme {
 }
 
 impl GlobalTheme {
-    pub const ALL: [GlobalTheme; 8] = [
+    pub const ALL: [GlobalTheme; 9] = [
         GlobalTheme::System,
         GlobalTheme::Native,
+        GlobalTheme::Iboard,
         GlobalTheme::Shuishan,
         GlobalTheme::Light,
         GlobalTheme::Paper,
@@ -39,6 +42,7 @@ impl GlobalTheme {
         match self {
             GlobalTheme::System => "system",
             GlobalTheme::Native => "native",
+            GlobalTheme::Iboard => "iboard",
             GlobalTheme::Shuishan => "shuishan",
             GlobalTheme::Light => "light",
             GlobalTheme::Paper => "paper",
@@ -53,15 +57,18 @@ impl GlobalTheme {
         Self::ALL.into_iter().find(|theme| theme.id() == id)
     }
 
-    /// 自定义主题或皮肤包能否以这个主题为底：`system` 或内置主题。`custom` 自身不行；`native` 也不行，因为它只在部分宿主上提供，而自定义主题的底和皮肤包清单的 `base` 在每个宿主上都要画得出来。
+    /// 自定义主题或皮肤包能否以这个主题为底：`system` 或内置主题。`custom` 自身不行；`native` 与 `iboard` 也不行，因为它们只在 iOS 宿主提供，而自定义主题的底和皮肤包清单的 `base` 在每个宿主上都要画得出来。
     pub fn is_base(self) -> bool {
-        !matches!(self, GlobalTheme::Custom | GlobalTheme::Native)
+        !matches!(
+            self,
+            GlobalTheme::Custom | GlobalTheme::Native | GlobalTheme::Iboard
+        )
     }
 
     /// 提供这个主题的宿主；`None` 表示所有宿主都提供。其他宿主的选择器不列出它，收到它时按 `system` 绘制。
     pub fn platforms(self) -> Option<&'static [HostPlatform]> {
         match self {
-            GlobalTheme::Native => Some(&[HostPlatform::Ios]),
+            GlobalTheme::Native | GlobalTheme::Iboard => Some(&[HostPlatform::Ios]),
             _ => None,
         }
     }
@@ -77,6 +84,7 @@ impl GlobalTheme {
         match self {
             GlobalTheme::System => "跟随系统",
             GlobalTheme::Native => "原生",
+            GlobalTheme::Iboard => "iBoard",
             GlobalTheme::Shuishan => "松青",
             GlobalTheme::Light => "浅色",
             GlobalTheme::Paper => "纸白",
@@ -340,8 +348,9 @@ pub fn readable_text(background: u32) -> u32 {
     }
 }
 
-/// 偏好里保存的皮肤选择（`custom_theme.candidate_skin`）要满足的规则：文件夹名的形状，且不是全局主题 ID。它比 `skin::catalog::is_external_id` 宽：被 msime-windows 内置外观或 `default` 占用的名字以前可以当皮肤文件夹，旧设置和其他设备同步来的设置可能还写着它们；它们仍是合法的设置值，只是目录里不会有这个包，自定义主题照常画它的 base。若按 `is_external_id` 校验，这样的设置会让整份偏好被拒绝。后加的全局主题 ID `native` 同理：加它之前 `native` 是合法的皮肤文件夹名，所以仍可保存。
+/// 偏好里保存的皮肤选择（`custom_theme.candidate_skin`）要满足的规则：文件夹名的形状，且不是全局主题 ID。它比 `skin::catalog::is_external_id` 宽：被 msime-windows 内置外观或 `default` 占用的名字以前可以当皮肤文件夹，旧设置和其他设备同步来的设置可能还写着它们；它们仍是合法的设置值，只是目录里不会有这个包，自定义主题照常画它的 base。若按 `is_external_id` 校验，这样的设置会让整份偏好被拒绝。后加的全局主题 ID `native` 与 `iboard` 同理：加它们之前属于合法皮肤文件夹名，所以仍可保存。
 pub fn is_selectable_id(id: &str) -> bool {
     crate::text::safe_id(id)
-        && GlobalTheme::from_id(id).is_none_or(|theme| theme == GlobalTheme::Native)
+        && GlobalTheme::from_id(id)
+            .is_none_or(|theme| matches!(theme, GlobalTheme::Native | GlobalTheme::Iboard))
 }

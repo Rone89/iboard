@@ -20,6 +20,17 @@
     "title": "原生"
   },
   {
+    "appearance": null,
+    "candidate": null,
+    "id": "iboard",
+    "keyboard": null,
+    "platforms": [
+      "ios"
+    ],
+    "preview": null,
+    "title": "iBoard"
+  },
+  {
     "appearance": "dark",
     "candidate": {
       "accent": "#7FE08E",

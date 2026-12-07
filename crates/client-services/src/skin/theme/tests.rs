@@ -46,7 +46,9 @@ fn ids_round_trip_in_picker_order() {
     let ids: Vec<_> = GlobalTheme::ALL.iter().map(|theme| theme.id()).collect();
     assert_eq!(
         ids,
-        ["system", "native", "shuishan", "light", "paper", "night", "ink", "custom"]
+        [
+            "system", "native", "iboard", "shuishan", "light", "paper", "night", "ink", "custom"
+        ]
     );
     for theme in GlobalTheme::ALL {
         assert_eq!(GlobalTheme::from_id(theme.id()), Some(theme));
@@ -91,14 +93,20 @@ fn unknown_and_retired_ids_are_refused() {
     }
     assert!(!GlobalTheme::Custom.is_base());
     assert!(!GlobalTheme::Native.is_base());
+    assert!(!GlobalTheme::Iboard.is_base());
 }
 
 #[test]
 fn native_is_offered_only_on_ios() {
     use crate::host_surface::HostPlatform;
     assert_eq!(GlobalTheme::Native.title(), "原生");
+    assert_eq!(GlobalTheme::Iboard.title(), "iBoard");
     assert_eq!(
         GlobalTheme::Native.platforms(),
+        Some(&[HostPlatform::Ios][..])
+    );
+    assert_eq!(
+        GlobalTheme::Iboard.platforms(),
         Some(&[HostPlatform::Ios][..])
     );
     for platform in [
@@ -115,18 +123,23 @@ fn native_is_offered_only_on_ios() {
             .collect();
         let expected: Vec<_> = GlobalTheme::ALL
             .into_iter()
-            .filter(|theme| *theme != GlobalTheme::Native || platform == HostPlatform::Ios)
+            .filter(|theme| {
+                !matches!(theme, GlobalTheme::Native | GlobalTheme::Iboard)
+                    || platform == HostPlatform::Ios
+            })
             .collect();
         assert_eq!(ids, expected, "{}", platform.as_str());
     }
-    let native = catalog()
-        .into_iter()
-        .find(|entry| entry.id == GlobalTheme::Native)
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&native).unwrap()["platforms"],
-        serde_json::json!(["ios"])
-    );
+    for ios_only in [GlobalTheme::Native, GlobalTheme::Iboard] {
+        let entry = catalog()
+            .into_iter()
+            .find(|entry| entry.id == ios_only)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&entry).unwrap()["platforms"],
+            serde_json::json!(["ios"])
+        );
+    }
     let system = &catalog()[0];
     assert_eq!(
         serde_json::to_value(system).unwrap()["platforms"],
@@ -137,7 +150,7 @@ fn native_is_offered_only_on_ios() {
 #[test]
 fn catalog_is_complete_and_copies_the_design() {
     let catalog = catalog();
-    assert_eq!(catalog.len(), 8);
+    assert_eq!(catalog.len(), 9);
     assert_eq!(
         catalog.iter().map(|entry| entry.id).collect::<Vec<_>>(),
         GlobalTheme::ALL
@@ -145,7 +158,7 @@ fn catalog_is_complete_and_copies_the_design() {
     for entry in &catalog {
         assert!(!entry.title.is_empty());
     }
-    for edge in [&catalog[0], &catalog[1], &catalog[7]] {
+    for edge in [&catalog[0], &catalog[1], &catalog[2], &catalog[8]] {
         assert!(edge.appearance.is_none());
         assert!(edge.preview.is_none());
         assert!(edge.candidate.is_none());
@@ -261,23 +274,22 @@ fn system_resolves_to_platform_tokens() {
     );
 }
 
-/// `native` 与 `system` 一样不带调色板，忽略自定义主题，只把自己的 id 带回去，宿主据此分辨两者。
+/// `native`、`iboard` 与 `system` 一样不带调色板，忽略自定义主题，只把自己的 id 带回去，宿主据此分辨。
 #[test]
 fn native_resolves_to_platform_tokens_under_its_own_id() {
-    let resolved = resolve(
-        GlobalTheme::Native,
-        &sakura(),
-        false,
-        CandidateLayout::Horizontal,
-        None,
-    );
-    assert_eq!(
-        serde_json::to_value(&resolved).unwrap(),
-        serde_json::json!({
-            "id": "native", "source": "system", "appearance": null,
-            "candidate": null, "keyboard": null, "candidate_skin": null
-        })
-    );
+    for (theme, expected_id) in [
+        (GlobalTheme::Native, "native"),
+        (GlobalTheme::Iboard, "iboard"),
+    ] {
+        let resolved = resolve(theme, &sakura(), false, CandidateLayout::Horizontal, None);
+        assert_eq!(
+            serde_json::to_value(&resolved).unwrap(),
+            serde_json::json!({
+                "id": expected_id, "source": "system", "appearance": null,
+                "candidate": null, "keyboard": null, "candidate_skin": null
+            })
+        );
+    }
 }
 
 #[test]

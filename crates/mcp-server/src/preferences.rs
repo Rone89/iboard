@@ -215,6 +215,8 @@ pub enum Theme {
     System,
     /// 只有 iOS 提供；其他宿主按 system 画。
     Native,
+    /// iBoard 光学键帽皮肤：只有 iOS 提供；其他宿主按 system 画。
+    Iboard,
     Shuishan,
     Light,
     Paper,
@@ -229,6 +231,7 @@ impl From<GlobalTheme> for Theme {
         match value {
             GlobalTheme::System => Self::System,
             GlobalTheme::Native => Self::Native,
+            GlobalTheme::Iboard => Self::Iboard,
             GlobalTheme::Shuishan => Self::Shuishan,
             GlobalTheme::Light => Self::Light,
             GlobalTheme::Paper => Self::Paper,
@@ -244,6 +247,7 @@ impl From<Theme> for GlobalTheme {
         match value {
             Theme::System => Self::System,
             Theme::Native => Self::Native,
+            Theme::Iboard => Self::Iboard,
             Theme::Shuishan => Self::Shuishan,
             Theme::Light => Self::Light,
             Theme::Paper => Self::Paper,
@@ -957,7 +961,9 @@ pub fn update(
 
 /// 槽位里要放的皮肤必须是皮肤目录里能用的那款（与 list_candidate_skins 同一条规则），而且它的 base 要画在这个槽位的明暗下：深色 base 的皮肤放进浅色槽位，浅色模式根本不画它。
 fn check_skin(state_dir: &Path, slot: &str, id: &str, dark: bool) -> Result<(), String> {
-    if GlobalTheme::from_id(id).is_some_and(|theme| theme != GlobalTheme::Native) {
+    if GlobalTheme::from_id(id)
+        .is_some_and(|theme| !matches!(theme, GlobalTheme::Native | GlobalTheme::Iboard))
+    {
         return Err(format!(
             "{slot}: {id} is a built-in theme, not a skin; set global_theme to {id} to use it"
         ));

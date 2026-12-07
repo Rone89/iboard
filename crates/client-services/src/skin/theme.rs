@@ -285,8 +285,11 @@ pub fn resolve(
             candidate_layout: None,
         };
     }
-    // `native` 与 `system` 一样不带调色板，两者的区别只在宿主怎么画：`id` 原样带回，宿主据此分辨。
-    if matches!(theme, GlobalTheme::System | GlobalTheme::Native) {
+    // `native`、`iboard` 与 `system` 一样不带静态调色板，区别只在宿主怎么画：`id` 原样带回，宿主据此分辨。
+    if matches!(
+        theme,
+        GlobalTheme::System | GlobalTheme::Native | GlobalTheme::Iboard
+    ) {
         return ResolvedTheme {
             id: theme,
             source: ThemeSource::System,

@@ -34,7 +34,7 @@ pub fn selected_text_update(
     Ok(SelectedTextUpdate {
         selected_text,
         global_theme: selecting.then_some(GlobalTheme::Custom),
-        base: reset_skins.then_some(if current == GlobalTheme::Native {
+        base: reset_skins.then_some(if !current.is_base() {
             GlobalTheme::System
         } else {
             current
@@ -59,7 +59,7 @@ mod tests {
                 update.base,
                 match current {
                     GlobalTheme::Custom => None,
-                    GlobalTheme::Native => Some(GlobalTheme::System),
+                    GlobalTheme::Native | GlobalTheme::Iboard => Some(GlobalTheme::System),
                     other => Some(other),
                 }
             );

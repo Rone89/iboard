@@ -103,8 +103,10 @@ pub fn local_account_preferences(
         shared.learning,
     );
     settings.extend(frequency_account_preferences(&shared.frequency));
-    // 「原生」先不上传，云端保留原来的主题：加入它之前的 iOS 版本只认七个主题 id，同一账号下还没升级的设备收到它会拒绝整份设置文档。
-    if native.global_theme != GlobalTheme::Native.id() {
+    // 「原生」与「iBoard」先不上传，云端保留原来的主题：旧版 iOS 只认早期主题 id，同一账号下还没升级的设备收到它们会拒绝整份设置文档。
+    if native.global_theme != GlobalTheme::Native.id()
+        && native.global_theme != GlobalTheme::Iboard.id()
+    {
         insert_string(
             &mut settings,
             "platform.ios.global_theme",

@@ -1186,8 +1186,12 @@ fn is_system_theme(theme: &crate::theme::GlobalTheme) -> bool {
 /// Android 键盘模式槽位只存短引用，不复制设计与照片；设计 id 只作为库查找键使用。
 pub fn valid_android_keyboard_skin_choice(value: &str) -> bool {
     if let Some(id) = value.strip_prefix("theme:") {
-        return crate::theme::GlobalTheme::from_id(id)
-            .is_some_and(|theme| theme != crate::theme::GlobalTheme::Native);
+        return crate::theme::GlobalTheme::from_id(id).is_some_and(|theme| {
+            !matches!(
+                theme,
+                crate::theme::GlobalTheme::Native | crate::theme::GlobalTheme::Iboard
+            )
+        });
     }
     value
         .strip_prefix("design:")
