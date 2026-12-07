@@ -382,7 +382,9 @@ final class NineKeyStripSpellingBar: UIView {
     scrollView.edgeFadePreset = .compactSyllable
     scrollView.backgroundColor = .clear
     if showsSeparators {
-      scrollView.contentInset = UIEdgeInsets(top: 0, left: 2, bottom: 0, right: 6)
+      // 左侧起始留白由 `scrollLeadingToEdgeConstraint`（8pt，对齐锁定气泡与下方候选胶囊）统一承担，
+      // 保持 `contentInset.left = 0` 使静止起点恒为 `contentOffset = .zero`，彻底避免左侧羽化遮罩在未滚动时误挂载切边。
+      scrollView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 6)
     }
     scrollView.translatesAutoresizingMaskIntoConstraints = false
     addSubview(scrollView)
@@ -441,7 +443,7 @@ final class NineKeyStripSpellingBar: UIView {
     previewLabel.translatesAutoresizingMaskIntoConstraints = false
     addSubview(previewLabel)
 
-    let leadingEdge = scrollView.leadingAnchor.constraint(equalTo: leadingAnchor)
+    let leadingEdge = scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: showsSeparators ? 8 : 0)
     let leadingAfterPrefix = scrollView.leadingAnchor.constraint(equalTo: readingPrefixDivider.trailingAnchor, constant: 4)
     scrollLeadingToEdgeConstraint = leadingEdge
     scrollLeadingAfterPrefixConstraint = leadingAfterPrefix
@@ -974,8 +976,9 @@ final class NineKeyStripSpellingBar: UIView {
       style: style
     )
 
-    if listChanged, scrollView.contentOffset != .zero {
-      scrollView.setContentOffset(.zero, animated: false)
+    let leadingOffset = CGPoint(x: -scrollView.adjustedContentInset.left, y: 0)
+    if listChanged, scrollView.contentOffset != leadingOffset {
+      scrollView.setContentOffset(leadingOffset, animated: false)
     }
     if (listChanged || selectionChanged),
        let validSelected,
@@ -983,9 +986,14 @@ final class NineKeyStripSpellingBar: UIView {
        !buttons[validSelected].isHidden,
        scrollView.bounds.width > 0,
        scrollView.contentSize.width > scrollView.bounds.width {
-      let targetRect = buttons[validSelected].convert(buttons[validSelected].bounds, to: scrollView)
-        .insetBy(dx: -8, dy: 0)
-      scrollView.scrollRectToVisible(targetRect, animated: !listChanged)
+      if validSelected == 0 {
+        scrollView.setContentOffset(leadingOffset, animated: !listChanged)
+      } else {
+        var targetRect = buttons[validSelected].convert(buttons[validSelected].bounds, to: scrollView)
+          .insetBy(dx: -8, dy: 0)
+        targetRect.origin.x = max(0, targetRect.origin.x)
+        scrollView.scrollRectToVisible(targetRect, animated: !listChanged)
+      }
     }
   }
 

@@ -1586,6 +1586,78 @@ final class CandidateTransitionTests: XCTestCase {
     try assertPureVerticalRiseOnAllVisibleChips(stage: "上屏回空闲态后再次输入 K（viewDidLayoutSubviews 后）")
   }
 
+  /// 回归测试：iOS 原生九键顶栏候选拼音在首选第 0 项（如 `[ j ] | k | l` 及超长溢出列表 `[ pin ] | qin | ...`）时，
+  /// 左侧绝不误挂边缘羽化渐变遮罩，且首枚胶囊与左侧锁定气泡对齐保留 8pt 安全内边距，避开左上角圆角切边。
+  func testNativeNineKeyTopSpellingBarPrimaryPillNeverClippedByStartEdgeFeathering() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 100))
+    let spellingBar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "iosNativeNineKeyTopSpellingBar",
+      itemIdentifierPrefix: "nativeNineKeySpelling_",
+      showsSeparators: true
+    )
+    spellingBar.frame = CGRect(x: 0, y: 0, width: 386, height: 26)
+    window.addSubview(spellingBar)
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+
+    let iboardSkin = KeyboardTheme.resolve(GlobalThemeCatalog.iboardId, document: [:])
+
+    // 1. 短列表 `[ j ] | k | l`：不溢出视口，遮罩必须完全卸载（`layer.mask == nil`），且首枚胶囊左缘 >= 8pt。
+    let shortItems: [NineKeySpellingCyclePolicy.DisplayedItem] = [
+      .init(title: "j", raw: "J", engineIndex: 0),
+      .init(title: "k", raw: "K", engineIndex: 1),
+      .init(title: "l", raw: "L", engineIndex: 2),
+    ]
+    spellingBar.update(
+      items: shortItems,
+      selectedIndex: 0,
+      readingPrefix: nil,
+      skin: iboardSkin,
+      palette: nil,
+      canvasLoaded: false
+    )
+    spellingBar.layoutIfNeeded()
+    spellingBar.scrollView.layoutSubviews()
+
+    XCTAssertFalse(spellingBar.scrollView.edgeFadeMask.showsStartFade, "未滚动的短拼音列表不得开启左侧边缘羽化")
+    XCTAssertFalse(spellingBar.scrollView.edgeFadeMask.showsEndFade)
+    XCTAssertNil(spellingBar.scrollView.layer.mask, "未溢出的短拼音列表应完全卸载 mask")
+    let firstButton = try XCTUnwrap(
+      descendants(spellingBar).compactMap { $0 as? UIButton }.first { $0.configuration?.title == "j" }
+    )
+    let frameInBar = firstButton.convert(firstButton.bounds, to: spellingBar)
+    XCTAssertGreaterThanOrEqual(frameInBar.minX, 8 - 0.5, "首枚候选拼音胶囊左缘应内收 8pt 以对齐候选词并避开顶角圆弧")
+
+    // 2. 长溢出列表且选中第 0 项：右侧允许羽化提示更多项，但左侧 `showsStartFade` 必须为 false，不遮挡首选拼音。
+    let longItems: [NineKeySpellingCyclePolicy.DisplayedItem] = [
+      "pin", "qin", "qi", "si", "pi", "ri", "qing", "ping", "qiong", "shui", "shuo",
+    ].enumerated().map { .init(title: $0.element, raw: $0.element, engineIndex: $0.offset) }
+    spellingBar.update(
+      items: longItems,
+      selectedIndex: 0,
+      readingPrefix: nil,
+      skin: iboardSkin,
+      palette: nil,
+      canvasLoaded: false
+    )
+    spellingBar.layoutIfNeeded()
+    spellingBar.scrollView.layoutSubviews()
+
+    XCTAssertFalse(spellingBar.scrollView.edgeFadeMask.showsStartFade, "长拼音列表停在起点选中第 0 项时不得遮挡首选左缘")
+    XCTAssertTrue(spellingBar.scrollView.edgeFadeMask.showsEndFade)
+    XCTAssertEqual(spellingBar.scrollView.edgeFadeMask.appliedLocations.prefix(2), [0, 0])
+
+    // 3. 即便外部滚动容器带非零 `contentInset.left` 且 `contentOffset == .zero`，只要总内容未超出视口也不得误挂载遮罩。
+    let insetScroll = CandidateScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 26))
+    insetScroll.edgeFadePreset = .compactSyllable
+    insetScroll.contentInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 6)
+    insetScroll.contentSize = CGSize(width: 120, height: 26)
+    insetScroll.contentOffset = .zero
+    insetScroll.layoutSubviews()
+    XCTAssertFalse(insetScroll.edgeFadeMask.isAttached(to: insetScroll))
+    XCTAssertFalse(insetScroll.edgeFadeMask.showsStartFade)
+  }
+
   private func descendants(_ view: UIView) -> [UIView] {
     [view] + view.subviews.flatMap { descendants($0) }
   }

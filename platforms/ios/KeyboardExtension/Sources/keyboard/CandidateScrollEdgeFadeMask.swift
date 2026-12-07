@@ -120,8 +120,16 @@ final class CandidateScrollEdgeFadeMask {
       return
     }
 
-    let scrolledFromStart = (offset + leadingInset) > preset.scrollThreshold
-    let remainingToEnd = (contentSpan + trailingInset) - (offset + viewportSpan)
+    let totalScrollableSpan = contentSpan + leadingInset + trailingInset
+    let canScroll = totalScrollableSpan > (viewportSpan + preset.scrollThreshold)
+    guard canScroll || scrollView.isTracking || scrollView.isDecelerating else {
+      detach(from: scrollView)
+      return
+    }
+
+    let scrolledDistance = max(0, offset + leadingInset)
+    let scrolledFromStart = scrolledDistance > preset.scrollThreshold
+    let remainingToEnd = max(0, (contentSpan + trailingInset) - (offset + viewportSpan))
     let hasMoreAtEnd = remainingToEnd > preset.scrollThreshold
 
     guard scrolledFromStart || hasMoreAtEnd else {
@@ -130,9 +138,10 @@ final class CandidateScrollEdgeFadeMask {
     }
 
     let fadeSpan = min(viewportSpan * preset.maxViewportFraction, preset.maxFadeLength)
-    let fraction = min(max(fadeSpan / max(viewportSpan, 1), 0), 0.5)
-    let startFraction = scrolledFromStart ? fraction : 0
-    let endFraction = hasMoreAtEnd ? fraction : 0
+    let startFadeSpan = scrolledFromStart ? min(fadeSpan, scrolledDistance) : 0
+    let endFadeSpan = hasMoreAtEnd ? min(fadeSpan, remainingToEnd) : 0
+    let startFraction = min(max(startFadeSpan / max(viewportSpan, 1), 0), 0.5)
+    let endFraction = min(max(endFadeSpan / max(viewportSpan, 1), 0), 0.5)
     let signature = Signature(
       bounds: bounds,
       startFraction: startFraction,
