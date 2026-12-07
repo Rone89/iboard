@@ -452,6 +452,97 @@ enum GlideTyping {
     return data.count <= requestByteLimit ? data : nil
   }
 
+  /// 滑行抬手瞬间拇指离屏断触或指腹边缘回弹产生的同末键微触防抖守卫：
+  /// 仅吸收抬手后极短窗口（按下距滑行结束 <= 115ms、抬起距滑行结束 <= 180ms）内落在同一枚收尾键上的真实短按，
+  /// 不延迟也不拦截点击其他按键、候选词、空格/功能键或从该键继续发起的下一笔滑行。
+  struct PostGlideEndKeyBounceGuard: Equatable {
+    static let maxTouchDownDelay: TimeInterval = 0.115
+    static let maxReleaseDelay: TimeInterval = 0.180
+    static let maxTwentySixKeyDistance: CGFloat = 30
+
+    let endedAtUptime: TimeInterval
+    let endNineKeyDigit: Int?
+    let endLetter: String?
+    let endPoint: CGPoint
+
+    static func make(
+      samples: [Sample],
+      frames: [CGRect],
+      endedAtUptime: TimeInterval
+    ) -> PostGlideEndKeyBounceGuard? {
+      guard endedAtUptime > 0,
+            frames.count == letters.count,
+            let last = samples.last else {
+        return nil
+      }
+      let endPoint = CGPoint(x: last.x, y: last.y)
+      if isNineKeyFrames(frames) {
+        guard let index = nearestKeyIndex(at: endPoint, in: frames, maxGapPadding: 14),
+              let digit = nineKeyDigit(forIndex: index) else {
+          return nil
+        }
+        return PostGlideEndKeyBounceGuard(
+          endedAtUptime: endedAtUptime,
+          endNineKeyDigit: digit,
+          endLetter: nil,
+          endPoint: endPoint
+        )
+      }
+      guard let index = nearestKeyIndex(at: endPoint, in: frames, maxGapPadding: 10),
+            letters.indices.contains(index) else {
+        return nil
+      }
+      return PostGlideEndKeyBounceGuard(
+        endedAtUptime: endedAtUptime,
+        endNineKeyDigit: nil,
+        endLetter: String(letters[index]),
+        endPoint: endPoint
+      )
+    }
+
+    func shouldSuppressNineKeyDigitTap(
+      digit: Int,
+      isRealTouch: Bool,
+      touchDownUptime: TimeInterval?,
+      releaseUptime: TimeInterval
+    ) -> Bool {
+      guard isRealTouch, let endNineKeyDigit, digit == endNineKeyDigit else { return false }
+      let sinceEndToRelease = releaseUptime - endedAtUptime
+      guard sinceEndToRelease >= -0.02, sinceEndToRelease <= Self.maxReleaseDelay else { return false }
+      if let down = touchDownUptime, down > 0 {
+        let sinceEndToDown = down - endedAtUptime
+        return sinceEndToDown >= -0.02 && sinceEndToDown <= Self.maxTouchDownDelay
+      }
+      return sinceEndToRelease <= Self.maxTouchDownDelay
+    }
+
+    func shouldSuppressLetterTap(
+      letter: String,
+      isRealTouch: Bool,
+      touchDownPoint: CGPoint?,
+      touchDownUptime: TimeInterval?,
+      releaseUptime: TimeInterval
+    ) -> Bool {
+      guard isRealTouch, let endLetter, letter.lowercased() == endLetter else { return false }
+      let sinceEndToRelease = releaseUptime - endedAtUptime
+      guard sinceEndToRelease >= -0.02, sinceEndToRelease <= Self.maxReleaseDelay else { return false }
+      if let point = touchDownPoint {
+        let dist = hypot(point.x - endPoint.x, point.y - endPoint.y)
+        guard dist <= Self.maxTwentySixKeyDistance else { return false }
+      }
+      if let down = touchDownUptime, down > 0 {
+        let sinceEndToDown = down - endedAtUptime
+        return sinceEndToDown >= -0.02 && sinceEndToDown <= Self.maxTouchDownDelay
+      }
+      return sinceEndToRelease <= Self.maxTouchDownDelay
+    }
+
+    func shouldSuppressTouchDownFeedback(at uptime: TimeInterval) -> Bool {
+      let elapsed = uptime - endedAtUptime
+      return elapsed >= -0.02 && elapsed <= Self.maxTouchDownDelay
+    }
+  }
+
   private static func number(_ value: CGFloat) -> String {
     String(format: "%.1f", Double(value))
   }

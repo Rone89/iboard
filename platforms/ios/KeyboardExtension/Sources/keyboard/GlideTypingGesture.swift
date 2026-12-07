@@ -38,6 +38,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   var currentFrames: [CGRect] { frames }
   /// 当前这一笔已累计的轨迹弧长（pt），增量维护，供 120Hz 实时预览以 O(1) 读取而无需每帧重扫全部采样。
   private(set) var cumulativePathLength: CGFloat = 0
+  /// 最近一笔滑行结束时刻对应的 `UITouch.timestamp`（系统启动单调时钟秒），供抬手同末键微弹守卫对齐同一时钟源。
+  private(set) var lastEndedTouchTimestamp: TimeInterval = 0
   private var tracked: UITouch?
   private var downKey = 0
   private var downLocation = CGPoint.zero
@@ -188,6 +190,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     }
     state = .ended
     unfinished = false
+    lastEndedTouchTimestamp = touch.timestamp
     onEnded(samples, frames)
   }
 

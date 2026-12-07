@@ -896,17 +896,23 @@ final class KeyboardKeyButton: UIButton {
   /// 这一次触摸按下时手指在键区（`KeyAreaStackView`）坐标里的位置：落在键距里被 `KeyGapRouting` 归给这个键的触摸也是手指的真实位置，不受按下缩放影响。松手输入时由按键的动作取走（`takeTouchDownLocation`）；触摸取消、改输角标或结束后都清掉，不会留给之后没有触摸的激活（`sendActions`、读屏）。
   var touchDownLocation: CGPoint? {
     didSet {
-      if touchDownLocation == nil { touchDownFromRealTouch = false }
+      if touchDownLocation == nil {
+        touchDownFromRealTouch = false
+        touchDownUptime = 0
+      }
     }
   }
   /// 最近一次 `touchDownLocation` 是否来自真实手指 `beginTracking`（区分程序化 `sendActions` 测试注入，避免合成点污染个人触点学习）。
   private(set) var touchDownFromRealTouch = false
+  /// 最近一次真实手指按下时的 `UITouch.timestamp`（单调时钟秒），供滑行抬手同末键微弹守卫判定。
+  private(set) var touchDownUptime: TimeInterval = 0
 
   /// 取走并清掉这一次的按下点。
   func takeTouchDownLocation() -> CGPoint? {
     defer {
       touchDownLocation = nil
       touchDownFromRealTouch = false
+      touchDownUptime = 0
     }
     return touchDownLocation
   }
@@ -916,9 +922,21 @@ final class KeyboardKeyButton: UIButton {
     defer {
       touchDownLocation = nil
       touchDownFromRealTouch = false
+      touchDownUptime = 0
     }
     guard let point = touchDownLocation else { return nil }
     return (point, touchDownFromRealTouch)
+  }
+
+  /// 取走按下点、是否来自真实触摸及按下单调时间戳。
+  func takeTouchDownDetail() -> (point: CGPoint, isRealTouch: Bool, uptime: TimeInterval)? {
+    defer {
+      touchDownLocation = nil
+      touchDownFromRealTouch = false
+      touchDownUptime = 0
+    }
+    guard let point = touchDownLocation else { return nil }
+    return (point, touchDownFromRealTouch, touchDownUptime)
   }
 
   // MARK: - 双指快打防颠倒（Key Rollover）
@@ -1079,6 +1097,7 @@ final class KeyboardKeyButton: UIButton {
     resetCornerHint()
     touchDownLocation = began && recordsTouchDown ? keyArea.map { touch.location(in: $0) } : nil
     touchDownFromRealTouch = touchDownLocation != nil
+    touchDownUptime = touchDownFromRealTouch ? touch.timestamp : 0
     restoreNineKeySwipeFace()
     _ = nineKeySwipe.finish()
     if began, nineKeySwipeDigit != nil { nineKeySwipe.begin(y: touch.location(in: nil).y) }

@@ -73,6 +73,7 @@ extension KeyboardViewController {
     }
     glideGesture.onBegan = { [weak self, weak root] in
       guard let self, let root else { return }
+      clearPostGlideBounceGuard()
       glideActive = true
       updateKeyHitSuppression()
       // 空组字起滑即同步光标前文档上文：一方面保证实时预览与抬手提交共享一致语境、消除抬手候选跳变，
@@ -123,10 +124,17 @@ extension KeyboardViewController {
         ? samples
         : GlideTyping.trimmedLiftoffHook(samples, frames: frames)
       // 无论同步还是异步解码，抬手瞬间先冻结当前预览词块，交由 `typeGlide` 在候选落地或无果时统一收口，消除闪回与重复播切换动画。
+      let endedUptime = self.glideGesture.lastEndedTouchTimestamp > 0
+        ? self.glideGesture.lastEndedTouchTimestamp
+        : ProcessInfo.processInfo.systemUptime
+      recordPostGlideBounceGuard(samples: cleanedSamples, frames: frames, endedAtUptime: endedUptime)
       endGlide(fading: true, keepPreviewUntilCommit: true)
       typeGlide(cleanedSamples, frames: frames)
     }
-    glideGesture.onCancelled = { [weak self] in self?.endGlide() }
+    glideGesture.onCancelled = { [weak self] in
+      self?.clearPostGlideBounceGuard()
+      self?.endGlide()
+    }
     glideGesture.onDropped = { [weak self] reason, samples, frames, pathLength in
       guard let self, self.nineKeyGlideArmed else { return }
       NineKeyGlideTraceBridge.recordDrop(
@@ -412,6 +420,91 @@ extension KeyboardViewController {
   /// 两种根手势各自结束，不清掉另一种手势仍持有的按键抑制。
   func updateKeyHitSuppression() {
     (keyboardRoot as? KeyAreaStackView)?.suppressesKeyHits = glideActive || cursorSwipeActive
+  }
+
+  func clearPostGlideBounceGuard() {
+    postGlideBounceGuard = nil
+    postGlideEndButton = nil
+  }
+
+  /// 记录滑行抬手收尾键防抖守卫，用于吸收拇指离屏瞬间的同末键微弹重触。
+  func recordPostGlideBounceGuard(
+    samples: [GlideTyping.Sample],
+    frames: [CGRect],
+    endedAtUptime: TimeInterval
+  ) {
+    guard let bounceGuard = GlideTyping.PostGlideEndKeyBounceGuard.make(
+      samples: samples,
+      frames: frames,
+      endedAtUptime: endedAtUptime
+    ) else {
+      clearPostGlideBounceGuard()
+      return
+    }
+    postGlideBounceGuard = bounceGuard
+    if let digit = bounceGuard.endNineKeyDigit {
+      if let native = iosNativeNineKeyView, !native.isHidden {
+        postGlideEndButton = native.digitButtons[digit]
+      } else {
+        postGlideEndButton = nineKeyGridKeys.first(where: { $0.digit == digit })?.button
+      }
+    } else if let letter = bounceGuard.endLetter,
+              let ch = letter.first,
+              let idx = GlideTyping.letters.firstIndex(of: ch),
+              glideLetterKeys.indices.contains(idx) {
+      postGlideEndButton = glideLetterKeys[idx] as? UIButton
+    } else {
+      postGlideEndButton = nil
+    }
+  }
+
+  func shouldSuppressPostGlideNineKeyTap(
+    digit: Int,
+    detail: (point: CGPoint, isRealTouch: Bool, uptime: TimeInterval)?,
+    releaseUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) -> Bool {
+    guard let bounceGuard = postGlideBounceGuard else { return false }
+    if bounceGuard.shouldSuppressNineKeyDigitTap(
+      digit: digit,
+      isRealTouch: detail?.isRealTouch ?? false,
+      touchDownUptime: detail?.uptime,
+      releaseUptime: releaseUptime
+    ) {
+      return true
+    }
+    clearPostGlideBounceGuard()
+    return false
+  }
+
+  func shouldSuppressPostGlideLetterTap(
+    text: String,
+    detail: (point: CGPoint, isRealTouch: Bool, uptime: TimeInterval)?,
+    releaseUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) -> Bool {
+    guard let bounceGuard = postGlideBounceGuard else { return false }
+    if bounceGuard.shouldSuppressLetterTap(
+      letter: text,
+      isRealTouch: detail?.isRealTouch ?? false,
+      touchDownPoint: detail?.point,
+      touchDownUptime: detail?.uptime,
+      releaseUptime: releaseUptime
+    ) {
+      return true
+    }
+    clearPostGlideBounceGuard()
+    return false
+  }
+
+  func shouldSuppressPostGlideTouchDownFeedback(
+    for sender: UIButton,
+    uptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+  ) -> Bool {
+    guard let bounceGuard = postGlideBounceGuard,
+          let endButton = postGlideEndButton,
+          sender === endButton else {
+      return false
+    }
+    return bounceGuard.shouldSuppressTouchDownFeedback(at: uptime)
   }
 
   var cursorSwipeAllowed: Bool {

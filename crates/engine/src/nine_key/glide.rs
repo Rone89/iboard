@@ -592,32 +592,107 @@ fn detect_start_key_repeat(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> bo
 }
 
 /// 检测末键上是否出现主动回环/往复动作（如 `2→4` 在 `4` 上描小环打 `chi = 244`）：
-/// 先按 `0.20` 物理单位滤除末键停顿的微小电容抖动，避免抬手前原地微晃误触发尾键重键。
-fn detect_end_key_repeat(trimmed: &[GlidePoint], iso_x: f32, iso_y: f32) -> bool {
-    if trimmed.len() < 5 {
+/// 仅统计手指真正进入末键核心区之后的局部轨迹，排除从前一键滑入末键的正常入射段与离屏瞬时回勾，
+/// 防止滑行 `yijie(94543)` 等词收尾减速微勾时误触发尾键重键变成 `945433`。
+fn detect_end_key_repeat(
+    points: &[GlidePoint],
+    end_center: (f32, f32),
+    iso_x: f32,
+    iso_y: f32,
+) -> bool {
+    if points.len() < 5 {
         return false;
     }
-    let tail = trimmed[trimmed.len() - 1];
-    let mut local_arc = 0.0f32;
-    let mut max_r = 0.0f32;
-    let mut prev = tail;
-    let mut steps = 0usize;
-    for &p in trimmed[..trimmed.len() - 1].iter().rev() {
-        let r = point_iso_distance(tail, p, iso_x, iso_y);
-        if r > 0.58 {
+    let tail = points[points.len() - 1];
+    let mut entry_idx = points.len() - 1;
+    while entry_idx > 0 {
+        let p = points[entry_idx - 1];
+        let r_tail = point_iso_distance(tail, p, iso_x, iso_y);
+        let r_center = iso_distance_xy(p.x, p.y, end_center.0, end_center.1, iso_x, iso_y);
+        if r_tail > 0.58 || r_center > 0.62 {
             break;
         }
+        entry_idx -= 1;
+    }
+    // 跳过从上一键滑向末键中心的单调入射接近段，只保留首次抵达末键最近中心点之后的轨迹。
+    let mut core_arrival_idx = entry_idx;
+    while core_arrival_idx + 1 < points.len() {
+        let cur = points[core_arrival_idx];
+        let next = points[core_arrival_idx + 1];
+        let d_cur = iso_distance_xy(cur.x, cur.y, end_center.0, end_center.1, iso_x, iso_y);
+        if d_cur <= 0.22 {
+            break;
+        }
+        let d_next = iso_distance_xy(next.x, next.y, end_center.0, end_center.1, iso_x, iso_y);
+        if d_next <= d_cur - 0.015 {
+            core_arrival_idx += 1;
+        } else {
+            break;
+        }
+    }
+    let mut post = &points[core_arrival_idx..];
+    if post.len() < 4 {
+        return false;
+    }
+    // 若抵达末键后尚未形成多段回环（前缀有效步数 < 3），且最后一小段是 <=24ms 的离屏反向回勾，先剥离该回勾点。
+    if post.len() >= 4 {
+        let mut pre_steps = 0usize;
+        let mut cur_prev = post[0];
+        for &p in &post[1..post.len() - 1] {
+            if point_iso_distance(cur_prev, p, iso_x, iso_y) >= 0.18 {
+                pre_steps += 1;
+                cur_prev = p;
+            }
+        }
+        if pre_steps < 3 {
+            let last_pt = post[post.len() - 1];
+            let prev_pt = post[post.len() - 2];
+            if let (Some(last_ms), Some(prev_ms)) = (last_pt.time_ms, prev_pt.time_ms) {
+                if last_ms.saturating_sub(prev_ms) <= 24 {
+                    let tx = (last_pt.x - prev_pt.x) * iso_x;
+                    let ty = (last_pt.y - prev_pt.y) * iso_y;
+                    let tail_len = tx.hypot(ty);
+                    let anchor_pt = post[0];
+                    let px = (prev_pt.x - anchor_pt.x) * iso_x;
+                    let py = (prev_pt.y - anchor_pt.y) * iso_y;
+                    let prev_len = px.hypot(py);
+                    if tail_len > 0.02
+                        && tail_len <= 0.42
+                        && prev_len > 0.05
+                        && (tx * px + ty * py) / (tail_len * prev_len) < -0.5
+                    {
+                        post = &post[..post.len() - 1];
+                    }
+                }
+            }
+        }
+    }
+    if post.len() < 4 {
+        return false;
+    }
+    let post_tail = post[post.len() - 1];
+    let mut local_arc = 0.0f32;
+    let mut max_span = 0.0f32;
+    let mut prev = post[0];
+    let mut steps = 0usize;
+    for (i, &p) in post.iter().enumerate().skip(1) {
         let seg = point_iso_distance(prev, p, iso_x, iso_y);
-        if seg >= 0.20 {
+        if seg >= 0.18 {
             local_arc += seg;
             prev = p;
             steps += 1;
         }
-        if r > max_r {
-            max_r = r;
+        let d_start = point_iso_distance(post[0], p, iso_x, iso_y);
+        let d_tail = point_iso_distance(post_tail, p, iso_x, iso_y);
+        max_span = max_span.max(d_start).max(d_tail);
+        for &earlier in &post[..i] {
+            let span = point_iso_distance(earlier, p, iso_x, iso_y);
+            if span > max_span {
+                max_span = span;
+            }
         }
     }
-    steps >= 3 && max_r >= 0.22 && local_arc >= 0.65 && local_arc >= max_r * 2.1
+    steps >= 3 && max_span >= 0.22 && local_arc >= 0.72 && local_arc >= max_span * 1.90
 }
 
 /// 音节 DP 复用缓冲：整笔束搜索共用一份，消除内层循环数万次堆分配。
@@ -1250,7 +1325,17 @@ fn build_nine_key_decoder(
         .collect();
     // 先在未裁回勾的轨迹上识别末键主动回环（避免 `trim_liftoff_hook` 把回环收口误当离屏回勾裁掉）；
     // 确认无末键回环后再做离屏回勾裁剪。
-    let has_end_repeat = detect_end_key_repeat(&normalized_points, iso_x, iso_y);
+    let tail_pt = normalized_points[normalized_points.len() - 1];
+    let end_center = centers
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let da = iso_distance_xy(tail_pt.x, tail_pt.y, a.0, a.1, iso_x, iso_y);
+            let db = iso_distance_xy(tail_pt.x, tail_pt.y, b.0, b.1, iso_x, iso_y);
+            da.total_cmp(&db)
+        })
+        .unwrap_or((tail_pt.x, tail_pt.y));
+    let has_end_repeat = detect_end_key_repeat(&normalized_points, end_center, iso_x, iso_y);
     let trimmed = if has_end_repeat {
         normalized_points.as_slice()
     } else {
@@ -5806,5 +5891,53 @@ pub(super) mod tests {
                 snap.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn nine_key_glide_yijie_with_end_overshoot_and_liftoff_hook_never_adds_extra_end_digit() {
+        // 回归测试：滑行 `yijie(94543)` 在末键 `3(DEF)` 经过中心小幅过冲并带离屏回勾时，
+        // 绝不可把前一键滑入 `3` 的入射段合并误判为尾键主动回环（否则 `945433 yi'ji'de` 会获得尾环奖励压过 `94543 yi'jie`）。
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_y VALUES('yi''jie','yj','一姐',60407),('yi''jie','yj','一节',49018);\
+             CREATE TABLE tbl_3_y(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_3_y VALUES('yi''ji''de','yjd','一级的',16551),('yi''jie''duan','yjd','一阶段',6817);",
+        );
+        let kb = nine_key_keyboard();
+        let mut pts = stroke_digits(&kb, "94543");
+        let (x3, y3) = kb.centers[DIGIT_REP_INDICES[1]];
+        let base_t = pts.last().and_then(|p| p.time_ms).unwrap_or(180);
+        // 模拟拇指滑入末键 `3` 中心后继续向右上方惯性微冲 ~0.22 键宽，再在抬手 14ms 内回勾回中心附近。
+        pts.push(GlidePoint {
+            x: x3 + kb.key_width * 0.22,
+            y: y3 - kb.key_height * 0.06,
+            time_ms: Some(base_t + 22),
+        });
+        pts.push(GlidePoint {
+            x: x3 + kb.key_width * 0.02,
+            y: y3,
+            time_ms: Some(base_t + 36),
+        });
+
+        let (iso_x, iso_y) = iso_scales(&kb);
+        let norm: Vec<GlidePoint> = pts
+            .iter()
+            .map(|p| GlidePoint {
+                x: p.x / kb.key_width,
+                y: p.y / kb.key_height,
+                time_ms: p.time_ms,
+            })
+            .collect();
+        let end_c = (x3 / kb.key_width, y3 / kb.key_height);
+        assert!(
+            !detect_end_key_repeat(&norm, end_c, iso_x, iso_y),
+            "正常滑入末键后的惯性微冲+离屏回勾不得触发尾键重键"
+        );
+
+        assert!(harness.session.glide(&kb, &pts).handled);
+        let snap = harness.session.snapshot();
+        assert_eq!(snap.editing_text, "94543");
+        assert_eq!(snap.nine_key_reading, "yi'jie");
+        assert_eq!(snap.candidates.first().map(|c| c.word.as_str()), Some("一姐"));
     }
 }

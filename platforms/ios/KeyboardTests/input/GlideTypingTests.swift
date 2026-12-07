@@ -1019,4 +1019,90 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertEqual(popped.editingText, firstEdit)
     _ = bridge.cancel()
   }
+
+  func testPostGlideEndKeyBounceGuardAbsorbsLiftoffMicroTapWithoutBlockingOtherKeys() throws {
+    var digitRects: [Int: CGRect] = [:]
+    for digit in 2...9 {
+      let row = (digit - 1) / 3
+      let col = (digit - 1) % 3
+      digitRects[digit] = CGRect(x: CGFloat(col) * 86, y: CGFloat(row) * 56, width: 80, height: 49)
+    }
+    let frames = GlideTyping.nineKeyFrames(from: digitRects)
+    let r9 = try XCTUnwrap(digitRects[9])
+    let r4 = try XCTUnwrap(digitRects[4])
+    let r5 = try XCTUnwrap(digitRects[5])
+    let r3 = try XCTUnwrap(digitRects[3])
+    let yijieSamples: [GlideTyping.Sample] = [
+      .init(x: r9.midX, y: r9.midY, milliseconds: 0),
+      .init(x: r4.midX, y: r4.midY, milliseconds: 45),
+      .init(x: r5.midX, y: r5.midY, milliseconds: 90),
+      .init(x: r4.midX, y: r4.midY, milliseconds: 135),
+      .init(x: r3.midX, y: r3.midY, milliseconds: 180),
+    ]
+
+    let endedAt: TimeInterval = 1_000.0
+    let bounceGuard = try XCTUnwrap(
+      GlideTyping.PostGlideEndKeyBounceGuard.make(
+        samples: yijieSamples,
+        frames: frames,
+        endedAtUptime: endedAt
+      )
+    )
+    XCTAssertEqual(bounceGuard.endNineKeyDigit, 3)
+
+    // 1. 抬手后 28ms 按下、62ms 抬起落在同一末键 `3(DEF)` 的真实微触必须被吸收，防止 `yijie` 变成 `yijied`。
+    XCTAssertTrue(bounceGuard.shouldSuppressNineKeyDigitTap(
+      digit: 3,
+      isRealTouch: true,
+      touchDownUptime: endedAt + 0.028,
+      releaseUptime: endedAt + 0.062
+    ))
+
+    // 2. 紧接抬手（18ms）点击其他数字键（如 `5 JKL`）绝不拦截，双指快打零延迟。
+    XCTAssertFalse(bounceGuard.shouldSuppressNineKeyDigitTap(
+      digit: 5,
+      isRealTouch: true,
+      touchDownUptime: endedAt + 0.018,
+      releaseUptime: endedAt + 0.050
+    ))
+
+    // 3. 超过微弹窗口（如 195ms 后）用户刻意再点同一末键 `3` 正常放行。
+    XCTAssertFalse(bounceGuard.shouldSuppressNineKeyDigitTap(
+      digit: 3,
+      isRealTouch: true,
+      touchDownUptime: endedAt + 0.195,
+      releaseUptime: endedAt + 0.240
+    ))
+
+    // 4. 程序化 `sendActions`（`isRealTouch == false`）不拦截。
+    XCTAssertFalse(bounceGuard.shouldSuppressNineKeyDigitTap(
+      digit: 3,
+      isRealTouch: false,
+      touchDownUptime: endedAt + 0.015,
+      releaseUptime: endedAt + 0.030
+    ))
+
+    // 5. 控制器集成校验：iOS 原生九键下记录收尾守卫后，同末键微弹抑制且其他键立即清守卫放行。
+    let previousScheme = InputSchemePreference.scheme
+    let previousStyle = TouchKeyLayoutStyle.mirrored
+    defer {
+      InputSchemePreference.scheme = previousScheme
+      TouchKeyLayoutStyle.mirrored = previousStyle
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    let controller = keyboard(.nineKey, glide: true)
+    defer { controller.viewDidDisappear(false) }
+    controller.recordPostGlideBounceGuard(samples: yijieSamples, frames: frames, endedAtUptime: endedAt)
+    XCTAssertTrue(controller.shouldSuppressPostGlideNineKeyTap(
+      digit: 3,
+      detail: (point: CGPoint(x: r3.midX, y: r3.midY), isRealTouch: true, uptime: endedAt + 0.030),
+      releaseUptime: endedAt + 0.065
+    ))
+    XCTAssertFalse(controller.shouldSuppressPostGlideNineKeyTap(
+      digit: 5,
+      detail: (point: CGPoint(x: r5.midX, y: r5.midY), isRealTouch: true, uptime: endedAt + 0.040),
+      releaseUptime: endedAt + 0.075
+    ))
+    XCTAssertNil(controller.postGlideBounceGuard)
+  }
 }

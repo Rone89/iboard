@@ -425,6 +425,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   let glideGesture = GlideTypingGestureRecognizer()
   let glideTrail = GlideTrailView()
   var glideActive = false
+  var postGlideBounceGuard: GlideTyping.PostGlideEndKeyBounceGuard?
+  weak var postGlideEndButton: UIButton?
   var cursorSwipeEnabled = false
   var cursorSwipeActive = false
   var cursorSwipeHadMultipleTouches = false
@@ -2114,9 +2116,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       },
       onDigitTap: { [weak self] digit in
         guard let self else { return }
+        let detail = (self.iosNativeNineKeyView?.digitButtons[digit] as? KeyboardKeyButton)?.takeTouchDownDetail()
+        if self.shouldSuppressPostGlideNineKeyTap(digit: digit, detail: detail) { return }
         self.countKeyPress(self.numberPadKeyID(digit))
-        let record = (self.iosNativeNineKeyView?.digitButtons[digit] as? KeyboardKeyButton)?.takeTouchDownRecord()
-        self.handleCharacter(String(digit), touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
+        self.handleCharacter(String(digit), touchDown: detail?.point, isRealTouch: detail?.isRealTouch ?? false)
       },
       onPunctuationOrSeparatorTap: { [weak self] in
         guard let self else { return }
@@ -2899,14 +2902,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           accessibilityLabel: letters.map { "\(digit) \($0)" } ?? "1 符号"
         ) { [weak self] in
           guard let self else { return }
+          if !self.showsSymbols && (letters != nil || self.inputScheme == .nineKeyShuangpin) {
+            let detail = (self.nineKeyGridKeys.first(where: { $0.digit == digit })?.button as? KeyboardKeyButton)?.takeTouchDownDetail()
+            if self.shouldSuppressPostGlideNineKeyTap(digit: digit, detail: detail) { return }
+            self.countKeyPress(self.numberPadKeyID(digit))
+            self.handleCharacter(String(digit), touchDown: detail?.point, isRealTouch: detail?.isRealTouch ?? false)
+            return
+          }
           self.countKeyPress(self.numberPadKeyID(digit))
           if self.showsSymbols {
             self.typeNumberPadText(String(digit))
-          }
-          else if letters == nil && self.inputScheme != .nineKeyShuangpin { self.showNineKeyQuickSymbols() }
-          else {
-            let record = (self.nineKeyGridKeys.first(where: { $0.digit == digit })?.button as? KeyboardKeyButton)?.takeTouchDownRecord()
-            self.handleCharacter(String(digit), touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
+          } else {
+            self.showNineKeyQuickSymbols()
           }
         }
         // 连续输入时，按压状态直接跟随手指，不在抬指后继续缩放。
@@ -4645,9 +4652,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     for letter in letters {
       let text = String(letter)
       let button = makeTouchKey(title: text, accessibilityLabel: text.uppercased()) { [weak self] key in
-        self?.countKeyPress(TypingKeyID.character(text))
-        let record = key?.takeTouchDownRecord()
-        self?.handleCharacter(text, touchDown: record?.point, isRealTouch: record?.isRealTouch ?? false)
+        guard let self else { return }
+        let detail = key?.takeTouchDownDetail()
+        if self.shouldSuppressPostGlideLetterTap(text: text, detail: detail) { return }
+        self.countKeyPress(TypingKeyID.character(text))
+        self.handleCharacter(text, touchDown: detail?.point, isRealTouch: detail?.isRealTouch ?? false)
       }
       (button as? KeyboardKeyButton)?.showsPressPreview = true
       (button as? KeyboardKeyButton)?.supportsRollover = true
@@ -9348,6 +9357,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 键盘按键（`makeKey`、`makeIconKey` 造的键）按下的那一刻就出按键音、振动，与系统键盘一样（#10768）；原来要等松手时的动作才发，开着振动打字会觉得按下去有延迟。按键记下这次已经反馈过，松手时动作里的 `playInputClick` 就不再重复。在滚得动的容器里的键按下可能是在开始滚动，仍由松手时的动作反馈。`prepareKeyFeedback` 不改：候选词块和候选栏的几个按钮也挂着它，它们按下时只预热，候选栏一滑就振不对。
   @objc func keyPressFeedback(_ sender: UIButton) {
+    if shouldSuppressPostGlideTouchDownFeedback(for: sender) { return }
     guard let key = sender as? KeyboardKeyButton, key.beginPressFeedback() else { return }
     emitKeyFeedback(key.pressSoundClass)
   }
