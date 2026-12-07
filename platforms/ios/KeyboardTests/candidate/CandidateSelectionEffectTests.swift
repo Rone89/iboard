@@ -1270,12 +1270,13 @@ final class CandidateSelectionEffectTests: XCTestCase {
     ) ?? []
     XCTAssertFalse(previewItems.contains(.ai), "工具栏预览不应再包含 AI 润色按钮")
 
-    // 3. 默认皮肤与布局均为「原生」，其余内置皮肤已删除并自动回落到原生，自定义皮肤仍保留。
+    // 3. 默认皮肤与布局均为「原生」，内置皮肤保留「原生」与「iBoard」，其余已移除旧内置皮肤自动回落到原生，自定义皮肤仍保留。
     XCTAssertEqual(GlobalThemeCatalog.defaultId, GlobalThemeCatalog.nativeId)
-    XCTAssertEqual(GlobalThemeCatalog.builtinIds, [GlobalThemeCatalog.nativeId])
-    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: false), [GlobalThemeCatalog.nativeId])
-    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: true), [GlobalThemeCatalog.nativeId])
+    XCTAssertEqual(GlobalThemeCatalog.builtinIds, [GlobalThemeCatalog.nativeId, GlobalThemeCatalog.iboardId])
+    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: false), [GlobalThemeCatalog.nativeId, GlobalThemeCatalog.iboardId])
+    XCTAssertEqual(GlobalThemeCatalog.ids(offeredIn: true), [GlobalThemeCatalog.nativeId, GlobalThemeCatalog.iboardId])
     XCTAssertEqual(GlobalThemePreference.theme(in: nil), GlobalThemeCatalog.nativeId)
+    XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": GlobalThemeCatalog.iboardId]), GlobalThemeCatalog.iboardId)
     XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "system"]), GlobalThemeCatalog.nativeId)
     XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "paper"]), GlobalThemeCatalog.nativeId)
     XCTAssertEqual(GlobalThemePreference.theme(in: ["global_theme": "night"]), GlobalThemeCatalog.nativeId)

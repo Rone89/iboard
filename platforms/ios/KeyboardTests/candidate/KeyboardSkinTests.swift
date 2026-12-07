@@ -561,8 +561,8 @@ final class KeyboardSkinTests: XCTestCase {
     XCTAssertEqual(packed(NativeKeyboardTokens.keyShadowColor.resolvedColor(with: dark)), 0x000000)
     XCTAssertEqual(NativeKeyboardTokens.keyShadowOpacity.light, 0.3)
     XCTAssertEqual(NativeKeyboardTokens.keyShadowOpacity.dark, 0.55)
-    // 原生皮肤的底边是中性黑色，见 `testNativeDrawsTheSystemKeyboardAndLeavesTheBackgroundToTheSystemBackdrop`。
-    for id in GlobalThemeCatalog.ids where id != GlobalThemeCatalog.customId && id != GlobalThemeCatalog.nativeId {
+    // 原生皮肤无底边阴影，`iBoard` 皮肤采用轻光学落地投影，其余旧主题沿用设计稿底边阴影。
+    for id in GlobalThemeCatalog.ids where id != GlobalThemeCatalog.customId && id != GlobalThemeCatalog.nativeId && id != GlobalThemeCatalog.iboardId {
       let skin = KeyboardTheme.resolve(id, document: [:])
       XCTAssertEqual(packed(skin.keyShadowColor.resolvedColor(with: light)), 0x263E2C, id)
       XCTAssertEqual(skin.keyShadowColor.resolvedColor(with: light).cgColor.alpha, 0.3, accuracy: 0.001, id)
@@ -571,6 +571,11 @@ final class KeyboardSkinTests: XCTestCase {
       XCTAssertEqual(skin.shadowOffset, 1, id)
       XCTAssertEqual(skin.shadowRadius, 0, id)
     }
+    let iboard = KeyboardTheme.resolve(GlobalThemeCatalog.iboardId, document: [:])
+    XCTAssertEqual(iboard.keyShadowColor.resolvedColor(with: light).cgColor.alpha, 0.08, accuracy: 0.001)
+    XCTAssertEqual(iboard.keyShadowColor.resolvedColor(with: dark).cgColor.alpha, 0.18, accuracy: 0.001)
+    XCTAssertEqual(iboard.shadowOffset, IBoardKeyboardTokens.keyShadowOffset, accuracy: 0.001)
+    XCTAssertEqual(iboard.shadowRadius, IBoardKeyboardTokens.keyShadowRadius, accuracy: 0.001)
     var design = CustomKeyboardSkin()
     design.shadow = 0.2
     XCTAssertEqual(KeyboardTheme.designed(design).keyShadowColor.cgColor.alpha, 0.2, accuracy: 0.001)
@@ -1088,14 +1093,16 @@ final class KeyboardSkinTests: XCTestCase {
         let accent = skin.accent.resolvedColor(with: traits)
         XCTAssertEqual(skin.toolbarActiveBackground.resolvedColor(with: traits), skin.accentSoft.resolvedColor(with: traits), "\(id) \(style.rawValue)")
         XCTAssertEqual(skin.toggleForeground.resolvedColor(with: traits), accent, "\(id) \(style.rawValue)")
-        let expectedAction = skin.isNative
-          ? SystemKeyboardTokens.actionBackground.resolvedColor(with: traits)
-          : accent
+        let expectedAction = skin.isIBoard
+          ? IBoardKeyboardTokens.actionBackground.resolvedColor(with: traits)
+          : (skin.isNative ? SystemKeyboardTokens.actionBackground.resolvedColor(with: traits) : accent)
         XCTAssertEqual(skin.actionBackground.resolvedColor(with: traits),
                        expectedAction, "\(id) \(style.rawValue)")
         guard let palette = skin.palette else {
-          // 经典兜底保留原生 token，原生皮肤使用水杉绿。
-          let soft = skin.isNative ? SystemKeyboardTokens.accentSoft : NativeKeyboardTokens.accentSoft
+          // 经典兜底保留原生 token，`iBoard` 与原生皮肤各自使用专属柔光强调底片。
+          let soft = skin.isIBoard
+            ? IBoardKeyboardTokens.accentSoft
+            : (skin.isNative ? SystemKeyboardTokens.accentSoft : NativeKeyboardTokens.accentSoft)
           XCTAssertEqual(skin.accentSoft.resolvedColor(with: traits), soft.resolvedColor(with: traits), "\(id) \(style.rawValue)")
           continue
         }
