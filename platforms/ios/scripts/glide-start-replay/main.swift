@@ -159,7 +159,7 @@ if unfaithful == 0 {
   print("- ⚠ 保真自检没过：\(unfaithful) / \(entries.count) 笔按录制时的曲线重放，起滑点和键盘当时的不一样，下面的数字不可信。")
 }
 print()
-print("「点按后」指按下时距上一次字母点按不到 2 秒，连续打字时几乎每笔都是。时间自按下起算；「晚」是同一笔在两条曲线上起滑时刻的差，只统计两条曲线都起滑的笔。")
+print("「点按后」指按下时距上一次字母点按不到 \(GlideTyping.gatedDecayAfterTapWindow) 秒，连续打字时几乎每笔都是。时间自按下起算；「晚」是同一笔在两条曲线上起滑时刻的差，只统计两条曲线都起滑的笔。")
 print()
 
 for (intent, title) in intentTitles {

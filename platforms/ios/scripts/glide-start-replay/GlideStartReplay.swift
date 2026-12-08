@@ -40,7 +40,7 @@ enum GlideStartReplay {
     /// 移动事件记到上限，后面的事件没进文件，这一笔不能回放。
     var truncated: Bool
 
-    /// 按下之后 2 秒内（时长闸曲线给每一笔套闸的窗口）；连续打字时几乎每笔都是。
+    /// 按下之后落在紧跟点按的窗口内（默认 0.5 秒）；连续打字时几乎每笔都是。
     var followsTap: Bool { (sinceTap ?? .infinity) < GlideTyping.gatedDecayAfterTapWindow * 1000 }
   }
 
