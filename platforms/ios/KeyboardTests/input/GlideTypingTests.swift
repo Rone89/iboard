@@ -266,7 +266,7 @@ final class GlideTypingTests: XCTestCase {
     // 两者都满足：160ms、3.2 倍键宽。
     XCTAssertTrue(starts(CGPoint(x: down.x + 96, y: down.y), sinceMove: 0.16, curve: .gatedDecay))
 
-    // 点按后停了 400ms 再起手：只要还在 2 秒窗口内，每一笔都从峰值起算；现行曲线此时已回到常态。
+    // 点按后停了 400ms 再起手：只要还在 0.5 秒窗口内，每一笔都从峰值起算；现行曲线此时已回到常态。
     XCTAssertFalse(starts(brush, sinceMove: 0.05, curve: .gatedDecay, timeSinceLastTap: 0.4))
     XCTAssertTrue(starts(brush, sinceMove: 0.05, curve: .smoothDecay, timeSinceLastTap: 0.4))
 

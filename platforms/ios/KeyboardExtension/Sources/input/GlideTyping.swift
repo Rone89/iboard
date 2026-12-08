@@ -103,7 +103,8 @@ enum GlideTyping {
   /// 时长闸曲线（`.gatedDecay`）的衰减窗口（秒）：最短按住时长与起滑距离都从手开始移动起在这段时间内线性回落。
   static let gatedDecayWindow: TimeInterval = 0.35
   /// 时长闸曲线判定“紧跟点按”的窗口（秒）：按下时距上一次字母点按不足这么久，这一笔就从峰值起算。
-  static let gatedDecayAfterTapWindow: TimeInterval = 2.0
+  /// 实测 Gboard 的窗口比静态分析读出的 2 秒短（1 秒后再滑已不受闸），按几百毫秒取 0.5 做 A/B 起点。
+  static let gatedDecayAfterTapWindow: TimeInterval = 0.5
   /// 时长闸曲线的最短按住时长峰值与底线（秒）：底线对不紧跟点按的每一笔同样生效。
   static let gatedDecayPeakMinElapsed: TimeInterval = 0.25
   static let gatedDecayFloorMinElapsed: TimeInterval = 0.02
