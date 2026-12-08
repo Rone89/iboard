@@ -3652,6 +3652,155 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(document.marked, "")
   }
 
+  /// 验证 iOS 原生九键顶栏过滤策略：
+  /// - 逐键点按（`allowGlideCollapsedAlternatives == false`）严格只留长度不超过未锁定按键数的音节；
+  /// - 滑行来源（`allowGlideCollapsedAlternatives == true`）额外放行折叠轨迹与未锁定数字串同前缀的跨码重键音节（如 `24` 下的 `cai/bai/chi`、`26` 下的 `cao/bao/ban/can`、`74` 下的 `shi`、`9464` 下的 `zhong/xiong`），仍屏蔽需额外落键的前缀补全（如 `chao`、`bang`、`shou`、`qing`、`zhuang`）；
+  /// - 前段锁定后未锁定尾段按各自来源独立判断，浏览态切换重键音节列表保持稳定。
+  func testIOSNativeNineKeyTopBarShowsCollapsedGlideAlternativesWithoutLeakingCompletions() {
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "cai"), "24")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "bai"), "24")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "chi"), "24")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "shi"), "74")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "zhong"), "9464")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "nong"), "64")
+    XCTAssertNil(NineKeySpellingCyclePolicy.collapsedNineKeyDigits(forSyllable: "A"))
+
+    let raw24 = ["ai", "bi", "ci", "chao", "A", "B", "C", "2", "cai", "bai", "chi"]
+    let tapped24 = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw24, preedit: "24", editingText: "24", allowGlideCollapsedAlternatives: false
+    )
+    XCTAssertEqual(tapped24.map(\.title), ["ai", "bi", "ci"])
+
+    let glided24 = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw24, preedit: "24", editingText: "24", allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(glided24.map(\.title), ["ai", "bi", "ci", "cai", "bai", "chi"])
+    XCTAssertEqual(glided24.map(\.engineIndex), [0, 1, 2, 8, 9, 10])
+
+    let raw26 = ["an", "ao", "bo", "bang", "cong", "A", "2", "cao", "bao", "ban", "can"]
+    let glided26 = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw26, preedit: "26", editingText: "26", allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(glided26.map(\.title), ["an", "ao", "bo", "cao", "bao", "ban", "can"])
+
+    let raw74 = ["qi", "si", "pi", "ri", "shou", "qing", "P", "7", "shi"]
+    let glided74 = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw74, preedit: "74", editingText: "74", allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(glided74.map(\.title), ["qi", "si", "pi", "ri", "shi"])
+
+    let raw9464 = ["xing", "ying", "zhao", "zhong", "xiong", "zhuang"]
+    let glided9464 = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw9464, preedit: "9464", editingText: "9464", allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(glided9464.map(\.title), ["xing", "ying", "zhao", "zhong", "xiong"])
+
+    // 前段锁定 `ni` 后，未锁定尾段 `24` 随其来源决定是否放行滑行重键备选。
+    let lockedGlideTail = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw24, preedit: "ni'24", editingText: "6424", allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(lockedGlideTail.map(\.title), ["ai", "bi", "ci", "cai", "bai", "chi"])
+    let lockedTapTail = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw24, preedit: "ni'24", editingText: "6424", allowGlideCollapsedAlternatives: false
+    )
+    XCTAssertEqual(lockedTapTail.map(\.title), ["ai", "bi", "ci"])
+
+    // 原地浏览滑行备选 `cai`（数字临时展开为 `224`）时，同路径备选仍完整保留且不泄漏超长补全。
+    let browsingCai = NineKeySpellingCyclePolicy.nativeDisplayedItems(
+      from: raw24, preedit: "cai", editingText: "224", isBrowsing: true, allowGlideCollapsedAlternatives: true
+    )
+    XCTAssertEqual(browsingCai.map(\.title), ["ai", "bi", "ci", "cai", "bai", "chi"])
+  }
+
+  /// 端到端验证 iOS 原生九键下，真实滑行 `2→4` 顶栏露出跨码重键备选（如 `cai`/`bai`/`chi`）且可直接点选锁定，
+  /// 切回逐键点按 `24` 后顶栏仍只显示 2 字母音节。
+  func testIOSNativeNineKeyGlideDisplaysAndSelectsCollapsedAltSpellingsInTopBar() throws {
+    let previousGlide = KeyboardLayoutPreference.glideTyping
+    let previousSyllableBackspace = TouchBackspaceSyllablePreference.isEnabled
+    let previousGlideOnly = TouchBackspaceSyllablePreference.glideOnly
+    defer {
+      KeyboardLayoutPreference.glideTyping = previousGlide
+      TouchBackspaceSyllablePreference.isEnabled = previousSyllableBackspace
+      TouchBackspaceSyllablePreference.glideOnly = previousGlideOnly
+    }
+    KeyboardLayoutPreference.glideTyping = true
+    TouchBackspaceSyllablePreference.isEnabled = true
+    TouchBackspaceSyllablePreference.glideOnly = false
+
+    let document = SidebarDocument()
+    try attach(document)
+    select(.nineKey)
+    XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
+    let controller = keyboard()
+    defer { controller.viewDidDisappear(false) }
+    controller.asynchronousInputEnabled = false
+
+    let topSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
+    let lockedBubble = try XCTUnwrap(descendants(topSpellingBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
+    let lockedBubbleLabel = try XCTUnwrap(descendants(topSpellingBar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
+    } as? UILabel)
+
+    func visibleTopSpellings() -> [UIButton] {
+      guard shown(topSpellingBar) else { return [] }
+      return descendants(topSpellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    }
+    func lockedBubbleText() -> String? {
+      guard shown(topSpellingBar), !lockedBubble.isHidden else { return nil }
+      return lockedBubbleLabel.text
+    }
+
+    var digitRects: [Int: CGRect] = [:]
+    for digit in 2...9 {
+      let key = try button("iosNativeNineKey\(digit)", in: controller)
+      digitRects[digit] = key.convert(key.bounds, to: controller.view)
+    }
+    let frames = GlideTyping.nineKeyFrames(from: digitRects)
+    let r2 = try XCTUnwrap(digitRects[2])
+    let r4 = try XCTUnwrap(digitRects[4])
+    let samples: [GlideTyping.Sample] = (0...12).map { step in
+      let t = CGFloat(step) / 12.0
+      return GlideTyping.Sample(
+        x: r2.midX + (r4.midX - r2.midX) * t,
+        y: r2.midY + (r4.midY - r2.midY) * t,
+        milliseconds: Double(step * 15)
+      )
+    }
+
+    controller.fallbackGlideToSession(samples, frames: frames)
+    controller.view.layoutIfNeeded()
+    let glideTitles = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(
+      glideTitles.contains("cai") && glideTitles.contains("bai") && glideTitles.contains("chi"),
+      "iOS 原生九键滑行 2→4 顶栏应露出跨码重键备选 cai/bai/chi：\(glideTitles)")
+    XCTAssertFalse(
+      glideTitles.contains(where: { ["chao", "bian", "A", "B", "C", "2"].contains($0) }),
+      "iOS 原生九键滑行 2→4 顶栏不得泄漏超长前缀补全或字母数字：\(glideTitles)")
+
+    // 点选顶栏 `cai` 后应正常锁定进左侧气泡并切到 `cai` 候选。
+    try XCTUnwrap(visibleTopSpellings().first { $0.configuration?.title == "cai" })
+      .sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedBubbleText(), "cai", "点选滑行跨码备选 cai 后应锁定进左侧气泡")
+
+    // 清空后改用逐键点按 `2`、`4`，顶栏必须保持原长度上限，不露出 `cai/bai/chi`。
+    try button("iosNativeNineKeyMiddle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeyEditingText, "", "点重输应清空滑行组字")
+    try button("iosNativeNineKey2", in: controller).sendActions(for: .primaryActionTriggered)
+    try button("iosNativeNineKey4", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    let tapTitles = visibleTopSpellings().compactMap { $0.configuration?.title }
+    XCTAssertTrue(
+      tapTitles.contains("ai") && tapTitles.contains("bi") && tapTitles.contains("ci"),
+      "tapTitles=\(tapTitles) preedit=\(controller.currentNineKeyPreedit) editing=\(controller.currentNineKeyEditingText) raw=\(controller.currentNineKeySpellings)")
+    XCTAssertTrue(
+      tapTitles.allSatisfy { $0.count <= 2 },
+      "逐键点按 24 顶栏不得露出 3 字母重键备选：\(tapTitles)")
+  }
+
   private func attach(_ controller: KeyboardViewController, _ name: String) {
     let attachment = XCTAttachment(image: UIGraphicsImageRenderer(bounds: controller.view.bounds).image { context in
       controller.view.layer.render(in: context.cgContext)

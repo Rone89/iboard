@@ -68,9 +68,51 @@ enum NineKeySpellingCyclePolicy {
     return max(0, editingText.utf8.count - lockedCount)
   }
 
+  /// 将小写拼音音节编码为连续重复折叠后的九键数字轨迹（如 `cai`/`bai`/`chi` 折叠为 `24`，`shi` 折叠为 `74`）。
+  static func collapsedNineKeyDigits(forSyllable syllable: String) -> String? {
+    guard !syllable.isEmpty else { return nil }
+    var out = ""
+    out.reserveCapacity(syllable.utf8.count)
+    var last: UInt8 = 0
+    for b in syllable.utf8 {
+      let digit: UInt8
+      switch b {
+      case 97...99: digit = 50   // a b c -> 2
+      case 100...102: digit = 51 // d e f -> 3
+      case 103...105: digit = 52 // g h i -> 4
+      case 106...108: digit = 53 // j k l -> 5
+      case 109...111: digit = 54 // m n o -> 6
+      case 112...115: digit = 55 // p q r s -> 7
+      case 116...118: digit = 56 // t u v -> 8
+      case 119...122: digit = 57 // w x y z -> 9
+      default: return nil
+      }
+      if digit != last {
+        out.append(Character(UnicodeScalar(digit)))
+        last = digit
+      }
+    }
+    return out
+  }
+
+  /// 提取数字串里的九键按键（`2`–`9`）并折叠连续重复按键。
+  static func collapsedNineKeyDigits(forDigits digits: Substring) -> String {
+    var out = ""
+    out.reserveCapacity(digits.utf8.count)
+    var last: UInt8 = 0
+    for b in digits.utf8 where (50...57).contains(b) {
+      if b != last {
+        out.append(Character(UnicodeScalar(b)))
+        last = b
+      }
+    }
+    return out
+  }
+
   /// 为 iOS 原生九键顶栏投影要展示的候选拼音列表：
   /// - 单键态（未锁定数字只有 1 位）与系统原生九键一致，仅展示当前键可作拼音起头的单字母（小写，如 `5`→`j | k | l`、`6`→`m | n | o`、`8`→`t`）；
   /// - 多键态只保留**当前已按按键实际能拼出的音节**（长度不超过当前未锁定按键数，如 `746` 仅展示 `pin | qin | qi | si | pi | ri`，过滤掉超长预测补全 `shou/qing/ping/qiong` 与末尾 `W/X/Y/Z/9`）；
+  /// - 当 `allowGlideCollapsedAlternatives` 为 `true`（当前未锁定段源自九键滑行）时，额外放行与未锁定数字轨迹折叠后同前缀的跨码重键备选音节（如 `24` 下的 `cai/bai/chi`、`26` 下的 `cao/bao/ban/can`、`74` 下的 `shi`），但仍严格过滤需要额外落键的前缀补全（如 `24` 下的 `chao`、`746` 下的 `qing/shou`）；
   /// - 多键无任何可组合音节时（如 `99`、`46`）回退展示当前首键小写声母（如 `w | x | y | z`、`g | h`）。
   static func nativeDisplayedItems(
     from spellings: [String],
@@ -78,7 +120,8 @@ enum NineKeySpellingCyclePolicy {
     editingText: String,
     lastChosenIsLetter: Bool = false,
     isBrowsing: Bool = false,
-    browsingSingleDigit: Bool? = nil
+    browsingSingleDigit: Bool? = nil,
+    allowGlideCollapsedAlternatives: Bool = false
   ) -> [DisplayedItem] {
     if isSingleUnlockedDigit(
       preedit: preedit,
@@ -95,24 +138,36 @@ enum NineKeySpellingCyclePolicy {
         return letters
       }
     }
+    let lockedCount = lockedSegments(
+      preedit: preedit,
+      editingText: editingText,
+      lastChosenIsLetter: lastChosenIsLetter,
+      isBrowsing: isBrowsing
+    ).reduce(0) { $0 + $1.utf8.count }
     let maxSyllableLength: Int? = {
       guard !editingText.isEmpty else { return nil }
-      let unlocked = unlockedDigitCount(
-        preedit: preedit,
-        editingText: editingText,
-        lastChosenIsLetter: lastChosenIsLetter,
-        isBrowsing: isBrowsing
-      )
+      let unlocked = max(0, editingText.utf8.count - lockedCount)
       if unlocked > 0 {
         return unlocked
       }
       let tailLen = preedit.split(separator: "'", omittingEmptySubsequences: true).last?.utf8.count ?? 0
       return tailLen > 0 ? tailLen : nil
     }()
+    let unlockedCollapsed: String = {
+      guard allowGlideCollapsedAlternatives, !editingText.isEmpty else { return "" }
+      let digitsOnly = editingText.filter { $0 >= "2" && $0 <= "9" }
+      guard lockedCount < digitsOnly.count else { return "" }
+      return collapsedNineKeyDigits(forDigits: digitsOnly.dropFirst(lockedCount))
+    }()
     let syllables = spellings.enumerated().compactMap { index, raw -> DisplayedItem? in
       guard isSyllable(raw) else { return nil }
       if let maxSyllableLength, raw.utf8.count > maxSyllableLength {
-        return nil
+        guard !unlockedCollapsed.isEmpty,
+              let syllableCollapsed = collapsedNineKeyDigits(forSyllable: raw),
+              !syllableCollapsed.isEmpty,
+              unlockedCollapsed.hasPrefix(syllableCollapsed) else {
+          return nil
+        }
       }
       return DisplayedItem(title: raw, raw: raw, engineIndex: index)
     }

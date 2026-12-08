@@ -882,17 +882,28 @@ extension KeyboardViewController {
   }
 
   /// iOS 原生九键顶栏与展开面板顶栏展示的候选拼音项：
-  /// 单键态只展示小写首字母，多键态仅展示长度不超过当前未锁定按键数的可组合音节（无组合音节时回退小写首字母）；非原生九键保持引擎原列表。
+  /// 单键态只展示小写首字母，多键态仅展示长度不超过当前未锁定按键数的可组合音节（未锁定段源自滑行时额外放行同折叠轨迹的跨码重键音节，如 `24` 下的 `cai/bai/chi`；无组合音节时回退小写首字母）；非原生九键保持引擎原列表。
   var visibleTopBarNineKeySpellings: [NineKeySpellingCyclePolicy.DisplayedItem] {
     if inputScheme == .nineKey && activeKeyLayoutStyle.nineKey == .iosNative {
       let lastChosenIsLetter = lastChosenNineKeySpelling.map { NineKeySpellingCyclePolicy.isLetter($0.spelling) } ?? false
+      let isBrowsing = lastChosenNineKeySpelling?.isBrowsing == true
+      let lockedCount = NineKeySpellingCyclePolicy.lockedSegments(
+        preedit: currentNineKeyPreedit,
+        editingText: currentNineKeyEditingText,
+        lastChosenIsLetter: lastChosenIsLetter,
+        isBrowsing: isBrowsing
+      ).reduce(0) { $0 + $1.utf8.count }
+      let allowGlideCollapsedAlternatives =
+        lockedCount < glideOriginTracker.origins.count
+        && glideOriginTracker.origins[lockedCount] == .glide
       return NineKeySpellingCyclePolicy.nativeDisplayedItems(
         from: currentNineKeySpellings,
         preedit: currentNineKeyPreedit,
         editingText: currentNineKeyEditingText,
         lastChosenIsLetter: lastChosenIsLetter,
-        isBrowsing: lastChosenNineKeySpelling?.isBrowsing == true,
-        browsingSingleDigit: lastChosenNineKeySpelling?.isSingleDigit)
+        isBrowsing: isBrowsing,
+        browsingSingleDigit: lastChosenNineKeySpelling?.isSingleDigit,
+        allowGlideCollapsedAlternatives: allowGlideCollapsedAlternatives)
     }
     return currentNineKeySpellings.enumerated().map {
       NineKeySpellingCyclePolicy.DisplayedItem(title: $0.element, raw: $0.element, engineIndex: $0.offset)
