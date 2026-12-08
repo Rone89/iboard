@@ -3101,7 +3101,8 @@ impl NineKeySession {
     }
 
     /// 从单笔排序结果提取紧凑的词网格笔段节点（保留同路径高频与重键读音，供后续连滑多笔词网格回溯）。
-    fn extract_stroke_segment(batch: &ScoredGlideBatch) -> GlideStrokeSegment {
+    /// 直接按各读音自身纯几何代价与 `word_trie`/词典先验排序，避免高 `phrase_bonus` 的 3 音节生僻/组合垃圾霸占前排槽位。
+    fn extract_stroke_segment(&mut self, batch: &ScoredGlideBatch) -> GlideStrokeSegment {
         let Some(best) = batch.scored.first() else {
             return GlideStrokeSegment {
                 options: Vec::new(),
@@ -3109,20 +3110,64 @@ impl NineKeySession {
         };
         let best_score = best.score;
         let max_w = batch.max_weight.max(1.0);
-        let mut items: Vec<(String, String, f32, f32)> = Vec::with_capacity(24);
+        let trie_bin = self
+            .glide_lexicon_bin()
+            .filter(|b| b.has_word_trie());
+        let mut raw_entries: Vec<(String, String, f32, i64, Option<f32>)> =
+            Vec::with_capacity(32);
+        let mut min_trie = f32::INFINITY;
         for (rank, hyp) in batch.scored.iter().enumerate() {
             if rank > 0 && hyp.score > best_score + 2.8 {
                 break;
             }
             if !hyp.top_full_keys.is_empty() {
                 for (key, w, reading_geom) in &hyp.top_full_keys {
-                    let w_rel = ((max_w / (*w).max(1) as f64).ln() as f32 * 0.20).clamp(0.0, 2.0);
-                    let rank_base = hyp.score + (*reading_geom - hyp.geom_cost).max(0.0);
-                    items.push((key.clone(), hyp.digits.clone(), *reading_geom, rank_base + w_rel));
+                    let tc = trie_bin
+                        .as_deref()
+                        .and_then(|b| b.word_trie_reading_cost(key));
+                    if let Some(c) = tc {
+                        if c < min_trie {
+                            min_trie = c;
+                        }
+                    }
+                    raw_entries.push((key.clone(), hyp.digits.clone(), *reading_geom, *w, tc));
                 }
             } else if let Some(ref fb) = hyp.fallback_reading {
-                items.push((fb.clone(), hyp.digits.clone(), hyp.geom_cost, hyp.score + 0.5));
+                let tc = trie_bin
+                    .as_deref()
+                    .and_then(|b| b.word_trie_reading_cost(fb));
+                if let Some(c) = tc {
+                    if c < min_trie {
+                        min_trie = c;
+                    }
+                }
+                raw_entries.push((fb.clone(), hyp.digits.clone(), hyp.geom_cost + 0.35, 1, tc));
             }
+        }
+        let has_trie = min_trie.is_finite();
+        let mut items: Vec<(String, String, f32, f32)> = Vec::with_capacity(raw_entries.len());
+        for (key, digits, reading_geom, w, tc) in raw_entries {
+            let syl_n = key.bytes().filter(|&b| b == b'\'').count() + 1;
+            let sqlite_rel = ((max_w / w.max(1) as f64).ln() as f32 * 0.25).clamp(0.0, 2.2);
+            let freq_pen = if has_trie {
+                if let Some(c) = tc {
+                    let trie_rel = ((c - min_trie) * (0.25 / 0.22)).clamp(0.0, 2.2);
+                    sqlite_rel * 0.30 + trie_rel * 0.70
+                } else if syl_n >= 2 {
+                    (sqlite_rel + 0.85).clamp(0.0, 2.8)
+                } else {
+                    sqlite_rel
+                }
+            } else {
+                sqlite_rel
+            };
+            // 温和补偿真实整词双/三音节的 `SYLLABLE_COST`，防止 3 音节组合垃圾凭高 `phrase_bonus` 挤走 1–2 音节读音。
+            let mild_syl_credit = match syl_n {
+                0 | 1 => 0.0,
+                2 => 0.18,
+                _ => 0.22,
+            };
+            items.push((key, digits, reading_geom, reading_geom + freq_pen - mild_syl_credit));
         }
         build_stroke_segment(items)
     }
@@ -3563,7 +3608,7 @@ impl NineKeySession {
             && !self.glide_strokes.is_empty()
             && self.glide_strokes.len() < MAX_LATTICE_STROKES
         {
-            let seg = Self::extract_stroke_segment(&batch);
+            let seg = self.extract_stroke_segment(&batch);
             if !seg.options.is_empty() {
                 let mut trial = self.glide_strokes.clone();
                 trial.push(seg);
@@ -3832,7 +3877,7 @@ impl NineKeySession {
         else {
             return KeyResult::unhandled();
         };
-        let current_stroke_seg = Self::extract_stroke_segment(&batch);
+        let current_stroke_seg = self.extract_stroke_segment(&batch);
 
         // 连续 2–6 笔九键滑行词网格快速路径：在全部历史笔段上执行 K-Best Viterbi + 键盘神经 LM 整句终审，
         // 支持任意前序笔段的自动回溯改写（如「我想爱报废 -> 我想吃草莓」「去楼下去快递 -> 去楼下取快递」「普遍是买水果 -> 去超市买水果」）。
@@ -4461,6 +4506,54 @@ impl NineKeySession {
             &mut self.spellings,
             &mut self.spelling_match_indices,
         );
+        // 连续滑行后仍为首笔保留跨数字串重键备选拼音（如首笔落成 `yi'ban(94226)` 时保留 `zhao`/`xiao` -> `9426 + 后续笔段`），
+        // 让用户在左侧/顶部「选拼音」栏一键改选首笔读音而不丢弃已滑完的后半句。
+        if let Some(first_seg) = self.glide_strokes.first() {
+            let first_split = self.splits.first().copied().unwrap_or(self.digits.len());
+            let first_seg_digits = &self.digits[..first_split];
+            let rest_digits = &self.digits[first_split..];
+            let first_digit = first_seg_digits.as_bytes().first().copied();
+            let mut alt_spellings: Vec<(String, String)> = Vec::new();
+            for opt in &first_seg.options {
+                if alt_spellings.len() >= ALT_SPELLING_LIMIT {
+                    break;
+                }
+                if opt.digits == first_seg_digits
+                    || opt.digits.as_bytes().first().copied() != first_digit
+                    || opt.digits.len() + rest_digits.len() > DIGIT_LIMIT
+                {
+                    continue;
+                }
+                let Some(first_reading) = opt.reading.split('\'').next().filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if grid.syllable_code_len(first_reading) == 0
+                    || !opt.digits.starts_with(&grid.encode(first_reading))
+                {
+                    continue;
+                }
+                if self.spellings.iter().any(|s| s == first_reading)
+                    || alt_spellings.iter().any(|(s, _)| s == first_reading)
+                {
+                    continue;
+                }
+                let mut replacement =
+                    String::with_capacity(opt.digits.len() + rest_digits.len());
+                replacement.push_str(&opt.digits);
+                replacement.push_str(rest_digits);
+                alt_spellings.push((first_reading.to_owned(), replacement));
+            }
+            if !alt_spellings.is_empty() {
+                for (spelling, _) in &alt_spellings {
+                    self.spellings.push(spelling.clone());
+                }
+                self.glide_alt_offset = 0;
+                self.glide_alt_base_digits.clear();
+                self.glide_alt_base_digits.push_str(&self.digits);
+                self.glide_alt_spellings = alt_spellings;
+            }
+        }
 
         let full_digits_shared = SharedString::from(self.digits.as_str());
         let mut candidates: Vec<WordItem> = Vec::with_capacity(joint_candidates.len() + 8);
@@ -6121,5 +6214,74 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nine_key_multi_stroke_rare_cross_span_does_not_hijack_high_freq_split_and_exposes_stroke0_alt_spelling() {
+        // 1) 跨段归一化下界锚定：低频跨段偶合词「普遍是」(w=12944) 不得借自归一化满分反超高频分拆短语「去+超市」(w=420000)，
+        //    同时高频真实跨笔整词「草莓」(w=240000) 仍应稳胜单字拼接。
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_q VALUES('qu','q','去',2500000);\
+             CREATE TABLE tbl_1_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_p VALUES('pu','p','普',300000);\
+             CREATE TABLE tbl_2_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_c VALUES('chao''shi','cs','超市',420000),('cao''mei','cm','草莓',240000);\
+             CREATE TABLE tbl_3_p(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_3_p VALUES('pu''bian''shi','pbs','普遍是',12944);\
+             CREATE TABLE tbl_1_c(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_c VALUES('cao','c','草',180000),('cai','c','才',800000);\
+             CREATE TABLE tbl_1_a(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_a VALUES('ai','a','爱',900000);\
+             CREATE TABLE tbl_1_m(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_m VALUES('mei','m','没',600000),('mei','m','莓',8000);\
+             CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',700000);",
+        );
+        let kb = nine_key_keyboard();
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "78")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "2426744")).handled);
+        let snap1 = harness.session.snapshot();
+        assert_eq!(
+            snap1.candidates.first().map(|c| c.word.as_str()),
+            Some("去超市"),
+            "高频分拆短语「去超市」不应被低频跨段词「普遍是」反超，实际={:?}",
+            snap1.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+
+        // 2) 高频真实跨笔整词「草莓」(226 + 634) 仍应稳居首位。
+        harness.session.command(crate::Command::Cancel);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "26")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "634")).handled);
+        let snap2 = harness.session.snapshot();
+        assert_eq!(
+            snap2.candidates.first().map(|c| c.word.as_str()),
+            Some("草莓"),
+            "真实高频跨笔整词「草莓」仍应稳居首位，实际={:?}",
+            snap2.candidates.iter().take(5).map(|c| &c.word).collect::<Vec<_>>()
+        );
+
+        // 3) 多笔连滑后首笔跨数字串重键备选拼音应保留在 `nine_key_spellings` 中，点按切换后保留后续笔段数字不丢。
+        harness.session.command(crate::Command::Cancel);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "24")).handled);
+        assert!(harness.session.glide(&kb, &stroke_digits(&kb, "64426")).handled);
+        let snap3 = harness.session.snapshot();
+        let cai_idx = snap3
+            .nine_key_spellings
+            .iter()
+            .position(|s| s == "cai")
+            .unwrap_or_else(|| {
+                panic!(
+                    "连续多笔滑行后首笔 2->4 应在拼音栏保留跨码重键读音 cai，实际={:?}",
+                    snap3.nine_key_spellings
+                )
+            });
+        assert!(harness.session.choose_spelling(cai_idx).handled);
+        let after = harness.session.snapshot();
+        assert!(
+            after.editing_text.starts_with("224") && after.editing_text.ends_with("64426"),
+            "点选首笔跨码拼音 cai 后应将首笔换为 224 并完整保留后续笔段 64426，实际={}",
+            after.editing_text
+        );
     }
 }
