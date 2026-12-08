@@ -4,8 +4,8 @@
 use super::*;
 use msime_engine::ordering::{
     apply_order_with, ensure_engine_order, opening_particle_pick, rerank_needs_model, rerank_pick,
-    rerank_pick_within, rotate_to_front, runner_up_order_pooled, CandidateScorer,
-    ParallelOrderRows, SentenceScorer, StaticEvidence,
+    rerank_pick_for_grid, rerank_pick_within, rotate_to_front, runner_up_order_pooled,
+    CandidateScorer, ParallelOrderRows, SentenceScorer, StaticEvidence,
 };
 use msime_engine::touch::{KeyGeometry, KeyTouch};
 // 排序决策搬进了 `msime_engine::ordering`；`tests.rs` 仍按原来的 crate 内名字引用这几项，这里为它们重新导出。
@@ -3292,25 +3292,45 @@ impl<E: InputEngine> Runtime<E> {
             } else {
                 rows
             };
-            // 26 键按打分器完整整句池比较；九宫格 / 14 键在挂着整句池打分器时最多扩展到 12 条，兼顾多义切分覆盖与逐键延迟。
-            let pool = if snapshot.key_grid.is_none() {
-                reranker.sentence_pool()
+            // 26 键沿用 `rerank_pick_within` 保持行为逐字节不变；九宫格 / 14 键走单向跨字数 + 头部保底 + 按读音去冗的
+            // `rerank_pick_for_grid`，直接透传设备已标定的整句池（慢机 9、中端/大模型 24、旗舰小模型 32，由重排函数封顶至 32）。
+            let requested_pool = reranker.sentence_pool();
+            if snapshot.key_grid.is_none() {
+                rerank_pick_within(
+                    reranker.as_mut(),
+                    &self.ai_context,
+                    snapshot.scheme,
+                    snapshot.answered_by_pinyin_fallback,
+                    &rows,
+                    requested_pool,
+                )
             } else {
-                reranker.sentence_pool().min(12)
-            };
-            rerank_pick_within(
-                reranker.as_mut(),
-                &self.ai_context,
-                snapshot.scheme,
-                snapshot.answered_by_pinyin_fallback,
-                &rows,
-                pool,
-            )
+                let rows = rows.with_reading_groups(&snapshot.nine_key_candidate_readings);
+                rerank_pick_for_grid(
+                    reranker.as_mut(),
+                    &self.ai_context,
+                    snapshot.scheme,
+                    snapshot.answered_by_pinyin_fallback,
+                    &rows,
+                    requested_pool,
+                )
+            }
         };
         let Some(promote) = promote else {
             return false;
         };
-        self.promote_row(promote)
+        let grid_seed_index = self
+            .cached
+            .key_grid
+            .is_some()
+            .then(|| self.engine_index(promote));
+        let moved = self.promote_row(promote);
+        if moved {
+            if let Some(engine_index) = grid_seed_index {
+                self.engine.promote_nine_key_seed(engine_index);
+            }
+        }
+        moved
     }
 
     /// 一句话开头单打一个音节、首选是句尾语气词时把它让开，规则见 `msime_engine::ordering::opening_particle_pick`。

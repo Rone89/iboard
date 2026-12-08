@@ -29,6 +29,8 @@ pub trait InputEngine {
     fn set_prediction_pool(&mut self, _enabled: bool) {}
     /// 整句读法至少解出几条留给逐键打分器比较（[`msime_engine::ordering::SENTENCE_POOL`]），0 是引擎的默认条数；时机同 [`Self::set_prediction_pool`]。没有整句的引擎忽略它。
     fn set_sentence_pool(&mut self, _paths: usize) {}
+    /// 将运行时逐键重排挑出的九键更优候选读音置顶回种子束，供下一键沿模型确认的前缀继续延伸；非九键引擎忽略它。
+    fn promote_nine_key_seed(&mut self, _candidate_index: usize) {}
     /// 拼整句时给前缀打分的模型（[`msime_engine::ordering::SentenceScorer`]），时机同 [`Self::set_sentence_pool`]。没有整句的引擎忽略它。
     fn set_sentence_scorer(
         &mut self,
@@ -450,6 +452,9 @@ impl InputEngine for Session {
     }
     fn set_sentence_pool(&mut self, paths: usize) {
         Session::set_sentence_pool(self, paths);
+    }
+    fn promote_nine_key_seed(&mut self, candidate_index: usize) {
+        Session::promote_nine_key_seed(self, candidate_index);
     }
     fn set_sentence_scorer(
         &mut self,

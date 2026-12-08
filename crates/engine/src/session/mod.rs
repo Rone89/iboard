@@ -986,6 +986,12 @@ impl Session {
 
     pub fn set_sentence_pool(&mut self, paths: usize) {
         self.input.set_sentence_pool(paths);
+        self.nine_key.set_sentence_pool(paths);
+    }
+
+    /// 运行时逐键重排挑出九键更优候选后，将其切分读音置顶回九键种子束，供后续按键沿正确前缀续解。
+    pub fn promote_nine_key_seed(&mut self, candidate_index: usize) {
+        self.nine_key.promote_sentence_seed(candidate_index);
     }
 
     /// 按模型给刚上屏之后的联想排序：词库续写按「接在上文后面」的总对数概率重排（[`crate::ordering::prediction_order`]），个人习惯行原样留在前面，最后仍只给 8 条。`before` 是这次上屏之前的文字，刚上屏的那一段由会话自己接上。每次上屏只排一次，之后的调用、没有打开候选池（[`Self::set_prediction_pool`]）或没有联想时什么都不做。返回显示的行变了没有。

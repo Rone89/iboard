@@ -11266,3 +11266,146 @@ fn the_fourteen_key_grid_is_offered_to_quanpin_and_wubi_only() {
         Err(RuntimeError::InvalidNineKeyScheme)
     ));
 }
+
+/// 九键运行时应走 `rerank_pick_for_grid`（支持更短正句击败更长碎切分），并在提权后将胜出候选原始下标回喂给引擎种子束；
+/// 26 键则必须留在 `rerank_pick_within`，既不跨字数提权也不回喂九键种子。
+#[test]
+fn nine_key_runtime_rerank_uses_grid_window_and_feeds_promoted_seed() {
+    use msime_engine::ordering::{CandidateFacts, CandidateScorer, StaticEvidence};
+
+    struct GridFavouringScorer {
+        target: &'static str,
+        pool: usize,
+    }
+    impl CandidateScorer for GridFavouringScorer {
+        fn context_length(&self) -> usize {
+            64
+        }
+        fn log_probabilities(&mut self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+            candidates
+                .iter()
+                .map(|text| if *text == self.target { -0.5 } else { -6.0 })
+                .collect()
+        }
+        fn best_where(
+            &mut self,
+            _context: &str,
+            _candidates: &[&str],
+            _facts: &dyn Fn(usize) -> CandidateFacts,
+        ) -> Option<usize> {
+            None
+        }
+        fn sentence_pool(&self) -> usize {
+            self.pool
+        }
+    }
+
+    struct GridRerankEngine {
+        inner: Fixture,
+        static_evidence: Vec<Option<StaticEvidence>>,
+        nine_key_candidate_readings: Vec<String>,
+        promoted_nine_key_seeds: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+    impl InputEngine for GridRerankEngine {
+        fn snapshot(&self) -> Result<EngineSnapshot, RuntimeError> {
+            let mut snap = self.inner.snapshot()?;
+            if !snap.candidates.is_empty() {
+                snap.candidate_static_evidence = self.static_evidence.clone();
+                snap.nine_key_candidate_readings = self.nine_key_candidate_readings.clone();
+            }
+            Ok(snap)
+        }
+        fn character(&mut self, value: u8, shift: bool) -> Result<EngineResult, RuntimeError> {
+            self.inner.character(value, shift)
+        }
+        fn command(&mut self, command: Command) -> Result<EngineResult, RuntimeError> {
+            self.inner.command(command)
+        }
+        fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
+            self.inner.select(index)
+        }
+        fn select_edge(
+            &mut self,
+            index: usize,
+            edge: CandidateEdge,
+        ) -> Result<EngineResult, RuntimeError> {
+            self.inner.select_edge(index, edge)
+        }
+        fn finish(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
+            self.inner.finish(index)
+        }
+        fn punctuation(&mut self, value: u8) -> Result<EngineResult, RuntimeError> {
+            self.inner.punctuation(value)
+        }
+        fn promote_nine_key_seed(&mut self, index: usize) {
+            self.promoted_nine_key_seeds.lock().unwrap().push(index);
+        }
+    }
+
+    let make_runtime = |grid: Option<KeyGrid>| {
+        let promoted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = GridRerankEngine {
+            inner: Fixture {
+                key_grid: grid,
+                local_mode: "none".into(),
+                words: vec![
+                    "下午三点吉安".into(),
+                    "下午三点集安".into(),
+                    "下午三点见".into(),
+                ],
+                codes: vec!["9429872634265426".into(); 3],
+                sources: vec![LATTICE_SOURCE; 3],
+                ..Fixture::default()
+            },
+            static_evidence: vec![
+                Some(StaticEvidence {
+                    log_prob_milli_nats: -3000 * 6,
+                    characters: 6,
+                }),
+                Some(StaticEvidence {
+                    log_prob_milli_nats: -3050 * 6,
+                    characters: 6,
+                }),
+                Some(StaticEvidence {
+                    log_prob_milli_nats: -3100 * 5,
+                    characters: 5,
+                }),
+            ],
+            nine_key_candidate_readings: vec![
+                "xia'wu'san'dian'ji'an".into(),
+                "xia'wu'san'dian'ji'an".into(),
+                "xia'wu'san'dian'jian".into(),
+            ],
+            promoted_nine_key_seeds: std::sync::Arc::clone(&promoted),
+        };
+        let mut runtime = Runtime::new(engine, 5).unwrap();
+        runtime.set_candidate_scorer(Some(Box::new(GridFavouringScorer {
+            target: "下午三点见",
+            pool: 32,
+        })));
+        runtime.focus(true).unwrap();
+        (runtime, promoted)
+    };
+
+    // 九键：5 字正句「下午三点见」（原始下标 2）击败 6 字碎切分「下午三点吉安」，并把下标 2 回喂种子束。
+    let (mut nine_key, nk_promoted) = make_runtime(Some(KeyGrid::NineKey));
+    nine_key
+        .dispatch(Action::Character {
+            value: b'9',
+            shift: false,
+        })
+        .unwrap();
+    assert_eq!(texts(&nine_key.view())[0], "下午三点见");
+    assert_eq!(*nk_promoted.lock().unwrap(), vec![2]);
+
+    // 26 键：保持 `rerank_pick_within` 同字数比较，不提权也不触发九键种子回喂。
+    let (mut full_key, q26_promoted) = make_runtime(None);
+    full_key
+        .dispatch(Action::Character {
+            value: b'x',
+            shift: false,
+        })
+        .unwrap();
+    assert_eq!(texts(&full_key.view())[0], "下午三点吉安");
+    assert!(q26_promoted.lock().unwrap().is_empty());
+}
