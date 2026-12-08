@@ -1,0 +1,202 @@
+import CoreGraphics
+import Darwin
+import Foundation
+
+/// 滑行起滑的触摸记录器（仅保存在本机 App Group，默认关闭）。
+///
+/// 手势识别器跟踪的每一根手指记一行：按下时的上下文、起滑之前每次移动事件的位置与时刻，以及这一笔的实际结局。
+/// 起滑判定只取决于这些输入，所以同一份记录可以在 Mac 上按别的曲线重放（`scripts/glide-start-replay.sh`），
+/// 逐笔比较，不必在手机上装两个包各打一遍。只记几何、时间和结局，不记候选和上屏的文字；
+/// 隐私模式和密码/凭据输入框下由调用方关掉；超过 8 MiB 轮转保留一份 `.1`，写入失败不影响输入。
+final class GlideStartTouchRecorder: @unchecked Sendable {
+  /// 被跟踪的一根手指：识别器按下时建立，移动时追加事件，结束时写出。
+  struct Touch {
+    let curve: String
+    /// 26 或 9。
+    let grid: Int
+    let downKey: Int
+    let down: CGPoint
+    /// 按下时距上一次字母点按的毫秒数；没有近期点按时为 nil。
+    let sinceTap: Double?
+    let rapidTyping: Bool
+    let startedInGap: Bool
+    let frames: [CGRect]
+    let semicolon: CGRect?
+    /// 起滑之前每次移动事件的 `[x, y, 自按下起的毫秒数, 是否允许纵向起滑]`，第一个是按下。
+    private(set) var events: [[Double]]
+    /// 起滑那次事件的下标；没起滑为 nil。
+    private(set) var began: Int?
+    var outcome = ""
+    /// 抬手或被系统取消时的 `[x, y, 自按下起的毫秒数]`；手势没等到抬手就被重置时为 nil。
+    var end: [Double]?
+    /// 到抬手为止的累计路径长度（pt）。
+    var path: Double?
+
+    init(curve: String, grid: Int, downKey: Int, down: CGPoint, sinceTap: Double?, rapidTyping: Bool,
+         startedInGap: Bool, frames: [CGRect], semicolon: CGRect?) {
+      self.curve = curve
+      self.grid = grid
+      self.downKey = downKey
+      self.down = down
+      self.sinceTap = sinceTap
+      self.rapidTyping = rapidTyping
+      self.startedInGap = startedInGap
+      self.frames = frames
+      self.semicolon = semicolon
+      events = [[Self.number(down.x), Self.number(down.y), 0, 1]]
+    }
+
+    /// 一次还没起滑的移动事件。事件数到上限后不再追加，这一笔回放时会被标成不完整。
+    mutating func addEvent(x: CGFloat, y: CGFloat, milliseconds: Double, allowVertical: Bool) {
+      guard events.count < GlideStartTouchRecorder.eventLimit else { return }
+      events.append([Self.number(x), Self.number(y), Self.number(milliseconds, digits: 2), allowVertical ? 1 : 0])
+    }
+
+    /// 刚刚起滑：记下触发的那次事件。
+    mutating func markBegan() {
+      began = events.count - 1
+    }
+
+    /// 事件数是否被截断。
+    var isTruncated: Bool { events.count >= GlideStartTouchRecorder.eventLimit }
+
+    /// 写进文件的一行。
+    var object: [String: Any] {
+      var result: [String: Any] = [
+        "ts": GlideStartTouchRecorder.timestampString(),
+        "kind": "touch",
+        "v": 1,
+        "curve": curve,
+        "grid": grid,
+        "down_key": downKey,
+        "down": [Self.number(down.x), Self.number(down.y)],
+        "rapid": rapidTyping,
+        "gap": startedInGap,
+        "keys": frames.map { [Self.number($0.minX), Self.number($0.minY), Self.number($0.width), Self.number($0.height)] },
+        "ev": events,
+        "out": outcome,
+      ]
+      if let sinceTap { result["since_tap"] = Self.number(sinceTap, digits: 2) }
+      if let semicolon {
+        result["semi"] = [Self.number(semicolon.minX), Self.number(semicolon.minY), Self.number(semicolon.width), Self.number(semicolon.height)]
+      }
+      if let began { result["began"] = began }
+      if let end { result["end"] = end.map { Self.number($0, digits: 2) } }
+      if let path { result["path"] = Self.number(path, digits: 2) }
+      if isTruncated { result["truncated"] = true }
+      return result
+    }
+
+    /// JSON 里只放有限的数：不是有限数的坐标或时间记 0。
+    private static func number(_ value: Double, digits: Int? = nil) -> Double {
+      guard value.isFinite else { return 0 }
+      guard let digits else { return value }
+      let scale = pow(10, Double(digits))
+      return (value * scale).rounded() / scale
+    }
+
+    private static func number(_ value: CGFloat, digits: Int? = nil) -> Double {
+      number(Double(value), digits: digits)
+    }
+  }
+
+  static let shared = GlideStartTouchRecorder()
+  /// 本机 App Group 开关（默认关；开启后下次键盘出现时生效）。
+  static let appGroupKey = "keyboard.debug.glideStartTouchTrace"
+  /// 开发者选的起滑曲线名（本机 App Group，不随设置同步）；没有这个键就是出厂曲线。
+  static let curveKey = "keyboard.debug.glideStartCurve"
+  static let fileName = "glide-start-touches.jsonl"
+  static let maxBytes = 8 * 1024 * 1024
+  /// 一笔触摸最多记多少次移动事件。
+  static let eventLimit = 512
+
+  private let lock = NSLock()
+  private var file: URL?
+
+  static var isPreferenceEnabled: Bool {
+    get { InputSchemePreference.appGroupDefaults.bool(forKey: appGroupKey) }
+    set { InputSchemePreference.appGroupDefaults.set(newValue, forKey: appGroupKey) }
+  }
+
+  /// 开发者选的起滑曲线名；nil 表示出厂。
+  static var curveOverride: String? {
+    get { InputSchemePreference.appGroupDefaults.string(forKey: curveKey) }
+    set {
+      if let newValue {
+        InputSchemePreference.appGroupDefaults.set(newValue, forKey: curveKey)
+      } else {
+        InputSchemePreference.appGroupDefaults.removeObject(forKey: curveKey)
+      }
+    }
+  }
+
+  static func url(in directory: String) -> URL? {
+    guard directory.hasPrefix("/") else { return nil }
+    return URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(fileName)
+  }
+
+  static func sharedFileURL() -> URL? {
+    url(in: MetasequoiaInputSessionBridge.sharedStateDirectory)
+  }
+
+  func configure(directory: String?, enabled: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    file = enabled ? directory.flatMap(Self.url(in:)) : nil
+  }
+
+  var isEnabled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return file != nil
+  }
+
+  /// 写出一根手指的完整记录。
+  func record(_ touch: Touch) {
+    appendJSONLine(touch.object)
+  }
+
+  private func appendJSONLine(_ object: [String: Any]) {
+    guard JSONSerialization.isValidJSONObject(object),
+          var line = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+      return
+    }
+    line.append(UInt8(ascii: "\n"))
+    lock.lock()
+    defer { lock.unlock() }
+    guard let file, !SafePath.hasRefusedSymbolicLink(file) else { return }
+    let manager = FileManager.default
+    var existing = stat()
+    if lstat(file.path, &existing) == 0
+        && ((existing.st_mode & S_IFMT) != S_IFREG || existing.st_nlink != 1) {
+      return
+    }
+    if let size = (try? manager.attributesOfItem(atPath: file.path))?[.size] as? NSNumber,
+       size.intValue > Self.maxBytes {
+      let rotated = file.appendingPathExtension("1")
+      try? manager.removeItem(at: rotated)
+      try? manager.moveItem(at: file, to: rotated)
+    }
+    if !manager.fileExists(atPath: file.path) {
+      manager.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
+    }
+    guard let handle = try? FileHandle(forWritingTo: file) else { return }
+    defer { try? handle.close() }
+    var opened = stat()
+    guard fstat(handle.fileDescriptor, &opened) == 0,
+          (opened.st_mode & S_IFMT) == S_IFREG,
+          opened.st_nlink == 1 else { return }
+    _ = try? handle.seekToEnd()
+    try? handle.write(contentsOf: line)
+  }
+
+  private static let timestampFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+  }()
+
+  private static func timestampString() -> String {
+    timestampFormatter.string(from: Date())
+  }
+}

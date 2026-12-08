@@ -409,6 +409,8 @@ targets:
       - path: App/Sources/settings/SettingsSaveFailure.swift
       - path: App/Sources/settings/SettingsScenePhaseReload.swift
       - path: App/Sources/settings/SharedPreferenceBinding.swift
+      # 起滑触摸记录的离线回放（`scripts/glide-start-replay.sh` 也编它），GlideStartReplayTests 直接测它。
+      - path: scripts/glide-start-replay/GlideStartReplay.swift
       # CandidateOptionsSettingsView 的保存失败提示。
       - path: App/Sources/settings/SettingsSaveFailure.swift
       - path: App/Sources/settings/CandidatePreviewCard.swift

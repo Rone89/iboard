@@ -1,0 +1,225 @@
+import CoreGraphics
+import Foundation
+import XCTest
+
+/// 起滑触摸离线回放的测试：同一笔记录换一条曲线重放，结果要和把每次事件直接交给起滑判定一致。
+final class GlideStartReplayTests: XCTestCase {
+  private typealias Event = GlideStartReplay.Event
+  private typealias Outcome = GlideStartReplay.Outcome
+
+  /// 手机 26 键的排法：30×40 的键、6pt 键距，第二行缩进半个键距，第三行缩进一个半。
+  private let frames: [CGRect] = {
+    let rows: [(String, CGFloat)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.5)]
+    var frames = [CGRect](repeating: .null, count: 26)
+    for (row, (letters, indent)) in rows.enumerated() {
+      for (column, letter) in letters.unicodeScalars.enumerated() {
+        frames[Int(letter.value - UnicodeScalar("a").value)] = CGRect(x: (CGFloat(column) + indent) * 36, y: CGFloat(row) * 48, width: 30, height: 40)
+      }
+    }
+    return frames
+  }()
+
+  private func index(_ letter: Character) -> Int { GlideTyping.letters.firstIndex(of: letter)! }
+
+  private func center(_ letter: Character) -> CGPoint {
+    let frame = frames[index(letter)]
+    return CGPoint(x: frame.midX, y: frame.midY)
+  }
+
+  /// 从 `from` 匀速到 `to`、历时 `duration` 的一笔，第一个事件是按下。
+  private func stroke(from: CGPoint, to: CGPoint, duration: TimeInterval, rate: Double) -> [Event] {
+    let count = max(2, Int(duration * rate))
+    return (0...count).map { index in
+      let progress = CGFloat(index) / CGFloat(count)
+      return Event(point: CGPoint(x: from.x + (to.x - from.x) * progress, y: from.y + (to.y - from.y) * progress),
+                   milliseconds: Double(index) / rate * 1000, allowVertical: true)
+    }
+  }
+
+  /// 按录制时的曲线补上起滑下标，得到一笔完整的记录。
+  private func recorded(_ events: [Event], downKey: Int, curve: GlideTyping.StartThresholdCurve, sinceTap: TimeInterval?,
+                        outcome: Outcome = .glide, end: Event? = nil, path: CGFloat? = nil) -> GlideStartReplay.Touch {
+    var touch = GlideStartReplay.Touch(curve: curve, downKey: downKey, down: events[0].point, sinceTap: sinceTap.map { $0 * 1000 },
+                                       rapidTyping: false, startedInGap: false, frames: frames, semicolon: nil,
+                                       events: events, began: nil, outcome: outcome, end: end, path: path, truncated: false)
+    touch.began = GlideStartReplay.start(of: touch, curve: curve)?.index
+    return touch
+  }
+
+  /// 独立的参照：从 `first` 次事件起，把每次事件连同指定的移动原点直接交给起滑判定，记下第一次起滑。
+  private func directDecision(_ touch: GlideStartReplay.Touch, curve: GlideTyping.StartThresholdCurve,
+                              from first: Int, origin: Event?) -> GlideStartReplay.Start? {
+    let downRect = touch.frames[touch.downKey]
+    for (index, event) in touch.events.enumerated() where index >= first {
+      let time = event.milliseconds / 1000
+      let offset = hypot(event.point.x - touch.down.x, event.point.y - touch.down.y)
+      let began = GlideTyping.startsGlide(
+        downKey: touch.downKey, down: touch.down, current: event.point, frames: touch.frames,
+        allowsVerticalGlide: event.allowVertical, rapidTyping: touch.rapidTyping, startedInGap: touch.startedInGap,
+        velocity: time >= 0.014 ? offset / CGFloat(time) : 0, semicolon: touch.semicolon,
+        timeSinceLastTap: touch.sinceTap.map { $0 / 1000 }, elapsedSinceDown: time, thresholdCurve: curve,
+        moveOrigin: origin?.point, elapsedSinceMove: origin.map { time - $0.milliseconds / 1000 })
+      if began {
+        return GlideStartReplay.Start(index: index, milliseconds: event.milliseconds, distance: Double(offset / downRect.width))
+      }
+    }
+    return nil
+  }
+
+  func testReplayMatchesFeedingEachEventToTheDecisionDirectly() {
+    let downKey = index("g")
+    let events = stroke(from: center("g"), to: center("k"), duration: 0.12, rate: 120)
+    for curve in GlideTyping.StartThresholdCurve.allCases {
+      for sinceTap in [TimeInterval(0.02), 5] {
+        let touch = recorded(events, downKey: downKey, curve: curve, sinceTap: sinceTap)
+        // 这一笔第一帧就在动，移动原点是第一次移动事件的点。
+        let expected = directDecision(touch, curve: curve, from: 1, origin: events[1])
+        XCTAssertEqual(GlideStartReplay.start(of: touch, curve: curve), expected, "\(curve.rawValue)，距上次点按 \(sinceTap)s")
+        XCTAssertEqual(touch.began, expected?.index)
+        XCTAssertTrue(GlideStartReplay.isFaithful(touch))
+        // 换一条曲线重放时，同样和直接判定一致。
+        let other: GlideTyping.StartThresholdCurve = curve == .discrete ? .gatedDecay : .discrete
+        XCTAssertEqual(GlideStartReplay.start(of: touch, curve: other), directDecision(touch, curve: other, from: 1, origin: events[1]))
+      }
+    }
+  }
+
+  func testGatedReplayLatchesTheMovementOriginOnceTheFingerActuallyMoves() {
+    let downKey = index("g")
+    let down = center("g")
+    // 先在按下点附近慢慢漂 30 帧（每帧 0.6pt，36pt/s，不到「开始移动」的门槛），再每帧向右 3pt。
+    var events: [Event] = [.init(point: down, milliseconds: 0, allowVertical: true)]
+    for frame in 1...30 {
+      events.append(.init(point: CGPoint(x: down.x + CGFloat(frame) * 0.6, y: down.y), milliseconds: Double(frame) / 60 * 1000, allowVertical: true))
+    }
+    for frame in 1...10 {
+      events.append(.init(point: CGPoint(x: down.x + 18 + CGFloat(frame) * 3, y: down.y), milliseconds: Double(30 + frame) / 60 * 1000, allowVertical: true))
+    }
+    let touch = recorded(events, downKey: downKey, curve: .gatedDecay, sinceTap: 5)
+    let origin = events[31]
+    // 漂移的 30 帧不算移动，原点是第 31 次事件（落在键缝里）；之后每帧 3pt，第 36 次事件离原点满 15pt、且进了 h 键内部，才起滑。
+    let expected = directDecision(touch, curve: .gatedDecay, from: 31, origin: origin)
+    XCTAssertEqual(GlideStartReplay.start(of: touch, curve: .gatedDecay), expected)
+    XCTAssertEqual(expected?.index, 36)
+    // 把第 1 次事件错当原点，第 33 次事件就起滑了；回放没有这样。
+    XCTAssertEqual(directDecision(touch, curve: .gatedDecay, from: 31, origin: events[1])?.index, 33)
+    XCTAssertTrue(GlideStartReplay.isFaithful(touch))
+  }
+
+  func testGatedDecayMissesQuickShortSyllablesRightAfterATapButNotWhenTypingIsIdle() {
+    for word in ["de", "ta", "le", "ni", "ge"] {
+      let from = center(word.first!), to = center(word.last!)
+      let events = stroke(from: from, to: to, duration: 0.1, rate: 120)
+      let end = Event(point: to, milliseconds: 108.33, allowVertical: true)
+      let path = hypot(to.x - from.x, to.y - from.y)
+
+      let afterTap = recorded(events, downKey: index(word.first!), curve: .smoothDecay, sinceTap: 0.02, end: end, path: path)
+      XCTAssertNotNil(GlideStartReplay.start(of: afterTap, curve: .smoothDecay), word)
+      // 时长闸要等自首次移动起约 150ms，这时手指已经抬了。
+      XCTAssertNil(GlideStartReplay.start(of: afterTap, curve: .gatedDecay), word)
+      XCTAssertEqual(GlideStartReplay.fate(of: afterTap, curve: .gatedDecay), .neverStarted, word)
+
+      let idle = recorded(events, downKey: index(word.first!), curve: .smoothDecay, sinceTap: 5, end: end, path: path)
+      XCTAssertNotNil(GlideStartReplay.start(of: idle, curve: .gatedDecay), word)
+      XCTAssertEqual(GlideStartReplay.fate(of: idle, curve: .gatedDecay), .glide, word)
+    }
+  }
+
+  func testFateTellsWhetherTheOtherCurveWouldStartATapAndDropIt() {
+    let g = frames[index("g")]
+    // 按在 g 键右缘内侧，58ms 内以 288pt/s 向右挪 16.8pt（0.56 倍键宽）停在 h 键内部：
+    // 够不上现行曲线的 0.72 倍键宽，也没到它 360pt/s 的快滑门槛，所以没起滑。
+    let down = CGPoint(x: g.maxX - 4, y: g.midY)
+    let events = (0...7).map { frame in
+      Event(point: CGPoint(x: down.x + CGFloat(frame) * 2.4, y: down.y), milliseconds: Double(frame) * 1000 / 120, allowVertical: true)
+    }
+    let end = Event(point: events.last!.point, milliseconds: 62.5, allowVertical: true)
+    let tap = recorded(events, downKey: index("g"), curve: .smoothDecay, sinceTap: 5, outcome: .tap, end: end, path: 16.8)
+    XCTAssertNil(tap.began)
+    XCTAssertEqual(GlideStartReplay.fate(of: tap, curve: .smoothDecay), .neverStarted)
+    // 时长闸曲线的稳态距离只要 0.45 倍键宽：这一下会起滑，但 62.5ms、0.56 倍键宽又被超短误滑的兜底丢弃，这个点按就丢了。
+    XCTAssertEqual(GlideStartReplay.start(of: tap, curve: .gatedDecay)?.index, 7)
+    XCTAssertEqual(GlideStartReplay.fate(of: tap, curve: .gatedDecay), .shortSlip)
+    XCTAssertEqual(GlideStartReplay.intent(of: tap), .crossedTap)
+
+    // 同一笔按到 90ms 才抬手，兜底不再拦，它会变成一次滑行。
+    let slowEnd = Event(point: end.point, milliseconds: 90, allowVertical: true)
+    var slow = tap
+    slow.end = slowEnd
+    XCTAssertEqual(GlideStartReplay.fate(of: slow, curve: .gatedDecay), .glide)
+
+    // 没等到抬手的记录判不了兜底。
+    var aborted = tap
+    aborted.outcome = .aborted
+    aborted.end = nil
+    XCTAssertEqual(GlideStartReplay.fate(of: aborted, curve: .gatedDecay), .startedWithoutEnd)
+    XCTAssertEqual(GlideStartReplay.intent(of: aborted), .other)
+  }
+
+  func testIntentSortsTouchesByWhatTheyLookLike() {
+    let g = center("g")
+    let stay = [Event(point: g, milliseconds: 0, allowVertical: true),
+                Event(point: CGPoint(x: g.x + 3, y: g.y), milliseconds: 16.67, allowVertical: true)]
+    XCTAssertEqual(GlideStartReplay.intent(of: recorded(stay, downKey: index("g"), curve: .smoothDecay, sinceTap: 5, outcome: .tap)), .tap)
+    XCTAssertEqual(GlideStartReplay.intent(of: recorded(stay, downKey: index("g"), curve: .smoothDecay, sinceTap: 5, outcome: .glide)), .glide)
+    XCTAssertEqual(GlideStartReplay.intent(of: recorded(stay, downKey: index("g"), curve: .smoothDecay, sinceTap: 5, outcome: .shortSlip)), .droppedSlip)
+    for outcome in [Outcome.earlyRollover, .cancelled, .multiTouch, .reset] {
+      XCTAssertEqual(GlideStartReplay.intent(of: recorded(stay, downKey: index("g"), curve: .smoothDecay, sinceTap: 5, outcome: outcome)), .other)
+    }
+  }
+
+  func testRecorderLinesDecodeBackIntoTheSameTouch() throws {
+    var record = GlideStartTouchRecorder.Touch(curve: "gatedDecay", grid: 26, downKey: index("g"), down: g, sinceTap: 20,
+                                               rapidTyping: true, startedInGap: false, frames: frames, semicolon: nil)
+    record.addEvent(x: g.x + 6, y: g.y, milliseconds: 8.3333, allowVertical: false)
+    record.markBegan()
+    record.outcome = "glide"
+    record.end = [g.x + 36, g.y, 120]
+    record.path = 63.5
+    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: record.object)) as? [String: Any])
+    let touch = try GlideStartReplay.decode(object)
+    XCTAssertEqual(touch.curve, .gatedDecay)
+    XCTAssertEqual(touch.downKey, index("g"))
+    XCTAssertEqual(touch.down, g)
+    XCTAssertEqual(touch.sinceTap, 20)
+    XCTAssertTrue(touch.rapidTyping)
+    XCTAssertFalse(touch.startedInGap)
+    XCTAssertEqual(touch.frames, frames)
+    XCTAssertEqual(touch.events.count, 2)
+    XCTAssertEqual(touch.events[1].milliseconds, 8.33, accuracy: 0.0001)
+    XCTAssertFalse(touch.events[1].allowVertical)
+    XCTAssertEqual(touch.began, 1)
+    XCTAssertEqual(touch.outcome, .glide)
+    XCTAssertEqual(touch.end?.milliseconds, 120)
+    XCTAssertEqual(touch.path, 63.5)
+    XCTAssertFalse(touch.truncated)
+    XCTAssertTrue(touch.followsTap)
+  }
+
+  func testDecodeRefusesRecordsItCannotReplay() throws {
+    var record = GlideStartTouchRecorder.Touch(curve: "smoothDecay", grid: 26, downKey: index("g"), down: g, sinceTap: nil,
+                                               rapidTyping: false, startedInGap: false, frames: frames, semicolon: nil)
+    record.outcome = "tap"
+    let data = try JSONSerialization.data(withJSONObject: record.object)
+    let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertNoThrow(try GlideStartReplay.decode(valid))
+
+    var begunTooEarly = valid
+    begunTooEarly["began"] = 0
+    XCTAssertThrowsError(try GlideStartReplay.decode(begunTooEarly))
+    var begunTooLate = valid
+    begunTooLate["began"] = 9
+    XCTAssertThrowsError(try GlideStartReplay.decode(begunTooLate))
+    var unknownCurve = valid
+    unknownCurve["curve"] = "gboard"
+    XCTAssertThrowsError(try GlideStartReplay.decode(unknownCurve))
+    var truncatedEnd = valid
+    truncatedEnd["end"] = [1, 2]
+    XCTAssertThrowsError(try GlideStartReplay.decode(truncatedEnd))
+    var booleanWhereANumberBelongs = valid
+    booleanWhereANumberBelongs["path"] = true
+    XCTAssertThrowsError(try GlideStartReplay.decode(booleanWhereANumberBelongs))
+  }
+
+  private var g: CGPoint { center("g") }
+}

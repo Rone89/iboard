@@ -16,6 +16,7 @@ struct DeveloperOptionsView: View {
   @State private var logEnabled = false
   @State private var logSaveFailed = false
   @State private var nineKeyTraceEnabled = false
+  @State private var glideStartTouchEnabled = false
   @State private var exporting = false
   @State private var exported: DiagnosticBundleFile?
   @State private var confirmsReset = false
@@ -47,6 +48,17 @@ struct DeveloperOptionsView: View {
           }
           .buttonStyle(PressFillButtonStyle())
           .accessibilityIdentifier("nineKeyGlideTraceLink")
+          DesignDivider()
+          DesignToggleRow(title: "录制滑行起滑触摸",
+                          info: "仅在本地记录字母键上每次触摸的按下、移动和结局，用来离线比较不同的起滑曲线；默认关闭，隐私模式下暂停",
+                          isOn: glideStartTouchBinding)
+            .accessibilityIdentifier("developerGlideStartTouchToggle")
+          DesignDivider()
+          NavigationLink(destination: GlideStartAbView()) {
+            DesignNavRowLabel(title: "滑行起滑 A/B")
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("glideStartAbLink")
         }
 
         DesignGroup(title: "数据") {
@@ -109,9 +121,21 @@ struct DeveloperOptionsView: View {
     )
   }
 
+  /// 与 `GlideStartAbView` 读写同一个 App Group 本地键，下次弹出键盘时生效。
+  private var glideStartTouchBinding: Binding<Bool> {
+    Binding(
+      get: { glideStartTouchEnabled },
+      set: { newValue in
+        glideStartTouchEnabled = newValue
+        GlideStartTouchRecorder.isPreferenceEnabled = newValue
+      }
+    )
+  }
+
   private func reload() {
     logEnabled = DiagnosticLog.isEnabled(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
     nineKeyTraceEnabled = NineKeyGlideTraceRecorder.isPreferenceEnabled
+    glideStartTouchEnabled = GlideStartTouchRecorder.isPreferenceEnabled
   }
 
   private func export() {
@@ -262,7 +286,8 @@ private enum DeveloperDiagnostics {
          + KeyboardFeedbackPreference.allSoundTuningLocalKeys
          + KeyboardFeedbackPreference.allPressAnimationLocalKeys),
       (KeyboardPrivacyPreference.defaults, [KeyboardPrivacyPreference.incognitoKey]),
-      (InputSchemePreference.appGroupDefaults, [NineKeyGlideTraceRecorder.appGroupKey]),
+      (InputSchemePreference.appGroupDefaults, [NineKeyGlideTraceRecorder.appGroupKey,
+                                                GlideStartTouchRecorder.appGroupKey, GlideStartTouchRecorder.curveKey]),
       (TouchToolbarLocalPreference.defaults, TouchToolbarLocalPreference.keys),
       (ImeModeMemoryPreference.defaults, [ImeModeMemoryPreference.enabledKey, ImeModeMemoryPreference.lastChineseKey]),
       (EnglishSuggestionsPreference.defaults, [EnglishSuggestionsPreference.enabledKey]),

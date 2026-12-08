@@ -1664,6 +1664,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     DiagnosticLog.shared.configure(directory: directory, enabled: enabled)
     let traceEnabled = NineKeyGlideTraceRecorder.isPreferenceEnabled && !diagnosticLogSuppressed
     NineKeyGlideTraceRecorder.shared.configure(directory: directory, enabled: traceEnabled)
+    // 起滑 A/B 的触摸记录走同一道隐私闸；键盘每次出现时重读开发者选的起滑曲线。
+    GlideStartTouchRecorder.shared.configure(
+      directory: directory, enabled: GlideStartTouchRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
+    glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
     keyGeometryExportDirectory = enabled && directory.hasPrefix("/")
       ? URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent("debug", isDirectory: true) : nil

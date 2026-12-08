@@ -52,6 +52,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var moveOriginTime: TimeInterval = 0
   private var lastEventLocation = CGPoint.zero
   private var lastEventTime: TimeInterval = 0
+  /// 起滑 A/B 的触摸记录（只在 `GlideStartTouchRecorder` 打开时非 nil）：按下时建立，结束时写出。
+  private var touchRecord: GlideStartTouchRecorder.Touch?
   private var frames: [CGRect] = []
   private var semicolon: CGRect?
   private var samples: [GlideTyping.Sample] = []
@@ -87,6 +89,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
             && cumulativePathLength < refSpan * 1.35
         }
         if isEarlyRollover {
+          finishTouchRecord("early_rollover")
           onDropped("early_rollover", samples, frames, cumulativePathLength)
           state = .cancelled
           unfinished = false
@@ -95,6 +98,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
           for touch in touches { ignore(touch, for: event) }
         }
       } else {
+        finishTouchRecord("multi_touch")
         state = .failed
       }
       return
@@ -142,6 +146,19 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     self.semicolon = semicolonFrame()
     cumulativePathLength = 0
     samples = [GlideTyping.Sample(x: downLocation.x, y: downLocation.y, milliseconds: 0)]
+    if GlideStartTouchRecorder.shared.isEnabled {
+      touchRecord = GlideStartTouchRecorder.Touch(
+        curve: startThresholdCurve.rawValue,
+        grid: GlideTyping.isNineKeyFrames(frames) ? 9 : 26,
+        downKey: key,
+        down: location,
+        sinceTap: timeSinceLastTapAtDown.map { $0 * 1000 },
+        rapidTyping: rapidTypingAtDown,
+        startedInGap: startedInGap,
+        frames: frames,
+        semicolon: semicolon
+      )
+    }
   }
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -155,11 +172,14 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       onMoved(samples)
     } else if state == .possible {
       if shouldAbortBeforeStarting(downKey) {
+        finishTouchRecord("aborted")
         state = .failed
         return
       }
       let current = touch.location(in: view)
       let allowVertical = allowsVerticalGlide(downKey, downLocation, current)
+      touchRecord?.addEvent(x: current.x, y: current.y, milliseconds: (touch.timestamp - downTime) * 1000,
+                            allowVertical: allowVertical)
       let elapsed = touch.timestamp - downTime
       let velocity: CGFloat = elapsed >= 0.014
         ? hypot(current.x - downLocation.x, current.y - downLocation.y) / CGFloat(elapsed)
@@ -186,6 +206,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
                                  thresholdCurve: startThresholdCurve,
                                  moveOrigin: moveOrigin,
                                  elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime) {
+        touchRecord?.markBegan()
         state = .began
         unfinished = true
         onBegan()
@@ -198,11 +219,13 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     super.touchesEnded(touches, with: event)
     guard let touch = tracked, touches.contains(touch) else { return }
     guard isGliding else {
+      finishTouchRecord("tap", touch: touch, view: view)
       state = .failed
       return
     }
     if let view { record(touch, in: view) }
     if GlideTyping.isAccidentalShortSlip(samples: samples, frames: frames, pathLength: cumulativePathLength) {
+      finishTouchRecord("short_slip", touch: touch, view: view)
       onDropped("short_slip", samples, frames, cumulativePathLength)
       state = .cancelled
       unfinished = false
@@ -212,6 +235,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     state = .ended
     unfinished = false
     lastEndedTouchTimestamp = touch.timestamp
+    finishTouchRecord("glide", touch: touch, view: view)
     onEnded(samples, frames)
   }
 
@@ -219,9 +243,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     super.touchesCancelled(touches, with: event)
     guard let touch = tracked, touches.contains(touch) else { return }
     guard isGliding else {
+      finishTouchRecord("cancelled", touch: touch, view: view)
       state = .failed
       return
     }
+    finishTouchRecord("cancelled", touch: touch, view: view)
     onDropped("touches_cancelled", samples, frames, cumulativePathLength)
     state = .cancelled
     unfinished = false
@@ -230,6 +256,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
 
   override func reset() {
     super.reset()
+    finishTouchRecord("reset")
     if unfinished {
       unfinished = false
       onCancelled()
@@ -243,6 +270,21 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     samples = []
     predictedPoints = []
     cumulativePathLength = 0
+  }
+
+  /// 把这一笔的触摸记录写出去；没在录时什么都不做。`touch` 是抬手或被取消时的那个触摸，带上它才记得到终点和全程路径。
+  private func finishTouchRecord(_ outcome: String, touch: UITouch? = nil, view: UIView? = nil) {
+    guard var record = touchRecord else { return }
+    touchRecord = nil
+    record.outcome = outcome
+    var path = cumulativePathLength
+    if let touch, let view {
+      let end = touch.location(in: view)
+      if let last = samples.last { path += hypot(end.x - last.x, end.y - last.y) }
+      record.end = [Double(end.x), Double(end.y), (touch.timestamp - downTime) * 1000]
+    }
+    record.path = Double(path)
+    GlideStartTouchRecorder.shared.record(record)
   }
 
   private func record(_ touch: UITouch, in view: UIView) {

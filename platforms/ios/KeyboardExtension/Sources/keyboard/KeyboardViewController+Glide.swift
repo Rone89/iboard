@@ -4,6 +4,12 @@ import UIKit
 
 /// 滑行输入、实时预览、GlideBeam 异步解码与纯英文 26 键滑行模块。
 extension KeyboardViewController {
+  /// 键盘实际使用的起滑曲线。出厂是 `.smoothDecay`：消除 240ms 连打窗口边界阶跃，兼顾点按后防滚指与常态快滑跟手；
+  /// 开发者选项「滑行起滑 A/B」里选了别的曲线时用它，那个选择只存在本机 App Group，没有这个键就是出厂曲线。
+  static func resolvedStartThresholdCurve() -> GlideTyping.StartThresholdCurve {
+    GlideStartTouchRecorder.curveOverride.flatMap(GlideTyping.StartThresholdCurve.init(rawValue:)) ?? .smoothDecay
+  }
+
   func installGlideTyping(on root: KeyAreaStackView) {
     glideLetterKeys = GlideTyping.letters.compactMap { letter in
       letterButtons.first { $0.lowercase == String(letter) }?.button
@@ -61,8 +67,7 @@ extension KeyboardViewController {
       guard let self, self.lastLetterTapTime > 0 else { return nil }
       return max(0, ProcessInfo.processInfo.systemUptime - self.lastLetterTapTime)
     }
-    // 启用平滑余弦衰减起滑曲线：消除 240ms 连打窗口边界阶跃，兼顾点按后防滚指与常态快滑跟手。A/B 对照用的时长闸曲线是 `.gatedDecay`。
-    glideGesture.startThresholdCurve = .smoothDecay
+    glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     glideGesture.shouldAbortBeforeStarting = { [weak self] downKey in
       guard let self else { return false }
       if self.nineKeyHoldCallout != nil { return true }
