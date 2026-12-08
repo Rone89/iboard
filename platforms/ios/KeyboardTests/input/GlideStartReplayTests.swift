@@ -72,14 +72,14 @@ final class GlideStartReplayTests: XCTestCase {
     for curve in GlideTyping.StartThresholdCurve.allCases {
       for sinceTap in [TimeInterval(0.02), 5] {
         let touch = recorded(events, downKey: downKey, curve: curve, sinceTap: sinceTap)
-        // 这一笔第一帧就在动，移动原点是第一次移动事件的点。
-        let expected = directDecision(touch, curve: curve, from: 1, origin: events[1])
+        // 这一笔第一帧就在动，移动原点是移动前的参照点（按下那一帧）。
+        let expected = directDecision(touch, curve: curve, from: 1, origin: events[0])
         XCTAssertEqual(GlideStartReplay.start(of: touch, curve: curve), expected, "\(curve.rawValue)，距上次点按 \(sinceTap)s")
         XCTAssertEqual(touch.began, expected?.index)
         XCTAssertTrue(GlideStartReplay.isFaithful(touch))
         // 换一条曲线重放时，同样和直接判定一致。
         let other: GlideTyping.StartThresholdCurve = curve == .discrete ? .gatedDecay : .discrete
-        XCTAssertEqual(GlideStartReplay.start(of: touch, curve: other), directDecision(touch, curve: other, from: 1, origin: events[1]))
+        XCTAssertEqual(GlideStartReplay.start(of: touch, curve: other), directDecision(touch, curve: other, from: 1, origin: events[0]))
       }
     }
   }
@@ -96,14 +96,47 @@ final class GlideStartReplayTests: XCTestCase {
       events.append(.init(point: CGPoint(x: down.x + 18 + CGFloat(frame) * 3, y: down.y), milliseconds: Double(30 + frame) / 60 * 1000, allowVertical: true))
     }
     let touch = recorded(events, downKey: downKey, curve: .gatedDecay, sinceTap: 5)
-    let origin = events[31]
-    // 漂移的 30 帧不算移动，原点是第 31 次事件（落在键缝里）；之后每帧 3pt，第 36 次事件离原点满 15pt、且进了 h 键内部，才起滑。
+    let origin = events[30]
+    // 漂移的 30 帧不算移动，原点锁存为跨过门槛前的第 30 次事件（保留第 30→31 帧这 3pt 首步）；之后第 35 次事件离原点满 15pt 且进入 h 键内部即起滑。
     let expected = directDecision(touch, curve: .gatedDecay, from: 31, origin: origin)
     XCTAssertEqual(GlideStartReplay.start(of: touch, curve: .gatedDecay), expected)
-    XCTAssertEqual(expected?.index, 36)
-    // 把第 1 次事件错当原点，第 33 次事件就起滑了；回放没有这样。
-    XCTAssertEqual(directDecision(touch, curve: .gatedDecay, from: 31, origin: events[1])?.index, 33)
+    XCTAssertEqual(expected?.index, 35)
+    // 把第 0 次事件错当原点，第 33 次事件就起滑了；回放仍完整排除了前 30 帧慢漂。
+    XCTAssertEqual(directDecision(touch, curve: .gatedDecay, from: 31, origin: events[0])?.index, 33)
     XCTAssertTrue(GlideStartReplay.isFaithful(touch))
+  }
+
+  func testGatedReplayPreservesFirstMovingStepAndReadsPostStartEventsForLaterCurves() {
+    let downKey = index("m")
+    let downRect = frames[downKey]
+    // 复现真机 120Hz 首帧大步移动（L52）：按下在 m 键左半侧，第 1 帧在 25ms 已向左走出 0.37w，第 2 帧在 41.7ms 已进 n 键核心（0.73w）。
+    let down = CGPoint(x: downRect.minX + 6, y: downRect.midY)
+    let fastIdleEvents: [Event] = [
+      .init(point: down, milliseconds: 0, allowVertical: true),
+      .init(point: CGPoint(x: down.x - downRect.width * 0.37, y: down.y), milliseconds: 25, allowVertical: true),
+      .init(point: CGPoint(x: down.x - downRect.width * 0.73, y: down.y), milliseconds: 41.67, allowVertical: true),
+    ]
+    let fastIdle = recorded(fastIdleEvents, downKey: downKey, curve: .smoothDecay, sinceTap: nil,
+                            end: .init(point: center("b"), milliseconds: 400, allowVertical: true), path: 200)
+    // 不紧跟点按的干脆快滑：保留首帧 25ms 与 0.37w 位移后，gatedDecay 在第 2 帧与 smoothDecay 同步起滑。
+    XCTAssertEqual(GlideStartReplay.start(of: fastIdle, curve: .smoothDecay)?.index, 2)
+    XCTAssertEqual(GlideStartReplay.start(of: fastIdle, curve: .gatedDecay)?.index, 2)
+    XCTAssertEqual(GlideStartReplay.fate(of: fastIdle, curve: .gatedDecay), .glide)
+
+    // 紧跟点按后滑行：录制曲线（smoothDecay）早起滑后仍继续录满移动帧，回放时保真自检仍通过且 gatedDecay 能在后续帧起滑。
+    let longEvents = stroke(from: center("g"), to: center("l"), duration: 0.30, rate: 120)
+    let afterTap = recorded(longEvents, downKey: index("g"), curve: .smoothDecay, sinceTap: 0.02,
+                            end: longEvents.last, path: hypot(center("l").x - center("g").x, 0))
+    let smoothStart = GlideStartReplay.start(of: afterTap, curve: .smoothDecay)
+    let gatedStart = GlideStartReplay.start(of: afterTap, curve: .gatedDecay)
+    XCTAssertTrue(GlideStartReplay.isFaithful(afterTap))
+    XCTAssertNotNil(smoothStart)
+    XCTAssertNotNil(gatedStart)
+    if let smoothStart, let gatedStart {
+      XCTAssertGreaterThan(gatedStart.index, smoothStart.index)
+      XCTAssertGreaterThan(gatedStart.milliseconds, smoothStart.milliseconds)
+    }
+    XCTAssertEqual(GlideStartReplay.fate(of: afterTap, curve: .gatedDecay), .glide)
   }
 
   func testGatedDecayMissesQuickShortSyllablesRightAfterATapButNotWhenTypingIsIdle() {

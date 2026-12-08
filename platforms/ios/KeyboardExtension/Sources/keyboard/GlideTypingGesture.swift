@@ -47,7 +47,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var startedInGap = false
   private var rapidTypingAtDown = false
   private var timeSinceLastTapAtDown: TimeInterval?
-  /// 手开始移动的那次移动事件的位置与时刻（仅 `.gatedDecay` 使用）：锁存后作为起滑距离与回落时间的原点，之前为 nil。
+  /// 手开始移动前最后一帧的位置与时刻（仅 `.gatedDecay` 使用）：跨过速度门槛后锁存为起滑距离与回落时间的原点，之前为 nil。
   private var moveOrigin: CGPoint?
   private var moveOriginTime: TimeInterval = 0
   private var lastEventLocation = CGPoint.zero
@@ -168,6 +168,13 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     for sample in event.coalescedTouches(for: touch) ?? [touch] { record(sample, in: view) }
     predictedPoints = (event.predictedTouches(for: touch) ?? []).prefix(2).map { $0.location(in: view) }
     if isGliding {
+      // 起滑后继续记录移动事件，避免离线回放起滑更晚的曲线时因事件截断而被误判为「不起滑」。
+      if touchRecord != nil {
+        let current = touch.location(in: view)
+        let allowVertical = allowsVerticalGlide(downKey, downLocation, current)
+        touchRecord?.addEvent(x: current.x, y: current.y, milliseconds: (touch.timestamp - downTime) * 1000,
+                              allowVertical: allowVertical)
+      }
       state = .changed
       onMoved(samples)
     } else if state == .possible {
@@ -184,12 +191,12 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       let velocity: CGFloat = elapsed >= 0.014
         ? hypot(current.x - downLocation.x, current.y - downLocation.y) / CGFloat(elapsed)
         : 0
-      // 时长闸策略：相邻两次移动事件间一旦开始移动，就把当前点锁存为原点；没动则把参照点前移。
+      // 时长闸策略：相邻两次移动事件间一旦开始移动，就把移动前的参照点锁存为原点，保留首步真实位移与耗时；没动则把参照点前移。
       if startThresholdCurve == .gatedDecay, moveOrigin == nil {
         if GlideTyping.beginsMoving(from: lastEventLocation, to: current, deltaTime: touch.timestamp - lastEventTime,
                                     keySpan: frames[downKey].width) {
-          moveOrigin = current
-          moveOriginTime = touch.timestamp
+          moveOrigin = lastEventLocation
+          moveOriginTime = lastEventTime
         } else {
           lastEventLocation = current
           lastEventTime = touch.timestamp

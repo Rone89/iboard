@@ -42,7 +42,7 @@ struct GlideStartAbView: View {
       } header: {
         DesignSectionHeader(
           subject: "触摸记录",
-          info: "每行是一次触摸：按下、起滑之前的移动事件和这一笔的结局。导出后在 Mac 上用 scripts/glide-start-replay.sh 按不同曲线回放比较。"
+          info: "每行是一次触摸：按下、整笔移动事件和这一笔的结局。导出后在 Mac 上用 scripts/glide-start-replay.sh 按不同曲线回放比较。"
         ) {
           SettingsGroupHeader(title: "触摸记录")
         }

@@ -4,9 +4,9 @@ import Foundation
 
 /// 滑行起滑的触摸记录器（仅保存在本机 App Group，默认关闭）。
 ///
-/// 手势识别器跟踪的每一根手指记一行：按下时的上下文、起滑之前每次移动事件的位置与时刻，以及这一笔的实际结局。
+/// 手势识别器跟踪的每一根手指记一行：按下时的上下文、整笔触摸的移动事件序列（含起滑后直至抬手），以及这一笔的实际结局。
 /// 起滑判定只取决于这些输入，所以同一份记录可以在 Mac 上按别的曲线重放（`scripts/glide-start-replay.sh`），
-/// 逐笔比较，不必在手机上装两个包各打一遍。只记几何、时间和结局，不记候选和上屏的文字；
+/// 逐笔比较（包括起滑更晚的曲线），不必在手机上装两个包各打一遍。只记几何、时间和结局，不记候选和上屏的文字；
 /// 隐私模式和密码/凭据输入框下由调用方关掉；超过 8 MiB 轮转保留一份 `.1`，写入失败不影响输入。
 final class GlideStartTouchRecorder: @unchecked Sendable {
   /// 被跟踪的一根手指：识别器按下时建立，移动时追加事件，结束时写出。
@@ -22,7 +22,7 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
     let startedInGap: Bool
     let frames: [CGRect]
     let semicolon: CGRect?
-    /// 起滑之前每次移动事件的 `[x, y, 自按下起的毫秒数, 是否允许纵向起滑]`，第一个是按下。
+    /// 整笔触摸每次移动事件的 `[x, y, 自按下起的毫秒数, 是否允许纵向起滑]`，第一个是按下；起滑后继续追加至抬手或达上限，供离线回放起滑更晚的曲线。
     private(set) var events: [[Double]]
     /// 起滑那次事件的下标；没起滑为 nil。
     private(set) var began: Int?
@@ -46,7 +46,7 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
       events = [[Self.number(down.x), Self.number(down.y), 0, 1]]
     }
 
-    /// 一次还没起滑的移动事件。事件数到上限后不再追加，这一笔回放时会被标成不完整。
+    /// 追加一次移动事件。事件数到上限后不再追加，这一笔回放时会被标成不完整。
     mutating func addEvent(x: CGFloat, y: CGFloat, milliseconds: Double, allowVertical: Bool) {
       guard events.count < GlideStartTouchRecorder.eventLimit else { return }
       events.append([Self.number(x), Self.number(y), Self.number(milliseconds, digits: 2), allowVertical ? 1 : 0])

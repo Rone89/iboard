@@ -228,7 +228,7 @@ enum GlideTyping {
     return CGFloat(min(elapsed / gatedDecayWindow, 1))
   }
 
-  /// 相邻两次移动事件之间手是否开始移动（时长闸策略据此定下起滑距离与回落时间的原点，取当前这个点）。
+  /// 相邻两次移动事件之间手是否开始移动（时长闸策略据此把移动前的参照点锁存为起滑距离与回落时间的原点，避免清零首步位移与耗时）。
   /// 时间差为 0 或不是有限数时不判定，首帧同一时刻的重复回调不会误锁存。
   static func beginsMoving(from previous: CGPoint, to current: CGPoint, deltaTime: TimeInterval, keySpan: CGFloat) -> Bool {
     guard deltaTime.isFinite, deltaTime > 0, keySpan.isFinite, keySpan > 0 else { return false }

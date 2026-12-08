@@ -138,12 +138,12 @@ enum GlideStartReplay {
     for (index, event) in touch.events.enumerated() where index > 0 {
       let time = event.milliseconds / 1000
       let current = event.point
-      // 时长闸策略：相邻两次移动事件间一旦开始移动，就把当前点锁存为原点；没动则把参照点前移。
+      // 时长闸策略：相邻两次移动事件间一旦开始移动，就把移动前的参照点锁存为原点；没动则把参照点前移。
       if curve == .gatedDecay, moveOrigin == nil {
         if GlideTyping.beginsMoving(from: lastEventLocation, to: current, deltaTime: time - lastEventTime,
                                     keySpan: downRect.width) {
-          moveOrigin = current
-          moveOriginTime = time
+          moveOrigin = lastEventLocation
+          moveOriginTime = lastEventTime
         } else {
           lastEventLocation = current
           lastEventTime = time
