@@ -6,7 +6,7 @@ import UIKit
 enum KeyGapRouting {
   /// `frames` 里离 `point` 最近、且距离不超过 `reach` 的那一个的下标；一样近时取靠前的那个，空矩形不参与。
   /// 当提供 `virtualOffsets` 时，将每个键的虚拟判定框按用户个人触点习惯微移后再测距；
-  /// 当提供 `dynamicWeights`（`0...1`）时，在键缝区域对高概率续接键施加温和距离减免（上限 `0.15 * width`），使键缝分割线偏向合法下键。
+  /// 当提供 `dynamicWeights`（`0...1`）时，在键缝区域对高概率续接键施加温和距离减免（按 `min(width, height)` 缩放，上限 `0.15 * min(w, h)`），使键缝分割线偏向合法下键且避免宽扁键在垂直行缝过度抢占。
   static func nearest(
     to point: CGPoint,
     in frames: [CGRect],
@@ -26,7 +26,8 @@ enum KeyGapRouting {
       guard rawDistance <= reach else { continue }
       let weightBonus: CGFloat
       if let weights = dynamicWeights, weights.indices.contains(index), weights[index] > 0 {
-        weightBonus = min(frame.width * 0.15, CGFloat(weights[index]) * frame.width * 0.14)
+        let scale = min(frame.width, frame.height)
+        weightBonus = min(scale * 0.15, CGFloat(weights[index]) * scale * 0.14)
       } else {
         weightBonus = 0
       }
@@ -105,11 +106,15 @@ final class KeyAreaStackView: UIStackView {
   var touchTargetTolerance: TouchTargetTolerance = .standard
   /// 按键个人落点偏心查询闭包（输入控件与它在当前容器下的布局矩形，返回虚拟中心偏移 pt）。
   var virtualKeyOffset: ((UIControl, CGRect) -> CGVector)?
-  /// 语言模型驱动的 26 键动态热区上下文闭包：返回长度 26 的续接权重（`a..z`），非 26 键或敏感框返回 `nil`。
+  /// 语言模型驱动的 26 键与九键动态热区上下文闭包：返回长度 26 的续接权重（`a..z`），非适用模式或敏感框返回 `nil`。
   var dynamicHitboxWeights: (() -> [Float]?)?
-  /// 将当前可见字母按钮映射为 `0..<26`（`a..z`），供边缘动态热区查权重与撤回衰减。
+  /// 将当前可见字母或九键数字按钮映射为 `0..<26` 权重槽下标（九键按 2–9 代表字母下标查表）。
   var dynamicHitboxLetterIndex: ((UIControl) -> Int?)?
-  /// 26 键按钮集合（按需提供，供外缘 22% 动态热区快速定位相邻字母键）。
+  /// 将当前可见按钮映射为撤回惩罚命名空间键（26 键为 `0..<26`，九键为 `102...109`；未配置时退回 `dynamicHitboxLetterIndex`）。
+  var dynamicHitboxRevertKey: ((UIControl) -> Int?)?
+  /// 当前动态热区是否采用宽高比归一化格距（九键宽扁键为 `true`，26 键为 `false`）。
+  var dynamicHitboxNormalizeAspect: (() -> Bool)?
+  /// 动态热区参与邻键裁决的按钮集合（26 键字母键或九键 `2..9` 键）。
   var dynamicHitboxLetterButtons: (() -> [UIControl])?
   /// 撤回自适应衰减查询闭包（输入原字母下标与候选字母下标，返回 `0...1` 衰减系数）。
   var dynamicHitboxPairPenalty: ((_ original: Int, _ remapped: Int) -> Float)?
@@ -250,7 +255,7 @@ final class KeyAreaStackView: UIStackView {
     }
   }
 
-  /// 对 26 键字母按钮外缘 22% 落点执行语言模型驱动动态热区微调（中心 56% 核心区永不改判）。
+  /// 对 26 键字母键及九键 `2..9` 键外缘落点执行语言模型驱动动态热区微调（中心 56% 核心区永不改判）。
   private func dynamicHitboxRemapIfNeeded(directControl: UIControl, at point: CGPoint) -> UIControl? {
     guard let weights26 = dynamicHitboxWeights?(), weights26.count == 26,
           let indexOf = dynamicHitboxLetterIndex,
@@ -261,12 +266,12 @@ final class KeyAreaStackView: UIStackView {
     var visibleButtons: [UIControl] = []
     var visibleFrames: [CGRect] = []
     var visibleWeights: [Float] = []
-    var visibleLetters: [Int] = []
+    var visibleRevertKeys: [Int] = []
     var directSlot: Int?
     visibleButtons.reserveCapacity(allButtons.count)
     visibleFrames.reserveCapacity(allButtons.count)
     visibleWeights.reserveCapacity(allButtons.count)
-    visibleLetters.reserveCapacity(allButtons.count)
+    visibleRevertKeys.reserveCapacity(allButtons.count)
 
     for button in allButtons {
       guard !button.isHidden, button.alpha > 0.01, button.isEnabled,
@@ -279,7 +284,7 @@ final class KeyAreaStackView: UIStackView {
       visibleButtons.append(button)
       visibleFrames.append(frame)
       visibleWeights.append(weights26[letterIdx])
-      visibleLetters.append(letterIdx)
+      visibleRevertKeys.append(dynamicHitboxRevertKey?(button) ?? letterIdx)
     }
     guard let directSlot else { return nil }
     let offsets: [CGVector]? = virtualKeyOffset.map { resolver in
@@ -291,12 +296,14 @@ final class KeyAreaStackView: UIStackView {
       frames: visibleFrames,
       weights: visibleWeights,
       virtualOffsets: offsets,
+      normalizeAspect: dynamicHitboxNormalizeAspect?() ?? false,
       pairPenalties: dynamicHitboxPairPenalty.map { fn in
-        { origSlot, candSlot in fn(visibleLetters[origSlot], visibleLetters[candSlot]) }
+        { origSlot, candSlot in fn(visibleRevertKeys[origSlot], visibleRevertKeys[candSlot]) }
       }
     )
     guard resolved.remapped else { return nil }
-    onDynamicHitboxRemap?(directLetter, visibleLetters[resolved.index])
+    let directRevertKey = dynamicHitboxRevertKey?(directControl) ?? directLetter
+    onDynamicHitboxRemap?(directRevertKey, visibleRevertKeys[resolved.index])
     return visibleButtons[resolved.index]
   }
 

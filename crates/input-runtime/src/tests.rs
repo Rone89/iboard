@@ -11409,3 +11409,69 @@ fn nine_key_runtime_rerank_uses_grid_window_and_feeds_promoted_seed() {
     assert_eq!(texts(&full_key.view())[0], "下午三点吉安");
     assert!(q26_promoted.lock().unwrap().is_empty());
 }
+
+#[test]
+fn nine_key_next_key_weights_cover_composing_prediction_and_guards() {
+    let mut runtime = Runtime::new(Fixture::default(), 5).unwrap();
+
+    // 1. 九键全拼组字态：即使 `candidate_codes` 只存已输入数字串，也能消费 `nine_key_candidate_canonical_pinyins` 产出下一键权重。
+    runtime.cached = EngineSnapshot {
+        scheme: msime_engine::SchemeType::Quanpin as u8,
+        local_mode: "none".into(),
+        nine_key: true,
+        key_grid: Some(KeyGrid::NineKey),
+        grid_composing: true,
+        editing_text: "644".into(),
+        candidates: vec!["你好".into(), "你会".into()],
+        candidate_codes: vec!["644".into(), "644".into()],
+        nine_key_candidate_canonical_pinyins: vec!["ni'hao".into(), "ni'hui".into()],
+        candidate_annotations: vec![String::new(); 2],
+        candidate_sources: vec![0; 2],
+        candidate_positions: vec![0; 2],
+        candidate_corrected: vec![false; 2],
+        candidate_answers_key: vec![true; 2],
+        ..EngineSnapshot::default()
+    };
+    let composing = runtime.view().next_key_weights.expect("九键组字应产出下一键权重");
+    assert_eq!(composing.len(), 26);
+    assert_eq!(composing[usize::from(b'a' - b'a')], 255);
+    assert_eq!(composing[usize::from(b'c' - b'a')], 255);
+    assert!(composing[usize::from(b't' - b'a')] > 0);
+    assert_eq!(composing[usize::from(b'w' - b'a')], 0);
+
+    // 2. 九键上屏联想态：空输入 + `prediction == true`，消费 `candidate_codes` 首字起音折叠到 2..9。
+    runtime.cached = EngineSnapshot {
+        prediction: true,
+        scheme: msime_engine::SchemeType::Quanpin as u8,
+        local_mode: "none".into(),
+        nine_key: true,
+        key_grid: Some(KeyGrid::NineKey),
+        grid_composing: false,
+        editing_text: String::new(),
+        candidates: vec!["们".into(), "喜欢".into()],
+        candidate_codes: vec!["men".into(), "xi'huan".into()],
+        candidate_annotations: vec![String::new(); 2],
+        candidate_sources: vec![0; 2],
+        candidate_positions: vec![0; 2],
+        candidate_corrected: vec![false; 2],
+        candidate_answers_key: vec![false; 2],
+        ..EngineSnapshot::default()
+    };
+    let predicted = runtime.view().next_key_weights.expect("九键联想应产出起音权重");
+    assert_eq!(predicted[usize::from(b'm' - b'a')], 255);
+    assert_eq!(predicted[usize::from(b'o' - b'a')], 255);
+    assert!(predicted[usize::from(b'w' - b'a')] > 0);
+
+    // 3. 边界守护：专用英文、本地模式、硬件 26 键组字（nine_key=true 但 grid_composing=false）一律不产出九键权重。
+    runtime.cached.dedicated_english = true;
+    assert!(runtime.view().next_key_weights.is_none());
+
+    runtime.cached.dedicated_english = false;
+    runtime.cached.local_mode = "emoji".into();
+    assert!(runtime.view().next_key_weights.is_none());
+
+    runtime.cached.local_mode = "none".into();
+    runtime.cached.prediction = false;
+    runtime.cached.editing_text = "niha".into();
+    assert!(runtime.view().next_key_weights.is_none());
+}

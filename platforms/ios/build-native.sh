@@ -44,7 +44,7 @@ env "$linker_var=$linker" \
   IPHONEOS_DEPLOYMENT_TARGET="$deployment_target" \
   CARGO_TARGET_DIR="$target_dir" \
   ORT_LIB_LOCATION="$ort_location" \
-  "${extra_cargo_env[@]}" \
+  ${extra_cargo_env[@]+"${extra_cargo_env[@]}"} \
   cargo build -p msime-host-api --features onnx-rerank --target "$rust_target" --release --locked
 mkdir -p "$target_dir"
 printf '%s\n' "$ort_library_sha" > "$ort_stamp"

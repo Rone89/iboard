@@ -140,7 +140,7 @@ extension KeyboardViewController {
       let originText = snapshot.editingText.isEmpty ? snapshot.preedit : snapshot.editingText
       glideOriginTracker.reconcile(editingText: originText, newOrigin: compositionOrigin)
     }
-    if isChineseMode && (inputScheme == .quanpin || typesShuangpinLetters) {
+    if isChineseMode && (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters) {
       activeEngineNextKeyWeights = snapshot.nextKeyWeights
     } else {
       activeEngineNextKeyWeights = nil

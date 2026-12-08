@@ -928,7 +928,39 @@ extension KeyboardViewController {
     }
   }
 
-  /// 挂接个人触点偏移在线学习器、命中容差档位与 26 键语言模型驱动动态热区到键区根视图。
+  /// 当前是否处于拼音九键 `2..9` 字母层且应启用语言模型驱动动态热区（同时覆盖标准九键与「iOS 原生」十键视图，数字层自动关闭）。
+  var isNineKeyDynamicHitboxActive: Bool {
+    guard isChineseMode, inputScheme == .nineKey, !showsSymbols, !isInLocalMode, !replyKeyboardShown else {
+      return false
+    }
+    if let native = iosNativeNineKeyView, !native.isHidden {
+      return !native.isNumericMode
+    }
+    return !nineKeyContainer.isHidden && !(nineGrid?.isHidden ?? true) && nineKeyGridKeys.count >= 9
+  }
+
+  /// 查找当前可见九键视图中对应 `control` 的数字（`2...9`），非九键字母层或非 2–9 键返回 `nil`。
+  func nineKeyDynamicDigit(for control: UIControl) -> Int? {
+    guard isNineKeyDynamicHitboxActive else { return nil }
+    if let native = iosNativeNineKeyView, !native.isHidden {
+      for digit in 2...9 where native.digitButtons[digit] === control {
+        return digit
+      }
+      return nil
+    }
+    return nineKeyGridKeys.first(where: { (2...9).contains($0.digit) && $0.button === control })?.digit
+  }
+
+  /// 当前可见九键 `2..9` 按钮列表，供动态热区邻键裁决复用。
+  func visibleNineKeyDynamicButtons() -> [UIControl] {
+    guard isNineKeyDynamicHitboxActive else { return [] }
+    if let native = iosNativeNineKeyView, !native.isHidden {
+      return (2...9).compactMap { native.digitButtons[$0] }
+    }
+    return nineKeyGridKeys.compactMap { (2...9).contains($0.digit) ? $0.button : nil }
+  }
+
+  /// 挂接个人触点偏移在线学习器、命中容差档位与 26 键/九键语言模型驱动动态热区到键区根视图。
   func configureTouchHitTuning(on root: KeyAreaStackView) {
     root.touchTargetTolerance = touchTargetTolerance
     root.virtualKeyOffset = { [weak self] control, frame in
@@ -948,6 +980,15 @@ extension KeyboardViewController {
             fallbackWeights: DynamicKeyHitboxPredictor.quanpinWeights(for: self.activeChineseRawKeys)
           )
         }
+        if self.isNineKeyDynamicHitboxActive {
+          let rawDigits = self.visiblePreedit.hasSuffix("'")
+            ? (self.activeChineseRawKeys + "'")
+            : self.activeChineseRawKeys
+          return DynamicKeyHitboxPredictor.blend(
+            engineWeights: self.activeEngineNextKeyWeights,
+            fallbackWeights: DynamicKeyHitboxPredictor.nineKeyWeights(for: rawDigits)
+          )
+        }
         if self.typesShuangpinLetters {
           return DynamicKeyHitboxPredictor.blend(
             engineWeights: self.activeEngineNextKeyWeights,
@@ -960,14 +1001,36 @@ extension KeyboardViewController {
       return DynamicKeyHitboxPredictor.englishWeights(for: self.englishWordBeforeCursor, completions: completions)
     }
     root.dynamicHitboxLetterIndex = { [weak self] control in
-      guard let self,
-            let entry = self.letterButtons.first(where: { $0.button === control }),
+      guard let self else { return nil }
+      if self.isNineKeyDynamicHitboxActive {
+        guard let digit = self.nineKeyDynamicDigit(for: control) else { return nil }
+        return GlideTyping.nineKeyRepresentativeIndex(forDigit: digit)
+      }
+      guard let entry = self.letterButtons.first(where: { $0.button === control }),
             let scalar = entry.lowercase.unicodeScalars.first,
             scalar.value >= 97, scalar.value <= 122 else { return nil }
       return Int(scalar.value - 97)
     }
+    root.dynamicHitboxRevertKey = { [weak self] control in
+      guard let self else { return nil }
+      if self.isNineKeyDynamicHitboxActive {
+        guard let digit = self.nineKeyDynamicDigit(for: control) else { return nil }
+        return DynamicHitboxRevertTracker.nineKeyRevertKey(forDigit: digit)
+      }
+      guard let entry = self.letterButtons.first(where: { $0.button === control }),
+            let scalar = entry.lowercase.unicodeScalars.first,
+            scalar.value >= 97, scalar.value <= 122 else { return nil }
+      return Int(scalar.value - 97)
+    }
+    root.dynamicHitboxNormalizeAspect = { [weak self] in
+      self?.isNineKeyDynamicHitboxActive ?? false
+    }
     root.dynamicHitboxLetterButtons = { [weak self] in
-      self?.letterButtons.map(\.button) ?? []
+      guard let self else { return [] }
+      if self.isNineKeyDynamicHitboxActive {
+        return self.visibleNineKeyDynamicButtons()
+      }
+      return self.letterButtons.map(\.button)
     }
     root.dynamicHitboxPairPenalty = { [weak self] orig, remapped in
       self?.dynamicHitboxRevertTracker.penalty(original: orig, remapped: remapped) ?? 0
