@@ -15,12 +15,12 @@ use super::glide_lattice::{
     MAX_LATTICE_STROKES,
 };
 use super::glide_lexicon::{
-    collapsed_arc_mismatch_penalty, demote_prefix_completions, populate_nine_key_speed_profile,
-    populate_nine_key_turn_and_corners, rank_joint_nine_key_candidates,
-    score_nine_key_binary_lexicon, JointCandidateInput, JointNineKeyCandidate, JointRankingExtras,
-    NineKeyLexiconHit, NINE_KEY_CORNER_ALIGN_RELAX, NINE_KEY_ENDPOINT_ALIGN_WEIGHT,
-    NINE_KEY_FAST_PASS_ALIGN_PENALTY, NINE_KEY_FAST_PASS_SPEED_RATIO,
-    NINE_KEY_SKIPPED_SLOW_VALLEY_COST, REJECTED_GLIDE_PENALTY,
+    collapsed_arc_mismatch_penalty, demote_prefix_completions, nine_key_phrase_bonus,
+    populate_nine_key_speed_profile, populate_nine_key_turn_and_corners,
+    rank_joint_nine_key_candidates, score_nine_key_binary_lexicon, JointCandidateInput,
+    JointNineKeyCandidate, JointRankingExtras, NineKeyLexiconHit, NINE_KEY_CORNER_ALIGN_RELAX,
+    NINE_KEY_ENDPOINT_ALIGN_WEIGHT, NINE_KEY_FAST_PASS_ALIGN_PENALTY,
+    NINE_KEY_FAST_PASS_SPEED_RATIO, NINE_KEY_SKIPPED_SLOW_VALLEY_COST, REJECTED_GLIDE_PENALTY,
 };
 use super::glide_lm::{
     expand_fuzzy_glide_readings, rerank_joint_candidates_with_neural_lm, GlideLmBackend,
@@ -746,7 +746,7 @@ pub(super) struct NineKeyDecoder {
     /// 预计算的 `from -> to` 单位方向与段长 `(ux, uy, len)`，防零步假折返（如 `7→4` 交界处偷塞 `4→7→4`）。
     seg_dir: [(f32, f32, f32); 64],
     /// `lines[from * 8 + to]` 存从 `from` 到 `to` 线段的前缀代价和（长度 `count`）。
-    lines: Vec<Vec<f32>>,
+    pub(super) lines: Vec<Vec<f32>>,
 }
 
 impl NineKeyDecoder {
@@ -1029,15 +1029,39 @@ impl NineKeyDecoder {
 
     /// 计算从状态 `(prev_key, start_at)` 匹配整个音节 `syl` 到各可达末采样点的最优增量代价。
     /// 全程复用 `scratch` 零堆分配，返回至多 3 条 `(end_sample, delta_cost)` 及其有效条数。
+    /// `max_delta` 为数学无损分支定界上界（传入 `f32::INFINITY` 表示不剪枝）；结合 `lines` 前缀和单调性，
+    /// 外层与倒序内层均可在必败位置提前 `break`，与全量 DP 数学完全等价。
     fn match_syllable(
         &self,
         syl: &DigitSyllable,
         prev_key: Option<usize>,
         start_at: usize,
+        max_delta: f32,
         scratch: &mut MatchScratch,
     ) -> ([(usize, f32); 3], usize) {
         let mut kept = [(0usize, 0.0f32); 3];
         let first_key = usize::from(syl.keys[0]);
+        let dp_ceiling = if max_delta.is_finite() {
+            let bonus_slack = if prev_key.is_none()
+                && self.has_start_repeat
+                && syl.starts_with_repeat
+            {
+                START_REPEAT_LOOP_BONUS
+            } else {
+                0.0
+            } + if self.has_end_repeat && syl.ends_with_repeat {
+                END_REPEAT_LOOP_BONUS
+            } else {
+                0.0
+            };
+            let c = max_delta + bonus_slack - SYLLABLE_COST;
+            if c <= 0.0 {
+                return (kept, 0);
+            }
+            c
+        } else {
+            f32::INFINITY
+        };
         scratch.active.clear();
 
         match prev_key {
@@ -1046,7 +1070,11 @@ impl NineKeyDecoder {
                 if self.reach[first_key].first() != Some(&0) {
                     return (kept, 0);
                 }
-                scratch.dp[0] = self.align[first_key][0];
+                let c0 = self.align[first_key][0];
+                if c0 >= dp_ceiling {
+                    return (kept, 0);
+                }
+                scratch.dp[0] = c0;
                 scratch.active.push(0);
             }
             Some(pk) if pk == first_key => {
@@ -1056,16 +1084,27 @@ impl NineKeyDecoder {
                 } else {
                     BOUNDARY_REPEAT_COST
                 };
+                if repeat_cost >= dp_ceiling {
+                    return (kept, 0);
+                }
                 scratch.dp[start_at] = repeat_cost;
                 scratch.active.push(start_at);
             }
             Some(pk) => {
                 let first_reach = &self.reach[first_key];
                 let start_idx = first_reach.partition_point(|&t| t <= start_at);
+                let line = &self.lines[pk * 8 + first_key];
+                let line_at_start = if line.is_empty() { 0.0 } else { line[start_at] };
                 for &t in &first_reach[start_idx..] {
-                    let cost = self.segment_cost(pk, first_key, start_at, t)
-                        + self.align[first_key][t];
-                    if cost < scratch.dp[t] {
+                    if !line.is_empty() && t > start_at + 1 && line[t - 1] - line_at_start >= dp_ceiling {
+                        break;
+                    }
+                    let align_t = self.align[first_key][t];
+                    if align_t >= dp_ceiling {
+                        continue;
+                    }
+                    let cost = self.segment_cost(pk, first_key, start_at, t) + align_t;
+                    if cost < dp_ceiling && cost < scratch.dp[t] {
                         scratch.dp[t] = cost;
                         scratch.active.push(t);
                     }
@@ -1078,24 +1117,52 @@ impl NineKeyDecoder {
         }
 
         let mut from_key = first_key;
+        let mut prefix_min_dp = [f32::INFINITY; MAX_SAMPLES];
         for &next_key_u8 in &syl.keys[1..] {
             let to_key = usize::from(next_key_u8);
             scratch.next_active.clear();
+            let active_len = scratch.active.len();
+            let mut run_min = f32::INFINITY;
+            for (j, &p) in scratch.active.iter().enumerate() {
+                let c = scratch.dp[p];
+                if c < run_min {
+                    run_min = c;
+                }
+                prefix_min_dp[j] = run_min;
+            }
             let min_prev = scratch.active[0];
+            let max_prev = scratch.active[active_len - 1];
+            let line = &self.lines[from_key * 8 + to_key];
+            let line_at_max_prev = if line.is_empty() { 0.0 } else { line[max_prev] };
             let to_reach = &self.reach[to_key];
             let reach_start = to_reach.partition_point(|&t| t <= min_prev);
+            let mut hi = 0usize;
             for &t in &to_reach[reach_start..] {
+                if !line.is_empty()
+                    && t > max_prev + 1
+                    && run_min + (line[t - 1] - line_at_max_prev) >= dp_ceiling
+                {
+                    break;
+                }
                 let align_t = self.align[to_key][t];
-                let mut best = f32::INFINITY;
-                for &prev_t in &scratch.active {
-                    if prev_t >= t {
-                        break;
+                if run_min + align_t >= dp_ceiling {
+                    continue;
+                }
+                while hi < active_len && scratch.active[hi] < t {
+                    hi += 1;
+                }
+                let mut best = dp_ceiling;
+                let line_tm1 = if line.is_empty() || t == 0 { 0.0 } else { line[t - 1] };
+                // 倒序遍历 `prev_t < t`：越远离 `t`，`line[t-1] - line[prev_t]` 单调不降，结合 `prefix_min_dp` 可无损提前 `break`。
+                for j in (0..hi).rev() {
+                    let prev_t = scratch.active[j];
+                    if !line.is_empty() && t > prev_t + 1 {
+                        let min_possible = prefix_min_dp[j] + align_t + (line_tm1 - line[prev_t]);
+                        if min_possible >= best {
+                            break;
+                        }
                     }
-                    let prev_cost = scratch.dp[prev_t];
-                    if !prev_cost.is_finite() {
-                        continue;
-                    }
-                    let base = prev_cost + align_t;
+                    let base = scratch.dp[prev_t] + align_t;
                     if base >= best {
                         continue;
                     }
@@ -1104,7 +1171,7 @@ impl NineKeyDecoder {
                         best = cand;
                     }
                 }
-                if best.is_finite() {
+                if best < dp_ceiling {
                     scratch.next_dp[t] = best;
                     scratch.next_active.push(t);
                 }
@@ -1157,7 +1224,10 @@ impl NineKeyDecoder {
                 } else {
                     0.0
                 };
-                scratch.results.push((t, c + extra - end_bonus));
+                let final_cost = c + extra - end_bonus;
+                if final_cost < max_delta {
+                    scratch.results.push((t, final_cost));
+                }
             }
         }
         // 总是保留落在终点的项，再按代价取前 2 个中间转移点，避免同一音节在相邻采样点产生冗余重复状态。
@@ -1498,7 +1568,8 @@ fn decode_nine_key_hypotheses(
             }
             // 单键单音节（如 a=2, e=3）不能仅靠起手就消费整笔长滑动，除非笔画真停在该键或后续继续延伸。
             let end_key = usize::from(*syl.keys.last().unwrap());
-            let (matches, match_count) = decoder.match_syllable(syl, None, 0, &mut scratch);
+            let (matches, match_count) =
+                decoder.match_syllable(syl, None, 0, f32::INFINITY, &mut scratch);
             for &(end_at, cost) in &matches[..match_count] {
                 if end_at == last_sample {
                     // 单笔必须至少跨过两个键或匹配带重键的多位数字音节，且末键在收紧终点半径内。
@@ -1533,6 +1604,17 @@ fn decode_nine_key_hypotheses(
         .iter()
         .map(|h| h.geom_cost)
         .fold(f32::INFINITY, f32::min);
+    // `lexicon_hits` 已在束搜索之前完成全词库直评；若已有清晰整词命中，将其几何下界加宽裕安全裕量作为初始剪枝上界，
+    // 让长笔画在前几步即可安全裁剪掉明显必败的偏航状态，同时在每次 `state_groups` 遍历前固定一次以守住确定性。
+    let lex_ceiling = if lexicon_hits.len() >= 4 {
+        lexicon_hits
+            .iter()
+            .map(|h| h.geom_cost)
+            .fold(f32::INFINITY, f32::min)
+            + 7.0
+    } else {
+        f32::INFINITY
+    };
     for _step in 1..MAX_SYLLABLES {
         if beam.is_empty() {
             break;
@@ -1541,11 +1623,12 @@ fn decode_nine_key_hypotheses(
         // 按 `(last_key, sample_at)` 分组：`match_syllable` 仅依赖 `(syl_id, last_key, sample_at)`，
         // 同组内多条不同历史前缀共享一次 DP 结果，数学完全等价、长轨迹计算量直降 8–12×。
         state_groups.clear();
-        let step_ceiling = if completed.len() >= 12 {
+        let completed_ceiling = if completed.len() >= 12 {
             best_completed_geom + 9.0
         } else {
             f32::INFINITY
         };
+        let step_ceiling = completed_ceiling.min(lex_ceiling);
         for &state in &beam {
             if state.cost <= step_ceiling {
                 state_groups
@@ -1563,6 +1646,11 @@ fn decode_nine_key_hypotheses(
             if min_group_cost > live_ceiling {
                 continue;
             }
+            let max_delta = if live_ceiling.is_finite() {
+                live_ceiling - min_group_cost
+            } else {
+                f32::INFINITY
+            };
             let future_mask = decoder.future_mask[sample_at];
             for next_first in 0..8 {
                 let same_key = next_first == last_key;
@@ -1590,6 +1678,7 @@ fn decode_nine_key_hypotheses(
                         syl,
                         Some(last_key),
                         sample_at,
+                        max_delta,
                         &mut scratch,
                     );
                     if match_count == 0 {
@@ -1788,10 +1877,13 @@ fn expand_pinyin_sequences(
 /// - 整词命中词典时按批内相对对数权重计分，并按音节数给予温和多音节整词加分；
 /// - 连续滑行存在未确认前缀音节时，若「前缀 + 本笔音节」构成词库高频整词（如 `wo` + `men` -> `我们`、`bu` + `zhi'dao` -> `不知道`），给予跨笔整词加分；
 /// - 未命中整词的多音节组合短语（如 `wo'qu`「我去」、`ni'chi`「你吃」）改用二元/单音节最优分段 DP 打分，避免被 3.5 的生僻词悬崖误杀。
+#[allow(clippy::too_many_arguments)]
 fn score_sequence_dictionary(
     seq: &[&str],
     collapsed_len: usize,
-    exceeds_single_span: bool,
+    item_geom: f32,
+    best_single_geom: f32,
+    best_single_from_len: &[f32; 17],
     weights: &HashMap<String, i64>,
     max_weight: f64,
     prefix_tails: &[String],
@@ -1844,39 +1936,15 @@ fn score_sequence_dictionary(
             } else {
                 sqlite_rel
             };
-            // 按折叠键长分级的多音节整词加分（与 `rank_joint_nine_key_candidates` 保持一致）：
-            // 2–6 键区间存在大量高频单音节（如 `这`/`想`/`小`/`找`/`天`/`见`/`快`/`水`/`成`/`双`/`装`），
-            // 控制 2 音节加分不压过同路径高频单字，7 键及以上（无任何合法单音节）再恢复完整多音节补偿；
-            // 3 音节起边际增量严格小于 `SYLLABLE_COST`（0.42），杜绝凭空幻觉插字。
-            let phrase_bonus = if exceeds_single_span {
-                match n {
-                    0 | 1 => 0.0,
-                    2 => 1.05,
-                    3 => 1.27,
-                    _ => 1.43,
-                }
-            } else {
-                match n {
-                    0 | 1 => 0.0,
-                    2 => match collapsed_len {
-                        0..=3 => 0.10,
-                        4 => 0.26,
-                        5 => 0.18,
-                        6 => 0.24,
-                        _ => 0.85,
-                    },
-                    3 => match collapsed_len {
-                        0..=3 => 0.24,
-                        4..=6 => 0.44,
-                        _ => 1.05,
-                    },
-                    _ => match collapsed_len {
-                        0..=3 => 0.34,
-                        4..=6 => 0.58,
-                        _ => 1.20,
-                    },
-                }
-            };
+            let phrase_bonus = nine_key_phrase_bonus(
+                n,
+                collapsed_len,
+                item_geom,
+                best_single_geom,
+                best_single_from_len,
+                false,
+                trie_priors.is_some(),
+            );
             let eff_w = w.max(best_cross_weight);
             return (apply_cross_bonus(rel - phrase_bonus), Some(full_key), eff_w);
         }
@@ -2329,16 +2397,15 @@ impl NineKeySession {
             HashMap::with_capacity(hypotheses.len() + lexicon_hits.len());
         for (i, hyp) in hypotheses.into_iter().enumerate() {
             let hyp_collapsed_len = super::glide_lexicon::collapsed_digit_len(&hyp.digits);
-            let hyp_exceeds_single = hyp_collapsed_len >= 4
-                && hyp.geom_cost + 0.05 < best_single_from_len[hyp_collapsed_len.min(16)]
-                && hyp.geom_cost <= best_single_hyp_geom + 0.45;
             let mut best_dict_pen = 3.5f32;
             let mut top_full_keys: Vec<(String, i64, f32)> = Vec::new();
             for item in &seqs_per_hyp[i] {
                 let (pen, full_key, full_w) = score_sequence_dictionary(
                     &item.seq,
                     hyp_collapsed_len,
-                    hyp_exceeds_single,
+                    hyp.geom_cost,
+                    best_single_hyp_geom,
+                    &best_single_from_len,
                     &weights,
                     max_weight,
                     &context.prefix_tails,
@@ -2407,14 +2474,13 @@ impl NineKeySession {
         // 将整词直评命中项并入 `scored`：同数字串取更优纯几何代价并合并全拼键（每条读音保留自身几何代价），新数字串直接加入竞争。
         for hit in lexicon_hits {
             let hit_collapsed_len = super::glide_lexicon::collapsed_digit_len(&hit.digits);
-            let hit_exceeds_single = hit_collapsed_len >= 4
-                && hit.geom_cost + 0.05 < best_single_from_len[hit_collapsed_len.min(16)]
-                && hit.geom_cost <= best_single_hyp_geom + 0.45;
             let seq: Vec<&str> = hit.pinyin_key.split('\'').collect();
             let (pen, full_key, full_w) = score_sequence_dictionary(
                 &seq,
                 hit_collapsed_len,
-                hit_exceeds_single,
+                hit.geom_cost,
+                best_single_hyp_geom,
+                &best_single_from_len,
                 &weights,
                 max_weight,
                 &context.prefix_tails,
@@ -5939,5 +6005,121 @@ pub(super) mod tests {
         assert_eq!(snap.editing_text, "94543");
         assert_eq!(snap.nine_key_reading, "yi'jie");
         assert_eq!(snap.candidates.first().map(|c| c.word.as_str()), Some("一姐"));
+    }
+
+    #[test]
+    fn match_syllable_and_dual_scorer_bounded_match_unbounded_losslessly() {
+        // 1) 验证 `NineKeyDecoder::match_syllable` 在有限 `max_delta` 下与 `INFINITY` 数学无损等价，
+        // 覆盖首尾重键奖励（`has_start_repeat` / `has_end_repeat`）与中间起点续滑。
+        let kb = nine_key_keyboard();
+        let pts = stroke_digits(&kb, "226346482");
+        let PreparedNineKeyDecoder {
+            mut decoder,
+            centers,
+            iso_x,
+            iso_y,
+            ..
+        } = build_nine_key_decoder(&kb, &pts, false, None).expect("应构造出有效解码器");
+        decoder.has_start_repeat = true;
+        decoder.has_end_repeat = true;
+
+        let table = syllable_table();
+        let mut scratch = MatchScratch::new();
+        let mut checked = 0usize;
+        for syl in table.syllables.iter().take(120) {
+            for (prev_key, start_at) in [(None, 0usize), (Some(0usize), decoder.count / 3)] {
+                let (unbounded, ulen) =
+                    decoder.match_syllable(syl, prev_key, start_at, f32::INFINITY, &mut scratch);
+                if ulen == 0 {
+                    continue;
+                }
+                checked += 1;
+                let best_cost = unbounded[0].1;
+                let tight_below = best_cost - 1e-3;
+                let (_, empty_len) =
+                    decoder.match_syllable(syl, prev_key, start_at, tight_below, &mut scratch);
+                assert_eq!(
+                    empty_len, 0,
+                    "上界严格低于最优代价时应返回空集: best={best_cost}, bound={tight_below}"
+                );
+
+                // 取介于最优与最差之间的截断上界，校验所有 `< cutoff` 候选完全一致。
+                let cutoff = best_cost + 0.35;
+                let expected: Vec<(usize, f32)> = unbounded[..ulen]
+                    .iter()
+                    .copied()
+                    .filter(|&(_, c)| c < cutoff)
+                    .collect();
+                let (bounded, blen) =
+                    decoder.match_syllable(syl, prev_key, start_at, cutoff, &mut scratch);
+                let got: Vec<(usize, f32)> = bounded[..blen]
+                    .iter()
+                    .copied()
+                    .filter(|&(_, c)| c < cutoff)
+                    .collect();
+                assert_eq!(
+                    got.len(),
+                    expected.len(),
+                    "有限上界截断后命中数量应与无界过滤完全一致: got={got:?}, expected={expected:?}"
+                );
+                for (g, e) in got.iter().zip(expected.iter()) {
+                    assert_eq!(g.0, e.0);
+                    assert!(
+                        (g.1 - e.1).abs() < 1e-5,
+                        "有限上界代价应与无界一致: got={}, expected={}",
+                        g.1,
+                        e.1
+                    );
+                }
+            }
+        }
+        assert!(checked >= 20, "应至少覆盖 20 组有效音节定界对照");
+
+        // 2) 验证 `score_collapsed_path_dual` 的 `s_min` / 融合预算收紧与无上界版本数学无损等价。
+        let shape_ctx = crate::nine_key::glide_lexicon::ShapeContext::from_decoder(
+            &decoder, centers, iso_x, iso_y,
+        );
+        let mut dp = [f32::INFINITY; 96];
+        let mut next_dp = [f32::INFINITY; 96];
+        for keys in [&[0u8, 4, 1, 2, 4, 2, 6, 0][..], &[0, 4, 2, 6, 0], &[0, 1, 2, 0]] {
+            let inf_cost = crate::nine_key::glide_lexicon::score_collapsed_path_dual(
+                keys,
+                &decoder,
+                &shape_ctx,
+                &mut dp,
+                &mut next_dp,
+                false,
+                f32::INFINITY,
+            );
+            if let Some(exact) = inf_cost {
+                let above = crate::nine_key::glide_lexicon::score_collapsed_path_dual(
+                    keys,
+                    &decoder,
+                    &shape_ctx,
+                    &mut dp,
+                    &mut next_dp,
+                    false,
+                    exact + 0.05,
+                )
+                .expect("充裕上界不得误剪有效路径");
+                assert!(
+                    (above - exact).abs() < 1e-5,
+                    "双通道有界打分应与无界结果一致: bounded={above}, inf={exact}"
+                );
+                let below = crate::nine_key::glide_lexicon::score_collapsed_path_dual(
+                    keys,
+                    &decoder,
+                    &shape_ctx,
+                    &mut dp,
+                    &mut next_dp,
+                    false,
+                    exact - 0.05,
+                );
+                assert!(
+                    below.is_none_or(|c| c >= exact - 1e-5),
+                    "过紧上界不得产出低于真实代价的虚假结果: below={below:?}, exact={exact}"
+                );
+            }
+        }
     }
 }
