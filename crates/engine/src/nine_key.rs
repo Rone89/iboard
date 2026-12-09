@@ -12,6 +12,7 @@ mod glide_prune;
 mod glide_stream;
 mod glide_user_words;
 mod grid_helpcode;
+mod sentence_pool;
 mod syllable_edit;
 mod tap_adapt;
 mod tap_touch;
@@ -391,6 +392,8 @@ pub struct NineKeySession {
     sentence_association: SentenceAssociationOptions,
     /// `SessionOptions::sentence_alternatives`：每条切分交回全部整句读法，而不是只交回最好的一条。
     sentence_alternatives: bool,
+    /// 挂载逐键 ONNX 整句池时单条切分申请的词网格整句下限（0 为默认 6 条，见 `sentence_pool.rs`）。
+    sentence_pool: usize,
     /// `SessionOptions::first_page_rows`：首页放得下几行，决定全长组的补全词是按权重并进来还是接在整组末尾。
     first_page_rows: FirstPageRows,
     /// 键盘模型读的上屏上下文，只留最后 `CONTEXT_CHARACTERS` 个字；`Session::set_rescoring_context` 随时更新。
@@ -610,6 +613,7 @@ impl NineKeySession {
             inline_date_time: None,
             sentence_association: SentenceAssociationOptions::default(),
             sentence_alternatives: false,
+            sentence_pool: 0,
             first_page_rows: FirstPageRows::default(),
             rescoring_context: String::new(),
             keyboard: None,
@@ -782,6 +786,42 @@ impl NineKeySession {
         }
     }
 
+    /// 挂载逐键 ONNX 整句池时为九键词库启用受控单切分 N-best 下限；0 保持默认，非 ONNX 基线不变。
+    pub fn set_sentence_pool(&mut self, paths: usize) {
+        let effective = sentence_pool::effective_nine_key_sentence_pool(paths);
+        if self.sentence_pool == effective {
+            return;
+        }
+        self.sentence_pool = effective;
+        if let Some(dictionary) = self.dictionary.as_mut() {
+            dictionary.set_sentence_pool(effective);
+        }
+        if self.active() {
+            self.refresh();
+        }
+    }
+
+    /// 将运行时逐键重排挑出的更优候选读音置顶回按键间种子束，供下一键沿模型确认的前缀继续延伸。
+    pub fn promote_sentence_seed(&mut self, candidate_index: usize) {
+        if !self.active()
+            || self.english_only
+            || !self.pinyin
+            || !self.locked.is_empty()
+            || !self.splits.is_empty()
+            || self.initial.is_some()
+        {
+            return;
+        }
+        let budget = sentence_pool::seed_beam_budget(self.sentence_pool);
+        sentence_pool::promote_seed_reading(
+            &self.digits,
+            &self.candidates,
+            candidate_index,
+            &mut self.sentence_seeds,
+            budget.retain_limit,
+        );
+    }
+
     /// 首页行数只影响词库要不要并入补全词；词库已经打开时同步给它。`rows` 用 `FirstPageRows`，0 在这里没有入口，全拼和九键的归一只有 [`FirstPageRows::new`] 一处。
     pub fn set_first_page_rows(&mut self, rows: FirstPageRows) {
         if self.first_page_rows == rows {
@@ -827,6 +867,7 @@ impl NineKeySession {
         DictionaryOptions {
             association: self.dictionary_association(),
             alternatives: self.sentence_alternatives,
+            sentence_pool: self.sentence_pool,
             first_page_rows: self.first_page_rows,
         }
     }
@@ -2146,12 +2187,14 @@ impl NineKeySession {
                 if !self.sentence_seeds.is_empty() && remaining.len() >= SEEDED_TRUNCATE_DIGITS {
                     alternatives.truncate(SEEDED_PATH_LIMIT);
                 }
-                seeded_paths(
+                let budget = sentence_pool::seed_beam_budget(self.sentence_pool);
+                seeded_paths_with_limit(
                     &mut alternatives,
                     &self.sentence_seeds,
                     remaining,
                     table,
                     prior,
+                    budget.tail_limit,
                 );
             }
             // Even an unfinished or invalid tail must still offer the leading syllable for partial selection.
@@ -2469,12 +2512,15 @@ impl NineKeySession {
             grid_demotion(item, &vulgar)
         });
         let mut seeds = std::mem::take(&mut self.seed_buffer);
-        next_seeds(
+        let budget = sentence_pool::seed_beam_budget(self.sentence_pool);
+        next_seeds_with_limits(
             grid,
             &candidates,
             &self.digits,
             &mut self.sentence_seeds,
             &mut seeds,
+            budget.fresh_limit,
+            budget.retain_limit,
         );
         self.seed_buffer = std::mem::replace(&mut self.sentence_seeds, seeds);
         // emoji、颜文字和符号按拼音查，读法的先后要参照排好的拼音候选，所以在插入英文行之前查；插入在英文行之后，它们也可以接在英文词后面。单字、笔画筛选针对的是汉字，筛选时不混入。
@@ -3455,6 +3501,7 @@ struct DictionaryOptions {
     /// `NineKeySession::dictionary_association` 给的句子联想设置。
     association: SentenceAssociationOptions,
     alternatives: bool,
+    sentence_pool: usize,
     first_page_rows: FirstPageRows,
 }
 
@@ -3463,6 +3510,7 @@ fn open_dictionary(paths: &RuntimePaths, options: DictionaryOptions) -> QuanpinD
     let mut dictionary = QuanpinDictionary::new(paths);
     dictionary.set_sentence_association(options.association);
     dictionary.set_sentence_alternatives(options.alternatives);
+    dictionary.set_sentence_pool(options.sentence_pool);
     dictionary.set_first_page_rows(options.first_page_rows);
     dictionary
 }
@@ -3605,12 +3653,33 @@ fn letters_spell_code(grid: KeyGrid, letters: &str, code: &str) -> bool {
 }
 
 /// 把这次刷新之后的种子写进 `seeds`（先清空），`previous` 用完清空：先取排好的候选里覆盖全部数字、不是模糊音的前 `SENTENCE_SEED_LIMIT` 条全拼（`seed_prefix` 相同的只留一条，免得几条种子只差在最后一个音节上），再接上 `previous` 里 `seed_prefix` 仍拼得出数字开头的，合计最多 `SEED_RETAIN_LIMIT` 条。末尾只按了下一个音节的头一两个数字时没有覆盖全部数字的行，这时全靠留下来的种子，否则每隔一键就丢一次。`previous` 里已有的同一条直接挪过来，不再复制字符串。
+#[cfg(test)]
 fn next_seeds(
     grid: KeyGrid,
     candidates: &[WordItem],
     digits: &str,
     previous: &mut Vec<String>,
     seeds: &mut Vec<String>,
+) {
+    next_seeds_with_limits(
+        grid,
+        candidates,
+        digits,
+        previous,
+        seeds,
+        SENTENCE_SEED_LIMIT,
+        SEED_RETAIN_LIMIT,
+    );
+}
+
+fn next_seeds_with_limits(
+    grid: KeyGrid,
+    candidates: &[WordItem],
+    digits: &str,
+    previous: &mut Vec<String>,
+    seeds: &mut Vec<String>,
+    fresh_limit: usize,
+    retain_limit: usize,
 ) {
     seeds.clear();
     let is_new = |seeds: &[String], seed: &str| {
@@ -3619,7 +3688,7 @@ fn next_seeds(
             .all(|existing| seed_prefix(existing) != seed_prefix(seed))
     };
     for item in candidates {
-        if seeds.len() == SENTENCE_SEED_LIMIT {
+        if seeds.len() == fresh_limit {
             break;
         }
         if item.pinyin.len() != digits.len()
@@ -3639,7 +3708,7 @@ fn next_seeds(
         seeds.push(seed);
     }
     for seed in previous.drain(..) {
-        if seeds.len() < SEED_RETAIN_LIMIT
+        if seeds.len() < retain_limit
             && fitting_syllables(grid, seed_prefix(&seed), digits).2
             && is_new(seeds, &seed)
         {
@@ -3648,13 +3717,25 @@ fn next_seeds(
     }
 }
 
-/// 按数字切分路径只看音节频度，长串里正确的切分常常排不进每个位置的 `PATH_LIMIT` 条（#6059）；而词网格看得懂词，前几次刷新排在前面的整句的切分多半就是这一次的前半截。所以取每条种子的 `seed_prefix` 里仍拼得出 `remaining` 开头的那几个音节，接上余下数字的前 `SEED_TAIL_LIMIT` 条切分，补进 `alternatives`。等于在按键之间做一次宽度为 `SEED_RETAIN_LIMIT` 的束搜索，每次按键只把束里的切分往后接一两个音节。种子的末音节整个拼得出时，再多接一条保住这个末音节的尾段。
+#[cfg(test)]
 fn seeded_paths(
     alternatives: &mut Vec<Path>,
     seeds: &[String],
     remaining: &str,
     table: &SpellingTable,
     prior: &SyllablePrior,
+) {
+    seeded_paths_with_limit(alternatives, seeds, remaining, table, prior, SEED_TAIL_LIMIT);
+}
+
+/// 按数字切分路径只看音节频度，长串里正确的切分常常排不进每个位置的 `PATH_LIMIT` 条（#6059）；而词网格看得懂词，前几次刷新排在前面的整句的切分多半就是这一次的前半截。所以取每条种子的 `seed_prefix` 里仍拼得出 `remaining` 开头的那几个音节，接上余下数字的前 `tail_limit` 条切分，补进 `alternatives`。等于在按键之间做一次宽度为 `retain_limit` 的束搜索，每次按键只把束里的切分往后接一两个音节。种子的末音节整个拼得出时，再多接一条保住这个末音节的尾段。
+fn seeded_paths_with_limit(
+    alternatives: &mut Vec<Path>,
+    seeds: &[String],
+    remaining: &str,
+    table: &SpellingTable,
+    prior: &SyllablePrior,
+    tail_limit: usize,
 ) {
     for seed in seeds {
         let (kept, covered, _) = fitting_syllables(table.grid, seed_prefix(seed), remaining);
@@ -3685,9 +3766,9 @@ fn seeded_paths(
             append(Vec::new());
         } else {
             for tail_path in table
-                .split_paths_limited(tail, &[], prior, SEED_TAIL_LIMIT)
+                .split_paths_limited(tail, &[], prior, tail_limit)
                 .into_iter()
-                .take(SEED_TAIL_LIMIT)
+                .take(tail_limit)
             {
                 append(tail_path);
             }

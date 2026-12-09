@@ -383,6 +383,11 @@ pub trait OrderRowSource<'a> {
         CONTEST_NONE
     }
 
+    /// 键位网格候选对应的规范切分读音（用于跨切分重排窗口按读音去冗，避免单一错切分塞满窗口）；26 键为 `None`。
+    fn reading_group(&self, _index: usize) -> Option<&str> {
+        None
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -446,6 +451,9 @@ impl<'a, R: OrderRowSource<'a> + ?Sized> OrderRowSource<'a> for ScoredOrderRows<
     fn contest(&self, index: usize) -> u8 {
         self.rows.contest(index)
     }
+    fn reading_group(&self, index: usize) -> Option<&str> {
+        self.rows.reading_group(index)
+    }
 }
 
 /// 借用快照里的并行候选数组，避免排序前复制一份行数组。
@@ -456,6 +464,7 @@ pub struct ParallelOrderRows<'a> {
     corrected: &'a [bool],
     static_evidence: Option<&'a [Option<StaticEvidence>]>,
     contests: Option<&'a [u8]>,
+    reading_groups: Option<&'a [String]>,
 }
 
 /// 找出实际交给模型比较的候选中最长的一行。
@@ -489,6 +498,7 @@ impl<'a> ParallelOrderRows<'a> {
             corrected,
             static_evidence: None,
             contests: None,
+            reading_groups: None,
         }
     }
 
@@ -500,6 +510,12 @@ impl<'a> ParallelOrderRows<'a> {
     /// 附上引擎标的裁决点；长度和候选不一致时当作没有标记。
     pub fn with_contests(mut self, contests: &'a [u8]) -> Self {
         self.contests = (contests.len() == self.texts.len()).then_some(contests);
+        self
+    }
+
+    /// 附上键位网格各候选的切分读音，供 `rerank_pick_for_grid` 在重排窗口内按读音分散覆盖；长度不一致时忽略。
+    pub fn with_reading_groups(mut self, readings: &'a [String]) -> Self {
+        self.reading_groups = (readings.len() == self.texts.len()).then_some(readings);
         self
     }
 }
@@ -517,6 +533,13 @@ impl<'a> OrderRowSource<'a> for ParallelOrderRows<'a> {
         self.contests
             .and_then(|contests| contests.get(index).copied())
             .unwrap_or(CONTEST_NONE)
+    }
+
+    fn reading_group(&self, index: usize) -> Option<&str> {
+        self.reading_groups?
+            .get(index)
+            .map(String::as_str)
+            .filter(|reading| !reading.is_empty())
     }
 
     fn get(&self, index: usize) -> OrderRow<'a> {
@@ -660,6 +683,84 @@ pub fn rerank_pick_within<'a, R: OrderRowSource<'a> + ?Sized>(
             }
         }
     }
+    with_row_texts(rows, |texts| {
+        reranker.best_where(context, texts, &|index| CandidateFacts {
+            answers_key: answers_key(rows.get(index)),
+            trusted_dictionary_hit: DICTIONARY_SOURCES.contains(&rows.get(index).source)
+                && !corrected_key,
+        })
+    })
+}
+
+/// 键位网格（九键 / 14 键 / 18 键）专用的逐键重排决策：与 26 键 [`rerank_pick_within`] 隔离，26 键行为逐字节不变。
+///
+/// 相比 26 键解决两处九键特有瓶颈：
+/// 1. **单向跨字数比较（`characters <= leader_width`）**：九键中大量 4–5 码音节会与双音节碰撞
+///    （如 `tian`/`ti'an`、`mang`/`na'ni`、`shui`/`qi'ti`、`jian`/`ji'an`），静态词网格常把拆碎的更长假句排在首位；
+///    允许更短候选参与逐字平均对数概率比较可立即捞回正确短句，同时拒绝更长碎切分以免劫持短正句（如「阡陌之上」→「其按摩之上」）。
+/// 2. **头部保底 + 多读音广扫 + 跳过无静态证据行**：先无条件保留前 `head_keep` 条合法候选（守住同读音第 3–4 位正句如「外面在下大雨」「免费义诊」），
+///    其余槽位按每条切分读音至多 2 条广扫备选切分，防止头部错切分挤满整个窗口；遇到无静态证据的混入行（如中英混输词）跳过而不中止。
+pub fn rerank_pick_for_grid<'a, R: OrderRowSource<'a> + ?Sized>(
+    reranker: &mut dyn CandidateScorer,
+    context: &str,
+    scheme: u8,
+    answered_by_pinyin_fallback: bool,
+    rows: &'a R,
+    pool: usize,
+) -> Option<usize> {
+    if !rerank_needs_model(scheme, answered_by_pinyin_fallback, rows) {
+        return None;
+    }
+    let mut contested = [0; CONTEST_LIMIT];
+    if let Some((count, margin)) = contest_rows(scheme, rows, &mut contested) {
+        return pick_contest(reranker, context, rows, &contested[..count], margin);
+    }
+    let answers_key = |row: OrderRow<'a>| row_answers_key(scheme, row);
+    let corrected_key = any_corrected_key(scheme, rows);
+    let limit = pool.clamp(STATIC_RERANK_LIMIT, MAX_SENTENCE_POOL);
+    if rows.static_evidence(0).is_some() {
+        let mut considered = [0; MAX_SENTENCE_POOL];
+        let mut statik = [0.0; MAX_SENTENCE_POOL];
+        let mut subset = [""; MAX_SENTENCE_POOL];
+        if let Some(count) = fill_grid_static_rerank_inputs(
+            rows,
+            answers_key,
+            &mut considered[..limit],
+            &mut statik[..limit],
+            &mut subset[..limit],
+        ) {
+            let longest = subset[..count]
+                .iter()
+                .map(|text| text.chars().count())
+                .max()
+                .unwrap_or(0);
+            let context = rerank_context(context, reranker.context_length(), longest);
+            let weight = reranker.static_evidence_weight();
+            let neural = reranker.log_probabilities(context, &subset[..count]);
+            if neural.len() == count {
+                let combined = |index: usize| {
+                    statik[index] * weight + f64::from(neural[index]) * (1.0 - weight)
+                };
+                let mut best = 0;
+                for index in 1..count {
+                    if combined(index) > combined(best) {
+                        best = index;
+                    }
+                }
+                let leader = subset[best];
+                for index in 0..count {
+                    if neural[index] > neural[best]
+                        && differs_only_in_third_person(subset[index], leader)
+                    {
+                        best = index;
+                    }
+                }
+                return (considered[best] != 0).then(|| considered[best]);
+            }
+        }
+    }
+    let longest = longest_rerank_candidate(rows, &answers_key, limit);
+    let context = rerank_context(context, reranker.context_length(), longest);
     with_row_texts(rows, |texts| {
         reranker.best_where(context, texts, &|index| CandidateFacts {
             answers_key: answers_key(rows.get(index)),
@@ -867,6 +968,124 @@ where
         count += 1;
     }
     (count >= 2).then_some(count)
+}
+
+/// 键位网格静态混合重排的候选采窗（零堆分配，头部保底 + 跨字数防长碎切分 + 多读音去冗）：
+/// 1. **单向跨字数（`characters <= leader_width`）**：九键里 4–5 码音节常被静态词网格拆成双音节长句
+///    （如 `mang`→`那你`、`shui`→`气体`、`jian`→`吉安`），允许更短的候选与首位比较即可让模型捞回正确短句；
+///    同时禁止字数更长的碎切分入窗，防止逐字均分把「阡陌之上」「城建城管」「一方面节水」等短正句劫持成更长错切分。
+/// 2. **头部保底（第一遍）**：无条件保留前 `head_keep` 条合法整句（`p9→6`、`p24→9`、`p32→12`），
+///    保证同读音前 3–4 位正句（如 `外面在下大雨`、`免费义诊`、`创新务实`）不被读音限额提前踢出，并同步累加各读音计数。
+/// 3. **多读音广扫（第二遍）**：剩余窗口按每读音上限 `MAX_PER_READING_PASS2 = 2` 扫描后续候选，
+///    头部已被占满的错切分自动跳过，把新增窗口集中投向更多备选切分与次位同音词。
+/// 4. **余槽补齐（第三遍）**：若仍未满 `limit`，按原静态顺序补回其余合法候选。
+fn fill_grid_static_rerank_inputs<'a, R, F>(
+    rows: &'a R,
+    answers_key: F,
+    considered: &mut [usize],
+    statik: &mut [f64],
+    subset: &mut [&'a str],
+) -> Option<usize>
+where
+    R: OrderRowSource<'a> + ?Sized,
+    F: Fn(OrderRow<'a>) -> bool,
+{
+    const MAX_PER_READING_PASS2: usize = 2;
+    let limit = considered.len();
+    let leader_width = rows.get(0).text.chars().count();
+    let head_keep = ((limit * 3) / 8).clamp(6, 12).min(limit);
+    let mut count = 0usize;
+    let mut reading_counts: [(&str, usize); MAX_SENTENCE_POOL] = [("", 0); MAX_SENTENCE_POOL];
+    let mut reading_len = 0usize;
+
+    let eligible_mean = |index: usize| -> Option<f64> {
+        let row = rows.get(index);
+        if !answers_key(row) || row.text.chars().count() > leader_width {
+            return None;
+        }
+        rows.static_evidence(index).and_then(StaticEvidence::mean)
+    };
+
+    // 第一遍：头部无条件保底，确保首位（index == 0）及其紧邻同读音高分候选完整保留。
+    for index in 0..rows.len() {
+        if count >= head_keep {
+            break;
+        }
+        let Some(mean) = eligible_mean(index) else {
+            continue;
+        };
+        if let Some(reading) = rows.reading_group(index) {
+            if let Some((_, seen)) = reading_counts[..reading_len]
+                .iter_mut()
+                .find(|(key, _)| *key == reading)
+            {
+                *seen += 1;
+            } else if reading_len < reading_counts.len() {
+                reading_counts[reading_len] = (reading, 1);
+                reading_len += 1;
+            }
+        }
+        considered[count] = index;
+        statik[count] = mean;
+        subset[count] = rows.get(index).text;
+        count += 1;
+    }
+
+    if count == 0 || considered[0] != 0 {
+        return None;
+    }
+
+    // 第二遍：其余槽位按每条读音至多 2 条（含第一遍已入窗的计数）向后广扫更多备选切分。
+    for index in 0..rows.len() {
+        if count >= limit {
+            break;
+        }
+        if considered[..count].contains(&index) {
+            continue;
+        }
+        let Some(mean) = eligible_mean(index) else {
+            continue;
+        };
+        if let Some(reading) = rows.reading_group(index) {
+            if let Some((_, seen)) = reading_counts[..reading_len]
+                .iter_mut()
+                .find(|(key, _)| *key == reading)
+            {
+                if *seen >= MAX_PER_READING_PASS2 {
+                    continue;
+                }
+                *seen += 1;
+            } else if reading_len < reading_counts.len() {
+                reading_counts[reading_len] = (reading, 1);
+                reading_len += 1;
+            }
+        }
+        considered[count] = index;
+        statik[count] = mean;
+        subset[count] = rows.get(index).text;
+        count += 1;
+    }
+
+    // 第三遍：若仍有空槽，按原静态顺序补齐剩余合法候选。
+    if count < limit {
+        for index in 0..rows.len() {
+            if count >= limit {
+                break;
+            }
+            if considered[..count].contains(&index) {
+                continue;
+            }
+            let Some(mean) = eligible_mean(index) else {
+                continue;
+            };
+            considered[count] = index;
+            statik[count] = mean;
+            subset[count] = rows.get(index).text;
+            count += 1;
+        }
+    }
+
+    (count >= 2 && considered[0] == 0).then_some(count)
 }
 
 fn with_row_texts<'a, R, T>(rows: &'a R, operation: impl FnOnce(&[&'a str]) -> T) -> T
@@ -1168,6 +1387,179 @@ mod tests {
             pool: 0,
         };
         assert_eq!(rerank_pick(&mut early, "", 0, false, &scored), Some(8));
+    }
+
+    /// 键位网格允许更短正句击败更长碎切分，但禁止更长碎切分劫持更短正句；同时 26 键仍严格保持同字数比较不变。
+    #[test]
+    fn grid_rerank_allows_shorter_candidates_but_blocks_longer_splits() {
+        let evidence = |chars: usize, mean_milli: i64| {
+            Some(StaticEvidence {
+                log_prob_milli_nats: mean_milli * chars as i64,
+                characters: chars,
+            })
+        };
+
+        // 场景 A：前两条是 6 字碎切分「下午三点吉安」「下午三点集安」，第 3 条是 5 字正句「下午三点见」。
+        let texts_a = vec![
+            "下午三点吉安".to_owned(),
+            "下午三点集安".to_owned(),
+            "下午三点见".to_owned(),
+        ];
+        let sources_a = vec![LATTICE_SOURCE; 3];
+        let answers_a = vec![true; 3];
+        let corrected_a = vec![false; 3];
+        let ev_a = vec![evidence(6, -3000), evidence(6, -3050), evidence(5, -3100)];
+        let readings_a = vec![
+            "xia'wu'san'dian'ji'an".to_owned(),
+            "xia'wu'san'dian'ji'an".to_owned(),
+            "xia'wu'san'dian'jian".to_owned(),
+        ];
+        let rows_a = ParallelOrderRows::new(&texts_a, &sources_a, &answers_a, &corrected_a)
+            .with_static_evidence(&ev_a)
+            .with_reading_groups(&readings_a);
+        // 26 键严格同字数（仅比较前两条 6 字候选），不得跨字数挑出 5 字候选。
+        assert_eq!(
+            rerank_pick_within(
+                &mut Favouring {
+                    target: "下午三点见",
+                    pool: 32,
+                },
+                "",
+                0,
+                false,
+                &rows_a,
+                32,
+            ),
+            None
+        );
+        // 键位网格允许 `5 <= 6`，模型可捞回第 3 条「下午三点见」。
+        assert_eq!(
+            rerank_pick_for_grid(
+                &mut Favouring {
+                    target: "下午三点见",
+                    pool: 32,
+                },
+                "",
+                0,
+                false,
+                &rows_a,
+                32,
+            ),
+            Some(2)
+        );
+
+        // 场景 B：前两条是 4 字候选「阡陌之上」「阡陌智商」，第 3 条是 5 字碎切分「其按摩之上」。
+        let texts_b = vec![
+            "阡陌之上".to_owned(),
+            "阡陌智商".to_owned(),
+            "其按摩之上".to_owned(),
+        ];
+        let ev_b = vec![evidence(4, -3000), evidence(4, -3080), evidence(5, -3050)];
+        let readings_b = vec![
+            "qian'mo'zhi'shang".to_owned(),
+            "qian'mo'zhi'shang".to_owned(),
+            "qi'an'mo'zhi'shang".to_owned(),
+        ];
+        let rows_b = ParallelOrderRows::new(&texts_b, &sources_a, &answers_a, &corrected_a)
+            .with_static_evidence(&ev_b)
+            .with_reading_groups(&readings_b);
+        // 即使模型偏爱更长碎切分，也因 `5 > 4` 被拦在窗外，守住 4 字正句。
+        assert_eq!(
+            rerank_pick_for_grid(
+                &mut Favouring {
+                    target: "其按摩之上",
+                    pool: 32,
+                },
+                "",
+                0,
+                false,
+                &rows_b,
+                32,
+            ),
+            None
+        );
+    }
+
+    /// 键位网格采窗在保留头部同读音前 4 位正句的同时，能跳过错切分泛滥与无静态分混入行，触达深处的备选切分。
+    #[test]
+    fn grid_rerank_preserves_head_homophones_and_sweeps_diverse_readings() {
+        let mut texts = Vec::new();
+        let mut sources = Vec::new();
+        let mut answers = Vec::new();
+        let mut corrected = Vec::new();
+        let mut ev = Vec::new();
+        let mut readings = Vec::new();
+
+        // 头部 12 条均来自同一错读音（模拟 `wai'mian'zai'xia'da'yu` 同音泛滥），第 4 条（index 3）是同读音正句。
+        for i in 0..12 {
+            texts.push(if i == 3 {
+                "外面在下大雨".to_owned()
+            } else {
+                format!("外面在下大于{i}")
+            });
+            sources.push(LATTICE_SOURCE);
+            answers.push(true);
+            corrected.push(false);
+            let chars = texts.last().unwrap().chars().count();
+            ev.push(Some(StaticEvidence {
+                log_prob_milli_nats: (-3000 - i as i64 * 20) * chars as i64,
+                characters: chars,
+            }));
+            readings.push("wai'mian'zai'xia'da'yu".to_owned());
+        }
+        // 中间混入一条缺静态证据的行，采窗应跳过而非中止。
+        texts.push("混入无分".to_owned());
+        sources.push(LATTICE_SOURCE);
+        answers.push(true);
+        corrected.push(false);
+        ev.push(None);
+        readings.push("hun'ru".to_owned());
+
+        // 深处（index 13）是另一条切分的正句，按 26 键 12 条窗口绝对触不到，但键位网格第二遍去冗可捞回。
+        texts.push("张敏明天回".to_owned());
+        sources.push(LATTICE_SOURCE);
+        answers.push(true);
+        corrected.push(false);
+        ev.push(Some(StaticEvidence {
+            log_prob_milli_nats: -3300 * 5,
+            characters: 5,
+        }));
+        readings.push("zhang'min'ming'tian'hui".to_owned());
+
+        let rows = ParallelOrderRows::new(&texts, &sources, &answers, &corrected)
+            .with_static_evidence(&ev)
+            .with_reading_groups(&readings);
+
+        // 头部第 4 条（index 3）在 `head_keep` 保底范围内，不被读音限额误踢。
+        assert_eq!(
+            rerank_pick_for_grid(
+                &mut Favouring {
+                    target: "外面在下大雨",
+                    pool: 24,
+                },
+                "",
+                0,
+                false,
+                &rows,
+                24,
+            ),
+            Some(3)
+        );
+        // 深处备选切分（index 13）也能跨越前 12 条同读音与缺分混入行被模型捞回。
+        assert_eq!(
+            rerank_pick_for_grid(
+                &mut Favouring {
+                    target: "张敏明天回",
+                    pool: 24,
+                },
+                "",
+                0,
+                false,
+                &rows,
+                24,
+            ),
+            Some(13)
+        );
     }
 
     #[test]

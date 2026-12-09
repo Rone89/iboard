@@ -212,6 +212,11 @@ impl Session {
         self.inner.set_sentence_pool(paths);
     }
 
+    /// 将运行时重排挑出的九键更优候选读音置顶回种子束，同 [`crate::Session::promote_nine_key_seed`]。
+    pub fn promote_nine_key_seed(&mut self, candidate_index: usize) {
+        self.inner.promote_nine_key_seed(candidate_index);
+    }
+
     /// 按模型给刚上屏之后的联想排序，同 [`crate::Session::order_prediction`]。
     pub fn order_prediction(
         &mut self,
