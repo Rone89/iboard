@@ -3995,12 +3995,27 @@ fn a_malformed_glide_request_fails_without_touching_the_session() {
     lonely["points"] = json!([[1.0, 2.0]]);
     let mut odd = valid.clone();
     odd["points"][1] = json!([1.0]);
+    let mut neg_ms = valid.clone();
+    neg_ms["points"][1] = json!([1.0, 2.0, -5.0]);
+    let mut four_elems = valid.clone();
+    four_elems["points"][1] = json!([1.0, 2.0, 10.0, 0.5]);
     let mut extra = valid;
     extra["pressure"] = json!(1);
-    for request in [short, flat, lonely, odd, extra] {
+    for (request, expected_err) in [
+        (short, None),
+        (flat, None),
+        (lonely, Some("invalid glide stroke")),
+        (odd, Some("invalid glide stroke")),
+        (neg_ms, Some("invalid glide stroke")),
+        (four_elems, Some("invalid glide stroke")),
+        (extra, None),
+    ] {
         let request = request.to_string();
         let failed = read(unsafe { msime_client_glide(handle, request.as_ptr(), request.len()) });
         assert_eq!(failed["ok"], false, "{request}");
+        if let Some(err) = expected_err {
+            assert_eq!(failed["error"], err, "{request}");
+        }
     }
     assert_eq!(
         read(unsafe { msime_client_glide(handle, std::ptr::null(), 4) })["ok"],

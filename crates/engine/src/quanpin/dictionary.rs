@@ -794,12 +794,7 @@ impl QuanpinDictionary {
         let extra = extra_context.unwrap_or("").trim();
         let has_context = !self.rescoring_context.is_empty() || !extra.is_empty();
         if !has_personal && !has_context {
-            return self
-                .database
-                .query_exact_keys_per_key(keys, 1)
-                .into_iter()
-                .filter_map(|(key, rows)| rows.first().map(|row| (key, row.weight)))
-                .collect();
+            return self.database.query_max_weights(keys);
         }
         // 组合已上屏上文与当前组字前缀词，取末尾至多 6 字作为语境窗口。
         let mut combined_context = String::new();
@@ -836,7 +831,7 @@ impl QuanpinDictionary {
         let gram_config = crate::lattice::octagram::GramConfig::default();
         // 语境或个人模型存在时每键取前 3 个同音词，避免高贴合上文的次选同音词（如「时间/事件/实践」）被首行遮挡。
         self.database
-            .query_exact_keys_per_key(keys, 3)
+            .query_top_rows_per_key(keys, 3)
             .into_iter()
             .filter_map(|(key, rows)| {
                 let mut best_weight = 0.0f64;
@@ -983,7 +978,7 @@ impl QuanpinDictionary {
         if keys.is_empty() || per_key == 0 {
             return HashMap::new();
         }
-        self.database.query_exact_keys_per_key(keys, per_key)
+        self.database.query_top_rows_per_key(keys, per_key)
     }
 
     /// 整句改字的候选：读音恰为 `span`（完整音节）的词条，按权重从高到低，至多 `limit` 条。

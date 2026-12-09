@@ -491,6 +491,253 @@ impl PinyinDatabase {
         entries
     }
 
+    /// 按完整拼音键批量查询每个键的最大词频权重（不读 `value`、不做 SQLite 临时 B-tree 排序、固定块长命中语句缓存），
+    /// 与 `query_exact_keys_per_key(keys, 1)` 提取首行权重数学等价，供无语境滑行批量查权热路径使用。
+    pub fn query_max_weights(&self, keys: &[String]) -> HashMap<String, i64> {
+        let mut result: HashMap<String, i64> = HashMap::new();
+        let Some(connection) = &self.connection else {
+            return result;
+        };
+        if keys.is_empty() {
+            return result;
+        }
+        let mut keys_by_table: BTreeMap<String, (usize, Vec<&str>)> = BTreeMap::new();
+        let mut seen =
+            (keys.len() > SMALL_QUERY_KEY_BATCH).then(|| HashSet::with_capacity(keys.len()));
+        for (index, key) in keys.iter().enumerate() {
+            if !query_key_is_new(keys, index, &mut seen) {
+                continue;
+            }
+            let Some((table, syllables)) = complete_key_table(key) else {
+                continue;
+            };
+            keys_by_table
+                .entry(table)
+                .or_insert_with(|| (syllables, Vec::new()))
+                .1
+                .push(key.as_str());
+        }
+        let mut padded: [&str; 32] = [""; 32];
+        for (table, (syllables, table_keys)) in &keys_by_table {
+            let mut offset = 0usize;
+            while offset < table_keys.len() {
+                let rem = table_keys.len() - offset;
+                let chunk_arity = fixed_in_arity(rem);
+                let take = rem.min(chunk_arity);
+                let slice = &table_keys[offset..offset + take];
+                offset += take;
+                let pad_key = slice[take - 1];
+                padded[..take].copy_from_slice(slice);
+                for slot in &mut padded[take..chunk_arity] {
+                    *slot = pad_key;
+                }
+                // 单音节表同音字极多，用 `GROUP BY key` 在 SQLite 侧直接聚合最大权重；多音节表直接扫 `key, weight` 避免排序与分组开销。
+                let sql = if *syllables == 1 {
+                    batch_max_weight_group_sql(table, chunk_arity)
+                } else {
+                    batch_key_weight_sql(table, chunk_arity)
+                };
+                let Ok(mut statement) = connection.prepare_cached(&sql) else {
+                    break;
+                };
+                let Ok(mut rows) =
+                    statement.query(params_from_iter(padded[..chunk_arity].iter().copied()))
+                else {
+                    break;
+                };
+                while let Ok(Some(row)) = rows.next() {
+                    let Ok(weight) = column_i64(row, 1) else {
+                        break;
+                    };
+                    let borrowed_key = match row.get_ref(0) {
+                        Ok(rusqlite::types::ValueRef::Text(bytes)) => {
+                            std::str::from_utf8(bytes).ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(key_str) = borrowed_key {
+                        if let Some(slot) = result.get_mut(key_str) {
+                            if weight > *slot {
+                                *slot = weight;
+                            }
+                        } else {
+                            if result.capacity() == 0 {
+                                result.reserve(keys.len());
+                            }
+                            result.insert(key_str.to_owned(), weight);
+                        }
+                    } else if let Ok(key) = column_text(row, 0) {
+                        if result.capacity() == 0 {
+                            result.reserve(keys.len());
+                        }
+                        result
+                            .entry(key)
+                            .and_modify(|slot| {
+                                if weight > *slot {
+                                    *slot = weight;
+                                }
+                            })
+                            .or_insert(weight);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// 面向滑行大批量查词（`per_key_limit` 为小常数 1–16）的固定块长免排序精确键查询：
+    /// 复用 1/4/8/16/32 五档语句缓存，跳过 SQLite 无界 `ORDER BY weight DESC` 临时 B-tree 排序，
+    /// 并仅对进入每键前 `per_key_limit` 槽位的行分配 `value` 字符串；返回结果与 `query_exact_keys_per_key` 逐位等价。
+    pub fn query_top_rows_per_key(
+        &self,
+        keys: &[String],
+        per_key_limit: usize,
+    ) -> HashMap<String, Vec<DictRow>> {
+        let mut result: HashMap<String, Vec<DictRow>> = HashMap::new();
+        let Some(connection) = &self.connection else {
+            return result;
+        };
+        if keys.is_empty() || per_key_limit == 0 {
+            return result;
+        }
+        let mut keys_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        let mut seen =
+            (keys.len() > SMALL_QUERY_KEY_BATCH).then(|| HashSet::with_capacity(keys.len()));
+        for (index, key) in keys.iter().enumerate() {
+            if !query_key_is_new(keys, index, &mut seen) {
+                continue;
+            }
+            let Some((table, syllables)) = complete_key_table(key) else {
+                continue;
+            };
+            if syllables == 1 {
+                let rows = self.rows(
+                    &exact_sql(&table, sql_limit(per_key_limit)),
+                    [key.as_str()],
+                    query_capacity(per_key_limit),
+                );
+                if !rows.is_empty() {
+                    if result.capacity() == 0 {
+                        result.reserve(keys.len());
+                    }
+                    result.insert(key.clone(), rows);
+                }
+                continue;
+            }
+            keys_by_table.entry(table).or_default().push(key.as_str());
+        }
+        let inline_top_k = per_key_limit <= 16;
+        let mut padded: [&str; 32] = [""; 32];
+        for (table, table_keys) in &keys_by_table {
+            let mut offset = 0usize;
+            while offset < table_keys.len() {
+                let rem = table_keys.len() - offset;
+                let chunk_arity = fixed_in_arity(rem);
+                let take = rem.min(chunk_arity);
+                let slice = &table_keys[offset..offset + take];
+                offset += take;
+                let pad_key = slice[take - 1];
+                padded[..take].copy_from_slice(slice);
+                for slot in &mut padded[take..chunk_arity] {
+                    *slot = pad_key;
+                }
+                let sql = batch_unordered_rows_sql(table, chunk_arity);
+                let Ok(mut statement) = connection.prepare_cached(&sql) else {
+                    break;
+                };
+                let Ok(mut rows) =
+                    statement.query(params_from_iter(padded[..chunk_arity].iter().copied()))
+                else {
+                    break;
+                };
+                while let Ok(Some(row)) = rows.next() {
+                    let Ok(weight) = column_i64(row, 2) else {
+                        break;
+                    };
+                    let borrowed_key = match row.get_ref(0) {
+                        Ok(rusqlite::types::ValueRef::Text(bytes)) => {
+                            std::str::from_utf8(bytes).ok()
+                        }
+                        _ => None,
+                    };
+                    if let Some(key_str) = borrowed_key {
+                        if let Some(slot) = result.get_mut(key_str) {
+                            if inline_top_k {
+                                if slot.len() >= per_key_limit
+                                    && weight <= slot[slot.len() - 1].weight
+                                {
+                                    continue;
+                                }
+                                let Ok(value) = column_text(row, 1) else {
+                                    break;
+                                };
+                                let pos = slot.partition_point(|r| r.weight >= weight);
+                                slot.insert(
+                                    pos,
+                                    DictRow {
+                                        key: key_str.to_owned(),
+                                        value,
+                                        weight,
+                                    },
+                                );
+                                if slot.len() > per_key_limit {
+                                    slot.pop();
+                                }
+                            } else {
+                                let Ok(value) = column_text(row, 1) else {
+                                    break;
+                                };
+                                slot.push(DictRow {
+                                    key: key_str.to_owned(),
+                                    value,
+                                    weight,
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                    let Ok(item) = dict_row(row) else {
+                        break;
+                    };
+                    if result.capacity() == 0 {
+                        result.reserve(keys.len());
+                    }
+                    if let Some(slot) = result.get_mut(item.key.as_str()) {
+                        if inline_top_k {
+                            if slot.len() >= per_key_limit
+                                && item.weight <= slot[slot.len() - 1].weight
+                            {
+                                continue;
+                            }
+                            let pos = slot.partition_point(|r| r.weight >= item.weight);
+                            slot.insert(pos, item);
+                            if slot.len() > per_key_limit {
+                                slot.pop();
+                            }
+                        } else {
+                            slot.push(item);
+                        }
+                    } else {
+                        let key = item.key.clone();
+                        let mut slot =
+                            query_capacity(per_key_limit).map_or_else(Vec::new, Vec::with_capacity);
+                        slot.push(item);
+                        result.insert(key, slot);
+                    }
+                }
+            }
+        }
+        if !inline_top_k {
+            for slot in result.values_mut() {
+                slot.sort_by(|a, b| b.weight.cmp(&a.weight));
+                slot.truncate(per_key_limit);
+            }
+        }
+        result
+    }
+
     /// Up to `per_key_limit` rows per complete key; keys without rows are absent (QQ:1356-1396).
     pub fn query_exact_keys_per_key(
         &self,
@@ -1006,6 +1253,66 @@ fn longer_phrase_prefix(segments: &[String]) -> String {
     prefix
 }
 
+/// 为固定块长 `IN (?,...)` 选择缓存友好的槽位档位（1 / 4 / 8 / 16 / 32），
+/// 把每张表在 `prepare_cached` 中占用的语句形态限制在 5 种以内，彻底消除变长 `IN` 列表导致的语句缓存抖动。
+#[inline]
+fn fixed_in_arity(remaining: usize) -> usize {
+    if remaining >= 17 {
+        32
+    } else if remaining >= 9 {
+        16
+    } else if remaining >= 5 {
+        8
+    } else if remaining >= 2 {
+        4
+    } else {
+        1
+    }
+}
+
+fn push_placeholders(sql: &mut String, count: usize) {
+    for index in 0..count {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+}
+
+fn batch_key_weight_sql(table: &str, key_count: usize) -> String {
+    let mut sql = String::with_capacity(table.len() + key_count * 2 + 56);
+    sql.push_str("SELECT \"key\", \"weight\" FROM \"");
+    sql.push_str(table);
+    sql.push_str("\" WHERE \"key\" IN (");
+    push_placeholders(&mut sql, key_count);
+    sql.push(')');
+    sql
+}
+
+fn batch_max_weight_group_sql(table: &str, key_count: usize) -> String {
+    let mut sql = String::with_capacity(table.len() + key_count * 2 + 80);
+    sql.push_str("SELECT \"key\", MAX(\"weight\") FROM \"");
+    sql.push_str(table);
+    if key_count == 1 {
+        sql.push_str("\" WHERE \"key\" = ? GROUP BY \"key\"");
+    } else {
+        sql.push_str("\" WHERE \"key\" IN (");
+        push_placeholders(&mut sql, key_count);
+        sql.push_str(") GROUP BY \"key\"");
+    }
+    sql
+}
+
+fn batch_unordered_rows_sql(table: &str, key_count: usize) -> String {
+    let mut sql = String::with_capacity(SELECT_ROWS.len() + table.len() + key_count * 2 + 24);
+    sql.push_str(SELECT_ROWS);
+    sql.push_str(table);
+    sql.push_str("\" WHERE \"key\" IN (");
+    push_placeholders(&mut sql, key_count);
+    sql.push(')');
+    sql
+}
+
 fn batch_sql(table: &str, key_count: usize, limit: i64) -> String {
     let mut sql = String::with_capacity(
         table
@@ -1332,6 +1639,101 @@ mod tests {
         });
         assert_eq!(keys["tbl_2_n"], ["ni'hao", "ni'men"]);
         assert!(allocations <= 7, "unexpected allocations: {allocations}");
+    }
+
+    #[test]
+    fn query_max_weights_and_top_rows_match_exact_keys_per_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch_parity.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tbl_1_s (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE INDEX idx_key_1_s ON tbl_1_s(key);
+             CREATE TABLE tbl_2_s (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE INDEX idx_key_2_s ON tbl_2_s(key);
+             CREATE TABLE tbl_3_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE INDEX idx_key_3_n ON tbl_3_n(key);",
+        )
+        .unwrap();
+        // 插入覆盖 1/4/8/16/32 块长边界、多同音字、同权平局（验证 rowid 稳定顺序）与缺键样本。
+        conn.execute_batch(
+            "INSERT INTO tbl_1_s VALUES ('shi', 's', '是', 9000), ('shi', 's', '时', 5000), ('shi', 's', '事', 5000), ('shui', 's', '水', 3000);
+             INSERT INTO tbl_3_n VALUES ('ni' || char(39) || 'hao' || char(39) || 'ma', 'nhm', '你好吗', 4200);",
+        )
+        .unwrap();
+        let mut keys: Vec<String> = vec![
+            "shi".into(),
+            "shui".into(),
+            "shen".into(), // 缺失单音节
+            "ni'hao'ma".into(),
+            "ni'hao'ba".into(), // 缺失三音节
+        ];
+        // 在 tbl_2_s 插入 38 个有效双音节键（跨 32 + 4 + 4/1 多个固定块档位），每键 5 条同音词含同权平局。
+        let tails = [
+            "an", "ao", "ba", "bi", "bo", "bu", "ca", "ce", "ci", "cu", "da", "de", "di", "du",
+            "fa", "fe", "fo", "fu", "ga", "ge", "gu", "ha", "he", "hu", "ji", "ju", "ka", "ke",
+            "ku", "la", "le", "li", "lu", "ma", "me", "mi", "mo", "mu",
+        ];
+        for (idx, tail) in tails.iter().enumerate() {
+            let key = format!("shi'{tail}");
+            let base = 1000 + (idx as i64) * 10;
+            conn.execute(
+                "INSERT INTO tbl_2_s VALUES (?1, 's', ?2, ?3)",
+                rusqlite::params![&key, format!("词{idx}低"), base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tbl_2_s VALUES (?1, 's', ?2, ?3)",
+                rusqlite::params![&key, format!("词{idx}高A"), base + 500],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tbl_2_s VALUES (?1, 's', ?2, ?3)",
+                rusqlite::params![&key, format!("词{idx}中"), base + 200],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tbl_2_s VALUES (?1, 's', ?2, ?3)",
+                rusqlite::params![&key, format!("词{idx}高B"), base + 500],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tbl_2_s VALUES (?1, 's', ?2, ?3)",
+                rusqlite::params![&key, format!("词{idx}次低"), base + 50],
+            )
+            .unwrap();
+            keys.push(key);
+        }
+        // 混入重复键与缺失多音节键
+        keys.push("shi'an".into());
+        keys.push("shi'zu".into());
+        drop(conn);
+
+        let db = PinyinDatabase::open(&path);
+        let expected_w: HashMap<String, i64> = db
+            .query_exact_keys_per_key(&keys, 1)
+            .into_iter()
+            .filter_map(|(k, rows)| rows.first().map(|r| (k, r.weight)))
+            .collect();
+        let actual_w = db.query_max_weights(&keys);
+        assert_eq!(actual_w, expected_w, "query_max_weights 应与逐键首行权重完全一致");
+
+        for limit in [1usize, 3, 5, 20] {
+            let expected = db.query_exact_keys_per_key(&keys, limit);
+            let actual = db.query_top_rows_per_key(&keys, limit);
+            assert_eq!(actual.len(), expected.len(), "limit={limit} 命中键数应一致");
+            for (k, exp_rows) in &expected {
+                let act_rows = actual.get(k).expect("缺失命中键");
+                assert_eq!(act_rows.len(), exp_rows.len(), "key={k} limit={limit}");
+                for (a, e) in act_rows.iter().zip(exp_rows.iter()) {
+                    assert_eq!(
+                        (&a.key, &a.value, a.weight),
+                        (&e.key, &e.value, e.weight),
+                        "key={k} limit={limit} 行序与字段应完全一致"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
