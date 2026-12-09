@@ -113,6 +113,9 @@ pub struct Runtime<E: InputEngine = Session> {
     ///
     /// `rerank`, `demote_runner_up_readings` and `normalize_online_slots` reorder the cached list, but the Engine knows nothing of that and selects by its own order. Every call that names a candidate to the Engine goes through [`Self::engine_index`]; without it, an AI candidate seated in slot 1 committed whatever the Engine held at 1.
     pub(crate) engine_order: Vec<usize>,
+    /// `cached.nine_key_spellings` 各展示座位对应的引擎下标；`sync_nine_key_presentation_leader` 旋转首候选拼音时同步维护，
+    /// 使 `ChooseNineKeySpelling` / `BrowseNineKeySpelling` 始终按引擎真实下标回传，避免重排后点第 1 项误选成旋转前的引擎第 0 项。
+    pub(crate) nine_key_spelling_engine_order: Vec<usize>,
     /// 在线候选座位整理的排列与固定英文临时缓冲，跨次刷新保留容量。
     pub(crate) online_order_scratch: Vec<usize>,
     pub(crate) online_fixed_english_scratch: Vec<usize>,
@@ -852,7 +855,10 @@ impl<E: InputEngine> Runtime<E> {
             engine_order.swap(left, right);
         });
         if order.first().copied() != Some(0) {
-            sync_nine_key_presentation_leader(&mut self.cached);
+            sync_nine_key_presentation_leader(
+                &mut self.cached,
+                &mut self.nine_key_spelling_engine_order,
+            );
         }
     }
 
@@ -1242,6 +1248,7 @@ impl<E: InputEngine> Runtime<E> {
             // presentation reorder actually needs it; engine_index falls back to the seat while
             // the list remains untouched.
             engine_order: Vec::new(),
+            nine_key_spelling_engine_order: Vec::new(),
             online_order_scratch: Vec::new(),
             online_fixed_english_scratch: Vec::new(),
             settled_order_scratch: Vec::new(),
@@ -2576,6 +2583,7 @@ impl<E: InputEngine> Runtime<E> {
         // An empty mapping means the cached order is the Engine's order; build it lazily only if
         // one of the presentation reorderings below actually moves a candidate.
         self.engine_order.clear();
+        self.nine_key_spelling_engine_order.clear();
         self.cached = snapshot;
         self.forget_inserted_rows();
     }
@@ -2583,6 +2591,14 @@ impl<E: InputEngine> Runtime<E> {
     /// The Engine's index for the candidate sitting at `seat` of the cached list. A seat past the end is passed through unchanged, so the Engine keeps answering for an empty page exactly as it did.
     fn engine_index(&self, seat: usize) -> usize {
         self.engine_order.get(seat).copied().unwrap_or(seat)
+    }
+
+    /// `cached.nine_key_spellings` 第 `seat` 项在引擎里的真实下标；未发生展示层旋转时恒等透传。
+    fn nine_key_spelling_engine_index(&self, seat: usize) -> usize {
+        self.nine_key_spelling_engine_order
+            .get(seat)
+            .copied()
+            .unwrap_or(seat)
     }
 
     fn advance(&mut self) -> Result<(), RuntimeError> {
@@ -3438,7 +3454,10 @@ impl<E: InputEngine> Runtime<E> {
             rotate_to_front(&mut snapshot.nine_key_candidate_canonical_pinyins, promote);
         }
         rotate_to_front(&mut self.engine_order, promote);
-        sync_nine_key_presentation_leader(&mut self.cached);
+        sync_nine_key_presentation_leader(
+            &mut self.cached,
+            &mut self.nine_key_spelling_engine_order,
+        );
         true
     }
 
@@ -3585,6 +3604,7 @@ impl<E: InputEngine> Runtime<E> {
         self.translations.clear();
         self.highlight_translations.clear();
         self.engine_order.clear();
+        self.nine_key_spelling_engine_order.clear();
         let previous_highlight = self.highlighted;
         self.highlighted = 0;
         self.order_prediction();
@@ -4405,8 +4425,12 @@ impl<E: InputEngine> Runtime<E> {
             Action::ClearCandidatePosition(id) => self
                 .engine
                 .clear_candidate_position(self.engine_index(id.index)),
-            Action::ChooseNineKeySpelling(id) => self.engine.choose_nine_key_spelling(id.index),
-            Action::BrowseNineKeySpelling(id) => self.engine.browse_nine_key_spelling(id.index),
+            Action::ChooseNineKeySpelling(id) => self
+                .engine
+                .choose_nine_key_spelling(self.nine_key_spelling_engine_index(id.index)),
+            Action::BrowseNineKeySpelling(id) => self
+                .engine
+                .browse_nine_key_spelling(self.nine_key_spelling_engine_index(id.index)),
             Action::GridKey(letter) => self.engine.grid_key(letter),
             Action::GridHelpcode(op) => self.engine.grid_helpcode(op),
             Action::SetNineKeyFilter {
@@ -4702,8 +4726,11 @@ pub(crate) fn wubi_four_code_is_complete(snapshot: &EngineSnapshot) -> bool {
 }
 
 /// 当运行时重排/提升改写了九宫格首候选时，把 `nine_key_reading` 与 `nine_key_spellings[0]` 同步到新首候选，
-/// 避免顶部拼音条还停留在引擎旧首位候选的读音上。
-fn sync_nine_key_presentation_leader(snapshot: &mut EngineSnapshot) {
+/// 并同步旋转 `spelling_order` 维护视图下标到引擎下标的映射，避免重排后点选第 1 个候选拼音错选成旋转前的引擎首项。
+pub(crate) fn sync_nine_key_presentation_leader(
+    snapshot: &mut EngineSnapshot,
+    spelling_order: &mut Vec<usize>,
+) {
     if !(snapshot.nine_key || snapshot.key_grid.is_some()) || snapshot.grid_helpcode_constrained {
         return;
     }
@@ -4724,7 +4751,11 @@ fn sync_nine_key_presentation_leader(snapshot: &mut EngineSnapshot) {
                 .iter()
                 .position(|s| s == preferred)
             {
-                snapshot.nine_key_spellings[..=found].rotate_right(1);
+                if found > 0 {
+                    ensure_engine_order(spelling_order, snapshot.nine_key_spellings.len());
+                    rotate_to_front(&mut snapshot.nine_key_spellings, found);
+                    rotate_to_front(spelling_order, found);
+                }
             }
         }
     }

@@ -258,3 +258,156 @@ fn nine_key_presentation_reorder_syncs_reading_and_spellings_to_new_leader() {
         Some("xiang")
     );
 }
+
+/// 回归测试：运行时重排将另一读音旋转到 `nine_key_spellings[0]` 后，
+/// 点选第 1 个（index 0）与第 2 个（index 1）候选拼音，以及原地浏览（`BrowseNineKeySpelling`），
+/// 都必须按 `nine_key_spelling_engine_order` 映射到引擎真实下标，绝不能把点第 1 项误选成旋转前的第 0 项（即当前显示的第 2 项）。
+#[test]
+fn nine_key_presentation_reorder_maps_choose_and_browse_spelling_to_engine_index() {
+    type Engine = msime_engine::host::Session;
+    let build_reordered = || {
+        let directory = tempfile::tempdir().unwrap();
+        let options = real_engine_options(directory.path());
+        let database = std::path::Path::new(&options.dictionaries).join("msime-pinyin.db");
+        rusqlite::Connection::open(database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+                 INSERT INTO tbl_2_z VALUES('zhang''liao','zl','张辽',1000);\
+                 CREATE TABLE tbl_2_x(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+                 INSERT INTO tbl_2_x VALUES('xiang''jiao','xj','香蕉',950);",
+            )
+            .unwrap();
+        let mut runtime = Runtime::new(Engine::new(&options).unwrap(), 5).unwrap();
+        runtime.set_reranker(Some(Reranker::new(std::sync::Arc::new(favouring_model(
+            &['张', '辽', '香', '蕉'],
+            &['香', '蕉'],
+        )))));
+        runtime.set_key_grid(Some(KeyGrid::NineKey)).unwrap();
+        runtime.focus(true).unwrap();
+        type_characters(&mut runtime, "942645426");
+        (directory, runtime)
+    };
+
+    // 1. 点选重排后显示在第 0 位的 `xiang`：必须真正锁定 `xiang` 而非引擎原第 0 位的 `zhang`。
+    let (_dir0, mut rt0) = build_reordered();
+    let view0 = rt0.view();
+    assert_eq!(view0.nine_key_spellings[0], "xiang");
+    assert_eq!(view0.nine_key_spellings[1], "zhang");
+    let chosen0 = rt0
+        .dispatch(Action::ChooseNineKeySpelling(NineKeySpellingId {
+            session: view0.session,
+            generation: view0.generation,
+            index: 0,
+        }))
+        .unwrap();
+    assert!(chosen0.handled);
+    assert!(
+        chosen0.view.preedit.starts_with("xiang'"),
+        "点选第 1 个候选拼音应锁定 xiang，实际 preedit={}",
+        chosen0.view.preedit
+    );
+    assert_eq!(chosen0.view.candidates[0].text, "香蕉");
+
+    // 2. 点选重排后显示在第 1 位的 `zhang`：必须真正锁定 `zhang` 而非 `xiang`。
+    let (_dir1, mut rt1) = build_reordered();
+    let view1 = rt1.view();
+    let chosen1 = rt1
+        .dispatch(Action::ChooseNineKeySpelling(NineKeySpellingId {
+            session: view1.session,
+            generation: view1.generation,
+            index: 1,
+        }))
+        .unwrap();
+    assert!(chosen1.handled);
+    assert!(
+        chosen1.view.preedit.starts_with("zhang'"),
+        "点选第 2 个候选拼音应锁定 zhang，实际 preedit={}",
+        chosen1.view.preedit
+    );
+    assert_eq!(chosen1.view.candidates[0].text, "张辽");
+
+    // 3. 原地浏览 `BrowseNineKeySpelling(0)` 与 `(1)` 同样应按映射后的引擎下标生效。
+    let (_dir2, mut rt2) = build_reordered();
+    let view2 = rt2.view();
+    let browsed0 = rt2
+        .dispatch(Action::BrowseNineKeySpelling(NineKeySpellingId {
+            session: view2.session,
+            generation: view2.generation,
+            index: 0,
+        }))
+        .unwrap();
+    assert!(browsed0.handled);
+    assert!(
+        browsed0.view.preedit.starts_with("xiang'"),
+        "浏览第 1 个候选拼音应落在 xiang，实际 preedit={}",
+        browsed0.view.preedit
+    );
+    let (_dir3, mut rt3) = build_reordered();
+    let view3 = rt3.view();
+    let browsed1 = rt3
+        .dispatch(Action::BrowseNineKeySpelling(NineKeySpellingId {
+            session: view3.session,
+            generation: view3.generation,
+            index: 1,
+        }))
+        .unwrap();
+    assert!(browsed1.handled);
+    assert!(
+        browsed1.view.preedit.starts_with("zhang'"),
+        "浏览第 2 个候选拼音应落在 zhang，实际 preedit={}",
+        browsed1.view.preedit
+    );
+    // 进入浏览态后新快照的拼写栏已回到引擎顺序，再次按展示下标浏览仍应准确命中。
+    let xiang_index = browsed1
+        .view
+        .nine_key_spellings
+        .iter()
+        .position(|s| s == "xiang")
+        .expect("浏览态应保留 xiang 选项");
+    let browsed_back = rt3
+        .dispatch(Action::BrowseNineKeySpelling(NineKeySpellingId {
+            session: browsed1.view.session,
+            generation: browsed1.view.generation,
+            index: xiang_index,
+        }))
+        .unwrap();
+    assert!(browsed_back.handled);
+    assert!(
+        browsed_back.view.preedit.starts_with("xiang'"),
+        "浏览态二次切回 xiang 应准确命中，实际 preedit={}",
+        browsed_back.view.preedit
+    );
+}
+
+/// 连续多次调用 `sync_nine_key_presentation_leader`（如逐键重排后再触发行提升）时，
+/// `nine_key_spelling_engine_order` 必须复合保持每个展示位到原始引擎下标的精确逆映射。
+#[test]
+fn repeated_nine_key_spelling_rotations_preserve_exact_engine_index_mapping() {
+    let mut snapshot = EngineSnapshot {
+        nine_key: true,
+        key_grid: Some(KeyGrid::NineKey),
+        candidates: vec!["词A".into(), "词B".into(), "词C".into()],
+        nine_key_spellings: vec!["zhang".into(), "xiang".into(), "wang".into()],
+        nine_key_candidate_readings: vec!["zhang".into(), "xiang".into(), "wang".into()],
+        nine_key_candidate_spellings: vec!["xiang".into(), "zhang".into(), "wang".into()],
+        ..Default::default()
+    };
+    let mut order = Vec::new();
+    // 第一次旋转：`xiang`（原 1）旋至首位 -> ["xiang", "zhang", "wang"]，映射 [1, 0, 2]
+    crate::runtime::sync_nine_key_presentation_leader(&mut snapshot, &mut order);
+    assert_eq!(snapshot.nine_key_spellings, ["xiang", "zhang", "wang"]);
+    assert_eq!(order, [1, 0, 2]);
+
+    // 第二次旋转：`wang`（原 2）旋至首位 -> ["wang", "xiang", "zhang"]，映射 [2, 1, 0]
+    snapshot.nine_key_candidate_spellings[0] = "wang".into();
+    crate::runtime::sync_nine_key_presentation_leader(&mut snapshot, &mut order);
+    assert_eq!(snapshot.nine_key_spellings, ["wang", "xiang", "zhang"]);
+    assert_eq!(order, [2, 1, 0]);
+
+    // 第三次旋转：再把 `zhang`（原 0）旋回首位 -> ["zhang", "wang", "xiang"]，映射 [0, 2, 1]
+    snapshot.nine_key_candidate_spellings[0] = "zhang".into();
+    crate::runtime::sync_nine_key_presentation_leader(&mut snapshot, &mut order);
+    assert_eq!(snapshot.nine_key_spellings, ["zhang", "wang", "xiang"]);
+    assert_eq!(order, [0, 2, 1]);
+}
