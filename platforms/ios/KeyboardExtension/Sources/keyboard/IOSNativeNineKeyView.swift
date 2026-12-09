@@ -122,6 +122,9 @@ final class IOSNativeNineKeyView: UIView {
   private let onMoreSymbols: () -> Void
   private var isComposing = false
   private var currentSpellings: [String] = []
+  /// 缓存已应用到 `key1Button` 与 `kaomojiOrClearButton` 的组字状态，避免因按钮仅设 `attributedTitle` 导致每笔误判重建配置。
+  private var appliedKey1Composing: Bool?
+  private var appliedClearComposing: Bool?
   private var currentColSpacing: CGFloat = 6
   private var currentRowSpacing: CGFloat = 7
   /// 最近一次应用到原生九键按键上的主题及明暗外观，供主控制器检测切入九键时是否需要补刷皮肤。
@@ -411,6 +414,8 @@ final class IOSNativeNineKeyView: UIView {
   }
 
   private func applyTypography() {
+    appliedKey1Composing = nil
+    appliedClearComposing = nil
     let asciiFont = keyFont(size: 15.5)
     let chineseFont = keyFont(size: 16)
 
@@ -585,29 +590,32 @@ final class IOSNativeNineKeyView: UIView {
     currentSpellings = spellings
     guard !isNumericMode else { return }
 
-    let key1Title = composing ? "分词" : ",。?!"
-    if key1Button.configuration?.title != key1Title {
+    if appliedKey1Composing != composing {
+      appliedKey1Composing = composing
       applyKey1Title(composing: composing)
     }
 
-    if composing {
-      if kaomojiOrClearButton.configuration?.title != "重输" || kaomojiOrClearButton.configuration?.image != nil {
-        kaomojiOrClearButton.configuration?.image = nil
-        kaomojiOrClearButton.configuration?.attributedTitle = Self.attributedTitle("重输", font: keyFont(size: 16), kern: Self.chineseLabelKern)
-        kaomojiOrClearButton.accessibilityLabel = "清空重新输入"
-      }
-    } else {
-      if kaomojiOrClearButton.configuration?.title != nil || kaomojiOrClearButton.configuration?.image == nil {
-        kaomojiOrClearButton.configuration?.attributedTitle = nil
-        kaomojiOrClearButton.configuration?.title = nil
-        kaomojiOrClearButton.configuration?.image = Self.kaomojiIcon
-        kaomojiOrClearButton.accessibilityLabel = "颜文字与表情"
+    if appliedClearComposing != composing {
+      appliedClearComposing = composing
+      if var configuration = kaomojiOrClearButton.configuration {
+        if composing {
+          configuration.image = nil
+          configuration.title = nil
+          configuration.attributedTitle = Self.attributedTitle("重输", font: keyFont(size: 16), kern: Self.chineseLabelKern)
+          kaomojiOrClearButton.accessibilityLabel = "清空重新输入"
+        } else {
+          configuration.attributedTitle = nil
+          configuration.title = nil
+          configuration.image = Self.kaomojiIcon
+          kaomojiOrClearButton.accessibilityLabel = "颜文字与表情"
+        }
+        kaomojiOrClearButton.configuration = configuration
       }
     }
 
     // 与系统原生十键一致：空态时「选拼音」保持全不透明实体键帽与亮字；组字时展开选拼音面板，点击 1 键常用标点时循环切换候选符号。
-    spellingToggleButton.isEnabled = true
-    spellingToggleButton.alpha = 1.0
+    if !spellingToggleButton.isEnabled { spellingToggleButton.isEnabled = true }
+    if spellingToggleButton.alpha != 1.0 { spellingToggleButton.alpha = 1.0 }
   }
 
   /// 判断当前九键视图是否需要按目标主题与明暗补刷皮肤。

@@ -4380,33 +4380,43 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// 拼音选择条：九键画在网格左侧的侧栏里（竖排），全拼 14 键画在读音行右侧（横排）。两处按钮各自复用，只有当前布局的那一处有内容。
-  func updateSpellingStrip() {
+  func updateSpellingStrip(skipTopSpellingBarIfLayoutUnchanged: Bool = false) {
     // 布局依赖仍然每次核对，但拼音条本身在连续输入中通常没有任何变化；重复给每个按钮写配置会把布局工作塞进每个按键的主线程路径。
-    updateKeyboardLayoutIfNeeded()
+    let layoutChanged = updateKeyboardLayoutIfNeeded()
     let spellings = currentNineKeySpellings
     iosNativeNineKeyView?.updateState(composing: hasComposition, spellings: spellings)
-    if nineKeyPanelUsesTopBarSpellings
-      || reservesTopPinyinRow
-      || showsNativeNineKeyTopSpellingRow
-      || (nativeNineKeyTopSpellingHeightConstraint?.constant ?? 0) > 0 {
+    if (!skipTopSpellingBarIfLayoutUnchanged || layoutChanged)
+      && (nineKeyPanelUsesTopBarSpellings
+        || reservesTopPinyinRow
+        || showsNativeNineKeyTopSpellingRow
+        || (nativeNineKeyTopSpellingHeightConstraint?.constant ?? 0) > 0) {
       updateNineKeyStripSpellingBar()
     }
     let inReadingRow = readingRowCarriesSpellings
+    let sideRailHiddenByNativeNineKey = iosNativeNineKeyView?.isHidden == false
     candidatePanelTransitionController.syncSideSpellingRail(
       carriesSpellings: sidebarCarriesSpellings,
       scrollView: spellingScrollView
     )
-    let inputs = SpellingStripInputs(spellings: spellings, inReadingRow: inReadingRow)
+    let inputs = SpellingStripInputs(
+      spellings: spellings,
+      inReadingRow: inReadingRow,
+      sideRailHidden: sideRailHiddenByNativeNineKey
+    )
     guard appliedSpellingStripInputs != inputs else { return }
     appliedSpellingStripInputs = inputs
-    fillSpellingButtons(&spellingButtons, in: nil, spellings: inReadingRow ? [] : spellings, readingRow: false)
+    if !sideRailHiddenByNativeNineKey || inReadingRow {
+      fillSpellingButtons(&spellingButtons, in: nil, spellings: (inReadingRow || sideRailHiddenByNativeNineKey) ? [] : spellings, readingRow: false)
+      spellingScrollView.buttons = spellingButtons
+    }
     fillSpellingButtons(&readingSpellingButtons, in: readingSpellingStack, spellings: inReadingRow ? spellings : [],
                         readingRow: true)
-    spellingScrollView.buttons = spellingButtons
     let readingStripShown = inReadingRow && !spellings.isEmpty
     if readingSpellingScrollView.isHidden == readingStripShown { readingSpellingScrollView.isHidden = !readingStripShown }
     readingSpellingMinimumWidth?.isActive = readingStripShown
-    if spellingScrollView.contentOffset != .zero { spellingScrollView.setContentOffset(.zero, animated: false) }
+    if !sideRailHiddenByNativeNineKey, spellingScrollView.contentOffset != .zero {
+      spellingScrollView.setContentOffset(.zero, animated: false)
+    }
     if readingSpellingScrollView.contentOffset != .zero { readingSpellingScrollView.setContentOffset(.zero, animated: false) }
   }
 
@@ -7949,13 +7959,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   func updatePreeditButton() {
     if let preview = activeGlideLivePreview {
       let drawnTitle = separateReadingRow ? preview.reading : ""
-      if var configuration = preeditButton.configuration {
+      if var configuration = preeditButton.configuration,
+         configuration.title != drawnTitle || configuration.image != nil {
         configuration.title = drawnTitle
         configuration.image = nil
         preeditButton.configuration = configuration
       }
       let collapsed = drawnTitle.isEmpty && !separateReadingRow
-      inlineReadingCollapse?.isActive = collapsed
+      if inlineReadingCollapse?.isActive != collapsed { inlineReadingCollapse?.isActive = collapsed }
       if preeditButton.isHidden != collapsed { preeditButton.isHidden = collapsed }
       if appliedPreeditMenuKey != "none" {
         appliedPreeditMenuKey = "none"
@@ -7984,14 +7995,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           : visibleCaretSpelling.map { visiblePhrasePrefix + $0 } ?? style.title(
             composition: visiblePreedit, phrasePrefix: visiblePhrasePrefix,
             localModeName: isInLocalMode ? modeName : nil))
-    if var configuration = preeditButton.configuration {
+    if var configuration = preeditButton.configuration,
+       configuration.title != drawnTitle || configuration.image != nil {
       configuration.title = drawnTitle
       configuration.image = nil
       preeditButton.configuration = configuration
     }
     // 读音并入候选行时，没有在组的内容或标题为空时这一段收成零宽，让候选直接贴左边对齐；单独一行时仍保留读音行与空闲本地输入菜单。
     let collapsed = (idle || drawnTitle.isEmpty) && !separateReadingRow
-    inlineReadingCollapse?.isActive = collapsed
+    if inlineReadingCollapse?.isActive != collapsed { inlineReadingCollapse?.isActive = collapsed }
     if preeditButton.isHidden != collapsed { preeditButton.isHidden = collapsed }
 
     let modes = idle && supportsLocalTools ? enabledLocalInputModes : []
@@ -8261,6 +8273,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   struct SpellingStripInputs: Equatable {
     let spellings: [String]
     let inReadingRow: Bool
+    let sideRailHidden: Bool
   }
 
   var layoutInputs: KeyboardLayoutInputs {
@@ -8311,13 +8324,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   ///
   /// This used to run on every keystroke, from `updateSpellingStrip`. Laying the whole keyboard
   /// out costs the same whether or not anything changed, and between two letters of the same word
-  /// nothing does.
-  func updateKeyboardLayoutIfNeeded() {
+  /// 若键盘布局入参发生变化则重建布局，返回本次是否实际发生了重建。
+  @discardableResult
+  func updateKeyboardLayoutIfNeeded() -> Bool {
     updateNineKeySidebar()
     let inputs = layoutInputs
-    guard appliedLayoutInputs != inputs else { return }
+    guard appliedLayoutInputs != inputs else { return false }
     appliedLayoutInputs = inputs
     updateKeyboardLayout()
+    return true
   }
 
   /// 拼音与标点只交换侧栏内容，不改变网格和底行约束。字母层用自定义符号表时标点列换成 `customSidebarScroll`，组字时同样被拼音盖住。
@@ -8325,12 +8340,14 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let hasSpellings = sidebarCarriesSpellings
     let numberPad = numberPadShown
     let custom = !builtLetterSidebar.isEmpty
-    spellingScrollView.isHidden = !hasSpellings
-    punctuationStack.isHidden = hasSpellings || numberPad || custom
-    if customSidebarScroll.isHidden != (hasSpellings || numberPad || !custom) {
-      customSidebarScroll.isHidden = hasSpellings || numberPad || !custom
-    }
-    numberPadSidebar.isHidden = !numberPad
+    let hideSpelling = !hasSpellings
+    if spellingScrollView.isHidden != hideSpelling { spellingScrollView.isHidden = hideSpelling }
+    let hidePunctuation = hasSpellings || numberPad || custom
+    if punctuationStack.isHidden != hidePunctuation { punctuationStack.isHidden = hidePunctuation }
+    let hideCustom = hasSpellings || numberPad || !custom
+    if customSidebarScroll.isHidden != hideCustom { customSidebarScroll.isHidden = hideCustom }
+    let hideNumberPad = !numberPad
+    if numberPadSidebar.isHidden != hideNumberPad { numberPadSidebar.isHidden = hideNumberPad }
   }
 
   func updateSymbolKeyFaces() {

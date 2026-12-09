@@ -251,8 +251,10 @@ extension KeyboardViewController {
                          prediction: snapshot.isPrediction)
     // The Hanja list opens and closes while the syllable keeps composing, and Return chooses a Hanja only while it is open.
     if !inputScheme.isJapanese && koreanHanjaListOpen != wasKoreanHanjaListOpen { updateReturnKey() }
+    let panelWasOpen = candidatePanel != nil
     refreshCandidatePanelAnnotations()
-    updateSpellingStrip()
+    // `updateCandidateStrip -> renderCandidateStrip` 刚刚完成顶栏拼音条同步；仅当面板开闭状态或布局发生变化时才重刷顶栏拼音条。
+    updateSpellingStrip(skipTopSpellingBarIfLayoutUnchanged: (candidatePanel != nil) == panelWasOpen)
     scheduleCandidateGlosses()
     if onlineCandidatesEnabled {
       onlineCandidates.refresh(allowed: hasFullAccess && hasComposition && !isInLocalMode)
@@ -427,12 +429,21 @@ extension KeyboardViewController {
     // it was showing no longer describes anything.
     // A horizontal offset belongs to the previous matches, just like the page index.
     // Cancel deceleration as well so it cannot hide the new leading candidate.
-    pendingPreviousStripSnapshot = candidateTransitionAnimator.captureStripSnapshot(
-      buttons: candidateStrip.buttons,
-      pill: candidateSelectionPill,
-      selectedIndex: activeCandidateSelectionIndex,
-      in: candidateScrollView
-    )
+    // 仅当候选条先前可见且当前样式需要过渡残影时才捕获旧词块快照；首笔从工具栏切换或 `.none`/减弱动态效果时直接跳过。
+    if stripShowsCandidates,
+       CandidateStripTransitionAnimator.spec(
+         for: candidateTransitionStyle,
+         reduceMotion: UIAccessibility.isReduceMotionEnabled
+       ) != nil {
+      pendingPreviousStripSnapshot = candidateTransitionAnimator.captureStripSnapshot(
+        buttons: candidateStrip.buttons,
+        pill: candidateSelectionPill,
+        selectedIndex: activeCandidateSelectionIndex,
+        in: candidateScrollView
+      )
+    } else {
+      pendingPreviousStripSnapshot = nil
+    }
     if candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
@@ -518,34 +529,65 @@ extension KeyboardViewController {
     var topRowHeightChanged = false
     var expandVisibilityChanged = false
     var diagnosticVisibilityChanged = false
+    var preChipChromeChanged = false
     UIView.performWithoutAnimation {
-      exitLocalModeButton.isHidden = showsGlidePreview || !isInLocalMode
+      let hideExitLocal = showsGlidePreview || !isInLocalMode
+      if exitLocalModeButton.isHidden != hideExitLocal {
+        exitLocalModeButton.isHidden = hideExitLocal
+        preChipChromeChanged = true
+      }
+      let hanjaWasHidden = hanjaButton.isHidden
       updateHanjaButton()
+      if hanjaButton.isHidden != hanjaWasHidden { preChipChromeChanged = true }
+      let preeditWasHidden = preeditButton.isHidden
+      let preeditTitleBefore = preeditButton.configuration?.title
       updatePreeditButton()
-      // 先同步原生九键顶栏拼音行显隐/高度、右侧展开控件与提示标签显隐，再先把顶栏与候选行容器排到真实宽度，确保后续释义列宽与词块排版直接拿到最终视口宽度。
+      if preeditButton.isHidden != preeditWasHidden || preeditButton.configuration?.title != preeditTitleBefore {
+        preChipChromeChanged = true
+      }
+      let scrollWasHidden = candidateScrollView.isHidden
+      // 先同步原生九键顶栏拼音行显隐/高度、右侧展开控件与提示标签显隐，再按需将顶栏与候选行容器排到真实宽度，确保后续释义列宽与词块排版直接拿到最终视口宽度。
       topRowHeightChanged = updateNineKeyStripSpellingBar()
+      if candidateScrollView.isHidden != scrollWasHidden { preChipChromeChanged = true }
       expandVisibilityChanged = syncExpandControlVisibility()
-      diagnosticLabel.text = showsGlidePreview ? nil : visibleDiagnostic
-      diagnosticLabel.accessibilityLabel = showsGlidePreview ? nil : visibleDiagnostic.map { "提示：\($0)" }
+      let targetDiagnostic = showsGlidePreview ? nil : visibleDiagnostic
+      if diagnosticLabel.text != targetDiagnostic {
+        diagnosticLabel.text = targetDiagnostic
+        diagnosticLabel.accessibilityLabel = targetDiagnostic.map { "提示：\($0)" }
+      }
       let hideDiagnostic = showsGlidePreview || visibleDiagnostic == nil
       if diagnosticLabel.isHidden != hideDiagnostic {
         diagnosticLabel.isHidden = hideDiagnostic
         diagnosticVisibilityChanged = true
       }
-      if showsCandidates {
+      let needsPreChipContainerLayout = stripBecameVisible
+        || topRowHeightChanged
+        || expandVisibilityChanged
+        || diagnosticVisibilityChanged
+        || preChipChromeChanged
+        || (compositionContainer.map { $0.bounds.width <= 0 } ?? false)
+        || (candidateContent.map { $0.bounds.width <= 0 } ?? false)
+      if showsCandidates, needsPreChipContainerLayout {
+        var laidOutContainer = false
         if let container = compositionContainer {
           if container.bounds.width <= 0, let superview = container.superview, superview.bounds.width > 0 {
             superview.layoutIfNeeded()
           }
           if container.bounds.width > 0 {
             container.layoutIfNeeded()
+            laidOutContainer = true
           }
         }
-        if let content = candidateContent, content.bounds.width > 0 {
+        if let content = candidateContent, content.bounds.width > 0, !laidOutContainer {
           content.layoutIfNeeded()
         }
       }
     }
+    let containerChromeChanged = stripBecameVisible
+      || topRowHeightChanged
+      || expandVisibilityChanged
+      || diagnosticVisibilityChanged
+      || preChipChromeChanged
     // 邮箱后缀不分页：二十个全排在候选条上横向滚动，与 Android 一样。
     refreshDecorationWords()
     let page = showsGlidePreview
@@ -563,122 +605,128 @@ extension KeyboardViewController {
     if showsGlidePreview, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
+    var missingPronunciations: [String] = []
+    defer { if !showsGlidePreview, !missingPronunciations.isEmpty { requestCandidatePronunciations(missingPronunciations) } }
+    var updatedAnyChip = false
+    var visibilityChanged = false
+    let sizingEnabled = bilingualGlideEnabled && glideTypingArmed
+    let hasAlternatives = page.count > 1
+    let stackSpacing = candidateStack.spacing
     UIView.performWithoutAnimation {
       while candidateStrip.buttons.count < page.count {
         let index = candidateStrip.buttons.count
         candidateStrip.add(makeCandidateButton(index: index))
         candidateButtonInputs.append(nil)
       }
-    }
-    while candidateButtonInputs.count < candidateStrip.buttons.count { candidateButtonInputs.append(nil) }
-    var missingPronunciations: [String] = []
-    defer { if !showsGlidePreview, !missingPronunciations.isEmpty { requestCandidatePronunciations(missingPronunciations) } }
-    var updatedAnyChip = false
-    var visibilityChanged = false
-    for (offset, chip) in candidateStrip.buttons.enumerated() {
-      let hidden = offset >= page.count || (!showsGlidePreview && (expandedStripKeptOffsets.map { !$0.contains(offset) } ?? false))
-      if chip.isHidden != hidden { visibilityChanged = true }
-      UIView.performWithoutAnimation {
-        candidateStrip.setHidden(hidden, at: offset)
-      }
-      guard offset < page.count else {
-        candidateButtonInputs[offset] = nil
-        continue
-      }
-      defer {
-        UIView.performWithoutAnimation {
+      while candidateButtonInputs.count < candidateStrip.buttons.count { candidateButtonInputs.append(nil) }
+      for (offset, chip) in candidateStrip.buttons.enumerated() {
+        let hidden = offset >= page.count || (!showsGlidePreview && (expandedStripKeptOffsets.map { !$0.contains(offset) } ?? false))
+        if chip.isHidden != hidden {
+          visibilityChanged = true
+          candidateStrip.setHidden(hidden, at: offset)
+        }
+        guard offset < page.count else {
+          candidateButtonInputs[offset] = nil
+          continue
+        }
+        defer {
           CandidateStripSizing.apply(to: chip, word: page[offset], viewport: candidateScrollView,
-                                     enabled: bilingualGlideEnabled && glideTypingArmed, hasAlternatives: page.count > 1,
-                                     spacing: candidateStack.spacing)
+                                     enabled: sizingEnabled, hasAlternatives: hasAlternatives,
+                                     spacing: stackSpacing)
         }
-      }
-      if showsGlidePreview {
-        // 滑行实时预览直接复用正式候选栏词块样式与胶囊高亮；`source: -2` 用于区分预览态与抬手后的正式候选，确保交接后无障碍标签和注释完整更新。
+        if showsGlidePreview {
+          // 滑行实时预览直接复用正式候选栏词块样式与胶囊高亮；`source: -2` 用于区分预览态与抬手后的正式候选，确保交接后无障碍标签和注释完整更新。
+          let inputs = CandidateButtonInputs(
+            candidate: page[offset], hint: "", hintSpoken: nil, reading: nil, glosses: [], pronunciation: nil, markers: [],
+            number: offset + 1, selected: offset == 0, converting: false, aiPlaceholder: false, source: -2, confidentCorrection: false,
+            styleRevision: candidateButtonStyleRevision)
+          if candidateButtonInputs[offset] != inputs {
+            updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: offset == 0, converting: false, source: -1, skin: skin)
+            chip.accessibilityLabel = "滑行预览候选 \(offset + 1)：\(page[offset])"
+            candidateButtonInputs[offset] = inputs
+            updatedAnyChip = true
+          }
+          continue
+        }
+        if !visibleEmailSuffixes.isEmpty {
+          // 样式与英文建议的词块相同，只是读作邮箱后缀。
+          let isSelectedEmail = (selectedOffset ?? 0) == offset
+          let inputs = CandidateButtonInputs(
+            candidate: page[offset], hint: "", hintSpoken: nil, reading: nil, glosses: [], pronunciation: nil, markers: [],
+            number: offset + 1, selected: isSelectedEmail, converting: false, aiPlaceholder: false, source: -1, confidentCorrection: false,
+            styleRevision: candidateButtonStyleRevision)
+          if candidateButtonInputs[offset] != inputs {
+            updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: isSelectedEmail, converting: false, source: -1, skin: skin)
+            chip.accessibilityLabel = "邮箱后缀 \(offset + 1)：\(page[offset])"
+            candidateButtonInputs[offset] = inputs
+            updatedAnyChip = true
+          }
+          continue
+        }
+        // A Korean Hanja's 훈음 goes on the first line under it rather than after it, so it is not read as part of the candidate.
+        let annotation = candidateAnnotation(at: offset)
+        let hint = typesKorean ? "" : annotation.text
+        let hintSpoken = readsChaizi ? annotation.accessibilityDescription : nil
+        let reading = typesKorean ? annotation.text : nil
+        let glosses = candidateGlosses(at: offset)
+        let pronunciation = candidatePronunciationLine(at: offset, missing: &missingPronunciations)
+        let markers = candidateMarkers(at: offset)
+        let aiPlaceholder = visibleCandidateSources.indices.contains(offset)
+          && (visibleCandidateSources[offset] == CandidateMarker.aiPendingSource
+            || visibleCandidateSources[offset] == CandidateMarker.cloudPendingSource)
+        let candidateSource = visibleCandidateSources.indices.contains(offset) ? visibleCandidateSources[offset] : -1
+        let confidentCorrection = visibleCandidateConfidentCorrections.indices.contains(offset)
+          && visibleCandidateConfidentCorrections[offset]
+        let isSelectedChip = (selectedOffset ?? 0) == offset
         let inputs = CandidateButtonInputs(
-          candidate: page[offset], hint: "", hintSpoken: nil, reading: nil, glosses: [], pronunciation: nil, markers: [],
-          number: offset + 1, selected: offset == 0, converting: false, aiPlaceholder: false, source: -2, confidentCorrection: false,
+          candidate: page[offset], hint: hint, hintSpoken: hintSpoken, reading: reading, glosses: glosses,
+          pronunciation: pronunciation,
+          markers: markers, number: offset + 1, selected: isSelectedChip, converting: japaneseConversionIndex == offset,
+          aiPlaceholder: aiPlaceholder, source: candidateSource, confidentCorrection: confidentCorrection,
           styleRevision: candidateButtonStyleRevision)
-        if candidateButtonInputs[offset] != inputs {
-          updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: offset == 0, converting: false, source: -1, skin: skin)
-          chip.accessibilityLabel = "滑行预览候选 \(offset + 1)：\(page[offset])"
-          candidateButtonInputs[offset] = inputs
-          updatedAnyChip = true
-        }
-        continue
+        guard candidateButtonInputs[offset] != inputs else { continue }
+        updateCandidateButton(
+          chip, candidate: page[offset], hint: hint, hintSpoken: hintSpoken, reading: reading,
+          glosses: glosses, pronunciation: pronunciation, markers: markers, number: offset + 1,
+          selected: isSelectedChip,
+          converting: japaneseConversionIndex == offset,
+          aiPlaceholder: aiPlaceholder, source: candidateSource, confidentCorrection: confidentCorrection,
+          skin: skin)
+        candidateButtonInputs[offset] = inputs
+        updatedAnyChip = true
       }
-      if !visibleEmailSuffixes.isEmpty {
-        // 样式与英文建议的词块相同，只是读作邮箱后缀。
-        let isSelectedEmail = (selectedOffset ?? 0) == offset
-        let inputs = CandidateButtonInputs(
-          candidate: page[offset], hint: "", hintSpoken: nil, reading: nil, glosses: [], pronunciation: nil, markers: [],
-          number: offset + 1, selected: isSelectedEmail, converting: false, aiPlaceholder: false, source: -1, confidentCorrection: false,
-          styleRevision: candidateButtonStyleRevision)
-        if candidateButtonInputs[offset] != inputs {
-          updateCandidateButton(chip, candidate: page[offset], hint: "", glosses: [], number: offset + 1, selected: isSelectedEmail, converting: false, source: -1, skin: skin)
-          chip.accessibilityLabel = "邮箱后缀 \(offset + 1)：\(page[offset])"
-          candidateButtonInputs[offset] = inputs
-          updatedAnyChip = true
-        }
-        continue
-      }
-      // A Korean Hanja's 훈음 goes on the first line under it rather than after it, so it is not read as part of the candidate.
-      let annotation = candidateAnnotation(at: offset)
-      let hint = typesKorean ? "" : annotation.text
-      let hintSpoken = readsChaizi ? annotation.accessibilityDescription : nil
-      let reading = typesKorean ? annotation.text : nil
-      let glosses = candidateGlosses(at: offset)
-      let pronunciation = candidatePronunciationLine(at: offset, missing: &missingPronunciations)
-      let markers = candidateMarkers(at: offset)
-      let aiPlaceholder = visibleCandidateSources.indices.contains(offset)
-        && (visibleCandidateSources[offset] == CandidateMarker.aiPendingSource
-          || visibleCandidateSources[offset] == CandidateMarker.cloudPendingSource)
-      let candidateSource = visibleCandidateSources.indices.contains(offset) ? visibleCandidateSources[offset] : -1
-      let confidentCorrection = visibleCandidateConfidentCorrections.indices.contains(offset)
-        && visibleCandidateConfidentCorrections[offset]
-      let isSelectedChip = (selectedOffset ?? 0) == offset
-      let inputs = CandidateButtonInputs(
-        candidate: page[offset], hint: hint, hintSpoken: hintSpoken, reading: reading, glosses: glosses,
-        pronunciation: pronunciation,
-        markers: markers, number: offset + 1, selected: isSelectedChip, converting: japaneseConversionIndex == offset,
-        aiPlaceholder: aiPlaceholder, source: candidateSource, confidentCorrection: confidentCorrection,
-        styleRevision: candidateButtonStyleRevision)
-      guard candidateButtonInputs[offset] != inputs else { continue }
-      updateCandidateButton(
-        chip, candidate: page[offset], hint: hint, hintSpoken: hintSpoken, reading: reading,
-        glosses: glosses, pronunciation: pronunciation, markers: markers, number: offset + 1,
-        selected: isSelectedChip,
-        converting: japaneseConversionIndex == offset,
-        aiPlaceholder: aiPlaceholder, source: candidateSource, confidentCorrection: confidentCorrection,
-        skin: skin)
-      candidateButtonInputs[offset] = inputs
-      updatedAnyChip = true
     }
     let selectionChanged = activeCandidateSelectionIndex != selectedOffset
     activeCandidateSelectionIndex = selectedOffset
     let selectionNeedsVisibleMarker = !(candidatePalette?.usesKeyboardStyle ?? true) || candidateSelectionConfig.style.showsMarker
     if (showsCandidates && !page.isEmpty)
-      || updatedAnyChip || visibilityChanged || selectionChanged || topRowHeightChanged
-      || expandVisibilityChanged || diagnosticVisibilityChanged || stripBecameVisible
+      || updatedAnyChip || visibilityChanged || selectionChanged || containerChromeChanged
       || (selectedOffset != nil && selectionNeedsVisibleMarker && candidateSelectionPill.isHidden) {
       UIView.performWithoutAnimation {
-        // 严格按「顶栏容器 -> 候选行栈 -> 滚动视口 -> 词块栈」自顶向下完成双拍几何收敛：
-        // 第一拍由 scrollView 根据新显隐的按钮更新 contentLayoutGuide 与 candidateStack 总宽，
-        // 第二拍让 candidateStack 在真实总宽下将所有词块容器与按钮一次性排到最终水平落点，
-        // 杜绝首拍采样到 `x = 0` 挤缩旧坐标、次拍再产生自左向右伪平移。
-        if let container = compositionContainer, container.bounds.width > 0 {
-          container.layoutIfNeeded()
-        }
-        if let content = candidateContent, content.bounds.width > 0 {
-          content.layoutIfNeeded()
+        // 若外层容器未变动且视口已有有效宽度，仅对滚动视口与词块栈做增量收敛，免去整条顶栏的重复全树求解；
+        // 首拍后若 `contentSize` 与 `candidateStack` 尚未对齐或按钮水平序未收敛，再自动补第二拍杜绝 `x = 0` 伪平移。
+        if containerChromeChanged || candidateScrollView.bounds.width <= 0 {
+          if let container = compositionContainer, container.bounds.width > 0 {
+            container.layoutIfNeeded()
+          } else if let content = candidateContent, content.bounds.width > 0 {
+            content.layoutIfNeeded()
+          }
         }
         if candidateScrollView.bounds.width > 0 {
           candidateScrollView.layoutIfNeeded()
         }
         candidateStack.layoutIfNeeded()
-        if candidateScrollView.bounds.width > 0 {
-          candidateScrollView.layoutIfNeeded()
+        let needsSecondPass = !page.isEmpty && (
+          candidateStack.bounds.width <= 0
+          || abs(candidateStack.bounds.width - candidateScrollView.contentSize.width) > 0.5
+          || !Self.areCandidateStripButtonsOrdered(candidateStrip.buttons, count: page.count, in: candidateScrollView)
+        )
+        if needsSecondPass {
+          if candidateScrollView.bounds.width > 0 {
+            candidateScrollView.layoutIfNeeded()
+          }
+          candidateStack.layoutIfNeeded()
         }
-        candidateStack.layoutIfNeeded()
       }
     }
     if candidateScrollView.bounds.width > 0 {
@@ -730,6 +778,28 @@ extension KeyboardViewController {
     candidateScrollView.isScrollEnabled = !showsGlidePreview && expandedStripKeptOffsets == nil
     if candidateCanvasSkin != nil { updateCandidateCanvasMetrics() }
     if !showsGlidePreview { refreshGlossCard() }
+  }
+
+  /// 检查当前页可见候选按钮是否已在滚动视口中按从左到右非重叠收敛，用于按需跳过冗余的第二拍同步布局。
+  private static func areCandidateStripButtonsOrdered(
+    _ buttons: [KeyboardKeyButton],
+    count: Int,
+    in scrollView: UIScrollView
+  ) -> Bool {
+    var previousMaxX: CGFloat = -.greatestFiniteMagnitude
+    var visibleCount = 0
+    for index in 0..<min(count, buttons.count) {
+      let button = buttons[index]
+      guard !button.isHidden else { continue }
+      let frame = button.convert(button.bounds, to: scrollView)
+      guard frame.width > 1, frame.height > 1 else { return false }
+      if visibleCount > 0 && frame.minX + 0.5 < previousMaxX {
+        return false
+      }
+      previousMaxX = frame.maxX
+      visibleCount += 1
+    }
+    return visibleCount > 0
   }
 
   /// 漢 shows while a Korean syllable composes, its list open or not, so a lone jamo is left to the Engine, which declines it, and the keyboard needs no jamo table. The tinted face says the list is open.

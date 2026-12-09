@@ -1302,6 +1302,162 @@ final class CandidateSelectionEffectTests: XCTestCase {
     controller.viewWillDisappear(false)
   }
 
+  /// 验证顶栏拼音条重复接收完全相同入参时保持幂等并复用按钮，切入实时预览或切选后能准确失效并同步状态。
+  func testNineKeyStripSpellingBarMemoizesIdenticalUpdatesAndInvalidatesAcrossPreview() throws {
+    let bar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "testTopSpellingBar",
+      itemIdentifierPrefix: "testSpelling_",
+      showsSeparators: true
+    )
+    bar.frame = CGRect(x: 0, y: 0, width: 390, height: 26)
+    let skin = KeyboardTheme.current
+    let items = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "ni", raw: "ni", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mi", raw: "mi", engineIndex: 1),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mh", raw: "mh", engineIndex: 2),
+    ]
+    bar.update(items: items, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    let firstButtons = descendants(bar.scrollView).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    XCTAssertEqual(firstButtons.map { $0.configuration?.title }, ["ni", "mi", "mh"])
+    XCTAssertEqual(bar.appliedSelectedIndex, 0)
+    XCTAssertTrue(firstButtons[0].isSelected)
+    XCTAssertFalse(firstButtons[1].isSelected)
+
+    // 完全相同入参二次刷新（模拟同帧重复调用）保持按钮实例与视觉状态完全一致。
+    bar.update(items: items, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    let secondButtons = descendants(bar.scrollView).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    XCTAssertEqual(secondButtons.count, firstButtons.count)
+    for (lhs, rhs) in zip(firstButtons, secondButtons) {
+      XCTAssertTrue(lhs === rhs)
+    }
+    XCTAssertEqual(bar.appliedSelectedIndex, 0)
+
+    // 切入实时预览态后切回相同拼音列表，缓存必须失效并恢复滚动条显示。
+    bar.showPreviewReading("ni'hao", skin: skin, palette: nil)
+    XCTAssertTrue(bar.scrollView.isHidden)
+    bar.update(items: items, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    XCTAssertFalse(bar.scrollView.isHidden)
+    XCTAssertEqual(bar.appliedSelectedIndex, 0)
+
+    // 切换选中项后只更新选中状态，所有按钮实例仍复用。
+    bar.update(items: items, selectedIndex: 1, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    XCTAssertEqual(bar.appliedSelectedIndex, 1)
+    XCTAssertFalse(firstButtons[0].isSelected)
+    XCTAssertTrue(firstButtons[1].isSelected)
+  }
+
+  /// 验证原生九键 `updateState` 在连续组字态下缓存按键状态，空态/数字模式往返后仍正确同步 `key1` 与「重输」键面，
+  /// 且原生九键渲染时跳过隐藏的经典侧栏拼音按钮构建、候选条词块顺序收敛正常。
+  func testIOSNativeNineKeyRenderHotPathSkipsClassicSideRailAndCachesKeyState() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let previousEnabled = InputSchemePreference.enabledSchemes
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      InputSchemePreference.enabledSchemes = previousEnabled
+      InputSchemePreference.scheme = previousScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+      }
+    }
+    enableAllInputSchemes()
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: savedStyle.twentySixKey, nineKey: .iosNative)
+    _ = InputSchemePreference.update { selection in
+      selection.enabled = ChineseInputScheme.allCases
+      selection.scheme = .nineKey
+    }
+    InputSchemePreference.scheme = .nineKey
+
+    let controller = KeyboardViewController()
+    controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    controller.loadViewIfNeeded()
+    let height = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: height)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    defer { controller.viewWillDisappear(false) }
+
+    let nineKey = try XCTUnwrap(controller.iosNativeNineKeyView)
+    XCTAssertFalse(nineKey.isHidden)
+    let key1Button = try XCTUnwrap(descendants(nineKey).first {
+      $0.accessibilityIdentifier == "iosNativeNineKey1"
+    } as? UIButton)
+    let clearButton = try XCTUnwrap(descendants(nineKey).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyMiddle"
+    } as? UIButton)
+    let attributedText: (UIButton) -> String? = { button in
+      button.configuration?.attributedTitle.map { String($0.characters) }
+    }
+
+    // 输入 64（ni），验证顶部拼音条正常展示、隐藏的经典侧栏不新建按钮、候选词块按从左到右收敛排布。
+    for digit in [6, 4] {
+      let key = try XCTUnwrap(descendants(controller.view).first {
+        $0.accessibilityIdentifier == "iosNativeNineKey\(digit)" && !$0.isHidden
+      } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+    }
+
+    let visibleTopSpellings = descendants(controller.nativeNineKeyTopSpellingBar.scrollView)
+      .compactMap { $0 as? UIButton }
+      .filter { !$0.isHidden }
+    XCTAssertFalse(visibleTopSpellings.isEmpty, "原生九键顶部拼音条应正常显示候选拼音")
+    XCTAssertTrue(controller.spellingButtons.isEmpty, "原生九键激活时不应为隐藏的经典侧栏构造拼音按钮")
+    XCTAssertEqual(attributedText(key1Button), "分词")
+    XCTAssertEqual(attributedText(clearButton), "重输")
+    XCTAssertNil(clearButton.configuration?.image)
+
+    let visibleChips = controller.candidateStrip.buttons.filter { !$0.isHidden }
+    XCTAssertGreaterThanOrEqual(visibleChips.count, 2)
+    var prevMaxX: CGFloat = -.greatestFiniteMagnitude
+    for chip in visibleChips {
+      let frame = chip.convert(chip.bounds, to: controller.candidateScrollView)
+      XCTAssertGreaterThan(frame.width, 1)
+      XCTAssertGreaterThanOrEqual(frame.minX + 0.5, prevMaxX, "候选词块应按从左到右完成收敛排布")
+      prevMaxX = frame.maxX
+    }
+
+    // 连续同态刷新与退出组字、数字模式往返后仍保持键面准确同步。
+    nineKey.updateState(composing: true, spellings: ["ni", "mi"])
+    XCTAssertEqual(attributedText(key1Button), "分词")
+    XCTAssertEqual(attributedText(clearButton), "重输")
+
+    nineKey.updateState(composing: false, spellings: [])
+    XCTAssertEqual(attributedText(key1Button), ",。?!")
+    XCTAssertNil(attributedText(clearButton))
+    XCTAssertNotNil(clearButton.configuration?.image)
+
+    nineKey.setNumericMode(true)
+    XCTAssertEqual(attributedText(key1Button), "1")
+    nineKey.setNumericMode(false)
+    nineKey.updateState(composing: true, spellings: ["hao"])
+    XCTAssertEqual(attributedText(key1Button), "分词")
+    XCTAssertEqual(attributedText(clearButton), "重输")
+
+    // 切回标准九键样式后，侧栏拼音条仍按需正常构建并展示拼音按钮（不因原生九键优化受影响）。
+    controller.viewWillDisappear(false)
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.standard.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: savedStyle.twentySixKey, nineKey: .standard)
+    let classicController = KeyboardViewController()
+    classicController.loadViewIfNeeded()
+    classicController.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    classicController.viewWillAppear(false)
+    classicController.view.layoutIfNeeded()
+    defer { classicController.viewWillDisappear(false) }
+    for digit in [6, 4] {
+      let key = try XCTUnwrap(descendants(classicController.view).first {
+        $0.accessibilityIdentifier == "nineKey\(digit)" && !$0.isHidden
+      } as? UIButton)
+      key.sendActions(for: .primaryActionTriggered)
+    }
+    XCTAssertFalse(classicController.spellingButtons.filter { !$0.isHidden }.isEmpty, "经典九键仍应正常构建并显示侧栏拼音按钮")
+  }
+
   private func descendants(_ view: UIView) -> [UIView] {
     [view] + view.subviews.flatMap { descendants($0) }
   }

@@ -372,7 +372,7 @@ final class NineKeyStripSpellingBar: UIView {
   let scrollView = CandidateScrollView()
   var onSelect: ((Int) -> Void)?
 
-  private struct SelectedVisualStyle {
+  private struct SelectedVisualStyle: Equatable {
     let fill: UIColor
     let cornerRadius: CGFloat
     let borderWidth: CGFloat
@@ -396,6 +396,16 @@ final class NineKeyStripSpellingBar: UIView {
     }
   }
 
+  private struct AppliedButtonState: Equatable {
+    let title: String
+    let raw: String
+    let engineIndex: Int
+    let isSelected: Bool
+    let animatedCapsule: Bool
+    let selectedStyle: SelectedVisualStyle?
+    let regularTextColor: UIColor?
+  }
+
   private let itemIdentifierPrefix: String
   private let showsSeparators: Bool
   private let stack = UIStackView()
@@ -410,6 +420,10 @@ final class NineKeyStripSpellingBar: UIView {
   private var appliedItems: [NineKeySpellingCyclePolicy.DisplayedItem] = []
   private var appliedReadingPrefix: String?
   private var appliedSelectedStyle: SelectedVisualStyle?
+  private var appliedSeparatorColor: UIColor?
+  private var appliedRegularTextColor: UIColor?
+  private var appliedButtonStates: [AppliedButtonState?] = []
+  private var hasAppliedUpdate = false
   private(set) var appliedSelectedIndex: Int?
   private var capsuleAnimationGeneration: UInt64 = 0
   private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
@@ -554,6 +568,8 @@ final class NineKeyStripSpellingBar: UIView {
     super.traitCollectionDidChange(previousTraitCollection)
     guard traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection),
           let style = appliedSelectedStyle else { return }
+    hasAppliedUpdate = false
+    appliedButtonStates = Array(repeating: nil, count: buttons.count)
     applyBubbleLayerStyle(style, to: lockedPrefixBubbleView)
     syncLockedBubbleGeometry()
     if let selected = appliedSelectedIndex, buttons.indices.contains(selected), !buttons[selected].isHidden {
@@ -785,6 +801,7 @@ final class NineKeyStripSpellingBar: UIView {
     skin: KeyboardTheme,
     palette: CandidatePalette?
   ) {
+    hasAppliedUpdate = false
     cancelSelectionCapsuleAnimation()
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
     appliedReadingPrefix = nil
@@ -800,6 +817,7 @@ final class NineKeyStripSpellingBar: UIView {
 
   /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条。
   func clearPreviewReading() {
+    hasAppliedUpdate = false
     cancelSelectionCapsuleAnimation()
     appliedReadingPrefix = nil
     readingPrefixLabel.text = nil
@@ -820,7 +838,8 @@ final class NineKeyStripSpellingBar: UIView {
 
   /// 更新横向拼音按钮列表并同步当前皮肤/候选配色与候选词选中样式：
   /// - 左侧已选拼音合并气泡与右侧选中项 100% 同源复用 `CandidateSelectionRenderer`（支持圆角底色·按键/标识色、描边、下划线、文字颜色及桌面主题）；
-  /// - 切换选中项时浮层胶囊或下划线平滑弹簧跟随并自动滚入视口。
+  /// - 切换选中项时浮层胶囊或下划线平滑弹簧跟随并自动滚入视口；
+  /// - 对完整入参与单颗按钮状态做增量比对，同帧重复调用或连续未变笔段直接短路，避免无谓重建 `UIButton.Configuration` 与同步布局。
   func update(
     items: [NineKeySpellingCyclePolicy.DisplayedItem],
     selectedIndex: Int? = nil,
@@ -830,16 +849,13 @@ final class NineKeyStripSpellingBar: UIView {
     canvasLoaded: Bool,
     selectionConfig: CandidateSelectionConfiguration = .default
   ) {
-    if !previewLabel.isHidden { previewLabel.isHidden = true }
-    if scrollView.isHidden { scrollView.isHidden = false }
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
     let separatorColor: UIColor = usesDesktopPalette
       ? (palette?.border ?? skin.hairline)
       : skin.keyForeground.withAlphaComponent(0.20)
+    let regularTextColor: UIColor = usesDesktopPalette ? (palette?.text ?? skin.keyForeground) : skin.keyForeground
     let normalizedPrefix = (readingPrefix?.isEmpty == false) ? readingPrefix : nil
-    let previousPrefix = appliedReadingPrefix
-    appliedReadingPrefix = normalizedPrefix
-
+    let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
     let fontSize: CGFloat = showsSeparators ? 15 : 16
     let style = resolvedSelectedStyle(
       selectionConfig: selectionConfig,
@@ -847,7 +863,27 @@ final class NineKeyStripSpellingBar: UIView {
       palette: palette,
       fontSize: fontSize
     )
+    if hasAppliedUpdate
+      && previewLabel.isHidden
+      && !scrollView.isHidden
+      && appliedItems == items
+      && appliedSelectedIndex == validSelected
+      && appliedReadingPrefix == normalizedPrefix
+      && appliedSelectedStyle == style
+      && appliedSeparatorColor == separatorColor
+      && appliedRegularTextColor == regularTextColor {
+      return
+    }
+    if !previewLabel.isHidden { previewLabel.isHidden = true }
+    if scrollView.isHidden { scrollView.isHidden = false }
+    let previousPrefix = appliedReadingPrefix
+    let prefixChanged = previousPrefix != normalizedPrefix
+    let styleChanged = appliedSelectedStyle != style
+    appliedReadingPrefix = normalizedPrefix
     appliedSelectedStyle = style
+    appliedSeparatorColor = separatorColor
+    appliedRegularTextColor = regularTextColor
+    hasAppliedUpdate = true
 
     let regularFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
     let selectedFont = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
@@ -856,14 +892,18 @@ final class NineKeyStripSpellingBar: UIView {
       : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
 
     if let normalizedPrefix {
-      readingPrefixLabel.text = normalizedPrefix
-      readingPrefixLabel.font = selectedFont
-      readingPrefixLabel.textColor = style.foregroundColor
-      applyBubbleLayerStyle(style, to: lockedPrefixBubbleView)
-      readingPrefixDivider.backgroundColor = separatorColor
+      if prefixChanged || styleChanged || readingPrefixLabel.text != normalizedPrefix {
+        readingPrefixLabel.text = normalizedPrefix
+        readingPrefixLabel.font = selectedFont
+        readingPrefixLabel.textColor = style.foregroundColor
+        applyBubbleLayerStyle(style, to: lockedPrefixBubbleView)
+        readingPrefixDivider.backgroundColor = separatorColor
+      }
       setReadingPrefixVisible(true, hasItems: !items.isEmpty)
-      lockedPrefixBubbleView.layoutIfNeeded()
-      syncLockedBubbleGeometry()
+      if prefixChanged || styleChanged {
+        lockedPrefixBubbleView.layoutIfNeeded()
+        syncLockedBubbleGeometry()
+      }
       if window != nil, !UIAccessibility.isReduceMotionEnabled, previousPrefix != normalizedPrefix {
         if previousPrefix == nil {
           lockedPrefixBubbleView.alpha = 0
@@ -899,13 +939,12 @@ final class NineKeyStripSpellingBar: UIView {
       lockedPrefixBubbleView.layer.removeAllAnimations()
       lockedPrefixBubbleView.alpha = 1
       lockedPrefixBubbleView.transform = .identity
-      lockedPrefixUnderlineView.isHidden = true
-      readingPrefixLabel.text = nil
+      if !lockedPrefixUnderlineView.isHidden { lockedPrefixUnderlineView.isHidden = true }
+      if readingPrefixLabel.text != nil { readingPrefixLabel.text = nil }
       setReadingPrefixVisible(false, hasItems: !items.isEmpty)
     }
     let listChanged = appliedItems != items
     let previousSelected = appliedSelectedIndex
-    let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
     let selectionChanged = previousSelected != validSelected
     let previousCapsuleFrame: CGRect? = {
       if !selectionCapsuleView.isHidden {
@@ -925,6 +964,7 @@ final class NineKeyStripSpellingBar: UIView {
     appliedItems = items
     appliedSelectedIndex = validSelected
 
+    var createdAnyButton = false
     while buttons.count < items.count {
       if showsSeparators, !buttons.isEmpty {
         let separator = makeSeparatorView()
@@ -933,7 +973,12 @@ final class NineKeyStripSpellingBar: UIView {
       }
       let button = makeSpellingButton()
       buttons.append(button)
+      appliedButtonStates.append(nil)
       stack.addArrangedSubview(button)
+      createdAnyButton = true
+    }
+    while appliedButtonStates.count < buttons.count {
+      appliedButtonStates.append(nil)
     }
 
     let canAnimateCapsule = window != nil
@@ -942,15 +987,37 @@ final class NineKeyStripSpellingBar: UIView {
       && (!listChanged || previousCapsuleFrame != nil)
       && (style.showsContainerBox || style.usesUnderlineMarker)
 
+    var anyButtonOrVisibilityChanged = createdAnyButton
     UIView.performWithoutAnimation {
       for (index, button) in buttons.enumerated() {
         guard items.indices.contains(index) else {
-          if !button.isHidden { button.isHidden = true }
+          if !button.isHidden {
+            button.isHidden = true
+            anyButtonOrVisibilityChanged = true
+          }
+          appliedButtonStates[index] = nil
           continue
         }
         let item = items[index]
         let isSelected = index == validSelected
-        if button.isHidden { button.isHidden = false }
+        if button.isHidden {
+          button.isHidden = false
+          anyButtonOrVisibilityChanged = true
+        }
+        let targetState = AppliedButtonState(
+          title: item.title,
+          raw: item.raw,
+          engineIndex: item.engineIndex,
+          isSelected: isSelected,
+          animatedCapsule: isSelected && canAnimateCapsule,
+          selectedStyle: isSelected ? style : nil,
+          regularTextColor: isSelected ? nil : regularTextColor
+        )
+        if appliedButtonStates[index] == targetState {
+          continue
+        }
+        appliedButtonStates[index] = targetState
+        anyButtonOrVisibilityChanged = true
         var config = button.configuration ?? UIButton.Configuration.plain()
         config.title = item.title
         config.titleLineBreakMode = .byClipping
@@ -983,7 +1050,7 @@ final class NineKeyStripSpellingBar: UIView {
           config.background.cornerRadius = 0
           config.background.strokeWidth = 0
           config.background.strokeColor = nil
-          config.baseForegroundColor = usesDesktopPalette ? (palette?.text ?? skin.keyForeground) : skin.keyForeground
+          config.baseForegroundColor = regularTextColor
         }
         button.configuration = config
         button.isSelected = isSelected
@@ -1000,7 +1067,10 @@ final class NineKeyStripSpellingBar: UIView {
       if showsSeparators {
         for (sepIndex, separator) in separators.enumerated() {
           let visible = sepIndex + 1 < items.count
-          if separator.isHidden == visible { separator.isHidden = !visible }
+          if separator.isHidden == visible {
+            separator.isHidden = !visible
+            anyButtonOrVisibilityChanged = true
+          }
           if visible {
             separator.backgroundColor = separatorColor
             if !canAnimateCapsule {
@@ -1011,8 +1081,10 @@ final class NineKeyStripSpellingBar: UIView {
           }
         }
       }
-      stack.layoutIfNeeded()
-      scrollView.layoutIfNeeded()
+      if anyButtonOrVisibilityChanged || listChanged || selectionChanged || prefixChanged {
+        stack.layoutIfNeeded()
+        scrollView.layoutIfNeeded()
+      }
       if let validSelected,
          buttons.indices.contains(validSelected),
          !buttons[validSelected].isHidden,
@@ -1244,6 +1316,9 @@ final class NineKeyStripSpellingBar: UIView {
     on button: UIButton,
     style: SelectedVisualStyle
   ) {
+    if let index = buttons.firstIndex(where: { $0 === button }), appliedButtonStates.indices.contains(index) {
+      appliedButtonStates[index] = nil
+    }
     UIView.performWithoutAnimation {
       guard var config = button.configuration else { return }
       config.background.backgroundColor = style.fill
