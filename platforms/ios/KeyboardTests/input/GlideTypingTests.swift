@@ -108,6 +108,55 @@ final class GlideTypingTests: XCTestCase {
     // 连打中主动跨过整键距（如 g 中心 → h 中心 = 36pt = 1.2 倍键宽）依然可以顺滑切入滑行。
     XCTAssertTrue(GlideTyping.startsGlide(downKey: g, down: Self.center("g"), current: Self.center("h"), frames: frames, rapidTyping: true))
 
+    // 26 键沿行缝/纵缝滑行逃逸：离开按下键进入行缝且偏向他键、走够 0.85 倍键宽即可直接起滑，避免斜滑卡在 11pt 行缝里。
+    let w = GlideTyping.letters.firstIndex(of: "w")!
+    let e = GlideTyping.letters.firstIndex(of: "e")!
+    let wDown = CGPoint(x: frames[w].midX, y: frames[w].maxY - 2)
+    let rowGapUnderE = CGPoint(x: frames[e].midX, y: frames[w].maxY + 4) // 位于第一、二排行缝内（40..48），距 wDown 约 36.5pt = 1.22w
+    XCTAssertNil(GlideTyping.keyIndex(at: rowGapUnderE, in: frames))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: w, down: wDown, current: rowGapUnderE, frames: frames, thresholdCurve: .smoothDecay
+    ))
+    // 行缝中距按下点不足 0.85 倍键宽时仍拦下，防止点按微滑入缝误起滑。
+    let shortRowGap = CGPoint(x: frames[w].maxX + 3, y: frames[w].maxY + 4) // 距 wDown 约 18.9pt = 0.63w
+    XCTAssertNil(GlideTyping.keyIndex(at: shortRowGap, in: frames))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: w, down: wDown, current: shortRowGap, frames: frames, thresholdCurve: .smoothDecay
+    ))
+    // 划出 26 键字母区包围盒之外（顶部候选区或底部空格区），即使距离超过 0.85 倍键宽也不能借键缝逃逸起滑。
+    let aboveTopRow = CGPoint(x: frames[e].midX, y: frames[w].minY - 6)
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: w, down: wDown, current: aboveTopRow, frames: frames, thresholdCurve: .smoothDecay
+    ))
+    let z = GlideTyping.letters.firstIndex(of: "z")!
+    let x = GlideTyping.letters.firstIndex(of: "x")!
+    let belowBottomRow = CGPoint(x: frames[x].midX, y: frames[z].maxY + 6)
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: z, down: Self.center("z"), current: belowBottomRow, frames: frames, thresholdCurve: .smoothDecay
+    ))
+    // 竖直上滑进上方 u/i 纵缝时（复现真机 L091），开启角标纵滑保护仍不抢走角标手势；横向沿行缝滑出则允许起滑。
+    let j = GlideTyping.letters.firstIndex(of: "j")!
+    let u = GlideTyping.letters.firstIndex(of: "u")!
+    let jDown = CGPoint(x: frames[j].midX, y: frames[j].maxY - 6)
+    let verticalColGapAboveJ = CGPoint(x: frames[j].midX, y: frames[u].maxY - 4) // 位于 u/i 之间的 6pt 纵缝内，距 jDown 46pt = 1.53w
+    XCTAssertNil(GlideTyping.keyIndex(at: verticalColGapAboveJ, in: frames))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: j, down: jDown, current: verticalColGapAboveJ, frames: frames, allowsVerticalGlide: true, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: j, down: jDown, current: verticalColGapAboveJ, frames: frames, allowsVerticalGlide: false, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: w, down: wDown, current: rowGapUnderE, frames: frames, allowsVerticalGlide: false, thresholdCurve: .smoothDecay
+    ))
+    // 连打保护下键缝逃逸同样服从更高的连打距离与最短防抖时长。
+    let rapidRowGap = CGPoint(x: frames[w].maxX + 10, y: frames[w].maxY + 4) // 距 wDown 约 25.7pt = 0.86w（过 0.85w 但不及连打 0.95w）
+    XCTAssertNil(GlideTyping.keyIndex(at: rapidRowGap, in: frames))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: w, down: wDown, current: rapidRowGap, frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.03, thresholdCurve: .smoothDecay
+    ))
+
     // 26 键 4pt 键缝容差：覆盖相邻键 6pt 键缝，但不会吸附距离底排 8pt 的空格边缘触摸。
     XCTAssertEqual(GlideTyping.nearestKeyIndex(at: CGPoint(x: 31.5, y: 20), in: frames, maxGapPadding: GlideTyping.twentySixKeyGapPadding),
                    GlideTyping.letters.firstIndex(of: "q"))
