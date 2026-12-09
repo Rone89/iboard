@@ -952,7 +952,8 @@ final class CandidateStripTransitionAnimator {
         style: pill.appliedStyle
       )
     }()
-    let currentWordSnapshots = Self.captureWordSnapshots(
+    let resolvedSpec = Self.spec(for: style, reduceMotion: reduceMotion)
+    let currentWordSnapshots = resolvedSpec == nil ? [] : Self.captureWordSnapshots(
       buttons: buttons,
       in: scrollView,
       maxCount: words.count,
@@ -967,7 +968,7 @@ final class CandidateStripTransitionAnimator {
     lastSelectedIndex = resolvedSelectedIndex
     wasShowingStrip = true
 
-    guard let spec = Self.spec(for: style, reduceMotion: reduceMotion) else {
+    guard let spec = resolvedSpec else {
       clearActiveExitGhosts()
       activePillMorphTargetFrame = nil
       settleDeferredPillFrameIfNeeded(pill: selectionPill, targetFrame: currentPillFrame)
