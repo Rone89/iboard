@@ -487,6 +487,74 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
     XCTAssertTrue(previewLabel.isHidden, "结束滑行预览后应隐藏实时拼音预览标签")
   }
 
+  /// 滑行实时预览的首位拼音与滑行结束后顶栏首个候选拼音按钮在 X/Y 坐标与字号上精确对齐，不发生左偏回弹。
+  func testNativeNineKeyTopBarPreviewAlignsWithFirstSpellingButton() throws {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 414, height: 100))
+    let bar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "iosNativeNineKeyTopSpellingBar",
+      itemIdentifierPrefix: "nativeNineKeySpelling_",
+      showsSeparators: true
+    )
+    bar.frame = CGRect(x: 0, y: 20, width: 400, height: 26)
+    window.addSubview(bar)
+    defer { bar.removeFromSuperview() }
+
+    let skin = KeyboardTheme.current
+    let previewLabel = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
+    } as? UILabel)
+
+    // 1. 常规音节 `"wo"`：滑行预览标签的左沿与正式首个拼音按钮标题左沿应完全一致（误差 <= 0.5pt），字号与颜色一致。
+    bar.showPreviewReading("wo", skin: skin, palette: nil)
+    bar.layoutIfNeeded()
+    let previewWoFrame = previewLabel.convert(previewLabel.bounds, to: bar)
+    let previewFont = previewLabel.font
+
+    bar.update(
+      items: [
+        .init(title: "wo", raw: "wo", engineIndex: 0),
+        .init(title: "yo", raw: "yo", engineIndex: 1),
+      ],
+      selectedIndex: nil,
+      skin: skin,
+      palette: nil,
+      canvasLoaded: false
+    )
+    bar.layoutIfNeeded()
+    let firstButton = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "nativeNineKeySpelling_wo"
+    } as? UIButton)
+    let firstTitleLabel = try XCTUnwrap(firstButton.titleLabel)
+    let firstTitleFrame = firstTitleLabel.convert(firstTitleLabel.bounds, to: bar)
+
+    XCTAssertEqual(previewWoFrame.minX, firstTitleFrame.minX, accuracy: 0.5, "滑行预览首位拼音左沿应与滑行后首个拼音按钮文字精确对齐")
+    XCTAssertEqual(previewWoFrame.midY, firstTitleFrame.midY, accuracy: 1.0, "滑行预览与正式首位拼音垂直中线应保持一致")
+    XCTAssertEqual(previewFont?.pointSize ?? 0, firstTitleLabel.font.pointSize, accuracy: 0.01)
+
+    // 2. 单字母窄音节 `"a"`：命中按钮最小宽度 38pt 居中时，预览标签同样应居中对齐首位按钮标题中心。
+    bar.showPreviewReading("a", skin: skin, palette: nil)
+    bar.layoutIfNeeded()
+    let previewAFrame = previewLabel.convert(previewLabel.bounds, to: bar)
+
+    bar.update(
+      items: [
+        .init(title: "a", raw: "a", engineIndex: 0),
+        .init(title: "b", raw: "b", engineIndex: 1),
+      ],
+      selectedIndex: nil,
+      skin: skin,
+      palette: nil,
+      canvasLoaded: false
+    )
+    bar.layoutIfNeeded()
+    let firstAButton = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "nativeNineKeySpelling_a"
+    } as? UIButton)
+    let firstATitleLabel = try XCTUnwrap(firstAButton.titleLabel)
+    let firstATitleFrame = firstATitleLabel.convert(firstATitleLabel.bounds, to: bar)
+    XCTAssertEqual(previewAFrame.midX, firstATitleFrame.midX, accuracy: 0.5, "单字母滑行预览中心应与正式首个拼音按钮居中文字对齐")
+  }
+
   func testNineKeySingleBackspaceUndoesLastGlideStrokeCleanly() throws {
     let previousStyle = TouchKeyLayoutStyle.mirrored
     defer { TouchKeyLayoutStyle.mirrored = previousStyle }
