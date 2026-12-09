@@ -82,13 +82,26 @@ fn select_neural_pool(
         return picked;
     }
     let mut prefix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
+    let mut suffix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
+    let suffix_cap = (limit / 3).max(3);
     for idx in eligible {
-        let n_chars = candidates[idx].word.chars().count();
-        let prefix_len = n_chars.saturating_sub(2).max(2);
-        let prefix: String = candidates[idx].word.chars().take(prefix_len).collect();
-        let cnt = prefix_counts.entry(prefix).or_insert(0);
-        if *cnt < 2 && picked.len() < limit {
-            *cnt += 1;
+        let chars: Vec<char> = candidates[idx].word.chars().collect();
+        let n_chars = chars.len();
+        let prefix_len = n_chars.saturating_sub(2).max(2).min(n_chars);
+        let prefix: String = chars[..prefix_len].iter().collect();
+        let suffix_len = if n_chars >= 5 { 3 } else { 2 }.min(n_chars);
+        let suffix: String = chars[n_chars - suffix_len..].iter().collect();
+        let p_cnt = prefix_counts.get(&prefix).copied().unwrap_or(0);
+        let s_ok = if n_chars >= 4 {
+            suffix_counts.get(&suffix).copied().unwrap_or(0) < suffix_cap
+        } else {
+            true
+        };
+        if p_cnt < 2 && s_ok && picked.len() < limit {
+            *prefix_counts.entry(prefix).or_insert(0) += 1;
+            if n_chars >= 4 {
+                *suffix_counts.entry(suffix).or_insert(0) += 1;
+            }
             picked.push(idx);
         } else {
             deferred.push(idx);
@@ -401,6 +414,33 @@ mod tests {
         assert!(
             pool.iter().any(|&idx| list[idx].word == "保底"),
             "单笔多样性选池应保住不同读音候选，实际池={:?}",
+            pool.iter().map(|&i| &list[i].word).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multi_stroke_pool_diversity_protects_distinct_suffixes() {
+        // 构造前 12 条均以前缀各异、但全部共享尾段「卖水果」的 6 字候选占满，第 13 条才是「去超市买水果」：
+        // 多笔选池应对长句同后缀设上限，确保「去超市买水果」进入 12 槽神经打分池而不吃池外尾罚。
+        let mut list = Vec::new();
+        let prefixes = [
+            "去表示", "如表示", "去超市", "如超市", "区表示", "去标识",
+            "入表示", "去便是", "取表示", "去潮湿", "区超市", "入超市",
+        ];
+        for (i, pref) in prefixes.iter().enumerate() {
+            list.push(cand(
+                &format!("{pref}卖水果"),
+                "qu'chao'shi'mai'shui'guo",
+                2.18,
+                -0.6 + i as f32 * 0.05,
+            ));
+        }
+        list.push(cand("去超市买水果", "qu'chao'shi'mai'shui'guo", 2.18, 0.35));
+        let pool = select_neural_pool(&list, true, MAX_RERANK_PATHS);
+        assert_eq!(pool.len(), MAX_RERANK_PATHS);
+        assert!(
+            pool.iter().any(|&idx| list[idx].word == "去超市买水果"),
+            "多笔后缀多样性保护应阻止单一错尾占满 12 槽，实际池={:?}",
             pool.iter().map(|&i| &list[i].word).collect::<Vec<_>>()
         );
     }

@@ -23,8 +23,10 @@ pub(super) const MAX_LATTICE_STROKES: usize = 6;
 const MAX_OPTIONS_PER_STROKE: usize = 12;
 /// 词网格每层 Viterbi 束宽。
 const LATTICE_BEAM_WIDTH: usize = 32;
-/// 单次跨 2–3 笔合词奖励系数（每多合并一笔给予的整词优势，抑制高频单字把真实跨笔整词拆散，同时不过度压制高频 1+2 短语）。
-const CROSS_SPAN_WHOLE_BONUS: f32 = 1.05;
+/// 单次跨 2–3 笔合词奖励系数（配合跨段归一化下界锚定，既保住高频/中频真实跨笔整词，又防止低频偶合词碾压高频多段短语）。
+const CROSS_SPAN_WHOLE_BONUS: f32 = 0.82;
+/// 跨段整词权重归一化的绝对封顶参考（再与构成单笔段最小 `max_w` 取 min，兼顾真实大库与微型单测的尺度不变性）。
+const CROSS_SPAN_WEIGHT_FLOOR: f64 = 220_000.0;
 /// 多词段拆分的边界代价（第 2 段起每多拆一个独立词段施加轻度代价，使真实跨笔整词稳定胜过同音单字拼接）。
 const SPAN_BREAK_COST: f32 = 0.42;
 /// 词网格内零 SQL 语境转移权重（静态 Bigram + Trigram + `.gram` + 个人转移）。
@@ -84,8 +86,28 @@ pub(super) fn build_stroke_segment(
         .map(|(r, (d, g, s))| (r, d, g, s))
         .collect();
     list.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
-    list.truncate(MAX_OPTIONS_PER_STROKE);
-    let options = list
+    // 第一轮对 3+ 音节组合选项设 4 槽上限，防止生僻多音节垃圾挤掉单字与双字词选项；不足 12 槽时由延后池补齐。
+    let mut kept: Vec<(String, String, f32, f32)> = Vec::with_capacity(MAX_OPTIONS_PER_STROKE);
+    let mut deferred: Vec<(String, String, f32, f32)> = Vec::new();
+    let mut long_syl_count = 0usize;
+    for item in list {
+        let syl_n = item.0.bytes().filter(|&b| b == b'\'').count() + 1;
+        if kept.len() < MAX_OPTIONS_PER_STROKE && (syl_n <= 2 || long_syl_count < 4) {
+            if syl_n >= 3 {
+                long_syl_count += 1;
+            }
+            kept.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    for item in deferred {
+        if kept.len() >= MAX_OPTIONS_PER_STROKE {
+            break;
+        }
+        kept.push(item);
+    }
+    let options = kept
         .into_iter()
         .map(|(reading, digits, geom_cost, _)| GlideStrokeOption {
             reading,
@@ -251,10 +273,12 @@ pub(super) fn decode_multi_stroke_lattice(
         return Vec::new();
     }
 
-    // 2) 单次批量查词：每个跨度读音取前 4 个高频真实词典词（同时保留同音高频字如「去/取」「很/跟」）。
-    let exact_map = dictionary.exact_rows_for_keys(&query_keys, 4);
+    // 2) 单次批量查词：每个跨度读音取前 6 个高频真实词典词（覆盖常见第 5–6 号同音单字与高频多音词）。
+    let exact_map = dictionary.exact_rows_for_keys(&query_keys, 6);
 
-    // 预计算每个跨度终点层 `(start, end)` 的最大权重与最小 `word_trie` 代价，用于同层归一化。
+    // 预计算每个跨度 `(start, end)` 的最大权重与最小 `word_trie` 代价；
+    // 对 `span_len >= 2` 的跨段整词层，用构成单笔段的参考下界锚定归一化基线，
+    // 防止仅含低频偶合词（如 `普遍是`/`卖水果`/`点阵`/`打底子`）的跨段自归一化为满分 `rel_freq = 0.0`。
     let mut layer_max_weight: HashMap<(usize, usize), f64> = HashMap::new();
     let mut layer_min_trie: HashMap<(usize, usize), f32> = HashMap::new();
     for i in 0..m {
@@ -278,6 +302,41 @@ pub(super) fn decode_multi_stroke_lattice(
                             *entry = tc;
                         }
                     }
+                }
+            }
+        }
+    }
+    let span_keys: Vec<(usize, usize)> = layer_max_weight
+        .keys()
+        .copied()
+        .filter(|&(s, e)| e - s >= 2)
+        .collect();
+    for (start, end) in span_keys {
+        let mut min_seg_w = f64::INFINITY;
+        let mut sum_seg_tc = 0.0f32;
+        let mut cnt_seg_tc = 0usize;
+        for j in start..end {
+            if let Some(&sw) = layer_max_weight.get(&(j, j + 1)) {
+                min_seg_w = min_seg_w.min(sw);
+            }
+            if let Some(&stc) = layer_min_trie.get(&(j, j + 1)) {
+                sum_seg_tc += stc;
+                cnt_seg_tc += 1;
+            }
+        }
+        if min_seg_w.is_finite() {
+            let floor_w = min_seg_w.min(CROSS_SPAN_WEIGHT_FLOOR);
+            if let Some(entry) = layer_max_weight.get_mut(&(start, end)) {
+                if floor_w > *entry {
+                    *entry = floor_w;
+                }
+            }
+        }
+        if cnt_seg_tc > 0 {
+            let ref_tc = sum_seg_tc / cnt_seg_tc as f32 + 0.38;
+            if let Some(entry) = layer_min_trie.get_mut(&(start, end)) {
+                if ref_tc < *entry {
+                    *entry = ref_tc;
                 }
             }
         }
@@ -361,26 +420,42 @@ pub(super) fn decode_multi_stroke_lattice(
                 };
                 let syl_n = row.key.bytes().filter(|&b| b == b'\'').count() + 1;
                 let collapsed_len = super::glide_lexicon::collapsed_digit_len(&edge.digits);
+                let long_single_competing = span_len == 1
+                    && syl_n >= 2
+                    && collapsed_len >= 6
+                    && seg_best_single_from_len[5].is_finite()
+                    && edge.geom_cost > seg_best_single_geom + 0.10;
                 let single_span_exceeds = span_len == 1
+                    && !long_single_competing
                     && collapsed_len >= 4
                     && edge.geom_cost + 0.05 < seg_best_single_from_len[collapsed_len.min(16)]
                     && edge.geom_cost <= seg_best_single_geom + 0.45;
-                let phrase_bonus = match syl_n {
-                    0 | 1 => 0.0,
-                    2 if span_len == 1 => {
-                        if single_span_exceeds {
-                            0.78
-                        } else {
-                            match collapsed_len {
-                                0..=3 => 0.10,
-                                4..=6 => 0.14,
-                                _ => 0.78,
+                // 单笔内若同折叠键长单音节纯几何已明显领先（如 `找 9426` 领先带隐藏重键的 `一般 94226` 达 0.32），
+                // 取消该多音节词的结构加分，防止单字在多笔整句里被同路径高频双字词反超。
+                let single_geom_dominant = span_len == 1
+                    && syl_n >= 2
+                    && !single_span_exceeds
+                    && edge.geom_cost > seg_best_single_geom + 0.15;
+                let phrase_bonus = if long_single_competing || single_geom_dominant {
+                    0.0
+                } else {
+                    match syl_n {
+                        0 | 1 => 0.0,
+                        2 if span_len == 1 => {
+                            if single_span_exceeds {
+                                0.78
+                            } else {
+                                match collapsed_len {
+                                    0..=3 => 0.10,
+                                    4..=6 => 0.14,
+                                    _ => 0.78,
+                                }
                             }
                         }
+                        2 => 0.85,
+                        3 => 0.92,
+                        _ => 1.15,
                     }
-                    2 => 0.85,
-                    3 => 1.08,
-                    _ => 1.24,
                 };
                 let personal_bonus = calibrator.map_or(0.0, |c| c.word_bonus(&row.value));
                 let edge_base =
@@ -590,5 +665,30 @@ mod tests {
         assert_eq!(seg.options[0].reading, "chi");
         assert!((seg.options[0].geom_cost - 0.4).abs() < 1e-5);
         assert_eq!(seg.options[1].reading, "ai");
+    }
+
+    #[test]
+    fn build_stroke_segment_caps_long_syllable_noise_to_preserve_short_options() {
+        // 模拟 10 条高排位 3 音节组合噪声试图占满 12 槽时，首轮 3+ 音节最多占 4 槽，确保 1–2 音节真词不被挤出窗口。
+        let mut items = Vec::new();
+        for i in 0..10 {
+            items.push((
+                format!("yi'de'f{i}"),
+                "9433336".to_string(),
+                1.10,
+                0.10 + i as f32 * 0.01,
+            ));
+        }
+        items.push(("zhen".to_string(), "9436".to_string(), 0.44, 0.50));
+        items.push(("yi'fen".to_string(), "94336".to_string(), 0.76, 0.55));
+        let seg = build_stroke_segment(items);
+        let readings: Vec<&str> = seg.options.iter().map(|o| o.reading.as_str()).collect();
+        assert!(readings.contains(&"zhen"), "单音节真词不应被 3 音节噪声挤出，实际={readings:?}");
+        assert!(readings.contains(&"yi'fen"), "双音节真词不应被 3 音节噪声挤出，实际={readings:?}");
+        let top6 = &readings[..6];
+        assert!(
+            top6.contains(&"zhen") && top6.contains(&"yi'fen"),
+            "1–2 音节真词应位于前 6 槽（供跨段边覆盖），实际前 6 槽={top6:?}"
+        );
     }
 }
