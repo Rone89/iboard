@@ -447,4 +447,123 @@ final class KeyPressFeedbackTests: XCTestCase {
     keyA.removeFromSuperview()
     keyS.removeFromSuperview()
   }
+
+  /// 自定义皮肤大圆角下，按压遮罩、径向微光、细边提亮、阴影路径与弹泡底座圆角均须与键帽一致，
+  /// 且在 `UIButton.Configuration`（原生九键圆角扁平皮肤）与 `SkinKeySurfaceView`（26 键或异形/特殊材质皮肤）间切换时不留脏状态。
+  func testCustomSkinPressLayersAndPreviewFootMatchButtonCornerGeometry() throws {
+    let defaults = KeyboardFeedbackPreference.defaults
+    let previousStyle = defaults.object(forKey: KeyboardFeedbackPreference.pressStyleKey)
+    defer {
+      if let previousStyle { defaults.set(previousStyle, forKey: KeyboardFeedbackPreference.pressStyleKey) }
+      else { defaults.removeObject(forKey: KeyboardFeedbackPreference.pressStyleKey) }
+    }
+    defaults.set(KeyboardPressStyle.glassGlow.rawValue, forKey: KeyboardFeedbackPreference.pressStyleKey)
+
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+    var config = UIButton.Configuration.plain()
+    config.cornerStyle = .fixed
+    config.background.backgroundColor = .white
+    config.background.cornerRadius = 20
+    let button = KeyboardKeyButton(configuration: config)
+    button.frame = CGRect(x: 20, y: 40, width: 74, height: 46)
+    button.animatesPressFeedback = false
+    button.setRestingShadow(color: UIColor.black.cgColor, opacity: 1, radius: 3, offset: CGSize(width: 0, height: 2))
+    window.addSubview(button)
+    button.layoutIfNeeded()
+    defer { button.removeFromSuperview() }
+
+    // 1. 单层 `UIButton.Configuration` 大圆角（20pt）：压暗层、微光层、细边层均走 `CALayer` 连续圆角而非 `UIBezierPath`。
+    button.isHighlighted = true
+    let shade = try XCTUnwrap(button.pressShadeLayerForTesting)
+    let glow = try XCTUnwrap(button.pressGlowLayerForTesting)
+    let rim = try XCTUnwrap(button.pressRimLayerForTesting)
+
+    XCTAssertNil(shade.path, "UIButton.Configuration 模式压暗层不应走 UIBezierPath，以免大圆角退化为半高胶囊")
+    XCTAssertNotNil(shade.backgroundColor)
+    XCTAssertEqual(shade.cornerRadius, 20, accuracy: 0.01)
+    XCTAssertEqual(shade.cornerCurve, .continuous)
+    XCTAssertEqual(shade.frame, button.bounds)
+
+    XCTAssertNil(glow.mask)
+    XCTAssertEqual(glow.cornerRadius, 20, accuracy: 0.01)
+    XCTAssertEqual(glow.cornerCurve, .continuous)
+    XCTAssertEqual(glow.frame, button.bounds)
+
+    XCTAssertNil(rim.path, "UIButton.Configuration 模式按压细边不应走 UIBezierPath，以免四角比键帽更圆而露白")
+    XCTAssertEqual(rim.cornerRadius, 20, accuracy: 0.01)
+    XCTAssertEqual(rim.cornerCurve, .continuous)
+    XCTAssertGreaterThan(rim.borderWidth, 0.5)
+    XCTAssertNotNil(rim.borderColor)
+    XCTAssertEqual(rim.frame, button.bounds)
+
+    // 大圆角阴影路径也应保持真实 20pt 圆角，不应在 `(14, 1)` 这类圆角外侧区间被 UIBezierPath 退化吞掉。
+    let shadowPath = try XCTUnwrap(button.layer.shadowPath)
+    XCTAssertTrue(
+      shadowPath.contains(CGPoint(x: 15, y: 2)),
+      "20pt 圆角在 74x46 按钮上 (15, 2) 仍在键帽内，阴影路径不应退化为 23pt 半高胶囊"
+    )
+    XCTAssertEqual(button.resolvedPressPreviewFootRadius, 20, accuracy: 0.01)
+
+    // 尺寸变更时，可见的微光与细边图层应随 `layoutSubviews` 同步更新尺寸。
+    button.frame = CGRect(x: 20, y: 40, width: 74, height: 34)
+    button.layoutIfNeeded()
+    XCTAssertEqual(shade.cornerRadius, 17, accuracy: 0.01)
+    XCTAssertEqual(glow.cornerRadius, 17, accuracy: 0.01)
+    XCTAssertEqual(rim.cornerRadius, 17, accuracy: 0.01)
+    button.isHighlighted = false
+
+    // 2. 切到 `SkinKeySurfaceView`（如 26 键自定义大圆角或异形皮肤）：压暗、微光遮罩与细边统一复用 `SkinKeySurfaceView.path`。
+    button.frame = CGRect(x: 20, y: 40, width: 74, height: 46)
+    var design = CustomKeyboardSkin.nativeBase()
+    design.cornerRadius = 18
+    design.keyShape = .rounded
+    design.keyMaterial = .glass
+    let surface = SkinKeySurfaceView()
+    surface.design = design
+    surface.fillColor = .white
+    var surfaceConfig = button.configuration ?? .plain()
+    surfaceConfig.background.customView = surface
+    surfaceConfig.background.backgroundColor = .clear
+    surfaceConfig.background.cornerRadius = 0
+    button.configuration = surfaceConfig
+    button.layoutIfNeeded()
+
+    XCTAssertEqual(button.resolvedPressPreviewFootRadius, 18, accuracy: 0.01, "SkinKeySurfaceView 模式弹泡底座应取自定义设计圆角而非 0")
+
+    button.isHighlighted = true
+    XCTAssertNotNil(shade.path)
+    XCTAssertNil(shade.backgroundColor)
+    XCTAssertEqual(shade.cornerRadius, 0, accuracy: 0.01)
+    let glowMask = try XCTUnwrap(glow.mask as? CAShapeLayer, "SkinKeySurfaceView 模式下微光层必须按同一条 SkinKeySurfaceView.path 裁切")
+    XCTAssertNotNil(glowMask.path)
+    XCTAssertNotNil(rim.path)
+    XCTAssertEqual(rim.borderWidth, 0, accuracy: 0.001)
+    XCTAssertGreaterThan(rim.lineWidth, 0.5)
+    button.isHighlighted = false
+
+    // 胶囊键形的弹泡底座圆角应取半高。
+    design.keyShape = .capsule
+    surface.design = design
+    XCTAssertEqual(button.resolvedPressPreviewFootRadius, 23, accuracy: 0.01)
+
+    // 3. 切回 `UIButton.Configuration` 后，旧 `SkinKeySurfaceView` 的 path/mask/strokeColor 应彻底清空。
+    var restoredConfig = UIButton.Configuration.plain()
+    restoredConfig.cornerStyle = .fixed
+    restoredConfig.background.backgroundColor = .white
+    restoredConfig.background.cornerRadius = 16
+    button.configuration = restoredConfig
+    button.layoutIfNeeded()
+
+    button.isHighlighted = true
+    XCTAssertNil(shade.path)
+    XCTAssertNotNil(shade.backgroundColor)
+    XCTAssertEqual(shade.cornerRadius, 16, accuracy: 0.01)
+    XCTAssertNil(glow.mask)
+    XCTAssertEqual(glow.cornerRadius, 16, accuracy: 0.01)
+    XCTAssertNil(rim.path)
+    XCTAssertNil(rim.strokeColor)
+    XCTAssertEqual(rim.borderWidth, 0.85, accuracy: 0.01)
+    XCTAssertEqual(rim.cornerRadius, 16, accuracy: 0.01)
+    button.isHighlighted = false
+  }
 }

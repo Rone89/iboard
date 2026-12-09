@@ -121,9 +121,39 @@ final class KeyboardKeyButton: UIButton {
     var offset: CGSize
   }
 
+  /// 供单元测试校验按压遮罩、径向内高光与细边提亮图层的几何状态。
+  var pressShadeLayerForTesting: CAShapeLayer? { pressShade }
+  var pressGlowLayerForTesting: CAGradientLayer? { pressGlowLayer }
+  var pressRimLayerForTesting: CAShapeLayer? { pressRimLayer }
+
+  /// 根据当前键帽外观解析按下放大预览气泡的底座圆角：自定义表面读取设计圆角（胶囊按半高），否则取 configuration 圆角。
+  var resolvedPressPreviewFootRadius: CGFloat {
+    if let surface = configuration?.background.customView as? SkinKeySurfaceView {
+      let design = surface.design.normalized
+      if (design.keyShape ?? .rounded) == .capsule {
+        return min(bounds.width, bounds.height) / 2
+      }
+      return max(CGFloat(design.cornerRadius) * surface.scale, 0)
+    }
+    return configuration?.background.cornerRadius ?? KeyPressPreviewView.bottomRadius
+  }
+
+  /// 生成与 `CALayer(.continuous)` 视觉一致的圆角投影路径：
+  /// UIKit 的 `UIBezierPath(roundedRect:cornerRadius:)` 在 `cornerRadius > min(w, h) * 0.32` 时会退化为半高胶囊，
+  /// 超过该阈值改用 `CGPath(roundedRect:cornerWidth:cornerHeight:transform:)` 保持真实圆角半径。
+  static func roundedKeyShadowPath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
+    guard rect.width > 0, rect.height > 0 else { return CGPath(rect: rect, transform: nil) }
+    let minSide = min(rect.width, rect.height)
+    let clamped = max(min(cornerRadius, minSide / 2), 0)
+    if clamped > minSide * 0.32 {
+      return CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil)
+    }
+    return UIBezierPath(roundedRect: rect, cornerRadius: clamped).cgPath
+  }
+
   /// 按住时叠在按键底色上的黑色/白色压暗提亮层。它是按钮的子图层，不属于 configuration 的背景，所以逐键改写背景的皮肤处理（`applyKeyboardSkin`）不会把它丢掉。
   private var pressShade: CAShapeLayer?
-  private var appliedPressShadeBounds = CGRect.zero
+  private var appliedPressShadeRect = CGRect.zero
   private var appliedPressShadeRadius: CGFloat = -1
   /// 「玻璃微光」/「果冻弹润」/「空格轨道板」按需懒加载的径向内高光与细边提亮层（零常驻 Metal 纹理，用完归零透明度）。
   private var pressGlowLayer: CAGradientLayer?
@@ -453,6 +483,14 @@ final class KeyboardKeyButton: UIButton {
     layer.add(radiusAnim, forKey: "msime.shadowRadius")
   }
 
+  private var resolvedPressRimColor: CGColor {
+    let isDarkSurface = pressShadeFillColor == .white
+    let accent = KeyboardTheme.current.accent.resolvedColor(with: traitCollection)
+    return (isDarkSurface
+      ? UIColor.white.withAlphaComponent(0.65)
+      : accent.withAlphaComponent(0.42)).cgColor
+  }
+
   private func setPressGlow(_ glowOpacity: CGFloat, rimOpacity: CGFloat, duration: TimeInterval) {
     let wantsGlow = glowOpacity > 0.001 && hasVisibleFill
     let wantsRim = rimOpacity > 0.001 && hasVisibleFill
@@ -461,6 +499,7 @@ final class KeyboardKeyButton: UIButton {
     guard wantsGlow || wantsRim || hasGlow || hasRim else { return }
 
     let isDarkSurface = pressShadeFillColor == .white
+    var needsGeometryLayout = false
     if wantsGlow || hasGlow {
       let glow = pressGlowLayer ?? {
         let g = CAGradientLayer()
@@ -487,7 +526,7 @@ final class KeyboardKeyButton: UIButton {
         glow.startPoint = CGPoint(x: centerX, y: 0.36)
         glow.endPoint = CGPoint(x: centerX + 0.68, y: 1.18)
         if layer.sublayers?.last !== glow { layer.addSublayer(glow) }
-        layoutPressGlowAndRim()
+        needsGeometryLayout = true
       }
       CATransaction.begin()
       if duration == 0 {
@@ -504,18 +543,13 @@ final class KeyboardKeyButton: UIButton {
       let rim = pressRimLayer ?? {
         let r = CAShapeLayer()
         r.fillColor = nil
-        r.lineWidth = 0.85
         r.opacity = 0
         pressRimLayer = r
         return r
       }()
       if wantsRim {
-        let accent = KeyboardTheme.current.accent.resolvedColor(with: traitCollection)
-        rim.strokeColor = (isDarkSurface
-          ? UIColor.white.withAlphaComponent(0.65)
-          : accent.withAlphaComponent(0.42)).cgColor
         if layer.sublayers?.last !== rim { layer.addSublayer(rim) }
-        layoutPressGlowAndRim()
+        needsGeometryLayout = true
       }
       CATransaction.begin()
       if duration == 0 {
@@ -526,6 +560,10 @@ final class KeyboardKeyButton: UIButton {
       CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
       rim.opacity = wantsRim ? Float(rimOpacity) : 0
       CATransaction.commit()
+    }
+
+    if needsGeometryLayout {
+      layoutPressGlowAndRim()
     }
   }
 
@@ -546,25 +584,27 @@ final class KeyboardKeyButton: UIButton {
       let radius = min(design.cornerRadius * surface.scale, min(face.width, face.height) / 2)
       let path = SkinKeySurfaceView.path(in: face, shape: shape, radius: radius).cgPath
       if let glow = pressGlowLayer {
-        if shape == .rounded || shape == .capsule {
-          glow.mask = nil
-          glow.frame = face
-          glow.cornerRadius = shape == .capsule ? min(face.width, face.height) / 2 : max(radius, 0)
-          glow.cornerCurve = .continuous
-          glow.masksToBounds = true
-        } else {
-          glow.frame = bounds
-          glow.cornerRadius = 0
-          glow.masksToBounds = false
-          let mask = pressGlowMaskLayer ?? CAShapeLayer()
-          mask.frame = bounds
-          mask.path = path
-          pressGlowMaskLayer = mask
-          glow.mask = mask
-        }
+        // 统一复用 `SkinKeySurfaceView.path` 裁切，确保大圆角与全部异形键帽的微光边缘与键面完全重合。
+        glow.frame = bounds
+        glow.cornerRadius = 0
+        glow.masksToBounds = false
+        let mask = pressGlowMaskLayer ?? {
+          let m = CAShapeLayer()
+          m.fillColor = UIColor.black.cgColor
+          pressGlowMaskLayer = m
+          return m
+        }()
+        mask.frame = bounds
+        mask.path = path
+        glow.mask = mask
       }
       if let rim = pressRimLayer {
         rim.frame = bounds
+        rim.cornerRadius = 0
+        rim.borderWidth = 0
+        rim.borderColor = nil
+        rim.lineWidth = 0.85
+        rim.strokeColor = resolvedPressRimColor
         rim.path = path
       }
     } else {
@@ -578,9 +618,15 @@ final class KeyboardKeyButton: UIButton {
         glow.masksToBounds = true
       }
       if let rim = pressRimLayer {
-        rim.frame = bounds
-        let rimRect = rect.insetBy(dx: 0.45, dy: 0.45)
-        rim.path = UIBezierPath(roundedRect: rimRect, cornerRadius: max(clamped - 0.45, 0)).cgPath
+        // 与 `UIButton.Configuration` 一致采用 `CALayer` 连续圆角描边，避免大圆角时 `UIBezierPath` 退化为半高胶囊导致四角错位。
+        rim.path = nil
+        rim.strokeColor = nil
+        rim.lineWidth = 0
+        rim.frame = rect
+        rim.cornerRadius = clamped
+        rim.cornerCurve = .continuous
+        rim.borderWidth = 0.85
+        rim.borderColor = resolvedPressRimColor
       }
     }
     CATransaction.commit()
@@ -656,14 +702,11 @@ final class KeyboardKeyButton: UIButton {
     guard value == 0 || hasVisibleFill else { return }
     let shade = pressShade ?? {
       let layer = CAShapeLayer()
-      layer.fillColor = pressShadeFillColor.cgColor
       layer.opacity = 0
       pressShade = layer
       return layer
     }()
     if value > 0 {
-      // 深浅色切换或换肤后按当前键帽亮度重算叠加色，保证深色半透明键帽按下提亮、浅色键帽按下压暗。
-      shade.fillColor = pressShadeFillColor.cgColor
       // 保持在背景和标题之上，UIKit 可能在上次按下之后又插入了它们。
       if layer.sublayers?.last !== shade { layer.addSublayer(shade) }
       layoutPressShade()
@@ -726,33 +769,43 @@ final class KeyboardKeyButton: UIButton {
     return color
   }
 
-  /// 按键底色的轮廓：皮肤设计自己的键形，或者 configuration 的圆角背景；尺寸与圆角未变时复用既有路径，避免每次按键重建 `UIBezierPath`。
+  /// 按键底色的轮廓：皮肤设计自己的键形，或者 configuration 的连续圆角背景；尺寸与圆角未变时复用既有几何配置，避免大圆角下 `UIBezierPath` 与键帽圆角分叉。
   private func layoutPressShade() {
     guard let shade = pressShade else { return }
     let background = configuration?.background
     let surface = background?.customView as? SkinKeySurfaceView
-    let radius = background?.cornerRadius ?? KeyboardTheme.current.cornerRadius
-    if surface == nil, shade.path != nil, appliedPressShadeBounds == bounds, appliedPressShadeRadius == radius {
-      return
-    }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    shade.frame = bounds
     let insets = background?.backgroundInsets ?? .zero
     let rect = bounds.inset(by: UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing))
+    // 深浅色切换或换肤后按当前键帽亮度重算叠加色，保证深色半透明键帽按下提亮、浅色键帽按下压暗。
+    let shadeColor = pressShadeFillColor.cgColor
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     if let surface {
       // 与 `SkinKeySurfaceView.draw` 填充的键面相同：按它的缩放内缩，再按凸起材质的厚度上移。
       let design = surface.design.normalized
       let depth: CGFloat = design.keyMaterial == .raised ? 3 * surface.scale : 0
       let face = rect.insetBy(dx: surface.scale, dy: surface.scale).inset(by: UIEdgeInsets(top: 0, left: 0, bottom: depth, right: 0))
+      shade.backgroundColor = nil
+      shade.cornerRadius = 0
+      shade.frame = bounds
+      shade.fillColor = shadeColor
       shade.path = SkinKeySurfaceView.path(in: face, shape: design.keyShape ?? .rounded, radius: design.cornerRadius * surface.scale).cgPath
-      appliedPressShadeBounds = .zero
+      appliedPressShadeRect = .zero
       appliedPressShadeRadius = -1
     } else {
-      let clamped = min(radius, min(rect.width, rect.height) / 2)
-      shade.path = UIBezierPath(roundedRect: rect, cornerRadius: max(clamped, 0)).cgPath
-      appliedPressShadeBounds = bounds
-      appliedPressShadeRadius = radius
+      let radius = background?.cornerRadius ?? KeyboardTheme.current.cornerRadius
+      let clamped = max(min(radius, min(rect.width, rect.height) / 2), 0)
+      // 与 `UIButton.Configuration` 一致采用 `CALayer` 连续圆角填充，避免大圆角时 `UIBezierPath` 退化为半高胶囊导致四角露白。
+      shade.path = nil
+      shade.fillColor = nil
+      shade.backgroundColor = shadeColor
+      if appliedPressShadeRect != rect || appliedPressShadeRadius != clamped {
+        shade.frame = rect
+        shade.cornerRadius = clamped
+        shade.cornerCurve = .continuous
+        appliedPressShadeRect = rect
+        appliedPressShadeRadius = clamped
+      }
     }
     CATransaction.commit()
   }
@@ -1404,7 +1457,7 @@ final class KeyboardKeyButton: UIButton {
     }
     // 取未经变换的 frame：按键可能已经缩放到一半。
     let key = superview?.convert(untransformedFrame, to: host) ?? convert(bounds, to: host)
-    let footRadius = configuration?.background.cornerRadius ?? KeyPressPreviewView.bottomRadius
+    let footRadius = resolvedPressPreviewFootRadius
     let pressStyle: KeyboardPressStyle = pressFeedback == .lokeyKey
       ? .crisp
       : KeyboardFeedbackPreference.pressStyle(in: Self.sharedFeedbackDefaults)
@@ -1549,13 +1602,17 @@ final class KeyboardKeyButton: UIButton {
     // 按钮尺寸和圆角不变时，候选更新引发的布局也不必重建路径。
     if layer.shadowOpacity > 0 {
       let radius = configuration?.background.cornerRadius ?? KeyboardTheme.current.cornerRadius
-      if appliedShadowBounds != bounds || appliedShadowRadius != radius || layer.shadowPath == nil {
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: radius).cgPath
+      let clamped = max(min(radius, min(bounds.width, bounds.height) / 2), 0)
+      if appliedShadowBounds != bounds || appliedShadowRadius != clamped || layer.shadowPath == nil {
+        layer.shadowPath = Self.roundedKeyShadowPath(in: bounds, cornerRadius: clamped)
         appliedShadowBounds = bounds
-        appliedShadowRadius = radius
+        appliedShadowRadius = clamped
       }
     }
     if let shade = pressShade, shade.opacity > 0 { layoutPressShade() }
+    if (pressGlowLayer?.opacity ?? 0) > 0 || (pressRimLayer?.opacity ?? 0) > 0 {
+      layoutPressGlowAndRim()
+    }
     guard let lines = titleLineCount else { return }
     if titleLabel?.numberOfLines != lines { titleLabel?.numberOfLines = lines }
   }
