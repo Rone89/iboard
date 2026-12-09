@@ -29,6 +29,11 @@ const CROSS_SPAN_WHOLE_BONUS: f32 = 0.82;
 const CROSS_SPAN_WEIGHT_FLOOR: f64 = 220_000.0;
 /// 多词段拆分的边界代价（第 2 段起每多拆一个独立词段施加轻度代价，使真实跨笔整词稳定胜过同音单字拼接）。
 const SPAN_BREAK_COST: f32 = 0.42;
+/// 单笔内同折叠路径借助隐藏重键把单字硬拆成双/多音节词时的几何护栏罚分：
+/// 当同一单笔内已有等长/更长合法单音节且纯几何领先 `> 0.15`（如 `找 9426` 领先 `一般 94226` 达 `0.32`）时，
+/// 防止超高频双字词凭神经 LM 逐字均值优势在多笔连滑中劫持干净单字路径，同时不阻挡语义优势压倒性的真实跨词整句（如「点一份外卖」）。
+const HIDDEN_REPEAT_OVER_SPLIT_PENALTY: f32 = 0.58;
+
 /// 词网格内零 SQL 语境转移权重（静态 Bigram + Trigram + `.gram` + 个人转移）。
 const LATTICE_CONTEXT_WEIGHT: f32 = 0.95;
 
@@ -420,46 +425,22 @@ pub(super) fn decode_multi_stroke_lattice(
                 };
                 let syl_n = row.key.bytes().filter(|&b| b == b'\'').count() + 1;
                 let collapsed_len = super::glide_lexicon::collapsed_digit_len(&edge.digits);
-                let long_single_competing = span_len == 1
-                    && syl_n >= 2
-                    && collapsed_len >= 6
-                    && seg_best_single_from_len[5].is_finite()
-                    && edge.geom_cost > seg_best_single_geom + 0.10;
-                let single_span_exceeds = span_len == 1
-                    && !long_single_competing
-                    && collapsed_len >= 4
-                    && edge.geom_cost + 0.05 < seg_best_single_from_len[collapsed_len.min(16)]
-                    && edge.geom_cost <= seg_best_single_geom + 0.45;
-                // 单笔内若同折叠键长单音节纯几何已明显领先（如 `找 9426` 领先带隐藏重键的 `一般 94226` 达 0.32），
-                // 取消该多音节词的结构加分，防止单字在多笔整句里被同路径高频双字词反超。
-                let single_geom_dominant = span_len == 1
-                    && syl_n >= 2
-                    && !single_span_exceeds
-                    && edge.geom_cost > seg_best_single_geom + 0.15;
-                let phrase_bonus = if long_single_competing || single_geom_dominant {
-                    0.0
-                } else {
-                    match syl_n {
-                        0 | 1 => 0.0,
-                        2 if span_len == 1 => {
-                            if single_span_exceeds {
-                                0.78
-                            } else {
-                                match collapsed_len {
-                                    0..=3 => 0.10,
-                                    4..=6 => 0.14,
-                                    _ => 0.78,
-                                }
-                            }
-                        }
-                        2 => 0.85,
-                        3 => 0.92,
-                        _ => 1.15,
-                    }
-                };
+                let (phrase_bonus, hidden_repeat_over_split_pen) = single_stroke_phrase_terms(
+                    span_len,
+                    syl_n,
+                    collapsed_len,
+                    edge.digits.len(),
+                    edge.geom_cost,
+                    seg_best_single_geom,
+                    &seg_best_single_from_len,
+                );
                 let personal_bonus = calibrator.map_or(0.0, |c| c.word_bonus(&row.value));
-                let edge_base =
-                    edge.geom_cost + rel_freq - phrase_bonus - whole_bonus - personal_bonus;
+                let edge_base = edge.geom_cost
+                    + rel_freq
+                    + hidden_repeat_over_split_pen
+                    - phrase_bonus
+                    - whole_bonus
+                    - personal_bonus;
                 edge_candidates.push((edge, row.value.as_str(), row.key.as_str(), row.weight, edge_base));
             }
         }
@@ -609,6 +590,65 @@ pub(super) fn decode_multi_stroke_lattice(
         .collect()
 }
 
+/// 计算单笔段内多音节边的 `(phrase_bonus, hidden_repeat_over_split_pen)`：
+/// - 若该单笔内已有等长/更长合法单音节且纯几何领先 `> 0.15`（`single_geom_dominant`），取消多音节结构加分；
+/// - 若该多音节边还借助隐藏重键（`collapsed_len < raw_digit_len`）把同一单字折叠路径拆长，再施加 `HIDDEN_REPEAT_OVER_SPLIT_PENALTY`；
+/// - 真正跨越更长折叠路径（无等长单音节解释，如 `9636 我们` 对 `936 问`）的多音节词保留完整加分且零罚分。
+fn single_stroke_phrase_terms(
+    span_len: usize,
+    syl_n: usize,
+    collapsed_len: usize,
+    raw_digit_len: usize,
+    edge_geom: f32,
+    seg_best_single_geom: f32,
+    seg_best_single_from_len: &[f32; 17],
+) -> (f32, f32) {
+    let long_single_competing = span_len == 1
+        && syl_n >= 2
+        && collapsed_len >= 6
+        && seg_best_single_from_len[5].is_finite()
+        && edge_geom > seg_best_single_geom + 0.10;
+    let single_span_exceeds = span_len == 1
+        && !long_single_competing
+        && collapsed_len >= 4
+        && edge_geom + 0.05 < seg_best_single_from_len[collapsed_len.min(16)]
+        && edge_geom <= seg_best_single_geom + 0.45;
+    let single_geom_dominant = span_len == 1
+        && syl_n >= 2
+        && !single_span_exceeds
+        && edge_geom > seg_best_single_geom + 0.15;
+    let hidden_repeat_pen = if single_geom_dominant
+        && collapsed_len < raw_digit_len
+        && seg_best_single_from_len[collapsed_len.min(16)] + 0.15 < edge_geom
+    {
+        HIDDEN_REPEAT_OVER_SPLIT_PENALTY
+    } else {
+        0.0
+    };
+    let phrase_bonus = if long_single_competing || single_geom_dominant {
+        0.0
+    } else {
+        match syl_n {
+            0 | 1 => 0.0,
+            2 if span_len == 1 => {
+                if single_span_exceeds {
+                    0.78
+                } else {
+                    match collapsed_len {
+                        0..=3 => 0.10,
+                        4..=6 => 0.14,
+                        _ => 0.78,
+                    }
+                }
+            }
+            2 => 0.85,
+            3 => 0.92,
+            _ => 1.15,
+        }
+    };
+    (phrase_bonus, hidden_repeat_pen)
+}
+
 fn prune_lattice_beam(list: &mut Vec<BeamPath>, width: usize) {
     list.sort_by(|a, b| {
         a.score
@@ -690,5 +730,32 @@ mod tests {
             top6.contains(&"zhen") && top6.contains(&"yi'fen"),
             "1–2 音节真词应位于前 6 槽（供跨段边覆盖），实际前 6 槽={top6:?}"
         );
+    }
+
+    #[test]
+    fn single_stroke_hidden_repeat_over_split_guard_penalizes_only_inferior_hidden_repeat() {
+        let mut from_len = [f32::INFINITY; 17];
+        // 模拟单笔 4 键单字（如 `zhao 9426`，折叠长 4、几何 0.40）
+        for slot in from_len.iter_mut().take(5) {
+            *slot = 0.40;
+        }
+        // 1) 同折叠路径 + 隐藏重键拆成双字词（如 `yi'ban 94226`，折叠长 4、原始长 5、几何 0.72）：取消加分并加过切罚分。
+        let (bonus_hr, pen_hr) = single_stroke_phrase_terms(1, 2, 4, 5, 0.72, 0.40, &from_len);
+        assert_eq!(bonus_hr, 0.0);
+        assert!((pen_hr - HIDDEN_REPEAT_OVER_SPLIT_PENALTY).abs() < 1e-5);
+
+        // 2) 无隐藏重键、真实跨越更长折叠路径的双字词（如 `wo'men 9636` 对 3 键单字 `wen 936`）：保留高加分且零罚分。
+        let mut from_len_3 = [f32::INFINITY; 17];
+        for slot in from_len_3.iter_mut().take(4) {
+            *slot = 0.50;
+        }
+        let (bonus_span, pen_span) = single_stroke_phrase_terms(1, 2, 4, 4, 0.70, 0.50, &from_len_3);
+        assert_eq!(bonus_span, 0.78);
+        assert_eq!(pen_span, 0.0);
+
+        // 3) 跨段整词边（span_len >= 2）不受单笔隐藏重键护栏影响。
+        let (bonus_cross, pen_cross) = single_stroke_phrase_terms(2, 2, 4, 5, 0.72, 0.40, &from_len);
+        assert_eq!(bonus_cross, 0.85);
+        assert_eq!(pen_cross, 0.0);
     }
 }
