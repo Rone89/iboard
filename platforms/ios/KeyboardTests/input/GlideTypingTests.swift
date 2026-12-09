@@ -597,6 +597,101 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertEqual(points.last?[2], (5_999 * 4.17).rounded())
   }
 
+  func testGeometryPreservingDownsamplingKeepsEndpointsCornersLoopsAndDwells() {
+    // 1) 不超过上限的笔画原样返回。
+    let short = Self.stroke("nihao")
+    XCTAssertLessThanOrEqual(short.count, GlideTyping.wirePointLimit)
+    XCTAssertEqual(GlideTyping.downsampledPreservingGeometry(short, frames: Self.frames), short)
+
+    // 2) 构造 480 点 240Hz 高密九键轨迹：起手小回环 + 尖角拐点 + 中段 100ms 静止停留 + 末键回环。
+    var highRate: [GlideTyping.Sample] = []
+    var t: Double = 0
+    func push(_ x: CGFloat, _ y: CGFloat, dt: Double = 4.0) {
+      highRate.append(GlideTyping.Sample(x: x, y: y, milliseconds: t))
+      t += dt
+    }
+    // 起手在 (100, 50) 附近画一个小回环
+    for step in 0..<40 {
+      let angle = CGFloat(step) / 40.0 * .pi * 2
+      push(100 + cos(angle) * 14, 50 + sin(angle) * 14)
+    }
+    // 直线滑到尖角 (300, 50)
+    for step in 1...120 {
+      let frac = CGFloat(step) / 120.0
+      push(100 + 200 * frac, 50)
+    }
+    // 在 (300, 50) 静止停留 100ms（25 帧 × 4ms）
+    for step in 0..<25 {
+      push(300 + CGFloat(step % 2) * 0.8, 50 + CGFloat((step + 1) % 2) * 0.6)
+    }
+    // 90° 拐向 (300, 170) 再折向 (120, 170)
+    for step in 1...120 {
+      push(300, 50 + 120 * CGFloat(step) / 120.0)
+    }
+    for step in 1...120 {
+      push(300 - 180 * CGFloat(step) / 120.0, 170)
+    }
+    // 末键 (120, 170) 画收尾小回环
+    for step in 0..<55 {
+      let angle = CGFloat(step) / 55.0 * .pi * 2
+      push(120 + cos(angle) * 16, 170 + sin(angle) * 16)
+    }
+    XCTAssertGreaterThan(highRate.count, 400)
+
+    let reduced = GlideTyping.downsampledPreservingGeometry(highRate, keyWidth: 96, keyHeight: 54)
+    XCTAssertLessThanOrEqual(reduced.count, GlideTyping.wirePointLimit)
+    XCTAssertGreaterThanOrEqual(reduced.count, 40)
+    XCTAssertEqual(reduced.first, highRate.first, "首采样必须严格保留")
+    XCTAssertEqual(reduced.last, highRate.last, "末采样必须严格保留")
+    for pair in zip(reduced, reduced.dropFirst()) {
+      XCTAssertGreaterThanOrEqual(pair.1.milliseconds, pair.0.milliseconds, "时间戳必须单调不倒退")
+    }
+    // 两个 90° 尖角顶点 (300, 50) 与 (300, 170) 必须近距离保留。
+    let nearCorner1 = reduced.contains { hypot($0.x - 300, $0.y - 50) <= 3.0 }
+    let nearCorner2 = reduced.contains { hypot($0.x - 300, $0.y - 170) <= 3.0 }
+    XCTAssertTrue(nearCorner1, "第一个 90° 拐点应被保形保留")
+    XCTAssertTrue(nearCorner2, "第二个 90° 拐点应被保形保留")
+    // 中段停留段在 (300, 50) 附近仍保持 >= 80ms 时间跨度。
+    let dwellCluster = reduced.filter { hypot($0.x - 300, $0.y - 50) <= 8.0 }
+    let dwellSpan = (dwellCluster.last?.milliseconds ?? 0) - (dwellCluster.first?.milliseconds ?? 0)
+    XCTAssertGreaterThanOrEqual(dwellSpan, 80, "静止停留段时长跨度不应被降采样抹平")
+    // 起手与末键回环邻域仍保有足够点表达往复弧长。
+    let startLoopPts = reduced.prefix { hypot($0.x - highRate[0].x, $0.y - highRate[0].y) <= 32 }
+    XCTAssertGreaterThanOrEqual(startLoopPts.count, 4, "起手回环点应保留")
+    let endLoopPts = reduced.reversed().prefix { hypot($0.x - highRate.last!.x, $0.y - highRate.last!.y) <= 34 }
+    XCTAssertGreaterThanOrEqual(endLoopPts.count, 4, "收尾回环点应保留")
+
+    // 3) 极端高频锯齿（顶点数超上限）也必须严格收敛至 `limit` 并保留首尾。
+    let zigzag = (0..<600).map { i in
+      GlideTyping.Sample(x: CGFloat(i) * 4, y: (i % 2 == 0) ? 0 : 80, milliseconds: Double(i) * 4)
+    }
+    let capped = GlideTyping.downsampledPreservingGeometry(zigzag, keyWidth: 30, keyHeight: 40, limit: 64)
+    XCTAssertEqual(capped.count, 64)
+    XCTAssertEqual(capped.first, zigzag.first)
+    XCTAssertEqual(capped.last, zigzag.last)
+  }
+
+  func testFastRequestFormattingPreservesSignAndFractionalZeroPadding() throws {
+    let samples = [
+      GlideTyping.Sample(x: -12.34, y: -0.04, milliseconds: 0),
+      GlideTyping.Sample(x: 0.06, y: 100.95, milliseconds: 15.6),
+    ]
+    let data = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames,
+      samples: samples,
+      readings: ["ni", "hao", "ma"],
+      readingScores: [-0.0042, 0.0500, 1.23456]
+    ))
+    let decoded = try decode(data)
+    let points = try XCTUnwrap(decoded["points"] as? [[Double]])
+    XCTAssertEqual(points, [[-12.3, 0.0, 0], [0.1, 101.0, 16]])
+    let scores = try XCTUnwrap(decoded["reading_scores"] as? [Double])
+    XCTAssertEqual(scores.count, 3)
+    XCTAssertEqual(scores[0], -0.0042, accuracy: 1e-6)
+    XCTAssertEqual(scores[1], 0.05, accuracy: 1e-6)
+    XCTAssertEqual(scores[2], 1.2346, accuracy: 1e-6)
+  }
+
   /// 轨迹视图的色带由 `SwipeTrailGeometry` 承担（几何断言在
   /// SwipeTrailGeometryTests）；这里只看视图的生命周期：有采样即算有轨迹，
   /// clear 后归零。

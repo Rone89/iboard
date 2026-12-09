@@ -1038,6 +1038,56 @@ enum ParsedGlideRequest {
     },
 }
 
+/// 零逐点堆分配的滑行采样点线协议反序列化包装：直接解析 `[x, y]` 或 `[x, y, ms]`，
+/// 替代 `Vec<Vec<f32>>` 在长滑行（300–1024 点）上的数百次小块堆分配；
+/// 若点长度不为 2/3 或包含非有限数/负时间戳则记为 `None`，交由上层保持原有 `invalid glide stroke` 报错语义。
+struct WireGlidePoint(Option<GlidePoint>);
+
+impl<'de> Deserialize<'de> for WireGlidePoint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PointVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PointVisitor {
+            type Value = WireGlidePoint;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [x, y] or [x, y, ms] glide point")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let Some(x) = seq.next_element::<f32>()? else {
+                    return Ok(WireGlidePoint(None));
+                };
+                let Some(y) = seq.next_element::<f32>()? else {
+                    return Ok(WireGlidePoint(None));
+                };
+                let third = seq.next_element::<f32>()?;
+                let mut extra = false;
+                while seq.next_element::<f32>()?.is_some() {
+                    extra = true;
+                }
+                if extra || !x.is_finite() || !y.is_finite() {
+                    return Ok(WireGlidePoint(None));
+                }
+                let time_ms = match third {
+                    None => None,
+                    Some(ms) if ms.is_finite() && ms >= 0.0 => Some(ms.min(u32::MAX as f32) as u32),
+                    Some(_) => return Ok(WireGlidePoint(None)),
+                };
+                Ok(WireGlidePoint(Some(GlidePoint { x, y, time_ms })))
+            }
+        }
+
+        deserializer.deserialize_seq(PointVisitor)
+    }
+}
+
 fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1045,7 +1095,7 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         keys: Vec<[f32; 2]>,
         key_width: f32,
         key_height: f32,
-        points: Vec<Vec<f32>>,
+        points: Vec<WireGlidePoint>,
         #[serde(default)]
         bilingual: bool,
         #[serde(default)]
@@ -1088,24 +1138,10 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
     if request.points.len() < 2 || request.points.len() > GLIDE_POINT_LIMIT {
         return Err("invalid glide stroke".into());
     }
-    let points = request
+    let points: Vec<GlidePoint> = request
         .points
-        .iter()
-        .map(|point| match *point.as_slice() {
-            [x, y] if x.is_finite() && y.is_finite() => Ok(GlidePoint {
-                x,
-                y,
-                time_ms: None,
-            }),
-            [x, y, ms] if x.is_finite() && y.is_finite() && ms.is_finite() && ms >= 0.0 => {
-                Ok(GlidePoint {
-                    x,
-                    y,
-                    time_ms: Some(ms.min(u32::MAX as f32) as u32),
-                })
-            }
-            _ => Err("invalid glide stroke".to_owned()),
-        })
+        .into_iter()
+        .map(|p| p.0.ok_or_else(|| "invalid glide stroke".to_owned()))
         .collect::<Result<Vec<_>, _>>()?;
     if request.readings.len() > 16
         || request.readings.iter().any(|reading| {

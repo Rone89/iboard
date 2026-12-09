@@ -1154,12 +1154,7 @@ impl ShuangpinDictionary {
         let extra = extra_context.unwrap_or("").trim();
         let has_context = !self.rescoring_context.is_empty() || !extra.is_empty();
         if !has_personal && !has_context {
-            return self
-                .database
-                .query_exact_keys_per_key(keys, 1)
-                .into_iter()
-                .filter_map(|(key, rows)| rows.first().map(|row| (key, row.weight)))
-                .collect();
+            return self.database.query_max_weights(keys);
         }
         let mut combined_context = String::new();
         if !self.rescoring_context.is_empty() {
@@ -1189,7 +1184,7 @@ impl ShuangpinDictionary {
         });
         let gram_config = crate::lattice::octagram::GramConfig::default();
         self.database
-            .query_exact_keys_per_key(keys, 3)
+            .query_top_rows_per_key(keys, 3)
             .into_iter()
             .filter_map(|(key, rows)| {
                 let mut best_weight = 0.0f64;

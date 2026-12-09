@@ -375,7 +375,7 @@ extension KeyboardViewController {
         }
         if canQuerySession, let request = GlideTyping.request(
           frames: frames,
-          samples: samples,
+          samples: GlideTyping.downsampledPreservingGeometry(samples, frames: frames),
           bilingual: false,
           readings: readings,
           readingScores: scores,
@@ -401,7 +401,7 @@ extension KeyboardViewController {
     // 拖动中的实时预览走只读 `"preview": true` 快速档（26 键预览不跑全词库双语扫描，九键紧凑 8×8 英文缓存 <0.5ms 可同步开启双语预览）。
     if canQuerySession, let request = GlideTyping.request(
       frames: frames,
-      samples: samples,
+      samples: GlideTyping.downsampledPreservingGeometry(samples, frames: frames),
       bilingual: inputScheme == .nineKey && bilingualGlideEnabled,
       preview: true,
       englishOnly: !isChineseMode,
@@ -654,11 +654,13 @@ extension KeyboardViewController {
     readings: [String] = [],
     readingScores: [Double] = []
   ) {
+    // 120Hz/240Hz 高密轨迹先经保形保时序降采样再序列化过 FFI，原始采样仍完整交给下方轨迹录制。
+    let wireSamples = GlideTyping.downsampledPreservingGeometry(samples, frames: frames)
     let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
     guard glideTypingArmed,
           let request = GlideTyping.request(
             frames: frames,
-            samples: samples,
+            samples: wireSamples,
             bilingual: (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters) && bilingualGlideEnabled,
             readings: readings,
             readingScores: readingScores,
@@ -770,7 +772,7 @@ extension KeyboardViewController {
     guard englishGlideArmed,
           let request = GlideTyping.request(
             frames: frames,
-            samples: samples,
+            samples: GlideTyping.downsampledPreservingGeometry(samples, frames: frames),
             preview: false,
             englishOnly: true,
             landscape: isLandscape,

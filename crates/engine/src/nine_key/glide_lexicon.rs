@@ -7,6 +7,7 @@
 //! 3. **跨数字串联合候选重排与简拼前缀降权**：把所有几何相近数字解释（如 `3494` 与 `34944`、`226634` 与 `22634`）的真实汉字候选
 //!    按 `geom_cost + word_freq_cost - phrase_bonus - context_bonus` 统一排序，杜绝低频次优词硬插排前与未滑简拼前缀（如 `2694` →「按照」）抢占首位。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -350,6 +351,7 @@ fn collect_nine_key_corner_anchors(samples: &[Sample]) -> Vec<(f32, f32)> {
 }
 
 /// 形状通道中未覆盖轨迹真实尖角锚点的附加罚分（键格半径 `0.86` 覆盖 24% 圆角切弯，严罚跳过异键拐点的短词）。
+#[cfg(test)]
 #[inline]
 fn uncovered_nine_key_corner_penalty(
     corner_anchors: &[(f32, f32)],
@@ -378,6 +380,7 @@ fn uncovered_nine_key_corner_penalty(
 }
 
 /// 计算候选词键位列表 `key_coords`（各向同性坐标）未覆盖停顿/减速锚点时的总附加罚分。
+#[cfg(test)]
 #[inline]
 pub(super) fn uncovered_nine_key_pause_penalty(
     anchors: &[NineKeyPauseAnchor],
@@ -1035,13 +1038,7 @@ pub(super) fn score_collapsed_path_dual(
 ) -> Option<f32> {
     let klen = keys.len();
     let tpl_len = if klen >= 3 {
-        let mut sum = 0.0f32;
-        for pair in keys.windows(2) {
-            let a = decoder.iso_centers[usize::from(pair[0])];
-            let b = decoder.iso_centers[usize::from(pair[1])];
-            sum += (b.0 - a.0).hypot(b.1 - a.1);
-        }
-        sum
+        shape_ctx.template_arc_len(keys)
     } else {
         0.0
     };
@@ -1274,6 +1271,121 @@ fn score_collapsed_path_dp_bounded(
     }
 }
 
+/// 同一 `(first, last)` 起止桶共享的平移与距离表缓存：
+/// 起止共模偏移 `(shift_x, shift_y)`、端点误差、锚点 8 键覆盖掩码以及各采样点到 8 个平移后键心的平方距离
+/// 在同桶上千条候选路径间完全不变，每桶仅预计算一次并连续驻留 L1 缓存，保持数学 100% 等价。
+struct BucketShapeCache {
+    first: u8,
+    last: u8,
+    shift_reg: f32,
+    endpoint_cost: f32,
+    shifted_centers: [(f32, f32); 8],
+    /// 平铺存储 `8 * n` 个键格平方距离（第 `k` 键占 `[k * n .. (k + 1) * n]`）。
+    shifted_dist_sq: Vec<f32>,
+    /// 每个停顿锚点对应的 8 键覆盖位掩码与未覆盖罚分。
+    pause_cover_masks: Vec<(u8, f32)>,
+    /// 每个尖角锚点对应的 8 键覆盖位掩码。
+    corner_cover_masks: Vec<u8>,
+}
+
+impl BucketShapeCache {
+    fn empty(sample_count: usize, pause_count: usize, corner_count: usize) -> Self {
+        Self {
+            first: u8::MAX,
+            last: u8::MAX,
+            shift_reg: 0.0,
+            endpoint_cost: 0.0,
+            shifted_centers: [(0.0, 0.0); 8],
+            shifted_dist_sq: vec![0.0; 8 * sample_count],
+            pause_cover_masks: Vec::with_capacity(pause_count),
+            corner_cover_masks: Vec::with_capacity(corner_count),
+        }
+    }
+
+    fn populate(&mut self, ctx: &ShapeContext, first: usize, last: usize) {
+        self.first = first as u8;
+        self.last = last as u8;
+        let n = ctx.stroke_cell_pts.len();
+        // 由起止点相对模板起止键的保守共模偏移估计瞬时拇指平移（仅在起止同向时取较小值，上限 ±0.24 键格），
+        // 同步作用于未触达检测、位置 DTW 与端点误差，使居中与错端路径零幻觉、偏心轨迹首笔即平移不变。
+        let (shift_x, shift_y) = if n > 0 {
+            let s0 = ctx.stroke_cell_pts[0];
+            let s1 = ctx.stroke_cell_pts[n - 1];
+            let c0 = ctx.cell_centers[first];
+            let c1 = ctx.cell_centers[last];
+            let (dx0, dy0) = (s0.0 - c0.0, s0.1 - c0.1);
+            let (dx1, dy1) = (s1.0 - c1.0, s1.1 - c1.1);
+            let sx = if dx0 * dx1 > 0.0 {
+                dx0.signum() * dx0.abs().min(dx1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            let sy = if dy0 * dy1 > 0.0 {
+                dy0.signum() * dy0.abs().min(dy1.abs()).min(0.24)
+            } else {
+                0.0
+            };
+            (sx, sy)
+        } else {
+            (0.0, 0.0)
+        };
+        let shift_iso_x = shift_x * ctx.iso_x;
+        let shift_iso_y = shift_y * ctx.iso_y;
+        self.shift_reg = (shift_x * shift_x + shift_y * shift_y) * 0.35;
+        for k in 0..8 {
+            let c = ctx.centers[k];
+            self.shifted_centers[k] = (c.0 + shift_iso_x, c.1 + shift_iso_y);
+        }
+        let sc = self.shifted_centers[first];
+        let ec = self.shifted_centers[last];
+        let start_d2 = (ctx.start_pt.0 - sc.0).powi(2) + (ctx.start_pt.1 - sc.1).powi(2);
+        let end_d2 = (ctx.end_pt.0 - ec.0).powi(2) + (ctx.end_pt.1 - ec.1).powi(2);
+        self.endpoint_cost = (start_d2 + end_d2) * 1.45;
+
+        if n > 0 {
+            for k in 0..8 {
+                let (cx, cy) = ctx.cell_centers[k];
+                let adj_cx = cx + shift_x;
+                let adj_cy = cy + shift_y;
+                let row = &mut self.shifted_dist_sq[k * n..(k + 1) * n];
+                for (dst, &(sx, sy)) in row.iter_mut().zip(ctx.stroke_cell_pts.iter()) {
+                    let dx = sx - adj_cx;
+                    let dy = sy - adj_cy;
+                    *dst = dx * dx + dy * dy;
+                }
+            }
+        }
+
+        self.pause_cover_masks.clear();
+        for anchor in &ctx.pause_anchors {
+            let mut mask = 0u8;
+            for k in 0..8 {
+                let (cx, cy) = self.shifted_centers[k];
+                if (cx - anchor.x).powi(2) + (cy - anchor.y).powi(2) <= PAUSE_ANCHOR_COVER_RADIUS_SQ
+                {
+                    mask |= 1u8 << k;
+                }
+            }
+            self.pause_cover_masks.push((mask, anchor.penalty));
+        }
+
+        const CORNER_COVER_R_SQ: f32 = 0.86 * 0.86;
+        self.corner_cover_masks.clear();
+        for &(ax, ay) in &ctx.corner_anchors {
+            let mut mask = 0u8;
+            for k in 0..8 {
+                let (cx, cy) = ctx.cell_centers[k];
+                let dx = (cx + shift_x) - ax;
+                let dy = (cy + shift_y) - ay;
+                if dx * dx + dy * dy <= CORNER_COVER_R_SQ {
+                    mask |= 1u8 << k;
+                }
+            }
+            self.corner_cover_masks.push(mask);
+        }
+    }
+}
+
 pub(super) struct ShapeContext {
     centers: [(f32, f32); 8],
     iso_x: f32,
@@ -1286,10 +1398,18 @@ pub(super) struct ShapeContext {
     end_pt: (f32, f32),
     pause_anchors: Vec<NineKeyPauseAnchor>,
     corner_anchors: Vec<(f32, f32)>,
-    /// 归一化键格坐标下的 8 键中心、采样点与各采样点局部拐角强度，用于按模板进度局部窗口校验内部键触达与圆角切弯区分。
+    /// 归一化键格坐标下的 8 键中心与采样点，用于按模板进度局部窗口校验内部键触达与圆角切弯区分。
     cell_centers: [(f32, f32); 8],
     stroke_cell_pts: Vec<(f32, f32)>,
-    stroke_turns: Vec<f32>,
+    /// 8×8 各向同性键心距查找表：替代高频路径循环中的 `f32::hypot` 调用。
+    iso_key_dist: [[f32; 8]; 8],
+    /// 8×8×8 模板三连键转角强度表（平移不变）：替代未触达检测中的向量长度与余弦计算。
+    key_turn: [[[f32; 8]; 8]; 8],
+    /// 按 `half_win` 预计算的每个中心采样点局部最大转角强度，使未触达检查 O(1) 读取。
+    window_max_turn: Vec<f32>,
+    half_win: usize,
+    /// 单线程同桶复用缓存（仅在 `ShapeContext` 局部生命周期内借用）。
+    bucket_cache: RefCell<BucketShapeCache>,
 }
 
 impl ShapeContext {
@@ -1337,6 +1457,52 @@ impl ShapeContext {
         let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) = resample_polyline(stroke_pts);
         let start_pt = *stroke_pts.first().unwrap_or(&(0.0, 0.0));
         let end_pt = *stroke_pts.last().unwrap_or(&(0.0, 0.0));
+        let mut iso_key_dist = [[0.0f32; 8]; 8];
+        for a in 0..8 {
+            for b in 0..8 {
+                let dx = centers[b].0 - centers[a].0;
+                let dy = centers[b].1 - centers[a].1;
+                iso_key_dist[a][b] = (dx * dx + dy * dy).sqrt();
+            }
+        }
+        let mut key_turn = [[[0.0f32; 8]; 8]; 8];
+        for prev in 0..8 {
+            for cur in 0..8 {
+                let ax = centers[cur].0 - centers[prev].0;
+                let ay = centers[cur].1 - centers[prev].1;
+                let al = iso_key_dist[prev][cur];
+                if al <= 1e-4 {
+                    continue;
+                }
+                for next in 0..8 {
+                    let bl = iso_key_dist[cur][next];
+                    if bl <= 1e-4 {
+                        continue;
+                    }
+                    let bx = centers[next].0 - centers[cur].0;
+                    let by = centers[next].1 - centers[cur].1;
+                    let cos = ((ax * bx + ay * by) / (al * bl)).clamp(-1.0, 1.0);
+                    key_turn[prev][cur][next] = ((1.0 - cos) * 0.5).clamp(0.0, 1.0);
+                }
+            }
+        }
+        let n = stroke_cell_pts.len();
+        let half_win = ((n as f32 * 0.22).ceil() as usize).max(3);
+        let mut window_max_turn = vec![0.0f32; n];
+        if n > 0 && !stroke_turns.is_empty() {
+            for (center_idx, slot) in window_max_turn.iter_mut().enumerate() {
+                let lo = center_idx.saturating_sub(half_win);
+                let hi = (center_idx + half_win).min(n - 1);
+                *slot = stroke_turns
+                    .get(lo..=hi)
+                    .map_or(0.0f32, |sl| sl.iter().copied().fold(0.0f32, f32::max));
+            }
+        }
+        let bucket_cache = RefCell::new(BucketShapeCache::empty(
+            n,
+            pause_anchors.len(),
+            corner_anchors.len(),
+        ));
         Self {
             centers,
             iso_x,
@@ -1351,134 +1517,154 @@ impl ShapeContext {
             corner_anchors,
             cell_centers,
             stroke_cell_pts,
-            stroke_turns,
+            iso_key_dist,
+            key_turn,
+            window_max_turn,
+            half_win,
+            bucket_cache,
         }
     }
 
+    /// 用预计算的 8×8 各向同性键距表 O(klen) 计算折叠路径模板弧长，避免高频 `f32::hypot`。
+    #[inline]
+    pub(super) fn template_arc_len(&self, keys: &[u8]) -> f32 {
+        let mut sum = 0.0f32;
+        for pair in keys.windows(2) {
+            sum += self.iso_key_dist[usize::from(pair[0])][usize::from(pair[1])];
+        }
+        sum
+    }
+
     fn score_keys(&self, keys: &[u8], is_preview: bool, max_cost: f32) -> Option<f32> {
-        if keys.len() < 3 || keys.len() > 16 {
+        let klen = keys.len();
+        if !(3..=16).contains(&klen) {
             return None;
         }
-        let n = self.stroke_cell_pts.len();
         let first = usize::from(keys[0]);
-        let last = usize::from(keys[keys.len() - 1]);
-        // 由起止点相对模板起止键的保守共模偏移估计瞬时拇指平移（仅在起止同向时取较小值，上限 ±0.24 键格），
-        // 同步作用于未触达检测、位置 DTW 与端点误差，使居中与错端路径零幻觉、偏心轨迹首笔即平移不变。
-        let (shift_x, shift_y) = if n > 0 {
-            let s0 = self.stroke_cell_pts[0];
-            let s1 = self.stroke_cell_pts[n - 1];
-            let c0 = self.cell_centers[first];
-            let c1 = self.cell_centers[last];
-            let (dx0, dy0) = (s0.0 - c0.0, s0.1 - c0.1);
-            let (dx1, dy1) = (s1.0 - c1.0, s1.1 - c1.1);
-            let sx = if dx0 * dx1 > 0.0 {
-                dx0.signum() * dx0.abs().min(dx1.abs()).min(0.24)
-            } else {
-                0.0
-            };
-            let sy = if dy0 * dy1 > 0.0 {
-                dy0.signum() * dy0.abs().min(dy1.abs()).min(0.24)
-            } else {
-                0.0
-            };
-            (sx, sy)
-        } else {
-            (0.0, 0.0)
-        };
-        let shift_iso_x = shift_x * self.iso_x;
-        let shift_iso_y = shift_y * self.iso_y;
-        let shift_reg = (shift_x * shift_x + shift_y * shift_y) * 0.35;
+        let last = usize::from(keys[klen - 1]);
+        let stroke_len = self.stroke_arc_len.max(0.5);
 
-        let mut coords = [(0.0f32, 0.0f32); 16];
-        for (i, &k) in keys.iter().enumerate() {
-            let c = self.centers[usize::from(k)];
-            coords[i] = (c.0 + shift_iso_x, c.1 + shift_iso_y);
+        // 先用 8×8 键距表 O(klen) 计算模板弧长与累计弧长；Chaikin 圆角只缩不长，
+        // 若锐角长度本身不足 `0.58 * stroke_len`，锐角与圆角两条通道必然双双越界，直接零开销剪枝。
+        let mut cum_arc = [0.0f32; 16];
+        let mut path_mask = 1u8 << first;
+        for i in 1..klen {
+            let prev = usize::from(keys[i - 1]);
+            let cur = usize::from(keys[i]);
+            path_mask |= 1u8 << cur;
+            cum_arc[i] = cum_arc[i - 1] + self.iso_key_dist[prev][cur];
         }
-        let key_coords = &coords[..keys.len()];
-        let pause_pen = uncovered_nine_key_pause_penalty(&self.pause_anchors, key_coords);
-        let corner_pen = uncovered_nine_key_corner_penalty(
-            &self.corner_anchors,
-            keys,
-            &self.cell_centers,
-            shift_x,
-            shift_y,
-        );
-        let base_floor =
-            SHAPE_BASE_BIAS + keys.len() as f32 * LEX_KEY_STEP_COST + pause_pen + corner_pen + shift_reg;
+        let tpl_len = cum_arc[klen - 1];
+        if tpl_len.max(0.5) / stroke_len < 0.58 {
+            return None;
+        }
+        // `tpl_len <= stroke_len` 时圆角弧长 `<= tpl_len <= stroke_len`，`arc_pen` 只增不减，构成双通道严格下界。
+        let min_arc_pen = if tpl_len <= stroke_len {
+            (tpl_len.max(0.5) / stroke_len).ln().abs() * SHAPE_ARC_RATIO_SCALE
+        } else {
+            0.0
+        };
+
+        let mut cache = self.bucket_cache.borrow_mut();
+        if cache.first != first as u8 || cache.last != last as u8 {
+            cache.populate(self, first, last);
+        }
+
+        let endpoint_cost = cache.endpoint_cost;
+        let shift_reg = cache.shift_reg;
+        let base_floor = SHAPE_BASE_BIAS
+            + klen as f32 * LEX_KEY_STEP_COST
+            + endpoint_cost
+            + shift_reg
+            + min_arc_pen;
         if base_floor >= max_cost {
             return None;
         }
+
+        // O(1) 位掩码统计未覆盖停顿锚点与尖角锚点罚分，再次无损早退后再进入内部键未触达扫描。
+        let mut pause_pen = 0.0f32;
+        for &(mask, pen) in &cache.pause_cover_masks {
+            if (path_mask & mask) == 0 {
+                pause_pen += pen;
+            }
+        }
+        let mut corner_pen = 0.0f32;
+        for &mask in &cache.corner_cover_masks {
+            if (path_mask & mask) == 0 {
+                corner_pen += 1.45;
+            }
+        }
+        let anchor_floor = base_floor + pause_pen + corner_pen;
+        if anchor_floor >= max_cost {
+            return None;
+        }
+
+        let n = self.stroke_cell_pts.len();
         let mut unvisited_pen = 0.0f32;
         if n > 0 {
-            let mut cum_arc = [0.0f32; 16];
-            for i in 1..keys.len() {
-                let a = key_coords[i - 1];
-                let b = key_coords[i];
-                cum_arc[i] = cum_arc[i - 1] + (b.0 - a.0).hypot(b.1 - a.1);
-            }
-            let total_arc = cum_arc[keys.len() - 1].max(1e-4);
-            let half_win = ((n as f32 * 0.22).ceil() as usize).max(3);
-            for i in 1..(keys.len() - 1) {
-                let center_idx =
-                    ((cum_arc[i] / total_arc) * (n - 1) as f32).round() as usize;
+            const BASE_THRESHOLD: f32 = 0.65;
+            const BASE_THRESHOLD_SQ: f32 = BASE_THRESHOLD * BASE_THRESHOLD;
+            let inv_total_arc = (n - 1) as f32 / tpl_len.max(1e-4);
+            let half_win = self.half_win;
+            let max_idx = n - 1;
+            for i in 1..(klen - 1) {
+                let center_idx = ((cum_arc[i] * inv_total_arc).round() as usize).min(max_idx);
                 let lo = center_idx.saturating_sub(half_win);
-                let hi = (center_idx + half_win).min(n - 1);
-                let (cx, cy) = self.cell_centers[usize::from(keys[i])];
-                let adj_cx = cx + shift_x;
-                let adj_cy = cy + shift_y;
-                let d = self.stroke_cell_pts[lo..=hi]
-                    .iter()
-                    .map(|&(sx, sy)| (sx - adj_cx).hypot(sy - adj_cy))
-                    .fold(f32::INFINITY, f32::min);
-                // 区分「真实圆角切弯」与「平直横滑幻觉邻键 / 180° 尖刺折返」：
-                // 只有当模板在该内部键确实存在非折返拐角且轨迹在局部窗口内发生了真实拐弯时，才温和放宽未触达门槛；
-                // 平直掠过（local_turn 极小）或 180° 折返仍严守 `0.65` 与 `18.0` 重罚。
-                let prev_pt = key_coords[i - 1];
-                let cur_pt = key_coords[i];
-                let next_pt = key_coords[i + 1];
-                let ax = cur_pt.0 - prev_pt.0;
-                let ay = cur_pt.1 - prev_pt.1;
-                let bx = next_pt.0 - cur_pt.0;
-                let by = next_pt.1 - cur_pt.1;
-                let al = ax.hypot(ay);
-                let bl = bx.hypot(by);
-                let tpl_turn = if al > 1e-4 && bl > 1e-4 {
-                    let cos = ((ax * bx + ay * by) / (al * bl)).clamp(-1.0, 1.0);
-                    ((1.0 - cos) * 0.5).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let local_turn = self
-                    .stroke_turns
-                    .get(lo..=hi)
-                    .map_or(0.0f32, |sl| sl.iter().copied().fold(0.0f32, f32::max));
+                let hi = (center_idx + half_win).min(max_idx);
+                let cur_k = usize::from(keys[i]);
+                let row = &cache.shifted_dist_sq[cur_k * n + lo..=cur_k * n + hi];
+                let mut min_d2 = f32::INFINITY;
+                for &d2 in row {
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+                // `threshold >= 0.65` 恒成立：平方距离未超 `0.65^2` 时必已触达，跳过开方与拐角放宽判定。
+                if min_d2 <= BASE_THRESHOLD_SQ {
+                    continue;
+                }
+                let prev_k = usize::from(keys[i - 1]);
+                let next_k = usize::from(keys[i + 1]);
+                let tpl_turn = self.key_turn[prev_k][cur_k][next_k];
+                let local_turn = self.window_max_turn[center_idx];
                 let is_rounded_corner =
                     (0.28..=0.88).contains(&tpl_turn) && local_turn >= 0.25;
                 let (threshold, weight) = if is_rounded_corner {
                     let relax = (0.30 * local_turn.min(0.85)).min(0.26);
-                    (0.65 + relax, 9.5)
+                    (BASE_THRESHOLD + relax, 9.5)
                 } else {
-                    (0.65, SHAPE_OUT_OF_KEY_WEIGHT)
+                    (BASE_THRESHOLD, SHAPE_OUT_OF_KEY_WEIGHT)
                 };
-                if d > threshold {
-                    let out = d - threshold;
+                if min_d2 > threshold * threshold {
+                    let out = min_d2.sqrt() - threshold;
                     unvisited_pen += out * out * weight;
-                    if base_floor + unvisited_pen >= max_cost {
+                    if anchor_floor + unvisited_pen >= max_cost {
                         return None;
                     }
                 }
             }
         }
+
         let extra_pen = pause_pen + corner_pen + unvisited_pen + shift_reg;
-        let min_possible = base_floor + unvisited_pen;
+        let min_possible = SHAPE_BASE_BIAS + klen as f32 * LEX_KEY_STEP_COST + extra_pen;
+        if min_possible + endpoint_cost + min_arc_pen >= max_cost {
+            return None;
+        }
+        let mut coords = [(0.0f32, 0.0f32); 16];
+        for (i, &k) in keys.iter().enumerate() {
+            coords[i] = cache.shifted_centers[usize::from(k)];
+        }
+        drop(cache);
+
+        let key_coords = &coords[..klen];
         let max_eval_cost = max_cost - extra_pen;
         let sharp = self
-            .eval_template(key_coords, keys.len(), 0.0, max_eval_cost)
+            .eval_template(key_coords, klen, 0.0, max_eval_cost, Some(tpl_len), endpoint_cost)
             .map(|c| c + extra_pen);
         let best_after_sharp = sharp.map_or(max_cost, |s| s.min(max_cost));
         if (is_preview && sharp.is_some_and(|s| s < 3.2))
             || sharp.is_some_and(|s| s < 2.2)
-            || min_possible + SHAPE_ROUNDED_BIAS >= best_after_sharp
+            || min_possible + endpoint_cost + min_arc_pen + SHAPE_ROUNDED_BIAS >= best_after_sharp
         {
             return sharp;
         }
@@ -1487,9 +1673,11 @@ impl ShapeContext {
         let rounded = self
             .eval_template(
                 &rounded_buf[..rlen],
-                keys.len(),
+                klen,
                 SHAPE_ROUNDED_BIAS,
                 best_after_sharp - extra_pen,
+                None,
+                endpoint_cost,
             )
             .map(|c| c + extra_pen);
         match (sharp, rounded) {
@@ -1506,18 +1694,15 @@ impl ShapeContext {
         klen: usize,
         extra_bias: f32,
         max_eval_cost: f32,
+        known_len: Option<f32>,
+        endpoint_cost: f32,
     ) -> Option<f32> {
         let stroke_len = self.stroke_arc_len.max(0.5);
-        let approx_len = polyline_arc_len(coords);
+        let approx_len = known_len.unwrap_or_else(|| polyline_arc_len(coords));
         let ratio = approx_len.max(0.5) / stroke_len;
         if !(0.58..=1.72).contains(&ratio) {
             return None;
         }
-        let sc = coords[0];
-        let ec = coords[coords.len() - 1];
-        let start_d2 = (self.start_pt.0 - sc.0).powi(2) + (self.start_pt.1 - sc.1).powi(2);
-        let end_d2 = (self.end_pt.0 - ec.0).powi(2) + (self.end_pt.1 - ec.1).powi(2);
-        let endpoint_cost = (start_d2 + end_d2) * 1.45;
         let arc_pen = ratio.ln().abs() * SHAPE_ARC_RATIO_SCALE;
         let base_cost = SHAPE_BASE_BIAS
             + extra_bias
@@ -1527,11 +1712,11 @@ impl ShapeContext {
         if base_cost >= max_eval_cost {
             return None;
         }
-        let (word_raw, word_norm, word_dirs, _word_len) = resample_polyline(coords);
         let max_shape_mse = ((max_eval_cost - base_cost) / SHAPE_MSE_SCALE).min(0.28);
         if max_shape_mse < 0.0 {
             return None;
         }
+        let (word_raw, word_norm) = resample_polyline_raw_norm(coords, approx_len);
         let shape_mse = banded_dtw_mse_bounded(&self.stroke_norm, &word_norm, max_shape_mse);
         if shape_mse > max_shape_mse {
             return None;
@@ -1545,10 +1730,18 @@ impl ShapeContext {
         if loc_mse > max_loc_mse {
             return None;
         }
+        // 仅在形状 DTW 与位置 DTW 双重通过后才计算 19 段单位切向量方向误差，跳过 >90% 淘汰模板的开方与除法。
         let mut dir_mismatch = 0.0f32;
         for k in 0..(SHAPE_POINTS - 1) {
-            let dot = self.stroke_dirs[k].0 * word_dirs[k].0
-                + self.stroke_dirs[k].1 * word_dirs[k].1;
+            let dx = word_raw[k + 1].0 - word_raw[k].0;
+            let dy = word_raw[k + 1].1 - word_raw[k].1;
+            let len_sq = dx * dx + dy * dy;
+            let dot = if len_sq > 1e-8 {
+                let inv_len = len_sq.sqrt().recip();
+                self.stroke_dirs[k].0 * (dx * inv_len) + self.stroke_dirs[k].1 * (dy * inv_len)
+            } else {
+                0.0
+            };
             dir_mismatch += (1.0 - dot).max(0.0);
         }
         let dir_mean = dir_mismatch / (SHAPE_POINTS - 1) as f32;
@@ -1557,9 +1750,14 @@ impl ShapeContext {
     }
 }
 
+#[inline]
 fn polyline_arc_len(pts: &[(f32, f32)]) -> f32 {
     pts.windows(2)
-        .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
+        .map(|p| {
+            let dx = p[1].0 - p[0].0;
+            let dy = p[1].1 - p[0].1;
+            (dx * dx + dy * dy).sqrt()
+        })
         .sum()
 }
 
@@ -1606,18 +1804,14 @@ fn smooth_corners(pts: &[(f32, f32)], out: &mut [(f32, f32); 32]) -> usize {
     n
 }
 
-fn resample_polyline(
+/// 仅计算等距重采样点 `raw` 与归一化形状 `norm`（跳过切向量数组计算，供模板候选在通过双 DTW 后按需再算方向误差）。
+fn resample_polyline_raw_norm(
     pts: &[(f32, f32)],
-) -> (
-    [(f32, f32); SHAPE_POINTS],
-    [(f32, f32); SHAPE_POINTS],
-    [(f32, f32); SHAPE_POINTS - 1],
-    f32,
-) {
+    total: f32,
+) -> ([(f32, f32); SHAPE_POINTS], [(f32, f32); SHAPE_POINTS]) {
     let mut raw = [(0.0f32, 0.0f32); SHAPE_POINTS];
-    let total = polyline_arc_len(pts);
     if pts.is_empty() {
-        return (raw, raw, [(0.0, 0.0); SHAPE_POINTS - 1], 0.0);
+        return (raw, raw);
     }
     if pts.len() == 1 || total <= 1e-5 {
         raw.fill(pts[0]);
@@ -1627,13 +1821,17 @@ fn resample_polyline(
         let step = total / (SHAPE_POINTS - 1) as f32;
         let mut seg = 0usize;
         let mut seg_start = 0.0f32;
-        let mut seg_len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
+        let dx0 = pts[1].0 - pts[0].0;
+        let dy0 = pts[1].1 - pts[0].1;
+        let mut seg_len = (dx0 * dx0 + dy0 * dy0).sqrt();
         for k in 1..(SHAPE_POINTS - 1) {
             let target = step * k as f32;
             while seg + 2 < pts.len() && seg_start + seg_len < target {
                 seg_start += seg_len;
                 seg += 1;
-                seg_len = (pts[seg + 1].0 - pts[seg].0).hypot(pts[seg + 1].1 - pts[seg].1);
+                let dx = pts[seg + 1].0 - pts[seg].0;
+                let dy = pts[seg + 1].1 - pts[seg].1;
+                seg_len = (dx * dx + dy * dy).sqrt();
             }
             let t = if seg_len > 1e-5 {
                 ((target - seg_start) / seg_len).clamp(0.0, 1.0)
@@ -1665,11 +1863,24 @@ fn resample_polyline(
     for k in 0..SHAPE_POINTS {
         norm[k] = ((raw[k].0 - cx) * inv_scale, (raw[k].1 - cy) * inv_scale);
     }
+    (raw, norm)
+}
+
+fn resample_polyline(
+    pts: &[(f32, f32)],
+) -> (
+    [(f32, f32); SHAPE_POINTS],
+    [(f32, f32); SHAPE_POINTS],
+    [(f32, f32); SHAPE_POINTS - 1],
+    f32,
+) {
+    let total = polyline_arc_len(pts);
+    let (raw, norm) = resample_polyline_raw_norm(pts, total);
     let mut dirs = [(0.0f32, 0.0f32); SHAPE_POINTS - 1];
     for k in 0..(SHAPE_POINTS - 1) {
         let dx = raw[k + 1].0 - raw[k].0;
         let dy = raw[k + 1].1 - raw[k].1;
-        let len = dx.hypot(dy);
+        let len = (dx * dx + dy * dy).sqrt();
         if len > 1e-4 {
             dirs[k] = (dx / len, dy / len);
         }
@@ -2462,6 +2673,112 @@ mod tests {
             ranked.first().map(|c| c.word.as_str()),
             Some("装"),
             "几何领先 0.29 的 6 键单字不应被 7 键双字词借结构加分反超，实际={ranked:?}"
+        );
+    }
+
+    #[test]
+    fn shape_context_bucket_cache_and_early_exit_preserve_exact_scores() {
+        let centers: [(f32, f32); 8] = [
+            (1.0, 0.0), // 2 (0)
+            (2.0, 0.0), // 3 (1)
+            (0.0, 1.0), // 4 (2)
+            (1.0, 1.0), // 5 (3)
+            (2.0, 1.0), // 6 (4)
+            (0.0, 2.0), // 7 (5)
+            (1.0, 2.0), // 8 (6)
+            (2.0, 2.0), // 9 (7)
+        ];
+        // 构造偏心带拐角与停顿锚点的长轨迹（覆盖多起止桶切换、未触达短路、早退剪枝与圆角通道）。
+        let stroke = vec![
+            (0.18, 2.16),
+            (0.16, 1.58),
+            (0.15, 1.14),
+            (0.60, 0.60),
+            (1.14, 0.16),
+            (1.62, 0.62),
+            (2.15, 1.15),
+            (2.18, 1.65),
+            (2.16, 2.15),
+        ];
+        let turns = vec![0.0, 0.05, 0.48, 0.25, 0.55, 0.20, 0.45, 0.05, 0.0];
+        let pause_anchors = vec![NineKeyPauseAnchor {
+            x: 1.14,
+            y: 0.16,
+            penalty: 0.9,
+        }];
+        let corner_anchors = vec![(0.15, 1.14), (2.15, 1.15)];
+        let ctx = ShapeContext::new(
+            &stroke,
+            centers,
+            1.0,
+            1.0,
+            pause_anchors.clone(),
+            corner_anchors.clone(),
+            centers,
+            stroke.clone(),
+            turns.clone(),
+        );
+
+        // 覆盖不同 `(first, last)` 桶来回切换，验证桶缓存刷新无串桶且与重新构造的冷实例得分一致。
+        let paths: [&[u8]; 5] = [
+            &[5, 2, 0, 4, 7],
+            &[5, 2, 3, 4, 7],
+            &[2, 0, 4, 7],
+            &[5, 2, 0, 1, 4],
+            &[5, 2, 0, 4, 7],
+        ];
+        let mut results = Vec::new();
+        for &p in &paths {
+            let fresh = ShapeContext::new(
+                &stroke,
+                centers,
+                1.0,
+                1.0,
+                pause_anchors.clone(),
+                corner_anchors.clone(),
+                centers,
+                stroke.clone(),
+                turns.clone(),
+            );
+            let cached_score = ctx.score_keys(p, false, f32::INFINITY);
+            let fresh_score = fresh.score_keys(p, false, f32::INFINITY);
+            assert_eq!(
+                cached_score.is_some(),
+                fresh_score.is_some(),
+                "跨桶复用缓存不应改变可达性: path={p:?}"
+            );
+            if let (Some(a), Some(b)) = (cached_score, fresh_score) {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "跨桶复用缓存得分应与冷实例严格等价: path={p:?} cached={a} fresh={b}"
+                );
+                // 紧贴真实值之上的上界不可误剪，低于真实值的上界应安全裁剪。
+                let tight_pass = ctx
+                    .score_keys(p, false, a + 0.01)
+                    .expect("略高于真实得分的上界不应误剪");
+                assert!((tight_pass - a).abs() < 1e-5);
+                assert!(
+                    ctx.score_keys(p, false, (a - 0.01).max(0.0)).is_none(),
+                    "低于真实得分的上界应被剪枝: path={p:?} a={a}"
+                );
+            }
+            results.push(cached_score);
+        }
+        // 首次与末次重复查同一路径应严格相等。
+        assert_eq!(results[0], results[4]);
+        // 明确校验停顿/尖角掩码与独立参考函数一致。
+        let first_path = paths[0];
+        let coords: Vec<(f32, f32)> = first_path
+            .iter()
+            .map(|&k| (centers[usize::from(k)].0 + 0.16, centers[usize::from(k)].1 + 0.15))
+            .collect();
+        assert_eq!(
+            uncovered_nine_key_pause_penalty(&pause_anchors, &coords),
+            0.0
+        );
+        assert_eq!(
+            uncovered_nine_key_corner_penalty(&corner_anchors, first_path, &centers, 0.16, 0.15),
+            0.0
         );
     }
 }
