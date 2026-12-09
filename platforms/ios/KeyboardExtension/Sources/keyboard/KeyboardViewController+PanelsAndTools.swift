@@ -976,6 +976,9 @@ extension KeyboardViewController {
       maxRootHeight.constant = expectedRootHeight
     }
     (root as? KeyAreaStackView)?.outerHitInsets = UIEdgeInsets(top: 0, left: padding.leading, bottom: padding.bottom, right: padding.trailing)
+    // 原生九键顶栏左缘外边距透传给候选拼音条，让首项吸收屏幕边缘留白并消除左上角不可点死区。
+    topRow.outerHitInsets = UIEdgeInsets(top: 0, left: padding.leading, bottom: 0, right: 0)
+    nativeNineKeyTopSpellingBar.leadingEdgeHitExpansion = padding.leading + 2
     root.setCustomSpacing(currentTopRowGap, after: topRow)
   }
 

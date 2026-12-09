@@ -15,7 +15,7 @@ Status: implemented
 
 全部改动收敛在 [NineKeyStripSpellingBar.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/NineKeyStripSpellingBar.swift) 与 [GlideLivePreviewAndUndoTests.swift](../../../../platforms/ios/KeyboardTests/input/GlideLivePreviewAndUndoTests.swift)（与 `hasAppliedUpdate` 记忆化缓存正交，零 C ABI 与默认偏好变更）：
 
-1. **抽取共享几何与字号常量**：在 `NineKeyStripSpellingBar` 内部统一定义 `scrollLeadingInset`（`8 / 0`）、`buttonHorizontalInset`（`12 / 11`）、`buttonMinimumWidth`（`38 / 36`）与 `itemFontSize`（`15 / 16`），供 `previewLabel` 与正式拼音按钮共用，避免后续调样式再次漂移。
+1. **抽取共享几何与字号常量**：在 `NineKeyStripSpellingBar` 内部统一定义 `scrollLeadingInset`（`8 / 0`）、`buttonHorizontalInset`（`13 / 11`，随 [顶栏候选拼音热区优化](./2026-12-10-ios-nine-key-top-spelling-hit-target.md) 由 `12 / 11` 同步调整）、`buttonMinimumWidth`（`44 / 36`，同上由 `38 / 36` 同步调整）与 `itemFontSize`（`15 / 16`），供 `previewLabel` 与正式拼音按钮共用，避免后续调样式再次漂移。
 2. **对齐 `previewLabel` 约束与外观**：
    - `previewLabel` 左侧改为 `scrollLeadingInset + buttonHorizontalInset`，文本设为 `.center`，并增加 `width >= max(0, buttonMinimumWidth - buttonHorizontalInset * 2)` 的 `defaultHigh` 约束，使常规音节左沿对齐、单字母窄音节中心对齐；
    - `previewLabel` 字体改为 `.systemFont(ofSize: itemFontSize, weight: .regular)`，前景色对齐正式未选中拼音（`palette?.text ?? skin.keyForeground` / `skin.keyForeground`），消除抬手切态闪烁。
