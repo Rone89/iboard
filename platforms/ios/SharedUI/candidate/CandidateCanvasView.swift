@@ -15,6 +15,8 @@ class CandidateCanvasHostView: UIView {
   }
   var minimumContentHeight: CGFloat = 24
   var minimumContentWidth: CGFloat = 44
+  /// 允许外扩到键盘外边距里的命中范围（例如原生九键顶栏首项向左吸收屏幕边缘留白）；仅透传给子视图，未命中子视图时不吞点。
+  var outerHitInsets: UIEdgeInsets = .zero
   var canvasVisible = true {
     didSet { if oldValue != canvasVisible { refreshCanvasVisibility() } }
   }
@@ -45,6 +47,24 @@ class CandidateCanvasHostView: UIView {
 
   override var isHidden: Bool {
     didSet { refreshCanvasVisibility() }
+  }
+
+  override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+    if bounds.contains(point) { return true }
+    guard outerHitInsets != .zero else { return false }
+    let expanded = CGRect(
+      x: bounds.minX - outerHitInsets.left,
+      y: bounds.minY - outerHitInsets.top,
+      width: bounds.width + outerHitInsets.left + outerHitInsets.right,
+      height: bounds.height + outerHitInsets.top + outerHitInsets.bottom
+    )
+    return expanded.contains(point)
+  }
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    let hit = super.hitTest(point, with: event)
+    if hit === self, !bounds.contains(point) { return nil }
+    return hit
   }
 
   private func refreshCanvasVisibility() {

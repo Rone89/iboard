@@ -1458,6 +1458,113 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertFalse(classicController.spellingButtons.filter { !$0.isHidden }.isEmpty, "经典九键仍应正常构建并显示侧栏拼音按钮")
   }
 
+  /// 回归测试：iOS 原生九键顶栏候选拼音应消除左侧边缘与上下行高死区、拓宽短音节按钮与分隔线间距，
+  /// 并在前缀切换时同步落位 `scrollView`、退出预览/组字时归零滚动偏移，避免点第 1 个候选拼音误触成第 2 个。
+  func testNativeNineKeyTopSpellingBarHitTargetCoversLeadingEdgeFullHeightAndSeparatorGap() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let previousEnabled = InputSchemePreference.enabledSchemes
+    let savedStyle = TouchKeyLayoutStyle.mirrored
+    let savedDoc = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      InputSchemePreference.enabledSchemes = previousEnabled
+      InputSchemePreference.scheme = previousScheme
+      TouchKeyLayoutStyle.mirrored = savedStyle
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+        doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = savedDoc?[TouchKeyLayoutStyle.nineKeyDocumentKey]
+      }
+    }
+    enableAllInputSchemes()
+    _ = MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    }
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(twentySixKey: savedStyle.twentySixKey, nineKey: .iosNative)
+    _ = InputSchemePreference.update { selection in
+      selection.enabled = ChineseInputScheme.allCases
+      selection.scheme = .nineKey
+    }
+    InputSchemePreference.scheme = .nineKey
+
+    let controller = KeyboardViewController()
+    controller.overrideHostTopPaddingForTesting = LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding
+    controller.loadViewIfNeeded()
+    let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 440, height: 956))
+    let height = controller.preferredKeyboardHeight(forHostTopPadding: LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding)
+    controller.view.frame = CGRect(x: 0, y: 0, width: 440, height: height)
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    defer {
+      controller.viewWillDisappear(false)
+      window.isHidden = true
+    }
+
+    func tapDigits(_ digits: [Int]) {
+      for d in digits {
+        let key = descendants(controller.view).first {
+          $0.accessibilityIdentifier == "iosNativeNineKey\(d)" && !$0.isHidden
+        } as? UIButton
+        key?.sendActions(for: .primaryActionTriggered)
+      }
+    }
+
+    // 1. 输入 24（bi | ci | ai | a）：校验按钮宽度 >= 44pt、相邻项留白 >= 4pt、左缘与上下死区全部正确路由。
+    tapDigits([2, 4])
+    controller.view.layoutIfNeeded()
+
+    let bar = controller.nativeNineKeyTopSpellingBar
+    let barFrame = bar.convert(bar.bounds, to: controller.view)
+    let visibleButtons = descendants(bar.scrollView).compactMap { $0 as? KeyboardKeyButton }.filter { !$0.isHidden }
+    XCTAssertGreaterThanOrEqual(visibleButtons.count, 3)
+    let btn0 = visibleButtons[0]
+    let btn1 = visibleButtons[1]
+    let f0 = btn0.convert(btn0.bounds, to: controller.view)
+    let f1 = btn1.convert(btn1.bounds, to: controller.view)
+    XCTAssertGreaterThanOrEqual(f0.width, 44.0 - 0.5, "顶栏短音节最小宽度应拓宽至 44pt")
+    XCTAssertGreaterThanOrEqual(f1.minX - f0.maxX, 4.0, "相邻候选拼音之间应保留分隔留白而非零间距紧贴")
+    XCTAssertEqual(btn0.releaseOutsideTolerance, 12.0, accuracy: 0.1)
+
+    // 左缘外边距与 8pt 起始留白（x = 1..16pt）均应路由给第 1 个候选拼音。
+    for x in [1.0, 5.0, 8.5, 12.0, 16.0] {
+      let hit = controller.view.hitTest(CGPoint(x: x, y: barFrame.midY), with: nil)
+      XCTAssertTrue(hit === btn0, "左缘死区 x=\(x) 应路由至第 1 个候选拼音，实际命中 \(String(describing: hit))")
+    }
+    // 顶部与底部各 2pt 边缘行高（y = 0.5 与 maxY - 0.5）均应命中对应列按钮而非 UIStackView。
+    for y in [barFrame.minY + 0.5, barFrame.maxY - 0.5] {
+      XCTAssertTrue(controller.view.hitTest(CGPoint(x: f0.midX, y: y), with: nil) === btn0, "y=\(y) 应命中第 1 项")
+      XCTAssertTrue(controller.view.hitTest(CGPoint(x: f1.midX, y: y), with: nil) === btn1, "y=\(y) 应命中第 2 项")
+    }
+    // 分隔线中点平手优先第 1 项，跨过中点归第 2 项；末尾大段空白不得误触发末项。
+    let sepMidX = (f0.maxX + f1.minX) * 0.5
+    XCTAssertTrue(controller.view.hitTest(CGPoint(x: sepMidX, y: barFrame.midY), with: nil) === btn0, "分隔线中点平手应优先第 1 项")
+    XCTAssertTrue(controller.view.hitTest(CGPoint(x: sepMidX + 1.0, y: barFrame.midY), with: nil) === btn1, "分隔线中点右侧应归第 2 项")
+    let trailingBlankHit = controller.view.hitTest(CGPoint(x: barFrame.maxX - 10, y: barFrame.midY), with: nil)
+    XCTAssertFalse(trailingBlankHit is UIButton, "尾段留白处不得误触发候选拼音按钮")
+
+    // 2. 滚动条向右滚过首项后，左侧留白不得误触发已被滚出视口的第 1 项。
+    bar.scrollView.setContentOffset(CGPoint(x: 48, y: 0), animated: false)
+    let scrolledLeftHit = controller.view.hitTest(CGPoint(x: 12.0, y: barFrame.midY), with: nil)
+    XCTAssertFalse(scrolledLeftHit === btn0, "滚动离开起点后左侧留白不得再路由给已滚出的第 1 项")
+
+    // 3. 清空后以相同音节重入：`clearPreviewReading` 必须复位滚动偏移至 0。
+    bar.clearPreviewReading()
+    XCTAssertEqual(bar.scrollView.contentOffset.x, 0, accuracy: 0.5, "clearPreviewReading 应归零水平滚动偏移")
+
+    // 4. 多音节 64426 锁定首段后：`scrollView` 应立即同步落位（不滞后到动画或下一帧），且点左侧已锁气泡不误触发右侧首项。
+    controller.render(controller.discardComposition())
+    tapDigits([6, 4, 4, 2, 6])
+    controller.view.layoutIfNeeded()
+    let beforeLockScrollMinX = bar.scrollView.convert(bar.scrollView.bounds, to: controller.view).minX
+    let firstMultiBtn = try XCTUnwrap(descendants(bar.scrollView).compactMap { $0 as? UIButton }.first { !$0.isHidden })
+    firstMultiBtn.sendActions(for: .primaryActionTriggered)
+    // 不额外调用 controller.view.layoutIfNeeded()，直接检验 scrollView 已同步右移让出已锁前缀气泡。
+    let afterLockScrollMinXImmediate = bar.scrollView.convert(bar.scrollView.bounds, to: controller.view).minX
+    XCTAssertGreaterThan(afterLockScrollMinXImmediate, beforeLockScrollMinX + 20, "锁定前缀出现时 scrollView 应同步落位，避免视觉与命中框错位")
+    let lockedBubbleHit = controller.view.hitTest(CGPoint(x: 24.0, y: barFrame.midY), with: nil)
+    XCTAssertFalse(lockedBubbleHit is UIButton, "已锁前缀气泡存在时左侧落点不得误路由至右侧候选拼音")
+  }
+
   private func descendants(_ view: UIView) -> [UIView] {
     [view] + view.subviews.flatMap { descendants($0) }
   }

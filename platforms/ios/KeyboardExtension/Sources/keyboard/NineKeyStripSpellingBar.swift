@@ -410,9 +410,11 @@ final class NineKeyStripSpellingBar: UIView {
   private let showsSeparators: Bool
   /// 顶栏拼音滚动区与首位按钮的统一几何常量，供实时预览标签与正式拼音按钮共享，消除滑行结束后首位拼音横向跳动。
   private var scrollLeadingInset: CGFloat { showsSeparators ? 8 : 0 }
-  private var buttonHorizontalInset: CGFloat { showsSeparators ? 12 : 11 }
-  private var buttonMinimumWidth: CGFloat { showsSeparators ? 38 : 36 }
+  private var buttonHorizontalInset: CGFloat { showsSeparators ? 13 : 11 }
+  private var buttonMinimumWidth: CGFloat { showsSeparators ? 44 : 36 }
   private var itemFontSize: CGFloat { showsSeparators ? 15 : 16 }
+  /// 允许向左侧外扩吸收的边距（覆盖顶栏 2pt 内缩与键盘左外边距），仅在无已锁前缀且停在起点时路由给首位候选拼音。
+  var leadingEdgeHitExpansion: CGFloat = 0
   private let stack = UIStackView()
   private let selectionCapsuleView = UIView()
   private let lockedPrefixBubbleView = UIView()
@@ -472,7 +474,7 @@ final class NineKeyStripSpellingBar: UIView {
 
     stack.axis = .horizontal
     stack.alignment = .center
-    stack.spacing = showsSeparators ? 0 : 6
+    stack.spacing = showsSeparators ? 2 : 6
     stack.translatesAutoresizingMaskIntoConstraints = false
     scrollView.addSubview(stack)
 
@@ -572,6 +574,68 @@ final class NineKeyStripSpellingBar: UIView {
     super.layoutSubviews()
     syncLockedBubbleGeometry()
     syncSelectedButtonShadowAndUnderline()
+  }
+
+  /// 当前是否允许把顶栏最左侧留白（含 `scrollLeadingInset` 与外扩屏幕左缘）路由给第 1 个可见候选拼音。
+  private var canRouteLeadingEdgeToFirstButton: Bool {
+    showsSeparators
+      && !isHidden
+      && alpha > 0.01
+      && isUserInteractionEnabled
+      && !scrollView.isHidden
+      && lockedPrefixBubbleView.isHidden
+      && scrollView.contentOffset.x <= -scrollView.adjustedContentInset.left + 1.0
+  }
+
+  override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+    if bounds.contains(point) { return true }
+    guard leadingEdgeHitExpansion > 0, canRouteLeadingEdgeToFirstButton else { return false }
+    return point.x >= bounds.minX - leadingEdgeHitExpansion
+      && point.x < bounds.minX
+      && point.y >= bounds.minY
+      && point.y <= bounds.maxY
+  }
+
+  override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    guard !isHidden, alpha > 0.01, isUserInteractionEnabled, self.point(inside: point, with: event) else {
+      return nil
+    }
+    let direct = super.hitTest(point, with: event)
+    if direct is UIControl { return direct }
+    guard !scrollView.isHidden, point.y >= bounds.minY, point.y <= bounds.maxY else {
+      return bounds.contains(point) ? direct : nil
+    }
+    // 1) 无已锁前缀且滚动区停在起点时，左侧安全留白与外扩屏幕边缘全部归属第 1 个候选拼音，消除左上角点击死区。
+    if canRouteLeadingEdgeToFirstButton, point.x < scrollView.frame.minX {
+      if let first = buttons.first(where: { !$0.isHidden && $0.isEnabled && $0.bounds.width > 0.5 }) {
+        return first
+      }
+      return bounds.contains(point) ? direct : nil
+    }
+    // 2) 滚动视口内补齐上下行高死区与竖分隔线间隙，按横向距离归属最近可见候选拼音（中点平手优先靠前项）。
+    guard point.x >= scrollView.frame.minX, point.x <= scrollView.frame.maxX else {
+      return bounds.contains(point) ? direct : nil
+    }
+    let scrollPoint = convert(point, to: scrollView)
+    let visibleViewport = scrollView.bounds
+    let maxGapReach = max(stack.spacing * 2 + 2.5, 6.0)
+    var best: (button: KeyboardKeyButton, dx: CGFloat)?
+    for button in buttons where !button.isHidden && button.isEnabled {
+      let frame = button.convert(button.bounds, to: scrollView)
+      guard frame.width > 0.5, frame.maxX > visibleViewport.minX, frame.minX < visibleViewport.maxX else {
+        continue
+      }
+      if scrollPoint.x >= frame.minX && scrollPoint.x <= frame.maxX {
+        return button
+      }
+      let dx = max(frame.minX - scrollPoint.x, 0, scrollPoint.x - frame.maxX)
+      guard dx <= maxGapReach else { continue }
+      if best == nil || dx < best!.dx {
+        best = (button, dx)
+      }
+    }
+    if let matched = best?.button { return matched }
+    return bounds.contains(point) ? direct : nil
   }
 
   override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -825,9 +889,10 @@ final class NineKeyStripSpellingBar: UIView {
     if !scrollView.isHidden { scrollView.isHidden = true }
   }
 
-  /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条。
+  /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条并归零滚动偏移。
   func clearPreviewReading() {
     hasAppliedUpdate = false
+    appliedItems = []
     cancelSelectionCapsuleAnimation()
     appliedReadingPrefix = nil
     readingPrefixLabel.text = nil
@@ -835,6 +900,10 @@ final class NineKeyStripSpellingBar: UIView {
     previewLabel.text = nil
     if !previewLabel.isHidden { previewLabel.isHidden = true }
     if scrollView.isHidden { scrollView.isHidden = false }
+    let leadingOffset = CGPoint(x: -scrollView.adjustedContentInset.left, y: 0)
+    if scrollView.contentOffset != leadingOffset {
+      scrollView.setContentOffset(leadingOffset, animated: false)
+    }
   }
 
   private func cancelSelectionCapsuleAnimation() {
@@ -911,36 +980,26 @@ final class NineKeyStripSpellingBar: UIView {
       }
       setReadingPrefixVisible(true, hasItems: !items.isEmpty)
       if prefixChanged || styleChanged {
-        lockedPrefixBubbleView.layoutIfNeeded()
-        syncLockedBubbleGeometry()
-      }
-      if window != nil, !UIAccessibility.isReduceMotionEnabled, previousPrefix != normalizedPrefix {
-        if previousPrefix == nil {
-          lockedPrefixBubbleView.alpha = 0
-          lockedPrefixBubbleView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
-          UIView.animate(
-            withDuration: 0.20,
-            delay: 0,
-            usingSpringWithDamping: 0.88,
-            initialSpringVelocity: 0,
-            options: [.beginFromCurrentState, .allowUserInteraction],
-            animations: {
-              self.lockedPrefixBubbleView.alpha = 1
-              self.lockedPrefixBubbleView.transform = .identity
-            }
-          )
-        } else {
-          UIView.animate(
-            withDuration: 0.22,
-            delay: 0,
-            usingSpringWithDamping: 0.88,
-            initialSpringVelocity: 0,
-            options: [.beginFromCurrentState, .allowUserInteraction],
-            animations: {
-              self.layoutIfNeeded()
-            }
-          )
+        // 同步落位 `scrollView` 约束，避免前缀变化做 `layoutIfNeeded` 弹簧动画期间视觉位置与模型层命中框错位。
+        UIView.performWithoutAnimation {
+          self.layoutIfNeeded()
+          syncLockedBubbleGeometry()
         }
+      }
+      if window != nil, !UIAccessibility.isReduceMotionEnabled, previousPrefix == nil {
+        lockedPrefixBubbleView.alpha = 0
+        lockedPrefixBubbleView.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+        UIView.animate(
+          withDuration: 0.20,
+          delay: 0,
+          usingSpringWithDamping: 0.88,
+          initialSpringVelocity: 0,
+          options: [.beginFromCurrentState, .allowUserInteraction],
+          animations: {
+            self.lockedPrefixBubbleView.alpha = 1
+            self.lockedPrefixBubbleView.transform = .identity
+          }
+        )
       } else {
         lockedPrefixBubbleView.alpha = 1
         lockedPrefixBubbleView.transform = .identity
@@ -952,6 +1011,11 @@ final class NineKeyStripSpellingBar: UIView {
       if !lockedPrefixUnderlineView.isHidden { lockedPrefixUnderlineView.isHidden = true }
       if readingPrefixLabel.text != nil { readingPrefixLabel.text = nil }
       setReadingPrefixVisible(false, hasItems: !items.isEmpty)
+      if prefixChanged {
+        UIView.performWithoutAnimation {
+          self.layoutIfNeeded()
+        }
+      }
     }
     let listChanged = appliedItems != items
     let previousSelected = appliedSelectedIndex
@@ -1363,6 +1427,7 @@ final class NineKeyStripSpellingBar: UIView {
       })
     button.animatesPressFeedback = false
     button.pressFeedback = .opacity(0.6)
+    button.releaseOutsideTolerance = 12
     button.setContentCompressionResistancePriority(.required, for: .horizontal)
     let minWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: buttonMinimumWidth)
     minWidth.priority = .init(999)

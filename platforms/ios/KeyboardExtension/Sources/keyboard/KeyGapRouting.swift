@@ -141,6 +141,8 @@ final class KeyAreaStackView: UIStackView {
     }
     if let hit, let receiver = yieldedReceiver(at: point, hit: hit) { return receiver }
     guard let gap = hit as? UIStackView, !isExcluded(gap) else {
+      // 顶栏等被排除子树通过 `outerHitInsets` 显式接住的控件（如原生九键顶栏首项拼音吸收左缘留白）直接放行，不被外框 `bounds` 裁掉。
+      if let hit, hit is UIControl, isExcluded(hit) { return hit }
       guard bounds.contains(point) else { return nil }
       if let control = Self.enclosingControl(of: hit, stoppingAt: self) {
         if let router = lokeyTouchRouter {
