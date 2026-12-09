@@ -1047,15 +1047,18 @@ pub(super) fn score_collapsed_path_dual(
     };
     let is_short_shortcut = klen >= 3 && tpl_len < decoder.arc_length * 0.90;
     let is_cut_corner_length = klen >= 3 && tpl_len >= decoder.arc_length * 0.98;
+    // `ShapeContext::score_keys` 的严格下界（所有附加罚分、MSE、方向误差与圆角偏置均非负）。
+    let s_min = SHAPE_BASE_BIAS + klen as f32 * LEX_KEY_STEP_COST;
+    let exact_len_floor = klen.saturating_sub(3) as f32 * 0.22;
     // 无损 DP 上界：当 `t >= dp_bound` 时，无论直接取 `t` 还是与 `shape` 线性融合都不可能低于 `max_cost`。
     let dp_bound = if !max_cost.is_finite() {
         f32::INFINITY
     } else if klen < 3 || is_short_shortcut {
         max_cost
     } else if is_cut_corner_length {
-        max_cost / 0.45
+        max_cost.max((max_cost - 0.55 * (s_min + exact_len_floor)) / 0.45)
     } else {
-        max_cost / 0.65
+        max_cost.max((max_cost - 0.35 * (s_min + exact_len_floor)) / 0.65)
     };
 
     match score_collapsed_path_dp_bounded(keys, decoder, dp, next_dp, dp_bound) {
@@ -1063,8 +1066,19 @@ pub(super) fn score_collapsed_path_dual(
             if klen < 3 || t <= SHAPE_BASE_BIAS + klen as f32 * 0.35 || is_short_shortcut {
                 return Some(t);
             }
-            let len_floor = klen.saturating_sub(3) as f32 * 0.22;
-            let shape_budget = (max_cost.min(t) - len_floor).max(0.0);
+            let len_floor = exact_len_floor;
+            let shape_budget = if !max_cost.is_finite() || t < max_cost {
+                t - len_floor
+            } else if is_cut_corner_length {
+                let for_blend = (max_cost - 0.45 * t) / 0.55 - len_floor;
+                let for_bound = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
+                for_blend.max(for_bound)
+            } else {
+                (max_cost - 0.65 * t) / 0.35 - len_floor
+            };
+            if shape_budget <= s_min {
+                return (t < max_cost).then_some(t);
+            }
             if let Some(s) = shape_ctx.score_keys(keys, is_preview, shape_budget) {
                 if is_cut_corner_length {
                     // 上界与 `Unreachable` 分支的 `SHAPE_OUT_OF_REACH_PENALTY` 保持严格连续单调。
@@ -1075,7 +1089,7 @@ pub(super) fn score_collapsed_path_dual(
                 let blended = t * 0.65 + (s + len_floor) * 0.35;
                 return Some(t.min(blended));
             }
-            Some(t)
+            (t < max_cost).then_some(t)
         }
         DpOutcome::Pruned => {
             // 非切角长度且 DP 已超过 `dp_bound`：通道 A 与融合通道均必大于 `max_cost`，直接无损早退；
@@ -1083,9 +1097,9 @@ pub(super) fn score_collapsed_path_dual(
             if !is_cut_corner_length {
                 return None;
             }
-            let len_floor = klen.saturating_sub(3) as f32 * 0.22;
+            let len_floor = exact_len_floor;
             let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
-            if shape_budget <= SHAPE_BASE_BIAS {
+            if shape_budget <= s_min {
                 return None;
             }
             shape_ctx
@@ -1098,7 +1112,7 @@ pub(super) fn score_collapsed_path_dual(
             }
             let len_floor = klen.saturating_sub(3) as f32 * 0.35;
             let shape_budget = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
-            if shape_budget <= SHAPE_BASE_BIAS {
+            if shape_budget <= s_min {
                 return None;
             }
             shape_ctx
@@ -1140,10 +1154,22 @@ fn score_collapsed_path_dp_bounded(
     dp[0] = start_align;
 
     let mut from_key = first;
+    let mut prefix_min_dp = [f32::INFINITY; 96];
     for (step_idx, &to_u8) in keys[1..].iter().enumerate() {
         let to_key = usize::from(to_u8);
         let to_reach = &decoder.reach[to_key];
+        let mut run_min = f32::INFINITY;
+        for j in 0..active_len {
+            let c = dp[active[j]];
+            if c < run_min {
+                run_min = c;
+            }
+            prefix_min_dp[j] = run_min;
+        }
         let min_prev = active[0];
+        let max_prev = active[active_len - 1];
+        let line = &decoder.lines[from_key * 8 + to_key];
+        let line_at_max_prev = if line.is_empty() { 0.0 } else { line[max_prev] };
         let start_idx = to_reach.partition_point(|&t| t <= min_prev);
         let is_last_step = step_idx + 2 == keys.len();
         let step_bound = if is_last_step {
@@ -1154,21 +1180,43 @@ fn score_collapsed_path_dp_bounded(
         let mut next_active = [0usize; 96];
         let mut next_len = 0usize;
         let mut step_min = f32::INFINITY;
-        for &t in &to_reach[start_idx..] {
-            if is_last_step && t != last_sample {
-                continue;
+        let mut hi = 0usize;
+        let last_only = [last_sample];
+        let step_targets: &[usize] = if is_last_step {
+            if last_sample > min_prev {
+                &last_only
+            } else {
+                &[]
+            }
+        } else {
+            &to_reach[start_idx..]
+        };
+        for &t in step_targets {
+            if !line.is_empty()
+                && t > max_prev + 1
+                && run_min + (line[t - 1] - line_at_max_prev) >= step_bound
+            {
+                break;
             }
             let align_t = decoder.align[to_key][t];
-            if align_t >= step_bound {
+            if run_min + align_t >= step_bound {
                 continue;
             }
-            let mut best = f32::INFINITY;
-            for &prev_t in &active[..active_len] {
-                if prev_t >= t {
-                    break;
+            while hi < active_len && active[hi] < t {
+                hi += 1;
+            }
+            let mut best = step_bound;
+            let line_tm1 = if line.is_empty() || t == 0 { 0.0 } else { line[t - 1] };
+            for j in (0..hi).rev() {
+                let prev_t = active[j];
+                if !line.is_empty() && t > prev_t + 1 {
+                    let min_possible = prefix_min_dp[j] + align_t + (line_tm1 - line[prev_t]);
+                    if min_possible >= best {
+                        break;
+                    }
                 }
                 let base = dp[prev_t] + align_t;
-                if base >= best || base >= step_bound {
+                if base >= best {
                     continue;
                 }
                 let cand = base + decoder.segment_cost(from_key, to_key, prev_t, t);
@@ -1355,6 +1403,11 @@ impl ShapeContext {
             shift_x,
             shift_y,
         );
+        let base_floor =
+            SHAPE_BASE_BIAS + keys.len() as f32 * LEX_KEY_STEP_COST + pause_pen + corner_pen + shift_reg;
+        if base_floor >= max_cost {
+            return None;
+        }
         let mut unvisited_pen = 0.0f32;
         if n > 0 {
             let mut cum_arc = [0.0f32; 16];
@@ -1410,16 +1463,14 @@ impl ShapeContext {
                 if d > threshold {
                     let out = d - threshold;
                     unvisited_pen += out * out * weight;
+                    if base_floor + unvisited_pen >= max_cost {
+                        return None;
+                    }
                 }
             }
         }
         let extra_pen = pause_pen + corner_pen + unvisited_pen + shift_reg;
-        // 无损分支定界剪枝：若基础常数 + 步长成本 + 额外锚点/未触达罚分已不小于当前上界，
-        // 直接跳过两次重采样与带状 DTW，数学等价且显著降低长词大桶扫描延迟。
-        let min_possible = SHAPE_BASE_BIAS + keys.len() as f32 * LEX_KEY_STEP_COST + extra_pen;
-        if min_possible >= max_cost {
-            return None;
-        }
+        let min_possible = base_floor + unvisited_pen;
         let max_eval_cost = max_cost - extra_pen;
         let sharp = self
             .eval_template(key_coords, keys.len(), 0.0, max_eval_cost)
@@ -1716,9 +1767,94 @@ impl Default for JointRankingExtras<'static> {
     }
 }
 
-/// 将跨数字串候选池按 `geom_cost + rel_freq - phrase_bonus - ctx_bonus - personal_bonus + rejected_pen` 统一去重排序：
-/// 同一物理滑行路径下的不同重键变体（如 `3494 第一` 与 `34944 地址`、`22634 保底` 与 `226634 草莓`）在真实词频、前文语境与个人习惯下公平竞争，
-/// 彻底替代旧版不看词频直接硬插第 2–3 位的 `runners` 注入。
+/// 计算九键滑行多音节词的结构加分（供 `score_sequence_dictionary` 与 `rank_joint_nine_key_candidates` 共用）：
+/// - `exceeds_single_span` 仅在多音节词真实跨越更长折叠键长且几何相对最优单音节未明显偏航时生效；
+/// - 中文合法单音节最长为 6 键（`zhuang`/`shuang`/`chuang`），当池中已有 5–6 键单音节（`best_single_from_len[5]` 有限）
+///   且 6–7+ 键多音节词纯几何反而落后于全局最优单音节（`item_geom > best_single_geom + 0.10`）时，
+///   禁止借「无 7 键单音节」触发 `exceeds_single_span` 或 `collapsed_len >= 7` 的高额加分，防止长单字滑行被多蹭 1 键的 2 字词反超。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn nine_key_phrase_bonus(
+    syl_n: usize,
+    collapsed_len: usize,
+    item_geom: f32,
+    best_single_geom: f32,
+    best_single_from_len: &[f32; 17],
+    for_joint: bool,
+    has_trie: bool,
+) -> f32 {
+    if syl_n <= 1 {
+        return 0.0;
+    }
+    let long_single_competing =
+        collapsed_len >= 6 && best_single_from_len[5].is_finite() && item_geom > best_single_geom + 0.10;
+    if long_single_competing {
+        return 0.0;
+    }
+    let exceeds_single_span = collapsed_len >= 4
+        && item_geom + 0.05 < best_single_from_len[collapsed_len.min(16)]
+        && item_geom <= best_single_geom + 0.45;
+    if exceeds_single_span {
+        return if for_joint {
+            match syl_n {
+                2 => 1.22,
+                3 => 1.44,
+                _ => 1.60,
+            }
+        } else {
+            match syl_n {
+                2 => 1.05,
+                3 => 1.27,
+                _ => 1.43,
+            }
+        };
+    }
+    if for_joint {
+        match syl_n {
+            2 => match collapsed_len {
+                0..=3 => 0.10,
+                4 => if has_trie { 0.18 } else { 0.27 },
+                5 => 0.18,
+                6 => 0.24,
+                _ => 0.90,
+            },
+            3 => match collapsed_len {
+                0..=3 => 0.24,
+                4 => 0.46,
+                5 => 0.44,
+                6 => 0.48,
+                _ => 1.12,
+            },
+            _ => match collapsed_len {
+                0..=3 => 0.34,
+                4 => 0.60,
+                5 => 0.58,
+                6 => 0.62,
+                _ => 1.28,
+            },
+        }
+    } else {
+        match syl_n {
+            2 => match collapsed_len {
+                0..=3 => 0.10,
+                4 => 0.26,
+                5 => 0.18,
+                6 => 0.24,
+                _ => 0.85,
+            },
+            3 => match collapsed_len {
+                0..=3 => 0.24,
+                4..=6 => 0.44,
+                _ => 1.05,
+            },
+            _ => match collapsed_len {
+                0..=3 => 0.34,
+                4..=6 => 0.58,
+                _ => 1.20,
+            },
+        }
+    }
+}
+
 pub(super) fn rank_joint_nine_key_candidates(
     inputs: &[JointCandidateInput<'_>],
     context_bonuses: &[f32],
@@ -1811,43 +1947,18 @@ pub(super) fn rank_joint_nine_key_candidates(
         };
         let syl_n = item.canonical_pinyin.bytes().filter(|&b| b == b'\'').count() + 1;
         let collapsed_len = collapsed_digit_len(item.digits);
-        let exceeds_single_span = collapsed_len >= 4
-            && item.geom_cost + 0.05 < best_single_from_len[collapsed_len.min(16)]
-            && item.geom_cost <= best_single_geom + 0.45;
         let phrase_bonus = if is_combo {
             0.0
-        } else if exceeds_single_span {
-            match syl_n {
-                0 | 1 => 0.0,
-                2 => 1.22,
-                3 => 1.44,
-                _ => 1.60,
-            }
         } else {
-            match syl_n {
-                0 | 1 => 0.0,
-                2 => match collapsed_len {
-                    0..=3 => 0.10,
-                    4 => if min_trie_cost.is_some() { 0.18 } else { 0.27 },
-                    5 => 0.18,
-                    6 => 0.24,
-                    _ => 0.90,
-                },
-                3 => match collapsed_len {
-                    0..=3 => 0.24,
-                    4 => 0.46,
-                    5 => 0.44,
-                    6 => 0.48,
-                    _ => 1.12,
-                },
-                _ => match collapsed_len {
-                    0..=3 => 0.34,
-                    4 => 0.60,
-                    5 => 0.58,
-                    6 => 0.62,
-                    _ => 1.28,
-                },
-            }
+            nine_key_phrase_bonus(
+                syl_n,
+                collapsed_len,
+                item.geom_cost,
+                best_single_geom,
+                &best_single_from_len,
+                true,
+                min_trie_cost.is_some(),
+            )
         };
         let ctx_bonus = context_bonuses.get(idx).copied().unwrap_or(0.0) * 0.85;
         let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
@@ -2297,6 +2408,60 @@ mod tests {
         assert!(
             (c_zhuang_bounded - c_zhuang).abs() < 1e-5,
             "充裕上界应与无上界结果完全等价: bounded={c_zhuang_bounded}, inf={c_zhuang}"
+        );
+    }
+
+    #[test]
+    fn nine_key_phrase_bonus_suppresses_worse_geom_phrase_when_long_single_competes() {
+        // 1) 池中已有 6 键单音节（`best_single_from_len[5] = 3.36`）且 7 键双字词几何明显落后（`3.65 > 3.36 + 0.10`）：
+        // 必须归零多音节结构加分，禁止双字词借「无 7 键单音节」误拿 `exceeds_single_span` 或 `collapsed_len >= 7` 高分。
+        let mut from_len_long = [f32::INFINITY; 17];
+        from_len_long[..=6].fill(3.36);
+        assert_eq!(
+            nine_key_phrase_bonus(2, 7, 3.65, 3.36, &from_len_long, true, true),
+            0.0
+        );
+        assert_eq!(
+            nine_key_phrase_bonus(2, 7, 3.65, 3.36, &from_len_long, false, true),
+            0.0
+        );
+        // 若 7 键双字词几何本身优于/持平单音节（`3.40 <= 3.36 + 0.10`），仍应保留完整 `exceeds_single_span` 加分。
+        assert!(
+            (nine_key_phrase_bonus(2, 7, 3.40, 3.36, &from_len_long, true, true) - 1.22).abs()
+                < 1e-5
+        );
+
+        // 2) 短轨迹无 5–6 键单音节竞争（如 `2634` 双字词对 `234` 切角单字）时，即便双字词几何略高 0.25 仍保留跨长加分。
+        let mut from_len_short = [f32::INFINITY; 17];
+        from_len_short[..=3].fill(1.10);
+        assert!(
+            (nine_key_phrase_bonus(2, 4, 1.35, 1.10, &from_len_short, true, true) - 1.22).abs()
+                < 1e-5
+        );
+
+        // 3) 联合重排端到端验证：6 键单字（`zhuang`，几何 3.36）对抗几何落后 0.29 的 7 键高频双字词（几何 3.65），首位应为单字。
+        let inputs = [
+            JointCandidateInput {
+                word: "装",
+                canonical_pinyin: "zhuang",
+                digits: "948264",
+                weight: 420_000,
+                geom_cost: 3.36,
+            },
+            JointCandidateInput {
+                word: "状况",
+                canonical_pinyin: "zhuang'kuang",
+                digits: "9482645",
+                weight: 560_000,
+                geom_cost: 3.65,
+            },
+        ];
+        let ranked =
+            rank_joint_nine_key_candidates(&inputs, &[], &JointRankingExtras::default(), 4);
+        assert_eq!(
+            ranked.first().map(|c| c.word.as_str()),
+            Some("装"),
+            "几何领先 0.29 的 6 键单字不应被 7 键双字词借结构加分反超，实际={ranked:?}"
         );
     }
 }
