@@ -408,6 +408,11 @@ final class NineKeyStripSpellingBar: UIView {
 
   private let itemIdentifierPrefix: String
   private let showsSeparators: Bool
+  /// 顶栏拼音滚动区与首位按钮的统一几何常量，供实时预览标签与正式拼音按钮共享，消除滑行结束后首位拼音横向跳动。
+  private var scrollLeadingInset: CGFloat { showsSeparators ? 8 : 0 }
+  private var buttonHorizontalInset: CGFloat { showsSeparators ? 12 : 11 }
+  private var buttonMinimumWidth: CGFloat { showsSeparators ? 38 : 36 }
+  private var itemFontSize: CGFloat { showsSeparators ? 15 : 16 }
   private let stack = UIStackView()
   private let selectionCapsuleView = UIView()
   private let lockedPrefixBubbleView = UIView()
@@ -505,14 +510,15 @@ final class NineKeyStripSpellingBar: UIView {
     addSubview(readingPrefixDivider)
 
     previewLabel.isHidden = true
-    previewLabel.font = .systemFont(ofSize: 14.5, weight: .medium)
+    previewLabel.font = .systemFont(ofSize: itemFontSize, weight: .regular)
+    previewLabel.textAlignment = .center
     previewLabel.lineBreakMode = .byTruncatingHead
     previewLabel.isUserInteractionEnabled = false
     previewLabel.accessibilityIdentifier = "\(accessibilityIdentifier)_previewReading"
     previewLabel.translatesAutoresizingMaskIntoConstraints = false
     addSubview(previewLabel)
 
-    let leadingEdge = scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: showsSeparators ? 8 : 0)
+    let leadingEdge = scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: scrollLeadingInset)
     let leadingAfterPrefix = scrollView.leadingAnchor.constraint(equalTo: readingPrefixDivider.trailingAnchor, constant: 4)
     scrollLeadingToEdgeConstraint = leadingEdge
     scrollLeadingAfterPrefixConstraint = leadingAfterPrefix
@@ -529,6 +535,9 @@ final class NineKeyStripSpellingBar: UIView {
     let bubbleHeight = lockedPrefixBubbleView.heightAnchor.constraint(equalToConstant: showsSeparators ? 22 : 28)
     bubbleHeight.priority = .defaultHigh
 
+    let previewMinWidth = previewLabel.widthAnchor.constraint(
+      greaterThanOrEqualToConstant: max(0, buttonMinimumWidth - buttonHorizontalInset * 2))
+    previewMinWidth.priority = .defaultHigh
     let stackHeight = stack.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
     stackHeight.priority = .init(998)
     NSLayoutConstraint.activate([
@@ -547,9 +556,10 @@ final class NineKeyStripSpellingBar: UIView {
       readingPrefixDivider.centerYAnchor.constraint(equalTo: centerYAnchor),
       dividerWidth,
       dividerHeight,
-      previewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+      previewLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: scrollLeadingInset + buttonHorizontalInset),
       previewLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
       previewLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+      previewMinWidth,
       stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
       stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
       stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
@@ -809,8 +819,8 @@ final class NineKeyStripSpellingBar: UIView {
     setReadingPrefixVisible(false, hasItems: false)
     previewLabel.text = reading
     previewLabel.textColor = usesDesktopPalette
-      ? (palette?.preeditText ?? palette?.secondary ?? skin.secondary)
-      : skin.keyForeground.withAlphaComponent(0.78)
+      ? (palette?.text ?? skin.keyForeground)
+      : skin.keyForeground
     if previewLabel.isHidden { previewLabel.isHidden = false }
     if !scrollView.isHidden { scrollView.isHidden = true }
   }
@@ -856,7 +866,7 @@ final class NineKeyStripSpellingBar: UIView {
     let regularTextColor: UIColor = usesDesktopPalette ? (palette?.text ?? skin.keyForeground) : skin.keyForeground
     let normalizedPrefix = (readingPrefix?.isEmpty == false) ? readingPrefix : nil
     let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
-    let fontSize: CGFloat = showsSeparators ? 15 : 16
+    let fontSize = itemFontSize
     let style = resolvedSelectedStyle(
       selectionConfig: selectionConfig,
       skin: skin,
@@ -888,8 +898,8 @@ final class NineKeyStripSpellingBar: UIView {
     let regularFont = UIFont.systemFont(ofSize: fontSize, weight: .regular)
     let selectedFont = UIFont.systemFont(ofSize: fontSize, weight: .semibold)
     let insets = showsSeparators
-      ? NSDirectionalEdgeInsets(top: 1, leading: 12, bottom: 1, trailing: 12)
-      : NSDirectionalEdgeInsets(top: 4, leading: 11, bottom: 4, trailing: 11)
+      ? NSDirectionalEdgeInsets(top: 1, leading: buttonHorizontalInset, bottom: 1, trailing: buttonHorizontalInset)
+      : NSDirectionalEdgeInsets(top: 4, leading: buttonHorizontalInset, bottom: 4, trailing: buttonHorizontalInset)
 
     if let normalizedPrefix {
       if prefixChanged || styleChanged || readingPrefixLabel.text != normalizedPrefix {
@@ -1354,7 +1364,7 @@ final class NineKeyStripSpellingBar: UIView {
     button.animatesPressFeedback = false
     button.pressFeedback = .opacity(0.6)
     button.setContentCompressionResistancePriority(.required, for: .horizontal)
-    let minWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: showsSeparators ? 38 : 36)
+    let minWidth = button.widthAnchor.constraint(greaterThanOrEqualToConstant: buttonMinimumWidth)
     minWidth.priority = .init(999)
     let minHeight = button.heightAnchor.constraint(greaterThanOrEqualToConstant: showsSeparators ? 22 : 32)
     minHeight.priority = showsSeparators ? .defaultHigh : .init(999)
