@@ -25,8 +25,11 @@ pub(crate) const NEURAL_PMI_MAX_PEN: f32 = 3.80;
 /// 多笔连滑整句流畅度（每字平均对数概率差 × 句长补偿）权重与封顶。
 pub(crate) const NEURAL_SENTENCE_WEIGHT: f32 = 1.35;
 pub(crate) const NEURAL_SENTENCE_MAX_PEN: f32 = 5.20;
-/// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）支持的打分池上限：共享前缀只算一次，扩容到 20 槽开销极低且显著减少长句截断。
+/// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）的多笔整句打分池上限：仅跑单次条件前向，20 槽可避免长句截断。
 pub(crate) const MAX_SCORER_PATHS: usize = 20;
+/// 宿主共享 `SentenceScorer` 的单笔贝叶斯 PMI 打分池上限：单笔带前文需同时评估条件与无条件两路，
+/// 12 槽已覆盖全部几何护栏内同路径与跨读音头部位竞争词，同时显著压低无内存池 iOS 扩展上的推理与分配开销。
+pub(crate) const SINGLE_STROKE_SCORER_PATHS: usize = 12;
 
 /// 滑行神经语言模型后端：优先零额外内存复用宿主共享 `SentenceScorer`，必要时回退内置 `NeuralReranker`。
 pub(crate) enum GlideLmBackend<'a> {
@@ -37,8 +40,19 @@ pub(crate) enum GlideLmBackend<'a> {
 impl GlideLmBackend<'_> {
     #[inline]
     pub(crate) fn pool_limit(&self) -> usize {
+        self.pool_limit_for(true)
+    }
+
+    #[inline]
+    pub(crate) fn pool_limit_for(&self, is_multi_stroke: bool) -> usize {
         match self {
-            GlideLmBackend::Scorer(_) => MAX_SCORER_PATHS,
+            GlideLmBackend::Scorer(_) => {
+                if is_multi_stroke {
+                    MAX_SCORER_PATHS
+                } else {
+                    SINGLE_STROKE_SCORER_PATHS
+                }
+            }
             GlideLmBackend::Reranker(_) => MAX_RERANK_PATHS,
         }
     }
@@ -219,4 +233,25 @@ pub(crate) fn score_neural_penalties(
         }
     }
     Some((penalties, max_pen * 0.5))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyScorer;
+    impl SentenceScorer for DummyScorer {
+        fn log_probabilities(&self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+            vec![-3.0; candidates.len()]
+        }
+    }
+
+    #[test]
+    fn shared_scorer_caps_single_stroke_pmi_pool_tighter_than_multi_stroke() {
+        let scorer = DummyScorer;
+        let backend = GlideLmBackend::Scorer(&scorer);
+        assert_eq!(backend.pool_limit_for(false), SINGLE_STROKE_SCORER_PATHS);
+        assert_eq!(backend.pool_limit_for(true), MAX_SCORER_PATHS);
+        assert!(SINGLE_STROKE_SCORER_PATHS < MAX_SCORER_PATHS);
+    }
 }

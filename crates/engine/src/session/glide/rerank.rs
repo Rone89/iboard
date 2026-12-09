@@ -258,7 +258,7 @@ where
     if let Some((ctx, backend, uncond_cache)) = neural {
         if !ctx.trim().is_empty() && ranked_entries.len() >= 2 {
             let leader_cost = ranked_entries[0].joint_cost;
-            let limit = backend.pool_limit();
+            let limit = backend.pool_limit_for(false);
             let mut eligible: Vec<usize> = Vec::with_capacity(limit * 2);
             for (idx, entry) in ranked_entries.iter().enumerate() {
                 if entry.row.word.is_empty() || entry.row.word.is_ascii() {

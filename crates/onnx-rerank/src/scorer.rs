@@ -51,6 +51,48 @@ struct Cache {
     z: DynValue,
 }
 
+/// 持久化单 `[BOS]` 节点 KV-Cache 原始浮点快照（6×256 仅约 13 KB）：
+/// 仅依赖模型权重、与用户输入上文无关，供空前文无条件 PMI 推理与空上文切回直接重建张量，
+/// 省去每次在无内存池的 iOS 扩展上重复执行一次独立的 `[BOS]` 图推理与张量分配。
+struct BosCache {
+    k_shape: Vec<i64>,
+    k: Vec<f32>,
+    v_shape: Vec<i64>,
+    v: Vec<f32>,
+    h_shape: Vec<i64>,
+    h: Vec<f32>,
+    z_shape: Vec<i64>,
+    z: Vec<f32>,
+}
+
+impl BosCache {
+    fn from_cache(cache: &Cache) -> Result<Self, ort::Error> {
+        let (ks, kd) = cache.k.try_extract_tensor::<f32>()?;
+        let (vs, vd) = cache.v.try_extract_tensor::<f32>()?;
+        let (hs, hd) = cache.h.try_extract_tensor::<f32>()?;
+        let (zs, zd) = cache.z.try_extract_tensor::<f32>()?;
+        Ok(Self {
+            k_shape: ks.iter().copied().collect(),
+            k: kd.to_vec(),
+            v_shape: vs.iter().copied().collect(),
+            v: vd.to_vec(),
+            h_shape: hs.iter().copied().collect(),
+            h: hd.to_vec(),
+            z_shape: zs.iter().copied().collect(),
+            z: zd.to_vec(),
+        })
+    }
+
+    fn to_cache(&self) -> Result<Cache, ort::Error> {
+        Ok(Cache {
+            k: Tensor::from_array((self.k_shape.clone(), self.k.clone()))?.into_dyn(),
+            v: Tensor::from_array((self.v_shape.clone(), self.v.clone()))?.into_dyn(),
+            h: Tensor::from_array((self.h_shape.clone(), self.h.clone()))?.into_dyn(),
+            z: Tensor::from_array((self.z_shape.clone(), self.z.clone()))?.into_dyn(),
+        })
+    }
+}
+
 /// chinese-ime-lm 的单图按键模型。上文不变时跨按键复用前缀，上文一变（上屏）就重新编码。
 pub struct OnnxScorer {
     session: Session,
@@ -58,6 +100,8 @@ pub struct OnnxScorer {
     vocabulary: Vocabulary,
     prefixes: PrefixCache,
     cache: Option<Cache>,
+    /// 单 `[BOS]` 节点的轻量持久化 KV-Cache，跨上下文与常规 `forget()` 复用，仅在高压内存回收时释放。
+    bos_cache: Option<BosCache>,
     /// 缓存是为哪段上文编码的。
     context: Option<String>,
     /// [`Self::fits_keystroke_budget`] 量过、且在预算之内；[`CandidateScorer::scores_prediction_pool_within_keystroke_budget`] 报的就是它。
@@ -131,6 +175,7 @@ impl OnnxScorer {
             info,
             prefixes: PrefixCache::default(),
             cache: None,
+            bos_cache: None,
             context: None,
             within_keystroke_budget: false,
             sentence_pool: msime_engine::ordering::SENTENCE_POOL,
@@ -197,8 +242,9 @@ impl OnnxScorer {
         Ok(scores)
     }
 
-    /// 在已有非空预热上文缓存时，用一次性单 `[BOS]` 临时缓存计算空前文无条件对数概率，
-    /// 跑完即释放临时缓存，绝不驱逐已预热的 64 字上文 KV-Cache（供九键滑行贝叶斯 PMI 零驱逐复用）。
+    /// 在已有非空预热上文缓存时，用单 `[BOS]` 缓存计算空前文无条件对数概率，
+    /// 首次运行时缓存 1-token `[BOS]` KV-Cache，后续调用跳过 `[BOS]` 图推理、仅跑一次候选图，
+    /// 同时绝不驱逐已预热的 64 字上文 KV-Cache（供滑行贝叶斯 PMI 零驱逐复用）。
     fn score_unconditioned_ephemeral(
         &mut self,
         bodies: &[Vec<u32>],
@@ -209,7 +255,13 @@ impl OnnxScorer {
         }
         let mut tmp_prefixes = PrefixCache::default();
         let ctx_step = tmp_prefixes.encode_context(&[self.info.bos]);
-        let (_, bos_cache) = self.run_once(self.empty_cache()?, ctx_step)?;
+        let bos_cache = if let Some(cached) = self.bos_cache.as_ref() {
+            cached.to_cache()?
+        } else {
+            let (_, computed) = self.run_once(self.empty_cache()?, ctx_step)?;
+            self.bos_cache = Some(BosCache::from_cache(&computed)?);
+            computed
+        };
         let body_step = tmp_prefixes.keystroke(bodies);
         let (scores, _) = self.run_once(bos_cache, body_step)?;
         Ok(scores)
@@ -264,9 +316,22 @@ impl OnnxScorer {
         }
         self.cache = None;
         self.context = None;
+        let is_bos_only = encoded.len() == 1 && encoded[0] == self.info.bos;
         let step = self.prefixes.encode_context(&encoded);
+        if is_bos_only {
+            if let Some(cached) = self.bos_cache.as_ref() {
+                self.cache = Some(cached.to_cache()?);
+                self.context = Some(tail);
+                return Ok(true);
+            }
+        }
         let empty = self.empty_cache()?;
         self.run(empty, step)?;
+        if is_bos_only && self.bos_cache.is_none() {
+            if let Some(computed) = self.cache.as_ref() {
+                self.bos_cache = BosCache::from_cache(computed).ok();
+            }
+        }
         self.context = Some(tail);
         Ok(true)
     }
@@ -394,6 +459,7 @@ impl CandidateScorer for OnnxScorer {
     fn trim_memory(&mut self, level: u8) {
         if level >= 2 {
             self.forget();
+            self.bos_cache = None;
         }
     }
     /// 打不了分（候选为空、太长，或图运行失败）时返回空表，`rerank_pick` 见长度不符就不动候选；失败后缓存作废，下一次按键从上文重来。

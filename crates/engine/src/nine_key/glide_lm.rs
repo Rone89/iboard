@@ -134,7 +134,11 @@ pub(super) fn rerank_joint_candidates_with_neural_lm(
         return false;
     }
 
-    let eligible_indices = select_neural_pool(candidates, is_multi_stroke, backend.pool_limit());
+    let eligible_indices = select_neural_pool(
+        candidates,
+        is_multi_stroke,
+        backend.pool_limit_for(is_multi_stroke),
+    );
     if eligible_indices.len() < 2 {
         return false;
     }

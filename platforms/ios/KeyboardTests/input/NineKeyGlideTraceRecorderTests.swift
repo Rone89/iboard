@@ -134,4 +134,42 @@ final class NineKeyGlideTraceRecorderTests: XCTestCase {
     XCTAssertThrowsError(try NineKeyGlideTraceRecorder.readTail(from: traceFile))
     #endif
   }
+
+  func testRecordsStageTimingBreakdownAlongsideDecodeMs() throws {
+    let samples = [
+      NineKeyGlideTraceRecorder.TraceSample(x: 216, y: 28, milliseconds: 0),
+      NineKeyGlideTraceRecorder.TraceSample(x: 302, y: 84, milliseconds: 120),
+    ]
+    recorder.configure(directory: state.path, enabled: true)
+    let sid = recorder.allocateStrokeId()
+    recorder.recordStroke(
+      strokeId: sid,
+      frames: syntheticNineKeyFrames,
+      samples: samples,
+      landscape: false,
+      hadPrefix: false,
+      digitsBefore: "",
+      handled: true,
+      digits: "226",
+      reading: "cao",
+      spellings: ["cao", "bao"],
+      candidates: ["草", "操"],
+      decodeMs: 18.44,
+      stageTiming: NineKeyGlideTraceRecorder.StageTiming(
+        queueWaitMs: 3.16,
+        engineMs: 6.24,
+        mainHopMs: 4.52,
+        renderMs: 4.52
+      )
+    )
+
+    let text = try String(contentsOf: traceFile, encoding: .utf8)
+    let firstLine = try XCTUnwrap(text.split(separator: "\n").first)
+    let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(firstLine.utf8)) as? [String: Any])
+    XCTAssertEqual(json["decode_ms"] as? Double, 18.4)
+    XCTAssertEqual(json["queue_wait_ms"] as? Double, 3.2)
+    XCTAssertEqual(json["engine_ms"] as? Double, 6.2)
+    XCTAssertEqual(json["main_hop_ms"] as? Double, 4.5)
+    XCTAssertEqual(json["render_ms"] as? Double, 4.5)
+  }
 }

@@ -267,9 +267,15 @@ fn empty_context_scoring_preserves_warm_context_kv_cache() {
         "warm context first keystroke",
     );
 
-    // 插入一次空上文打分（模拟九键滑行 PMI 的无条件基线查询）。
+    // 插入多次空上文打分（模拟连续多笔九键滑行 PMI 的无条件基线查询）：
+    // 第 1 次初始化持久化 `[BOS]` KV-Cache，后续调用复用 `[BOS]` 跳过图推理，分数与冷启动一致且不驱逐非空上文缓存。
     let mid_uncond = scorer.log_probabilities("", &uncond_words);
-    assert_within(&mid_uncond, &cold_uncond, TOLERANCE, "ephemeral empty context");
+    assert_within(&mid_uncond, &cold_uncond, TOLERANCE, "ephemeral empty context (cold bos)");
+
+    let uncond_words_2 = texts(k1);
+    let cold_uncond_2 = self::scorer().log_probabilities("", &uncond_words_2);
+    let mid_uncond_2 = scorer.log_probabilities("", &uncond_words_2);
+    assert_within(&mid_uncond_2, &cold_uncond_2, TOLERANCE, "ephemeral empty context (cached bos)");
 
     // 紧接着续跑同一非空上文的第二键：若缓存未被驱逐，分数应按 TOLERANCE（而非 REBATCHED）严格吻合。
     assert_within(
@@ -278,6 +284,11 @@ fn empty_context_scoring_preserves_warm_context_kv_cache() {
         TOLERANCE,
         "warm context second keystroke after empty-context query",
     );
+
+    // 模拟高压内存回收释放 `[BOS]` 缓存后，仍能透明重建并给出一致分数。
+    scorer.trim_memory(2);
+    let after_trim = scorer.log_probabilities("", &uncond_words);
+    assert_within(&after_trim, &cold_uncond, TOLERANCE, "empty context after trim_memory");
 }
 
 /// `SharedOnnxScorer` 的空上文查询应使用独立持久缓存 `uncond_by_text`，既不清空当前上文的 `by_text`，也能跨上文切换复用结果。
