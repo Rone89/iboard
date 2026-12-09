@@ -674,7 +674,7 @@ extension KeyboardViewController {
       ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
       : nil
     let traceStartedAt = traceStrokeId != nil ? CFAbsoluteTimeGetCurrent() : 0
-    let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot) -> Void = { [weak self] snapshot in
+    let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot, NineKeyGlideTraceRecorder.StageTiming?) -> Void = { [weak self] snapshot, stageTiming in
       guard let self else { return }
       if self.inputScheme == .nineKey {
         self.nineKeyLastGlideUndo = NineKeyGlideUndoRecord.make(
@@ -692,15 +692,29 @@ extension KeyboardViewController {
           landscape: traceLandscape,
           digitsBefore: digitsBefore,
           snapshot: snapshot,
-          startedAt: traceStartedAt
+          startedAt: traceStartedAt,
+          stageTiming: stageTiming
         )
       }
     }
     if asynchronousInputEnabled {
       glideDecodeGeneration &+= 1
       let generation = glideDecodeGeneration
-      let accepted = session.enqueueGlide(request) { [weak self] snapshot in
+      var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
+      let accepted = session.enqueueGlide(request, onTiming: { timing in
+        asyncTiming = timing
+      }) { [weak self] snapshot in
         guard let self else { return }
+        let deliveredAt = CFAbsoluteTimeGetCurrent()
+        let makeStageTiming: (CFAbsoluteTime) -> NineKeyGlideTraceRecorder.StageTiming? = { finishedAt in
+          guard let t = asyncTiming else { return nil }
+          return NineKeyGlideTraceRecorder.StageTiming(
+            queueWaitMs: max(0, (t.engineStartedAt - t.enqueuedAt) * 1_000),
+            engineMs: max(0, (t.engineFinishedAt - t.engineStartedAt) * 1_000),
+            mainHopMs: max(0, (deliveredAt - t.engineFinishedAt) * 1_000),
+            renderMs: max(0, (finishedAt - deliveredAt) * 1_000)
+          )
+        }
         guard self.glideDecodeGeneration == generation else {
           self.stopGlideLivePreview()
           return
@@ -708,29 +722,47 @@ extension KeyboardViewController {
         guard snapshot.isHandled else {
           _ = NineKeyGlideTraceBridge.recordStroke(
             strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
-            digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt)
+            digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
+            stageTiming: makeStageTiming(deliveredAt))
           self.stopGlideLivePreview()
           return
         }
         self.clearGlideLivePreviewState()
         if !snapshot.preedit.isEmpty { self.glideUndoTracker.markGlideDecoded() }
         self.render(snapshot, compositionOrigin: .glide)
-        recordNineKeyGlideUndo(snapshot)
+        let renderFinishedAt = CFAbsoluteTimeGetCurrent()
+        recordNineKeyGlideUndo(snapshot, makeStageTiming(renderFinishedAt))
       }
       if accepted { return }
     }
+    let syncEngineStartedAt = CFAbsoluteTimeGetCurrent()
     let snapshot = session.glide(request)
+    let syncEngineFinishedAt = CFAbsoluteTimeGetCurrent()
     guard snapshot.isHandled else {
+      let stageTiming = NineKeyGlideTraceRecorder.StageTiming(
+        queueWaitMs: 0,
+        engineMs: max(0, (syncEngineFinishedAt - syncEngineStartedAt) * 1_000),
+        mainHopMs: 0,
+        renderMs: 0
+      )
       _ = NineKeyGlideTraceBridge.recordStroke(
         strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
-        digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt)
+        digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
+        stageTiming: stageTiming)
       stopGlideLivePreview()
       return
     }
     clearGlideLivePreviewState()
     if !snapshot.preedit.isEmpty { glideUndoTracker.markGlideDecoded() }
     render(snapshot, compositionOrigin: .glide)
-    recordNineKeyGlideUndo(snapshot)
+    let syncRenderFinishedAt = CFAbsoluteTimeGetCurrent()
+    let syncStageTiming = NineKeyGlideTraceRecorder.StageTiming(
+      queueWaitMs: 0,
+      engineMs: max(0, (syncEngineFinishedAt - syncEngineStartedAt) * 1_000),
+      mainHopMs: 0,
+      renderMs: max(0, (syncRenderFinishedAt - syncEngineFinishedAt) * 1_000)
+    )
+    recordNineKeyGlideUndo(snapshot, syncStageTiming)
   }
 
   /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持上文二元/三元语境重排、智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。

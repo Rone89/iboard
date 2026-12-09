@@ -14,7 +14,8 @@ enum NineKeyGlideTraceBridge {
     landscape: Bool,
     digitsBefore: String,
     snapshot: MetasequoiaInputSnapshot,
-    startedAt: CFAbsoluteTime
+    startedAt: CFAbsoluteTime,
+    stageTiming: NineKeyGlideTraceRecorder.StageTiming? = nil
   ) -> UInt64? {
     guard let strokeId, NineKeyGlideTraceRecorder.shared.isEnabled else { return nil }
     let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000)
@@ -30,7 +31,8 @@ enum NineKeyGlideTraceBridge {
       reading: snapshot.nineKeyReading,
       spellings: snapshot.nineKeySpellings,
       candidates: snapshot.candidates,
-      decodeMs: elapsedMs
+      decodeMs: elapsedMs,
+      stageTiming: stageTiming
     )
     return snapshot.isHandled && !snapshot.preedit.isEmpty ? strokeId : nil
   }

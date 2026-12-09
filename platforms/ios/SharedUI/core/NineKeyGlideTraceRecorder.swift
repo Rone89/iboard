@@ -106,6 +106,14 @@ final class NineKeyGlideTraceRecorder: @unchecked Sendable {
     return current
   }
 
+  /// 单笔九键滑行抬手后的四段耗时拆解（毫秒）：输入线程排队、纯 FFI 引擎解码、主线程切回、UI 渲染。
+  struct StageTiming: Equatable {
+    let queueWaitMs: Double
+    let engineMs: Double
+    let mainHopMs: Double
+    let renderMs: Double
+  }
+
   /// 记录一次已送入解码的九键滑行轨迹与解码结果。
   func recordStroke(
     strokeId: UInt64,
@@ -119,7 +127,8 @@ final class NineKeyGlideTraceRecorder: @unchecked Sendable {
     reading: String,
     spellings: [String],
     candidates: [String],
-    decodeMs: Double
+    decodeMs: Double,
+    stageTiming: StageTiming? = nil
   ) {
     guard isEnabled, frames.count == Self.letterSlotCount, !samples.isEmpty else { return }
     let width = frames.map(\.width).min() ?? 0
@@ -127,7 +136,7 @@ final class NineKeyGlideTraceRecorder: @unchecked Sendable {
     let keys = frames.map { [rounded1($0.midX), rounded1($0.midY)] }
     let cappedSamples = Self.downsampled(samples)
     let points: [[Double]] = cappedSamples.map { [rounded1($0.x), rounded1($0.y), $0.milliseconds.rounded()] }
-    let object: [String: Any] = [
+    var object: [String: Any] = [
       "ts": Self.timestampString(),
       "kind": "stroke",
       "stroke_id": strokeId,
@@ -147,6 +156,12 @@ final class NineKeyGlideTraceRecorder: @unchecked Sendable {
       "candidates": Array(candidates.prefix(10)),
       "decode_ms": (decodeMs * 10).rounded() / 10,
     ]
+    if let stageTiming {
+      object["queue_wait_ms"] = (max(0, stageTiming.queueWaitMs) * 10).rounded() / 10
+      object["engine_ms"] = (max(0, stageTiming.engineMs) * 10).rounded() / 10
+      object["main_hop_ms"] = (max(0, stageTiming.mainHopMs) * 10).rounded() / 10
+      object["render_ms"] = (max(0, stageTiming.renderMs) * 10).rounded() / 10
+    }
     appendJSONLine(object)
   }
 

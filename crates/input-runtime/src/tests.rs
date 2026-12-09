@@ -11475,3 +11475,130 @@ fn nine_key_next_key_weights_cover_composing_prediction_and_guards() {
     runtime.cached.editing_text = "niha".into();
     assert!(runtime.view().next_key_weights.is_none());
 }
+
+/// 滑行引擎内部已携带几何护栏调用共享 `SentenceScorer` 完成神经终审；
+/// `Action::Glide` 刷新视图时必须跳过 runtime 的无几何二次 `rerank(true)`，防止重复推理与无几何翻盘，
+/// 而普通逐键点按 `Action::Character` 仍照常走 runtime 逐键重排。
+#[test]
+fn glide_action_skips_runtime_geometry_blind_rerank() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct CountingScorer {
+        calls: Arc<AtomicUsize>,
+    }
+    impl msime_engine::ordering::CandidateScorer for CountingScorer {
+        fn context_length(&self) -> usize {
+            64
+        }
+        fn log_probabilities(&mut self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            candidates
+                .iter()
+                .map(|&c| if c == "普遍是" { -0.5 } else { -4.0 })
+                .collect()
+        }
+    }
+
+    struct GlideFixture(Fixture);
+    impl InputEngine for GlideFixture {
+        fn snapshot(&self) -> Result<EngineSnapshot, RuntimeError> {
+            self.0.snapshot()
+        }
+        fn character(&mut self, value: u8, shift: bool) -> Result<EngineResult, RuntimeError> {
+            self.0.character(value, shift)
+        }
+        fn command(&mut self, command: Command) -> Result<EngineResult, RuntimeError> {
+            self.0.command(command)
+        }
+        fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
+            self.0.select(index)
+        }
+        fn select_edge(
+            &mut self,
+            index: usize,
+            edge: CandidateEdge,
+        ) -> Result<EngineResult, RuntimeError> {
+            self.0.select_edge(index, edge)
+        }
+        fn finish(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
+            self.0.finish(index)
+        }
+        fn punctuation(&mut self, value: u8) -> Result<EngineResult, RuntimeError> {
+            self.0.punctuation(value)
+        }
+        fn glide(
+            &mut self,
+            _keyboard: &msime_engine::GlideKeyboard,
+            _points: &[msime_engine::GlidePoint],
+        ) -> Result<EngineResult, RuntimeError> {
+            self.0.text = "782426744".into();
+            Ok(EngineResult {
+                handled: true,
+                has_commit: false,
+                commit: String::new(),
+                diagnostic: String::new(),
+            })
+        }
+    }
+
+    let make_runtime = || {
+        let fixture = GlideFixture(Fixture {
+            scheme: 0,
+            key_grid: Some(KeyGrid::NineKey),
+            local_mode: "none".into(),
+            words: vec!["去超市".into(), "普遍是".into()],
+            codes: vec!["782426744".into(), "782426744".into()],
+            sources: vec![
+                msime_engine::CandidateSource::Generated as u8,
+                msime_engine::CandidateSource::Generated as u8,
+            ],
+            ..Fixture::default()
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runtime = Runtime::new(fixture, 5).unwrap();
+        runtime.set_candidate_scorer(Some(Box::new(CountingScorer {
+            calls: Arc::clone(&calls),
+        })));
+        runtime.focus(true).unwrap();
+        (runtime, calls)
+    };
+
+    // 1) `Action::Glide`：不触发 runtime 二次重排，保持滑行引擎几何护栏排定的首位「去超市」。
+    let (mut glide_rt, glide_calls) = make_runtime();
+    let kb = msime_engine::GlideKeyboard {
+        centers: [(0.0, 0.0); 26],
+        key_width: 80.0,
+        key_height: 48.0,
+        semicolon: None,
+        landscape: false,
+        posture: msime_engine::GlidePosture::Portrait,
+    };
+    let glide_out = glide_rt
+        .dispatch(Action::Glide {
+            keyboard: Box::new(kb),
+            points: vec![
+                msime_engine::GlidePoint { x: 0.0, y: 0.0, time_ms: Some(0) },
+                msime_engine::GlidePoint { x: 80.0, y: 0.0, time_ms: Some(80) },
+            ],
+            bilingual: false,
+            readings: Vec::new(),
+            reading_scores: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(glide_calls.load(Ordering::SeqCst), 0, "滑行后不应触发 runtime 二次无几何重排");
+    assert_eq!(texts(&glide_out.view), vec!["去超市", "普遍是"]);
+
+    // 2) 对照：普通逐键点按 `Action::Character` 仍照常调用 runtime 逐键重排并按模型翻排。
+    let (mut tap_rt, tap_calls) = make_runtime();
+    let tap_out = tap_rt
+        .dispatch(Action::Character {
+            value: b'7',
+            shift: false,
+        })
+        .unwrap();
+    assert!(tap_calls.load(Ordering::SeqCst) > 0, "普通点按应正常触发 runtime 逐键重排");
+    assert_eq!(texts(&tap_out.view), vec!["普遍是", "去超市"]);
+}

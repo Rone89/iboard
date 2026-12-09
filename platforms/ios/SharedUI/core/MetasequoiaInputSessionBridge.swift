@@ -667,10 +667,25 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   private let asyncResume = AsyncResumeState()
   private var resumeCompletions: [(Result<Void, Error>) -> Void] = []
   private var pendingKeyGeometry: (epoch: UInt64, id: UInt32)?
+  /// 异步滑行单笔执行阶段时间戳，用于拆清输入线程排队、纯 FFI 解码与主线程切回耗时。
+  struct GlideExecutionTiming {
+    let enqueuedAt: CFAbsoluteTime
+    let engineStartedAt: CFAbsoluteTime
+    let engineFinishedAt: CFAbsoluteTime
+  }
+
   private final class PendingCharacter {
     var snapshot: MetasequoiaInputSnapshot?
+    var glideTiming: GlideExecutionTiming?
+    let onGlideTiming: ((GlideExecutionTiming) -> Void)?
     let completion: (MetasequoiaInputSnapshot) -> Void
-    init(_ completion: @escaping (MetasequoiaInputSnapshot) -> Void) { self.completion = completion }
+    init(
+      onGlideTiming: ((GlideExecutionTiming) -> Void)? = nil,
+      _ completion: @escaping (MetasequoiaInputSnapshot) -> Void
+    ) {
+      self.onGlideTiming = onGlideTiming
+      self.completion = completion
+    }
   }
   private let pendingCharactersLock = NSLock()
   private var pendingCharacters: [PendingCharacter] = []
@@ -850,6 +865,9 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       pendingCharacters.removeFirst()
       pendingCharactersLock.unlock()
       // 每次只移交一项；回调中的控制命令仍能先排空剩余结果，再改变会话状态。
+      if let timing = pending.glideTiming {
+        pending.onGlideTiming?(timing)
+      }
       pending.completion(snapshot)
     }
   }
@@ -1648,12 +1666,17 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   /// 异步提交滑行请求到 `MSIMEInputThread` 并挂入 `pendingCharacters` 串行队列，不阻塞主线程 UI 渲染，且与后续空格/退格/选词严格保序。
   /// 入队前立即作废队列中所有待执行的旧只读预览，保证抬手提交优先执行。
   @discardableResult
-  func enqueueGlide(_ request: Data, completion: @escaping (MetasequoiaInputSnapshot) -> Void) -> Bool {
+  func enqueueGlide(
+    _ request: Data,
+    onTiming: ((GlideExecutionTiming) -> Void)? = nil,
+    completion: @escaping (MetasequoiaInputSnapshot) -> Void
+  ) -> Bool {
     precondition(Thread.isMainThread)
     cancelPendingGlidePreviews()
     let resumeEpoch = asyncResume.activeEpoch
     guard (handle != 0 || resumeEpoch != nil), !request.isEmpty, request.count <= 65_536 else { return false }
-    let pending = PendingCharacter(completion)
+    let enqueuedAt = CFAbsoluteTimeGetCurrent()
+    let pending = PendingCharacter(onGlideTiming: onTiming, completion)
     let capturedHandle = handle
     let resumeState = asyncResume
     pendingCharactersLock.lock()
@@ -1661,6 +1684,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     pendingCharactersLock.unlock()
     MSIMEInputThread.shared.async { [weak self] in
       guard let self else { return }
+      let engineStartedAt = CFAbsoluteTimeGetCurrent()
       let sessionHandle = capturedHandle != 0
         ? capturedHandle
         : (resumeEpoch.map { resumeState.liveHandle(for: $0) } ?? 0)
@@ -1679,7 +1703,14 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           snapshot = MetasequoiaInputSnapshot(diagnosticText: error.localizedDescription)
         }
       }
+      let engineFinishedAt = CFAbsoluteTimeGetCurrent()
+      let timing = GlideExecutionTiming(
+        enqueuedAt: enqueuedAt,
+        engineStartedAt: engineStartedAt,
+        engineFinishedAt: engineFinishedAt
+      )
       pendingCharactersLock.lock()
+      pending.glideTiming = timing
       pending.snapshot = snapshot
       pendingCharactersLock.unlock()
       DispatchQueue.main.async { [weak self] in

@@ -2564,7 +2564,7 @@ impl<E: InputEngine> Runtime<E> {
         }
         let snapshot = self.engine.snapshot()?;
         self.load_snapshot(snapshot);
-        self.order_presentation();
+        self.order_presentation(true);
         // 派发类调用里的展开重新运行插件，其余（`all_candidates`）只重放。
         self.transform_candidates();
         self.bump_candidates_epoch();
@@ -3280,13 +3280,16 @@ impl<E: InputEngine> Runtime<E> {
     }
 
     /// 内置的呈现排序：逐键重排、整句读法降位、在线候选的座位。refresh、展开和落定重排三处都走这里，免得三处的步骤漂移。返回是否挪动了候选。
-    fn order_presentation(&mut self) -> bool {
+    /// `allow_rerank` 为假时跳过无几何信息的逐键神经重排（用于 `Action::Glide`：滑行引擎内部已用几何护栏+共享 `SentenceScorer` 完成终审，防止二次重复推理与无几何翻盘）。
+    fn order_presentation(&mut self, allow_rerank: bool) -> bool {
         // 网格辅助码筛过的列表已经按匹配等级分好组，这里任何一步挪行都可能跨组。
         if self.cached.prediction || self.cached.grid_helpcode_constrained {
             return false;
         }
         let mut moved = self.lift_opening_particle();
-        moved |= self.rerank(true);
+        if allow_rerank {
+            moved |= self.rerank(true);
+        }
         moved |= self.demote_runner_up_readings();
         moved |= self.normalize_online_slots();
         moved
@@ -3570,6 +3573,10 @@ impl<E: InputEngine> Runtime<E> {
     }
 
     pub(crate) fn refresh(&mut self) -> Result<(), RuntimeError> {
+        self.refresh_with_rerank(true)
+    }
+
+    fn refresh_with_rerank(&mut self, allow_rerank: bool) -> Result<(), RuntimeError> {
         // 派发类调用里先问插件指令，行在取快照之前写进引擎：同一次派发，代次不变。
         self.run_command_provider();
         self.snapshot_valid = false;
@@ -3646,7 +3653,7 @@ impl<E: InputEngine> Runtime<E> {
         };
         let previous = std::mem::replace(&mut self.cached, snapshot);
         self.forget_inserted_rows();
-        self.order_presentation();
+        self.order_presentation(allow_rerank);
         // 派发类调用里的 refresh 重新运行插件，其余只重放；隐藏的行数和插件注释的变化也算候选视图的变化。
         let plugin_marks_changed = self.transform_candidates();
         self.snapshot_valid = true;
@@ -4478,7 +4485,10 @@ impl<E: InputEngine> Runtime<E> {
             || !self.phrase_prefix.is_empty()
             || self.wubi_should_auto_commit(character_action);
         let commit_context = needs_commit_context.then(|| self.output_context());
-        let refresh = self.refresh();
+        // 滑行引擎内部已携带几何护栏调用共享 `SentenceScorer` 完成终审，刷新视图时不再跑无几何信息的二次 `rerank(true)`，
+        // 既避免多笔/复合滑行重复推理，也防止无几何盲排翻掉几何匹配的滑行首位。
+        let allow_rerank = !matches!(action, Action::Glide { .. });
+        let refresh = self.refresh_with_rerank(allow_rerank);
         self.settle_jianpin_slash(slash_from, slash_undo);
         let mut result = result?;
         if let Err(error) = refresh {
