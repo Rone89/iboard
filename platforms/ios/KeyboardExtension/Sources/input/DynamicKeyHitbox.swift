@@ -1,10 +1,10 @@
 import CoreGraphics
 import Foundation
 
-/// 语言模型驱动的 26 键隐形动态热区预测器（对标 Gboard `GKBDynamicKeySizeHelper`）。
+/// 语言模型驱动的 26 键与九键隐形动态热区预测器（对标 Gboard `GKBDynamicKeySizeHelper`）。
 ///
-/// 视觉键帽保持纹丝不动，仅根据当前未闭合拼写上下文计算 26 个字母键（`a..z`）的下一键续接概率，
-/// 供 `DynamicKeyHitboxResolver` 在按键外缘 22% 与键缝区域做温和的判定偏移，从源头减少快打误触。
+/// 视觉键帽保持纹丝不动，仅根据当前未闭合拼写上下文计算 26 个字母键（`a..z`）或九键 `2..9` 数字键的下一键续接概率，
+/// 供 `DynamicKeyHitboxResolver` 在按键外缘与键缝区域做温和的判定偏移，从源头减少快打误触。
 enum DynamicKeyHitboxPredictor {
   /// 标准普通话全拼全部合法音节集合（含 `v` 代替 `ü` 的 `lv`/`nv`/`lve`/`nve`）。
   private static let quanpinSyllables: Set<String> = [
@@ -57,6 +57,78 @@ enum DynamicKeyHitboxPredictor {
     // n     o     p     q     r     s     t     u     v     w     x     y     z
     0.34, 0.10, 0.22, 0.30, 0.22, 0.42, 0.34, 0.00, 0.00, 0.38, 0.36, 0.44, 0.40,
   ]
+
+  /// 九键 `2..9`（下标 `0..<8`）各自包含的 26 槽字母下标。
+  private static let nineKeyDigitLetters: [[Int]] = [
+    [0, 1, 2],       // 2: a b c
+    [3, 4, 5],       // 3: d e f
+    [6, 7, 8],       // 4: g h i
+    [9, 10, 11],     // 5: j k l
+    [12, 13, 14],    // 6: m n o
+    [15, 16, 17, 18],// 7: p q r s
+    [19, 20, 21],    // 8: t u v
+    [22, 23, 24, 25],// 9: w x y z
+  ]
+
+  /// 字母 `a..z`（下标 `0..<26`）折叠到九键数字字符 ASCII 字节 `'2'...'9'`。
+  private static let letterToNineKeyDigitByte: [UInt8] = [
+    50, 50, 50, 51, 51, 51, 52, 52, 52, 53, 53, 53, 54, 54, 54,
+    55, 55, 55, 55, 56, 56, 56, 57, 57, 57, 57,
+  ]
+
+  /// 预编译九键全拼合法音节数字串集合与前缀下一键掩码（bit `0..<8` 对应数字键 `2...9`）。
+  private static let nineKeyTables: (syllables: Set<String>, nextMaskByPrefix: [String: UInt8]) = {
+    var syllables: Set<String> = []
+    syllables.reserveCapacity(quanpinSyllables.count)
+    var table: [String: UInt8] = [:]
+    table.reserveCapacity(512)
+    for syl in quanpinSyllables {
+      var digits: [UInt8] = []
+      digits.reserveCapacity(syl.utf8.count)
+      for byte in syl.utf8 {
+        let idx = Int(byte) - 97
+        if (0..<26).contains(idx) {
+          digits.append(letterToNineKeyDigitByte[idx])
+        }
+      }
+      guard !digits.isEmpty else { continue }
+      let digitString = String(bytes: digits, encoding: .ascii)!
+      syllables.insert(digitString)
+      for len in 0..<digits.count {
+        let prefix = len == 0 ? "" : String(bytes: digits[0..<len], encoding: .ascii)!
+        let nextBucket = Int(digits[len] - 50)
+        if (0..<8).contains(nextBucket) {
+          table[prefix, default: 0] |= (UInt8(1) << nextBucket)
+        }
+      }
+    }
+    return (syllables, table)
+  }()
+
+  /// 九键声母/零声母起音先验（按每个数字键上所含起音字母权重聚合，温和控制在 `0.28...0.52`）。
+  private static let nineKeyInitialPrior: [Float] = {
+    var raw = [Float](repeating: 0, count: 8)
+    var peak: Float = 0
+    for (bucket, letters) in nineKeyDigitLetters.enumerated() {
+      let sum = letters.reduce(Float(0)) { $0 + quanpinInitialPrior[$1] }
+      raw[bucket] = sum
+      if sum > peak { peak = sum }
+    }
+    guard peak > 1e-6 else { return [Float](repeating: 0.35, count: 8) }
+    return raw.map { 0.28 + 0.24 * ($0 / peak) }
+  }()
+
+  /// 将 8 桶九键数字权重（`2...9`）展开回长度 26 的字母槽位数组，便于复用 `blend` 与既有管线。
+  private static func expandNineKeyWeights(_ digitWeights: [Float]) -> [Float] {
+    var expanded = [Float](repeating: 0, count: 26)
+    for (bucket, letters) in nineKeyDigitLetters.enumerated() where bucket < digitWeights.count {
+      let w = max(0, min(1, digitWeights[bucket]))
+      for idx in letters {
+        expanded[idx] = w
+      }
+    }
+    return expanded
+  }
 
   /// 英文 26×26 字母 Bigram 频度表（`a..z` 紧随前一字母的高频续接集合，按相对显著度分级）。
   private static let englishNextByPrev: [[(Int, Float)]] = {
@@ -169,6 +241,46 @@ enum DynamicKeyHitboxPredictor {
     return weights
   }
 
+  /// 计算九键全拼当前已输入数字串（含可选分词符 `'`）后的下一键续接权重，并展开为 26 槽数组（`0...1`）。
+  /// 输入不含 `2..9` 时返回 `nil`（空输入首键不施加静态偏向，由引擎联想权重或均匀点击决定）。
+  static func nineKeyWeights(for rawDigits: String) -> [Float]? {
+    let cleaned = rawDigits.filter { ($0 >= "2" && $0 <= "9") || $0 == "'" }
+    guard cleaned.contains(where: { $0 >= "2" && $0 <= "9" }) else { return nil }
+    // 手动分词符 `'` 之后开启新音节，直接返回温和声母起音先验。
+    let tailSegment = cleaned.split(separator: "'", omittingEmptySubsequences: false).last ?? ""
+    guard !tailSegment.isEmpty else {
+      return expandNineKeyWeights(nineKeyInitialPrior)
+    }
+    let chars = Array(tailSegment)
+    let tailMax = min(chars.count, 6)
+    var digitWeights = [Float](repeating: 0, count: 8)
+    var foundContinuation = false
+    var canStartNewSyllable = false
+
+    for len in stride(from: tailMax, through: 1, by: -1) {
+      let suffix = String(chars[(chars.count - len)...])
+      let isComplete = nineKeyTables.syllables.contains(suffix)
+      if let mask = nineKeyTables.nextMaskByPrefix[suffix], mask != 0 {
+        foundContinuation = true
+        let boost: Float = len >= 2 ? 1.0 : 0.85
+        for bucket in 0..<8 where (mask & (UInt8(1) << bucket)) != 0 {
+          digitWeights[bucket] = max(digitWeights[bucket], boost)
+        }
+      }
+      if isComplete {
+        canStartNewSyllable = true
+      }
+    }
+
+    if canStartNewSyllable || !foundContinuation {
+      let scale: Float = foundContinuation ? 0.60 : 1.0
+      for bucket in 0..<8 {
+        digitWeights[bucket] = max(digitWeights[bucket], nineKeyInitialPrior[bucket] * scale)
+      }
+    }
+    return expandNineKeyWeights(digitWeights)
+  }
+
   /// 计算双拼当前未闭合按键后的 26 字母键续接权重。
   static func shuangpinWeights(for rawPrefix: String) -> [Float]? {
     let cleaned = rawPrefix.lowercased().filter { $0 >= "a" && $0 <= "z" }
@@ -257,22 +369,26 @@ enum DynamicKeyHitboxPredictor {
   }
 }
 
-/// 26 键边缘动态热区裁决器（纯函数，无 UIKit 副作用，便于离线与模拟器单测）。
+/// 26 键与九键边缘动态热区裁决器（纯函数，无 UIKit 副作用，便于离线与模拟器单测）。
 enum DynamicKeyHitboxResolver {
   /// 按键中心保护核比例（宽/高各 ±56% 内部绝不改判，保证刻意按任意键 100% 可达）。
   static let protectedCoreHalfRatio: CGFloat = 0.28
-  /// 相邻键 Voronoi 分割线最大平移比例（按单键宽度计 `0.16w`；扣除半键缝约 `0.08w` 后至多侵入邻键外缘 `~3pt`，对应距离差减免 `2× = 0.32w`）。
+  /// 26 键相邻键 Voronoi 分割线最大平移比例（按单键宽度计 `0.16w`；扣除半键缝约 `0.08w` 后至多侵入邻键外缘 `~3pt`，对应距离差减免 `2× = 0.32w`）。
   static let maxBoundaryShiftRatio: CGFloat = 0.16
+  /// 九键宽高比归一化模式下的最大分割线平移比例（水平/垂直各不超过 `0.12` 格宽/格高，避免宽扁键在垂直方向过度抢占邻行）。
+  static let nineKeyMaxBoundaryShiftRatio: CGFloat = 0.12
   /// 邻键相对直接命中键的最低概率净优势，不足该阈值一律保持直接命中键。
   static let minimumWeightAdvantage: Float = 0.30
 
   /// 在直接命中键的外缘 22% 边缘带内，结合语言模型续接权重判断是否应修正为更可能的相邻键。
+  /// - Parameter normalizeAspect: 九键等宽扁键布局传 `true`，改用归一化格距 `(dx/w, dy/h)` 测距，保证水平与垂直改判比例一致；26 键保持默认 `false`。
   static func resolveDirectHit(
     point: CGPoint,
     directIndex: Int,
     frames: [CGRect],
     weights: [Float],
     virtualOffsets: [CGVector]? = nil,
+    normalizeAspect: Bool = false,
     pairPenalties: ((_ originalIndex: Int, _ candidateIndex: Int) -> Float)? = nil
   ) -> (index: Int, remapped: Bool) {
     guard frames.indices.contains(directIndex),
@@ -294,6 +410,46 @@ enum DynamicKeyHitboxResolver {
     }
 
     let directWeight = weights[directIndex]
+    if normalizeAspect {
+      let invW = 1.0 / directFrame.width
+      let invH = 1.0 / directFrame.height
+      let directDist = hypot((point.x - directFrame.midX) * invW, (point.y - directFrame.midY) * invH)
+      // 相邻格中心归一化距：同列/同行 ~1.08，对角 ~1.52，隔一格 ~2.15。
+      let maxNeighborCenterDist: CGFloat = 1.55
+      let maxTouchReach: CGFloat = 0.85
+      let maxDeltaBonus = 2.0 * nineKeyMaxBoundaryShiftRatio
+
+      var bestIndex = directIndex
+      var bestScore = directDist
+      for i in frames.indices where i != directIndex {
+        let raw = frames[i]
+        guard !raw.isEmpty else { continue }
+        let advantage = weights[i] - directWeight
+        guard advantage >= minimumWeightAdvantage else { continue }
+        let off = (virtualOffsets?.indices.contains(i) == true) ? virtualOffsets![i] : .zero
+        let candFrame = raw.offsetBy(dx: off.dx, dy: off.dy)
+        let centerGap = hypot(
+          (candFrame.midX - directFrame.midX) * invW,
+          (candFrame.midY - directFrame.midY) * invH
+        )
+        guard centerGap <= maxNeighborCenterDist else { continue }
+        let candDist = hypot(
+          (point.x - candFrame.midX) * invW,
+          (point.y - candFrame.midY) * invH
+        )
+        guard candDist <= maxTouchReach else { continue }
+
+        let dampen = max(0, min(1, pairPenalties?(directIndex, i) ?? 0))
+        let expansion = min(maxDeltaBonus, CGFloat(advantage) * 0.28) * CGFloat(1 - dampen)
+        let score = candDist - expansion
+        if score + 0.02 < bestScore {
+          bestScore = score
+          bestIndex = i
+        }
+      }
+      return (bestIndex, bestIndex != directIndex)
+    }
+
     let directDist = hypot(point.x - directFrame.midX, point.y - directFrame.midY)
     let keyW = directFrame.width
     let maxNeighborCenterDist = max(directFrame.width, directFrame.height) * 1.45
@@ -337,6 +493,11 @@ struct DynamicHitboxRevertTracker: Equatable {
   }
 
   static let defaultStorageKey = "keyboard.hitbox.revertPenaltiesV1"
+  /// 九键数字键 `2...9` 在撤回惩罚字典中的命名空间偏移（映射为 `102...109`，与 26 键 `0..<26` 严格隔离且仍落在单字节内）。
+  static let nineKeyNamespaceOffset = 100
+  static func nineKeyRevertKey(forDigit digit: Int) -> Int {
+    nineKeyNamespaceOffset + digit
+  }
   /// 判定「紧接着按 ⌫ 是在撤回刚发生的边缘改判」的最大时间窗（秒）。
   static let backspaceWindow: TimeInterval = 1.4
   /// 按 ⌫ 后用户重按原键确认误改的最大时间窗（秒）。

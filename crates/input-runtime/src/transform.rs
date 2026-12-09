@@ -848,6 +848,8 @@ mod desktop {
             let confident = snapshot.candidate_confident_correction.len() == count;
             let nine_key_readings = snapshot.nine_key_candidate_readings.len() == count;
             let nine_key_spellings = snapshot.nine_key_candidate_spellings.len() == count;
+            let nine_key_canonical =
+                snapshot.nine_key_candidate_canonical_pinyins.len() == count;
             let pick = |slot: &Slot| match *slot {
                 Slot::Seat(seat) => Some(seat),
                 Slot::Insert(_) => None,
@@ -898,6 +900,11 @@ mod desktop {
             }
             if nine_key_spellings {
                 rebuild!(snapshot.nine_key_candidate_spellings, |_: &Slot| String::new());
+            }
+            if nine_key_canonical {
+                rebuild!(snapshot.nine_key_candidate_canonical_pinyins, |_: &Slot| {
+                    String::new()
+                });
             }
             rebuild!(self.engine_order, |_: &Slot| INSERTED);
             rebuild!(self.plugins.occurrences, |_: &Slot| 0);
@@ -954,6 +961,7 @@ mod desktop {
             retain_seats(&mut snapshot.candidate_confident_correction, &keep);
             retain_seats(&mut snapshot.nine_key_candidate_readings, &keep);
             retain_seats(&mut snapshot.nine_key_candidate_spellings, &keep);
+            retain_seats(&mut snapshot.nine_key_candidate_canonical_pinyins, &keep);
             retain_seats(&mut self.engine_order, &keep);
             retain_seats(&mut self.plugins.occurrences, &keep);
             self.highlighted = self.highlighted.saturating_sub(removed_before_highlight);

@@ -22,8 +22,11 @@ Status: implemented
 - **英文底排误触空格容错**（`crates/engine/src/dictionary/english/correction.rs`）：在英文纠错 DP 中增加底排 `b/n/v/c/m` 替换为空格的转移（配合向下偏心落点折扣），挽救 `thanknyou → thank you`、`goodbmorning → good morning`、`seevyou → see you`，同时对真实完整英文词（如 `subnet`）不触发误拆。
 
 ### 2. 动态热区概率融合、撤回持久化与四握姿偏心校准（引擎 + iOS）
-- **引擎真实下一键概率**（`crates/engine/src/next_key.rs`、`crates/input-runtime/src/types.rs`）：零额外磁盘 I/O，基于重排后的 `candidate_codes` 实时计算量化 `[u8; 26]` 下一键权重（同时覆盖组字延续与上屏联想起音），经既有快照 JSON 的向后兼容可选字段 `next_key_weights` 传给宿主；iOS 端在 `DynamicKeyHitboxPredictor.blend` 中按 `0.72 * engine + 0.28 * fallback`（联想态 `0.65 * engine`）融合，并在英文模式融合词典前缀补全下一键分布。
-- **误改撤回持久化**（`platforms/ios/KeyboardExtension/Sources/input/DynamicKeyHitbox.swift`）：`DynamicHitboxRevertTracker` 将键对惩罚持久化到 App Group `UserDefaults`（`keyboard.hitbox.revertPenaltiesV1`），扩展重启加载时施加 `0.85` 温和衰减，防止单次历史误撤回永久锁死键对。
+- **引擎真实下一键概率**（`crates/engine/src/next_key.rs`、`crates/engine/src/host/session.rs`、`crates/input-runtime/src/runtime.rs`、`crates/input-runtime/src/transform.rs`、`crates/input-runtime/src/types.rs`）：零额外磁盘 I/O、零新增 C ABI 符号，基于重排后的候选读音实时计算量化 `[u8; 26]` 下一键权重（同时覆盖组字延续与上屏联想起音），经既有快照 JSON 的向后兼容可选字段 `next_key_weights` 传给宿主：
+  - **26 键全拼**：消费 `candidate_codes` 输出 `a..=z` 权重；
+  - **九键全拼（2–9）**：九键组字时 `candidate.pinyin` 仅保留已覆盖数字串，因此在 `EngineSnapshot` 内以零拷贝方式同步携带 `nine_key_candidate_canonical_pinyins`（非九键组字态保持空向量，跟随重排/置顶/插件变换同步），经 `nine_key_next_key_weights` 将严格延伸已输入数字串的候选下一数字键（及上屏联想态 `candidate_codes` 首字起音键）聚合到 8 桶并均匀展开到 `[u8; 26]` 既有槽位。
+  - **iOS 端适配**（`DynamicKeyHitbox.swift`、`KeyGapRouting.swift`、`KeyboardViewController+TouchAndCursor.swift`、`KeyboardViewController+CandidateStrip.swift`、`KeyboardViewController.swift`）：`DynamicKeyHitboxPredictor.nineKeyWeights` 从全拼合法音节表预编译九键数字前缀表并支持分词符 `'` 重置，按 `0.72 * engine + 0.28 * fallback`（联想态 `0.65 * engine`）融合；针对九键 `~80×49 pt` 宽扁键，`DynamicKeyHitboxResolver.resolveDirectHit(..., normalizeAspect: true)` 采用归一化格距 `(dx/w, dy/h)` 与保守 `0.12` 边界平移上限（保持 56%×56% 核心区绝不改判），`KeyGapRouting.nearest` 按 `min(width, height)` 缩放键缝减免以防垂直行缝过抢；同时覆盖标准九键与 `IOSNativeNineKeyView`（数字模式自动关闭）。
+- **误改撤回持久化**（`platforms/ios/KeyboardExtension/Sources/input/DynamicKeyHitbox.swift`）：`DynamicHitboxRevertTracker` 将键对惩罚持久化到 App Group `UserDefaults`（`keyboard.hitbox.revertPenaltiesV1`），扩展重启加载时施加 `0.85` 温和衰减，防止单次历史误撤回永久锁死键对；九键 `2..9` 键编码为 `102...109` 独立命名空间，与 26 键 `0..<26` 互不污染。
 - **四握姿独立偏心分桶 + 九键点按覆盖**（`crates/engine/src/pinyin/glide.rs`、`calibration.rs`、`nine_key/glide_adapt.rs`、`crates/host-api/src/ffi/input.rs`、`platforms/ios/SharedUI/preferences/KeyboardLayoutPreference.swift`、`GlideTyping.swift`）：引入 `GlidePosture` / `KeyboardPosture`（`portrait` / `landscape` / `one_handed_left` / `one_handed_right`），旧版双桶 JSON 序列化与线协议全量向后兼容；iOS `TouchOffsetTrainer` 扩展支持九键数字键 `2..9` 并同时覆及标准九键与 `IOSNativeNineKeyView`。
 
 ### 3. 开放域 ONNX 续写与上下文 Emoji 滑动窗口
@@ -55,6 +58,9 @@ Status: implemented
 3. **开放域 ONNX 续写第二阶段采用纯神经两步 Beam（不经过词典）**：
    - 最强理由：无需任何词库查询，可生成词典外新词。
    - 放弃原因：无词典约束的 2 字神经生成容易吐出跨词碎片（如「的是」「了不」），污染联想条；借助已打开的 `PinyinDatabase` B-tree 索引区间只查 `tbl_2_*`/`tbl_3_*` 真实词再由 ONNX 按总分门槛过滤，既零全表扫描又杜绝生造碎片。
+4. **九键动态热区直接覆写 `candidate_codes` 为 `canonical_pinyin` 并沿用 26 键像素宽度距离公式**：
+   - 最强理由：无需在 `EngineSnapshot` 新增 `nine_key_candidate_canonical_pinyins` 内部字段，也无需在 `DynamicKeyHitboxResolver` 引入宽高比归一化分支。
+   - 放弃原因：`CandidateRow.code` 及运行时多处逻辑（去重、插件触发、多语回退）直接消费 `candidate_codes`，在九键下改写其语义存在兼容性风险；同时九键实机键帽为 `80×49 pt` 宽扁几何，沿用按 `width = 80 pt` 缩放的欧氏距离会让垂直方向边界偏移达 `12.8 pt`（超过键高 25%），容易造成上下行误抢。改为内部独立 `nine_key_candidate_canonical_pinyins`（非九键空向量）加归一化格距 `normalizeAspect: true` + `0.12` 保守上限后，26 键路径逐字节不变，九键横纵手感均衡。
 
 ## Consequences
 
@@ -71,7 +77,7 @@ Status: implemented
 
 - **Rust 引擎与运行时单元测试**：
   - 切片 1：`cargo test -p msime-engine --lib tap_touch`（7/7）、`cross_syllable`（2/2）、`dictionary::english`（51/51）、`quanpin`（290/290）、`--test golden`（4/4 真实语料测试通过；6 条脚本场景差异为 `fork/iboard` 既有基线差异）。
-  - 切片 2：`msime-engine` `next_key`（4/4）、`posture_tests`（1/1）；`msime-input-runtime --lib`（481/481）；`msime-host-api --lib glide`（9/9）。
+  - 切片 2：`msime-engine` `next_key`（7/7，含九键组字与联想权重展开单测）、`host::session::annotation_move_tests`（2/2）、`posture_tests`（1/1）；`msime-input-runtime --lib`（482/482，含 `nine_key_next_key_weights_cover_composing_prediction_and_guards`）；`msime-host-api --lib glide`（9/9）。
   - 切片 3：`msime-engine` `emoji_suggest`（4/4）、`prediction`（27/27）；`msime-onnx-rerank --features runtime`（5 项单测 + 14 项含真实 ORT 模型的黄金集成测试全过）。
   - 切片 5：`msime-engine` `user_dictionary`（219/219，含 35/35 `ngram_store` 含半衰期单测）、`lattice::personal`（5/5）。
   - 切片 6：`msime-client-core --lib resources`（35/35，含 iOS `sentence-model.safetensors` 按需缺席与篡改拒绝单测）、`msime-host-api --lib the_platform_shipping_rule`（1/1）。
@@ -79,4 +85,4 @@ Status: implemented
   - `calibrate` 重负载单页中位耗时：**1.33 ms**（1.24–1.55 ms）。
   - `glide26_onnx_eval`：`daily/center` Top-1 46/48（95.8%）、Top-3 48/48（100.0%）；`context/24 primed` Top-1 23/24（95.8%）；`multi-stroke/16` Top-1 16/16（100.0%）。
   - `ninekey_glide_onnx_eval`：`daily/center` Top-1 34/48（70.8%）、Top-3 47/48（97.9%）；`context/24 primed` Top-1 22/24（91.7%）；`multi-stroke/16` Top-1 14/16（87.5%）、Top-3 16/16（100.0%）、`last-stroke p50=5.87 ms / p95=7.86 ms`。
-- **iOS 模拟器构建与单元测试**（`iPhone 18 Pro Max`）：重编 `aarch64-apple-ios-sim` `libmsime_host_api.a` 并执行 `MSIMEKeyboardTests`（覆盖 `DynamicKeyHitboxAndEnglishUndoTests`、`SmartPasteCursorReconversionTests` 与关联回归套件）。
+- **iOS 模拟器构建与单元测试**（`iPhone 18 Pro Max`）：重编 `aarch64-apple-ios-sim` `libmsime_host_api.a` 并执行 `MSIMEKeyboardTests`（`DynamicKeyHitboxAndEnglishUndoTests` 17/17 + `KeyGapRoutingTests` 20/20 = 37/37 全部通过，覆盖九键宽扁 `80×49 pt` 宽高比归一化热区、键缝短边缩放与 `102..109` 撤回隔离，以及既有 `SmartPasteCursorReconversionTests` 与关联回归套件）。

@@ -257,4 +257,124 @@ final class DynamicKeyHitboxAndEnglishUndoTests: XCTestCase {
     let json = payload.flatMap { String(data: $0, encoding: .utf8) }
     XCTAssertTrue(json?.contains("\"posture\":\"one_handed_right\"") == true)
   }
+
+  // MARK: - 九键语言模型驱动动态热区
+
+  func testNineKeyDynamicWeightsFavorValidContinuationsAndResetOnSeparator() {
+    // 空输入或仅含非 2–9 字符时不施加静态偏向
+    XCTAssertNil(DynamicKeyHitboxPredictor.nineKeyWeights(for: ""))
+    XCTAssertNil(DynamicKeyHitboxPredictor.nineKeyWeights(for: "1"))
+
+    // 7482（shua/chua... 等前四码）：合法续接仅有 4(i)/6(n)，键内全部字母共享相同权重
+    let weights = DynamicKeyHitboxPredictor.nineKeyWeights(for: "7482")
+    XCTAssertNotNil(weights)
+    guard let weights else { return }
+    let d4 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 4)!
+    let d6 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 6)!
+    let d9 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 9)!
+    XCTAssertGreaterThan(weights[d4], 0.9)
+    XCTAssertGreaterThan(weights[d6], 0.9)
+    // 同键字母（例如 4 对应的 g/h/i）权重完全一致
+    XCTAssertEqual(weights[6], weights[7], accuracy: 0.0001)
+    XCTAssertEqual(weights[7], weights[8], accuracy: 0.0001)
+    // 7482 已构成完整音节 shua，9(wxyz) 作为下字起音保持温和低权重，远低于强续接键 4/6
+    XCTAssertGreaterThan(weights[d9], 0.1)
+    XCTAssertLessThan(weights[d9], 0.4)
+
+    // 分词符 `'` 之后开启新音节，回落至温和声母起音先验（不存在 1.0 强锁死）
+    let afterSplit = DynamicKeyHitboxPredictor.nineKeyWeights(for: "64'")
+    XCTAssertNotNil(afterSplit)
+    XCTAssertLessThanOrEqual(afterSplit?.max() ?? 1.0, 0.55)
+  }
+
+  func testNineKeyAspectNormalizedResolverProtectsCoreAndCapsVerticalShift() {
+    // 模拟真实竖屏 iOS 九键 80×49pt 宽扁网格（键缝水平/垂直各 6pt）
+    let key2 = CGRect(x: 90, y: 4, width: 80, height: 49)   // 上中
+    let key3 = CGRect(x: 176, y: 4, width: 80, height: 49)  // 上右
+    let key5 = CGRect(x: 90, y: 59, width: 80, height: 49)  // 中中
+    let frames = [key2, key3, key5]
+    let weights: [Float] = [0.0, 1.0, 1.0]
+
+    // 1. 中心 56% 核心区内绝不改判
+    let insideCore = DynamicKeyHitboxResolver.resolveDirectHit(
+      point: CGPoint(x: key2.midX + 18, y: key2.midY + 10),
+      directIndex: 0,
+      frames: frames,
+      weights: weights,
+      normalizeAspect: true
+    )
+    XCTAssertEqual(insideCore.index, 0)
+    XCTAssertFalse(insideCore.remapped)
+
+    // 2. 紧贴 2 键右缘 2pt、强预期右邻 3 键时可温和改判到 3 键
+    let rightRim = DynamicKeyHitboxResolver.resolveDirectHit(
+      point: CGPoint(x: key2.maxX - 2, y: key2.midY),
+      directIndex: 0,
+      frames: frames,
+      weights: weights,
+      normalizeAspect: true
+    )
+    XCTAssertEqual(rightRim.index, 1)
+    XCTAssertTrue(rightRim.remapped)
+
+    // 3. 紧贴 2 键底缘 1.5pt、强预期下邻 5 键时可温和改判到 5 键
+    let bottomRim = DynamicKeyHitboxResolver.resolveDirectHit(
+      point: CGPoint(x: key2.midX, y: key2.maxY - 1.5),
+      directIndex: 0,
+      frames: frames,
+      weights: weights,
+      normalizeAspect: true
+    )
+    XCTAssertEqual(bottomRim.index, 2)
+    XCTAssertTrue(bottomRim.remapped)
+
+    // 4. 宽扁键纵深防过抢：距底缘仍有 7pt（relY≈0.36，刚出核心区）时不得因 80pt 宽度被下方 5 键抢走
+    let upperInnerRim = DynamicKeyHitboxResolver.resolveDirectHit(
+      point: CGPoint(x: key2.midX, y: key2.maxY - 7.0),
+      directIndex: 0,
+      frames: frames,
+      weights: weights,
+      normalizeAspect: true
+    )
+    XCTAssertEqual(upperInnerRim.index, 0)
+    XCTAssertFalse(upperInnerRim.remapped)
+  }
+
+  func testNineKeyRevertTrackerIsolatesNamespaceFromTwentySixKey() {
+    var tracker = DynamicHitboxRevertTracker()
+    let k2 = DynamicHitboxRevertTracker.nineKeyRevertKey(forDigit: 2)
+    let k3 = DynamicHitboxRevertTracker.nineKeyRevertKey(forDigit: 3)
+    XCTAssertEqual(k2, 102)
+    XCTAssertEqual(k3, 103)
+
+    tracker.recordRemap(original: k2, remapped: k3, now: 10.0)
+    tracker.noteBackspace(now: 10.3)
+    tracker.noteTypedKey(k2, now: 10.6)
+    XCTAssertEqual(tracker.penalty(original: k2, remapped: k3), 0.5, accuracy: 0.001)
+    // 与 26 键下标（例如 a=0 → d=3 或 c=2 → d=3）彻底隔离，互不污染
+    XCTAssertEqual(tracker.penalty(original: 0, remapped: 3), 0.0, accuracy: 0.001)
+    XCTAssertEqual(tracker.penalty(original: 2, remapped: 3), 0.0, accuracy: 0.001)
+  }
+
+  func testKeyGapRoutingScalesWideNineKeyBonusByShortSide() {
+    // 80×49pt 上下两键之间 6pt 行缝：中点在 y=56
+    let topKey = CGRect(x: 90, y: 4, width: 80, height: 49)     // maxY = 53
+    let bottomKey = CGRect(x: 90, y: 59, width: 80, height: 49) // minY = 59
+    // 行缝正中点 y=56，下键权重 1.0、上键 0.0 -> 偏向高概率下键
+    let midGap = KeyGapRouting.nearest(
+      to: CGPoint(x: 130, y: 56),
+      in: [topKey, bottomKey],
+      reach: 5,
+      dynamicWeights: [0.0, 1.0]
+    )
+    XCTAssertEqual(midGap, 1)
+    // 上下键权重差温和（0.4），且落点紧贴上键底沿 y=53.5（距上键 0.5pt、距下键 5.5pt），下键减免受短边 49pt 限制（约 2.7pt），不误抢
+    let nearTopEdge = KeyGapRouting.nearest(
+      to: CGPoint(x: 130, y: 53.5),
+      in: [topKey, bottomKey],
+      reach: 6,
+      dynamicWeights: [0.0, 0.4]
+    )
+    XCTAssertEqual(nearTopEdge, 0)
+  }
 }

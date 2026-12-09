@@ -844,6 +844,11 @@ impl<E: InputEngine> Runtime<E> {
             if snapshot.nine_key_candidate_spellings.len() == order.len() {
                 snapshot.nine_key_candidate_spellings.swap(left, right);
             }
+            if snapshot.nine_key_candidate_canonical_pinyins.len() == order.len() {
+                snapshot
+                    .nine_key_candidate_canonical_pinyins
+                    .swap(left, right);
+            }
             engine_order.swap(left, right);
         });
         if order.first().copied() != Some(0) {
@@ -1810,17 +1815,41 @@ impl<E: InputEngine> Runtime<E> {
                 .map(|(index, text)| self.candidate_row(index, text, reserve_translation)),
         );
         let next_key_weights = if scheme_type(self.cached.scheme) == Some(SchemeType::Quanpin)
-            && !self.cached.nine_key
-            && !self.cached.grid_composing
             && !self.cached.dedicated_english
             && self.cached.local_mode == "none"
         {
-            msime_engine::next_key::quanpin_next_key_weights(
-                &self.cached.editing_text,
-                self.cached.prediction,
-                &self.cached.candidate_codes,
-            )
-            .map(|weights| weights.to_vec())
+            if !self.cached.nine_key && !self.cached.grid_composing {
+                msime_engine::next_key::quanpin_next_key_weights(
+                    &self.cached.editing_text,
+                    self.cached.prediction,
+                    &self.cached.candidate_codes,
+                )
+                .map(|weights| weights.to_vec())
+            } else if self.cached.nine_key
+                && self.cached.key_grid == Some(KeyGrid::NineKey)
+                && self.cached.grid_composing
+                && !self.cached.prediction
+            {
+                msime_engine::next_key::nine_key_next_key_weights(
+                    &self.cached.editing_text,
+                    false,
+                    &self.cached.nine_key_candidate_canonical_pinyins,
+                )
+                .map(|weights| weights.to_vec())
+            } else if self.cached.nine_key
+                && self.cached.key_grid == Some(KeyGrid::NineKey)
+                && self.cached.prediction
+                && self.cached.editing_text.is_empty()
+            {
+                msime_engine::next_key::nine_key_next_key_weights(
+                    "",
+                    true,
+                    &self.cached.candidate_codes,
+                )
+                .map(|weights| weights.to_vec())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3402,6 +3431,9 @@ impl<E: InputEngine> Runtime<E> {
         if snapshot.nine_key_candidate_spellings.len() == count {
             rotate_to_front(&mut snapshot.nine_key_candidate_spellings, promote);
         }
+        if snapshot.nine_key_candidate_canonical_pinyins.len() == count {
+            rotate_to_front(&mut snapshot.nine_key_candidate_canonical_pinyins, promote);
+        }
         rotate_to_front(&mut self.engine_order, promote);
         sync_nine_key_presentation_leader(&mut self.cached);
         true
@@ -3563,6 +3595,7 @@ impl<E: InputEngine> Runtime<E> {
                     nine_key_reading: String::new(),
                     nine_key_candidate_readings: Vec::new(),
                     nine_key_candidate_spellings: Vec::new(),
+                    nine_key_candidate_canonical_pinyins: Vec::new(),
                     nine_key_single_character: false,
                     nine_key_strokes: String::new(),
                     grid_helpcode_available: false,

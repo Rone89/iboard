@@ -5973,6 +5973,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           character: character, touchDown: touchDown, isRealTouch: isRealTouch)
         if let scalar = character.unicodeScalars.first, scalar.value >= 97, scalar.value <= 122 {
           dynamicHitboxRevertTracker.noteTypedKey(Int(scalar.value - 97), now: ProcessInfo.processInfo.systemUptime)
+        } else if isNineKeyDynamicHitboxActive, character.count == 1,
+                  let digit = Int(character), (2...9).contains(digit) {
+          dynamicHitboxRevertTracker.noteTypedKey(
+            DynamicHitboxRevertTracker.nineKeyRevertKey(forDigit: digit),
+            now: ProcessInfo.processInfo.systemUptime
+          )
         }
         if TouchPointPolicy.sendsTouch(character: character, shuangpinLetters: typesShuangpinLetters,
                                        quanpinLetters: typesQuanpinLetters,

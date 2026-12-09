@@ -41,6 +41,13 @@ fn frozen_snapshot(session: &Session) -> Result<EngineSnapshot> {
         nine_key_reading: value.nine_key_reading,
         nine_key_candidate_readings: value.nine_key_candidate_readings,
         nine_key_candidate_spellings: value.nine_key_candidate_spellings,
+        nine_key_candidate_canonical_pinyins: if session.inner.key_grid() == Some(KeyGrid::NineKey)
+            && session.inner.grid_composing()
+        {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        },
         nine_key_single_character: value.nine_key_single_character,
         nine_key_strokes: value.nine_key_strokes,
         grid_helpcode_available: value.grid_helpcode_available,
@@ -137,6 +144,11 @@ fn frozen_snapshot(session: &Session) -> Result<EngineSnapshot> {
         output
             .candidate_static_evidence
             .push(candidate.static_evidence());
+        if output.nine_key && output.grid_composing {
+            output
+                .nine_key_candidate_canonical_pinyins
+                .push(candidate.canonical_pinyin.into_string());
+        }
         output.candidate_codes.push(candidate.pinyin.into_string());
         output.candidates.push(candidate.word.into_string());
     }
