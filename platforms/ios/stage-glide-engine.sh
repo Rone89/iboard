@@ -23,9 +23,9 @@ check() {
 
 # 静态库：真机与模拟器切片各自进已有的 LIBRARY_SEARCH_PATHS 目录。
 check "$xcframework/ios-arm64/libglide_ios_bridge.a" \
-  a8f81809ee5a6115109783a69bdcc6159dd0e6b4685978c99b523c441d420344
+  fd34db7fedc680b119a6aea607fec01d0d6383403528b449ea74aab6fcc5b609
 check "$xcframework/ios-arm64_x86_64-simulator/libglide_ios_bridge.a" \
-  3454fe84ee38b625208512c836a8b3dc4ba88a15d36bfa78713c7aded45f0487
+  bdce10103d903095847d4517ca77a50d71ab6cf375c6ad03684bd22518765ab2
 
 # 仅需预编译滑行 trie（`glide.wmdict`，与 GlideKeyboard Scripts/compile-chinese-data.sh 同一把锁）；
 # 若上游 `build/compiled` 未保留，则校验复用已暂存的同哈希 `glide.wmdict`。
