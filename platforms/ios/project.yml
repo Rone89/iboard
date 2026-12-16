@@ -289,6 +289,14 @@ targets:
         buildPhase: resources
         type: folder
         optional: true
+      - path: ../../target/ios/language-dictionaries
+        buildPhase: resources
+        type: folder
+        optional: true
+      - path: ../../target/ios/rerank-model
+        buildPhase: resources
+        type: folder
+        optional: true
       # 紧凑版逐键重排模型（6x256 ORT 格式），放在 EngineResources 旁边供整句联想加载。
       - path: ../../target/ios/rerank-model-small
         buildPhase: resources
