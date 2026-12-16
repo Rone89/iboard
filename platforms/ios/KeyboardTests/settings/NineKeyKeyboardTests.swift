@@ -258,22 +258,81 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertEqual(Key.rewrite.face, "重输")
   }
 
-  /// 右列的分词键仍能切分拼写：依次输入 94、分词、26，仍可选到 xi'an（西安）。
+  /// 出厂 iOS 原生九键的 1 键在开始组字后才变为分词。
   func testNineKeySeparatorMarksASyllableBoundary() throws {
+    try verifyNineKeySeparator(style: nil)
+  }
+
+  /// 标准九键使用右列的分词键，不能用原生九键的 1 键代替验证。
+  func testStandardNineKeySeparatorMarksASyllableBoundary() throws {
+    try verifyNineKeySeparator(style: .standard)
+  }
+
+  private func verifyNineKeySeparator(style: TouchNineKeyStyle?) throws {
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let previousLayout = MetasequoiaInputSessionBridge.loadSharedPreferences()?[layoutKey]
+    let previousMirror = TouchKeyLayoutStyle.mirrored
     let previousScheme = InputSchemePreference.scheme
-    defer { InputSchemePreference.scheme = previousScheme }
+    defer {
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = previousLayout }
+      TouchKeyLayoutStyle.mirrored = previousMirror
+      InputSchemePreference.scheme = previousScheme
+    }
+    // 不写布局字段来覆盖出厂路径；标准布局只在此用例内显式选择。
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = style?.rawValue })
+    let expectedStyle = style ?? .iosNative
+    let layout = TouchKeyLayoutStyle(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
+    XCTAssertEqual(layout.nineKey, expectedStyle)
+    TouchKeyLayoutStyle.mirrored = layout
     InputSchemePreference.scheme = .nineKey
+    let document = Document()
+    try attach(document)
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
     controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
     controller.viewWillAppear(false)
-    for digit in "94" { try button("nineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered) }
-    try button("nineKeyMiddleKey", in: controller).sendActions(for: .primaryActionTriggered)
-    for digit in "26" { try button("nineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered) }
-    // 组字是 Engine 的拼音读音（`nine_key_reading`），不再是数字串，所以看读音：分词处断开，第一个音节正好是 94 的两个字母。读音写进输入框，读屏值仍是完整的组字。
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey, expectedStyle)
+    XCTAssertEqual(controller.inputScheme, .nineKey)
+    XCTAssertTrue(controller.isChineseMode)
+    _ = controller.session.setLearningEnabled(false)
+    _ = controller.session.setPrivateSession(true)
+
+    func tapDigits(_ digits: String) throws {
+      for digit in digits {
+        let key = try XCTUnwrap(controller.nineKeyTapDigitButton(for: String(digit)),
+                                "\(expectedStyle.rawValue)：找不到可见的 \(digit) 键")
+        XCTAssertTrue(sequence(first: key as UIView, next: \.superview).allSatisfy { !$0.isHidden })
+        key.sendActions(for: .primaryActionTriggered)
+      }
+      controller.session.flushPendingCharacters()
+      controller.flushDeferredInputSnapshot()
+      controller.view.layoutIfNeeded()
+    }
+
+    let separator = try button(expectedStyle == .iosNative ? "iosNativeNineKey1" : "nineKeyMiddleKey",
+                               in: controller)
+    XCTAssertTrue(sequence(first: separator as UIView, next: \.superview).allSatisfy { !$0.isHidden })
+    XCTAssertEqual(separator.accessibilityLabel, expectedStyle == .iosNative ? "常用标点" : "拼音分词")
+
+    try tapDigits("9426")
+    XCTAssertEqual(controller.session.currentSnapshot().preedit, "9426",
+                   "只输入数字时，组码里还没有手动分词边界")
+    controller.render(controller.discardComposition())
+    try tapDigits("94")
+    XCTAssertEqual(separator.accessibilityLabel, "拼音分词")
+    separator.sendActions(for: .primaryActionTriggered)
+    try tapDigits("26")
+
+    let snapshot = controller.session.currentSnapshot()
+    XCTAssertEqual(snapshot.preedit, "94'26", "分词必须传到实际组码，不能只改键面")
+    XCTAssertEqual(snapshot.editingText, "9426")
+    XCTAssertTrue(document.insertions.isEmpty, "组字期间不能提前上屏")
     let reading = try button("preeditButton", in: controller).accessibilityValue ?? ""
+    XCTAssertEqual(reading, snapshot.nineKeyReading, "VoiceOver 应读出同一个分词结果")
     XCTAssertTrue(reading.contains("'"), reading)
-    XCTAssertEqual(reading.split(separator: "'").first?.count, 2, "the separator reaches the composition: \(reading)")
+    XCTAssertEqual(reading.split(separator: "'").first?.count, 2, reading)
   }
 
   func testNineKeyDigitLayerKeepsTheGridAndRestoresLetters() throws {

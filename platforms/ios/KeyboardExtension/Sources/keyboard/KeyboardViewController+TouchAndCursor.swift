@@ -8,13 +8,25 @@ extension KeyboardViewController {
     hasComposition && isChineseMode && inputScheme.editsBySyllable && !typesLetterGrid
   }
 
+  /// 屏幕已经是待保留的前缀；首位、连积多键、选音、滑行和按音节回删都先显示完整组字。
+  private var canCoalescePlainNineKeyBackspace: Bool {
+    guard let stage = deferredInputSnapshot, renderedComposition, canCoalescePlainNineKeyFrame,
+          !glideActive, !TouchBackspaceSyllablePreference.isEnabled, !requiresCandidateSelection,
+          !currentNineKeySingleCharacter, currentNineKeyStrokes.isEmpty, visibleCaretSpelling == nil,
+          visibleDiagnostic == nil, stage.commitText == nil, !currentNineKeyEditingText.isEmpty,
+          currentNineKeyPreedit == currentNineKeyEditingText else { return false }
+    return stage.editingText.dropLast() == currentNineKeyEditingText
+  }
+
   func handleBackspace() {
     clearUndoDeleteShortcut()
     let hadBrowsedNineKeySpelling = lastChosenNineKeySpelling != nil
     lastChosenNineKeySpelling = nil
     if !hasComposition { spaceHighlightedCandidateIndex = nil }
     session.flushPendingCharacters()
-    flushDeferredInputSnapshot()
+    // 只省去普通九键末位数字那一帧。引擎照常收齐按键、真实回删并生成新候选身份。
+    let skipsPendingDigit = !hadBrowsedNineKeySpelling && canCoalescePlainNineKeyBackspace
+    if !skipsPendingDigit { flushDeferredInputSnapshot() }
     if hasHandwritingInk { handwritingView?.canvas.undo(); return }
     let glideAtCaret = glideOriginTracker.isGlideBeforeCaret(
       caretLetterOffset: GlideCompositionOriginTracker.caretLetterOffset(in: visibleCaretSpelling)
@@ -140,6 +152,12 @@ extension KeyboardViewController {
     let snapshot = (usesSyllableBackspace || usesNineKeySyllableBackspace)
       ? session.segmentBackspace()
       : session.handleBackspace()
+    if skipsPendingDigit,
+       !snapshot.isHandled || snapshot.commitText != nil || snapshot.diagnosticText != nil
+         || snapshot.preedit != currentNineKeyPreedit || snapshot.editingText != currentNineKeyEditingText
+         || snapshot.requiresCandidateSelection || !snapshot.phrasePrefix.isEmpty {
+      flushDeferredInputSnapshot()
+    }
     if !snapshot.isHandled {
       undoCommittedLearningIfDeleting()
       deleteOwnBackward()
@@ -1145,9 +1163,30 @@ extension KeyboardViewController {
     }
   }
 
+  /// 只有明确键入普通九键、即将用控制键的结果替换候选时才可省掉中间帧。
+  private var canCoalescePlainNineKeyFrame: Bool {
+    guard let stage = deferredInputSnapshot,
+      inputScheme == .nineKey, isChineseMode, suppressesInlineComposition,
+      hasComposition, !isInLocalMode, !hasHandwritingInk, !showsSymbols,
+      candidatePanel == nil, morePicker == nil, nineKeyQuickSymbols.isEmpty,
+      activeGlideLivePreview == nil, nineKeyLastGlideUndo == nil,
+      !glideOriginTracker.origins.contains(.glide), !glideUndoTracker.hasActiveGlideComposition,
+      visiblePhrasePrefix.isEmpty, inlineMarkedText.isEmpty, lastChosenNineKeySpelling == nil,
+      armedSpaceConversion == nil, spaceHighlightedCandidateIndex == nil,
+      !spaceCandidateSwipe.isActive, !nineKeySpellingSwipe.isActive, !cursorMovement.isActive,
+      stage.isHandled, !stage.isInLocalMode, !stage.isPrediction, stage.gridComposing,
+      !stage.requiresCandidateSelection, !stage.nineKeySingleCharacter, stage.nineKeyStrokes.isEmpty,
+      !stage.candidates.isEmpty, stage.diagnosticText == nil, stage.phrasePrefix.isEmpty,
+      stage.preedit == stage.editingText, !stage.editingText.isEmpty,
+      stage.caretPosition == stage.editingText.utf8.count,
+      stage.editingText.utf8.allSatisfy({ (50...57).contains($0) }) else { return false }
+    return true
+  }
+
   func handleSpace() {
     session.flushPendingCharacters()
-    flushDeferredInputSnapshot()
+    let coalescesInputFrame = canCoalescePlainNineKeyFrame
+    if !coalescesInputFrame { flushDeferredInputSnapshot() }
     if hasHandwritingInk { _ = handwritingView?.commitFirst(); return }
     playInputClick(.space)
     if !nineKeyQuickSymbols.isEmpty {
@@ -1234,6 +1273,11 @@ extension KeyboardViewController {
       return
     }
     let snapshot = commitVisibleCandidate()
+    // 只有正常结束组字的上屏才覆盖中间帧；未完成或遇到诊断时照常应用该候选帧。
+    if coalescesInputFrame && (!snapshot.isHandled || snapshot.commitText == nil
+                              || !snapshot.preedit.isEmpty || snapshot.diagnosticText != nil) {
+      flushDeferredInputSnapshot()
+    }
     // An unhandled Space can still carry a commit: the Korean syllable it ended. That goes in first and the space after it.
     render(snapshot)
     if !snapshot.isHandled {
