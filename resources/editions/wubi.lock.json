@@ -4,8 +4,8 @@
     {
       "name": "msime-pinyin.db",
       "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-pinyin.db",
-      "sha256": "4a1a06ed91fa57debc4f28dbe41220ffccfbbe28fe856884e1c3f7efc5a0f65b",
-      "size": 51757056
+      "sha256": "69a09c58978b402399c241a5553ca2beff1b8cb756e3ec635184178ccb1c140d",
+      "size": 73891840
     },
     {
       "name": "msime-wubi.db",
@@ -46,7 +46,7 @@
     {
       "name": "msime-dictionary-manifest.json",
       "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-dictionary-manifest.json",
-      "sha256": "844b286f66f319997757eefb8f9a5a8ced9a8a529c54e0524ee7fed55a65bc29",
+      "sha256": "473f0eb4b6c6d7d2f6fba0935d026f5139ef45a666a3d7e467fd6298728eb6ec",
       "size": 5394
     }
   ]

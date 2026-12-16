@@ -4,8 +4,8 @@
     {
       "name": "msime-pinyin.db",
       "url": "https://github.com/metasequoiaime/msime-dictionary/releases/download/dict-v2.1.2/msime-pinyin.db",
-      "sha256": "4a1a06ed91fa57debc4f28dbe41220ffccfbbe28fe856884e1c3f7efc5a0f65b",
-      "size": 51757056
+      "sha256": "69a09c58978b402399c241a5553ca2beff1b8cb756e3ec635184178ccb1c140d",
+      "size": 73891840
     },
     {
       "name": "msime-wubi.db",
