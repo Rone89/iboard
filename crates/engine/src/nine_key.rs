@@ -1459,10 +1459,15 @@ impl NineKeySession {
         let phrase = !self.phrase_word.is_empty();
         let stored = if phrase {
             (self.phrase_storable && !reading.is_empty()).then(|| {
-                (
-                    format!("{}'{reading}", self.phrase_pinyin),
-                    format!("{}{}", self.phrase_word, selected_word),
-                )
+                // 预留两段的完整字节数，避免拼接时重复扩容。
+                let mut key = String::with_capacity(self.phrase_pinyin.len() + 1 + reading.len());
+                key.push_str(&self.phrase_pinyin);
+                key.push('\'');
+                key.push_str(reading);
+                let mut word = String::with_capacity(self.phrase_word.len() + selected_word.len());
+                word.push_str(&self.phrase_word);
+                word.push_str(selected_word);
+                (key, word)
             })
         } else {
             (selected_source.is_sentence_learning()

@@ -165,8 +165,8 @@ impl InputSession {
                 && self.scheme() == SchemeType::Quanpin
                 && !self.wubi_grid_composing()
             {
-                let raw = self.engine.request().raw_input.clone();
-                crate::mixed_cn_en::insert_for_quanpin(&raw, &mut decoded);
+                let raw = self.engine.request().raw_input.as_str();
+                crate::mixed_cn_en::insert_for_quanpin(raw, &mut decoded);
             }
         }
         self.personal_reranked = false;

@@ -1590,6 +1590,8 @@ pub fn rank_by_dictionary_with_options(
         DICTIONARY_WEIGHT
     }) * lm_scale;
     let syllable_bonus = WORD_SYLLABLE_BONUS;
+    // 查词键已交给回调，沿用这块分词缓冲处理所有候选的临时键。
+    let mut sub_buf = sub_key_buf;
     let scored: Vec<(f32, f32)> = splits
         .iter()
         .map(|splits| {
@@ -1597,7 +1599,6 @@ pub fn rank_by_dictionary_with_options(
             let mut best_cross_bonus = 0.0f32;
             let mut best_compositional: Option<f32> = None;
             let mut best_personal_bonus = 0.0f32;
-            let mut sub_buf = String::with_capacity(24);
             for (range, split) in splits.ranges.iter().zip(splits.iter()) {
                 let k = split.len();
                 if let Some(bonus_fn) = options.word_bonus {

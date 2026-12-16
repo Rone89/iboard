@@ -136,6 +136,23 @@ fn capacities(items: &[WordItem]) -> Vec<(usize, usize, usize)> {
         .collect()
 }
 
+/// 每页一个匹配码；若规范码等于它，行的规范码也借同一份。
+fn shared_code_savings(rows: &[WordItem]) -> (usize, usize) {
+    let Some(first) = rows.first() else {
+        return (0, 0);
+    };
+    assert!(!first.pinyin.is_empty());
+    let mut canonical = 0;
+    for row in rows {
+        assert!(row.pinyin.shares_storage_with(&first.pinyin));
+        if row.canonical_pinyin == first.pinyin {
+            assert!(row.canonical_pinyin.shares_storage_with(&first.pinyin));
+            canonical += 1;
+        }
+    }
+    (rows.len() - 1, canonical)
+}
+
 fn assert_cached_pages_equal(
     expected: &FifoCache<String, Vec<DictRow>>,
     actual: &FifoCache<String, Vec<DictRow>>,
@@ -189,8 +206,10 @@ fn cold_and_warm_database_projection_preserves_fields_capacity_and_limits() {
             } else {
                 usize::from(round == 1 && !actual.is_empty())
             };
+            let (matched, canonical) = shared_code_savings(&actual);
+            // 已有行的规范码字符串已经在词库页内，只省相同规范码的 Arc。
             assert_eq!(
-                new_count + saved,
+                new_count + saved + 2 * matched + canonical,
                 old_count,
                 "{segments:?}/{segmentation:?}/{round}"
             );
@@ -227,8 +246,9 @@ fn cold_and_warm_continuations_keep_rows_and_cached_storage() {
             assert_eq!(actual, expected);
             assert_eq!(actual.capacity(), expected.capacity());
             assert_eq!(capacities(&actual), capacities(&expected));
+            let (matched, canonical) = shared_code_savings(&actual);
             assert_eq!(
-                new_count + usize::from(round == 1 && !actual.is_empty()),
+                new_count + usize::from(round == 1 && !actual.is_empty()) + 2 * matched + canonical,
                 old_count
             );
             assert_cached_pages_equal(
@@ -257,7 +277,13 @@ fn warm_projection_heap_only_contains_owned_output() {
             measure(|| before.legacy_query_database(&segments, segmentation));
         let (actual, new_heap) = measure(|| after.query_database(&segments, segmentation));
         assert_eq!(actual, expected);
-        assert_eq!(new_heap.remaining_bytes, old_heap.remaining_bytes);
+        let (matched, canonical) = shared_code_savings(&actual);
+        let (_, one_code) = measure(|| SharedString::from(actual[0].pinyin.as_str()));
+        // 用真实分配器测一个独立持有码，不把 Arc 头布局或字长写死。
+        assert_eq!(
+            new_heap.remaining_bytes + (matched + canonical) as i128 * one_code.remaining_bytes,
+            old_heap.remaining_bytes
+        );
         assert_eq!(new_heap.minimum_bytes, 0);
         assert_eq!(old_heap.minimum_bytes, 0);
         assert!(new_heap.peak_bytes < old_heap.peak_bytes);

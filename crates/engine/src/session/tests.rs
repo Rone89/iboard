@@ -2010,7 +2010,7 @@ fn caret_prefix_expands_its_own_initial_list() {
         crate::ime::personal_rerank::allocations::count(|| session.expand_initial_candidates());
     assert!(grew);
     // 候选行字段是 `SharedString`：克隆行只加引用计数，新建行的每个非空字段多一个 `Arc`。
-    assert_eq!(allocations, 207, "光标前缀展开申请次数：{allocations}");
+    assert!(allocations <= 149, "光标前缀展开分配次数：{allocations}");
     let widened = words(&session);
     assert_eq!(widened.len(), 30);
     assert!(widened.contains(&"丝".to_owned()), "{widened:?}");
@@ -4354,7 +4354,7 @@ fn typing_at_the_end_does_not_build_the_preedit_twice_for_caret_detection() {
         .count();
     assert_eq!(matched_rows, 5);
     // SharedString 克隆只增加引用计数，候选行重建的分配预算低于旧实现。
-    assert_eq!(allocations, 98);
+    assert!(allocations <= 90, "末尾输入分配次数：{allocations}");
 }
 
 #[test]
@@ -4462,7 +4462,7 @@ fn typing_at_a_caret_reuses_the_editing_text_length() {
 
     assert!(result.handled);
     // 候选行字段是 `SharedString`：克隆行只加引用计数，新建行的每个非空字段多一个 `Arc`。
-    assert_eq!(allocations, 164, "光标处输入的分配次数：{allocations}");
+    assert!(allocations <= 148, "光标处输入分配次数：{allocations}");
 }
 
 #[test]

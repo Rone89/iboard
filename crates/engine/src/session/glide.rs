@@ -339,6 +339,9 @@ impl InputSession {
     /// - 末尾追加/回删点按字母时就地维护 `Typed` 段，不破坏已有的滑行笔划节点；
     /// - 破坏末尾滑行笔划时记入拒绝列表并截断到仍完整保留的前缀分段。
     pub(super) fn sync_glide_lattice_after_edit(&mut self) {
+        if self.glide_lattice.is_none() {
+            return;
+        }
         let raw = self.raw_with_cases().to_owned();
         // 先抓取末尾可能受损的滑行笔划，避免 `reconcile_after_edit` 就地降级为 `Typed` 后丢失被拒读音。
         let tail_snapshot = self.glide_lattice.as_deref().and_then(|lattice| {

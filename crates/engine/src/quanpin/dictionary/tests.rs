@@ -186,9 +186,9 @@ fn segment_row_cache_hit_borrows_the_segmentation_key() {
     let (_, allocations) = crate::ime::personal_rerank::allocations::count(|| {
         let _ = dictionary.query_database(&segments, "ni'hao");
     });
-    // 一行输出的 `pinyin`、`canonical_pinyin`、`word` 各多一个 `SharedString` 的 `Arc`。
+    // 单行的匹配码与规范码同值，少建一个 Arc。
     assert_eq!(
-        allocations, 7,
+        allocations, 6,
         "热缓存分段查询仍创建了临时行页: {allocations}"
     );
 }
@@ -203,9 +203,9 @@ fn automatic_segmentation_reuses_the_joined_code_for_word_items() {
     let (_, allocations) = crate::ime::personal_rerank::allocations::count(|| {
         let _ = dictionary.query_database(&segments, "");
     });
-    // 一行输出的 `pinyin`、`canonical_pinyin`、`word` 各多一个 `SharedString` 的 `Arc`。
+    // 单行的匹配码与规范码同值；自动分段仍需构造切分键。
     assert_eq!(
-        allocations, 8,
+        allocations, 7,
         "自动分段查询仍创建了临时行页: {allocations}"
     );
 }
@@ -884,9 +884,9 @@ fn longer_phrase_cache_hit_does_not_rebuild_the_full_key() {
     let (_, allocations) = crate::ime::personal_rerank::allocations::count(|| {
         let _ = dictionary.longer_phrase_candidates("ni'hao", &segments);
     });
-    // 两行输出的 `pinyin`、`canonical_pinyin`、`word` 各多一个 `SharedString` 的 `Arc`。
+    // 两条长词保留各自规范码，仅共用匹配码的字符串与 Arc。
     assert_eq!(
-        allocations, 13,
+        allocations, 11,
         "热缓存长词补全仍创建了临时行页: {allocations}"
     );
 }

@@ -107,11 +107,11 @@ fn successful_expansion_saves_one_discarded_key_per_row() {
         assert_eq!(actual, expected);
         assert_eq!(actual.capacity(), expected.capacity());
         println!("首字母展开 {rows} 行：申请 {old_count}→{new_count}");
-        // 行投影每行省一个完整键（字符串加 `SharedString` 的 `Arc`）；解析投影省两次复制，延迟音节另省列表与字符串两次申请。
+        // 既有投影每行省一个丢弃键；解析与音节另省四次。匹配码同页复用再省其余各行的字符串与 Arc。
         assert_eq!(
-            new_count + 2 * rows + 4,
+            new_count + 2 * rows + 4 + 2 * (rows - 1),
             old_count,
-            "每行省一个完整键，解析投影与延迟音节再各省两次申请"
+            "丢弃键、延迟解析与匹配码共用的申请都应省下"
         );
     }
 }

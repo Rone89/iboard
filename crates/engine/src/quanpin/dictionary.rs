@@ -2349,16 +2349,16 @@ fn project_cached_resolution_with<T>(
     (hash, project(Cow::Owned(resolution)))
 }
 
-/// 直接构造拥有型候选；缓存行可用惰性克隆迭代，避免完整的中间行页。
+/// 同一页的匹配码不变；空页不分配，热前缀、冷查库都只为这一页构造一次。
 fn matched_items(rows: impl IntoIterator<Item = DictRow>, matched_code: &str) -> Vec<WordItem> {
+    let pinyin = std::cell::OnceCell::<SharedString>::new();
     rows.into_iter()
         .map(|row| {
-            WordItem::new(
-                matched_code,
+            path_page::database_item(
                 row.value,
-                row.weight,
-                CandidateSource::Database,
                 row.key,
+                row.weight,
+                pinyin.get_or_init(|| SharedString::from(matched_code)),
             )
         })
         .collect()

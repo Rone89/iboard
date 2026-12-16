@@ -1,5 +1,5 @@
 use crate::dictionary::DictRow;
-use crate::types::{CandidateSource, SchemeType, WordItem};
+use crate::types::{CandidateSource, SchemeType, SharedString, WordItem};
 
 /// 普通页只保存变化的字段；展开页继续持有原完整候选和容量。
 #[derive(Clone, Debug, PartialEq)]
@@ -58,9 +58,9 @@ impl PathPage {
             Self::Empty => Vec::new(),
             Self::Full(rows) => rows.clone(),
             Self::Compact(page) => {
-                let pinyin = page.pinyin.as_deref().unwrap_or(cache_key);
+                let pinyin = SharedString::from(page.pinyin.as_deref().unwrap_or(cache_key));
                 let mut result = Vec::with_capacity(page.rows.len());
-                result.extend(page.rows.iter().map(|row| copy_row(row, pinyin)));
+                result.extend(page.rows.iter().map(|row| copy_row(row, &pinyin)));
                 result
             }
         }
@@ -72,8 +72,8 @@ impl PathPage {
             Self::Empty => {}
             Self::Full(rows) => result.extend(rows.iter().cloned()),
             Self::Compact(page) => {
-                let pinyin = page.pinyin.as_deref().unwrap_or(cache_key);
-                result.extend(page.rows.iter().map(|row| copy_row(row, pinyin)));
+                let pinyin = SharedString::from(page.pinyin.as_deref().unwrap_or(cache_key));
+                result.extend(page.rows.iter().map(|row| copy_row(row, &pinyin)));
             }
         }
     }
@@ -83,7 +83,7 @@ impl PathPage {
             Self::Empty => ClonedRows::Full([].iter()),
             Self::Full(rows) => ClonedRows::Full(rows.iter()),
             Self::Compact(page) => ClonedRows::Compact {
-                pinyin: page.pinyin.as_deref().unwrap_or(cache_key),
+                pinyin: SharedString::from(page.pinyin.as_deref().unwrap_or(cache_key)),
                 rows: page.rows.iter(),
             },
         }
@@ -119,20 +119,35 @@ fn ordinary_row(row: &WordItem, reading: &str) -> bool {
         && !confident_correction
 }
 
-fn copy_row(row: &DictRow, pinyin: &str) -> WordItem {
-    WordItem::new(
-        pinyin,
-        row.value.clone(),
-        row.weight,
-        CandidateSource::Database,
-        row.key.clone(),
-    )
+fn copy_row(row: &DictRow, pinyin: &SharedString) -> WordItem {
+    database_item(&row.value, &row.key, row.weight, pinyin)
+}
+
+pub(super) fn database_item(
+    word: impl Into<SharedString>,
+    key: impl AsRef<str> + Into<SharedString>,
+    weight: i64,
+    pinyin: &SharedString,
+) -> WordItem {
+    let canonical_pinyin = if key.as_ref() == pinyin.as_str() {
+        pinyin.clone()
+    } else {
+        key.into()
+    };
+    WordItem {
+        pinyin: pinyin.clone(),
+        canonical_pinyin,
+        word: word.into(),
+        weight,
+        source: CandidateSource::Database,
+        ..WordItem::default()
+    }
 }
 
 pub(super) enum ClonedRows<'a> {
     Full(std::slice::Iter<'a, WordItem>),
     Compact {
-        pinyin: &'a str,
+        pinyin: SharedString,
         rows: std::slice::Iter<'a, DictRow>,
     },
 }
