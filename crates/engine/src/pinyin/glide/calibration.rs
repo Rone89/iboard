@@ -244,6 +244,29 @@ impl OrientationCalibration {
     }
 }
 
+/// 单次 26 键滑行提交对校准器与个人滑行词频的原子撤回快照。
+#[derive(Debug, Clone, Default)]
+pub struct GlideCalibrationUndo {
+    posture_snapshots: Vec<(GlidePosture, Option<OrientationCalibration>)>,
+    word_previous: Vec<(String, Option<u32>)>,
+    evicted_words: Vec<(String, u32)>,
+    dirty_delta: u16,
+    flushed_to_disk: bool,
+}
+
+impl GlideCalibrationUndo {
+    pub fn is_empty(&self) -> bool {
+        self.posture_snapshots.is_empty()
+            && self.word_previous.is_empty()
+            && self.evicted_words.is_empty()
+            && self.dirty_delta == 0
+    }
+
+    pub fn mark_flushed(&mut self) {
+        self.flushed_to_disk = true;
+    }
+}
+
 /// 26 键拇指落点偏移、逐键方差、撤回自适应 `LM_SCALE` 与个人滑行词频状态（按竖屏/横屏独立分桶，向后兼容旧版 JSON）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlideKeyCalibrator {
@@ -345,6 +368,28 @@ impl GlideKeyCalibrator {
                     .get_or_insert_with(|| Box::new(OrientationCalibration::default())),
             ),
         }
+    }
+
+    fn portrait(&self) -> OrientationCalibration {
+        OrientationCalibration {
+            key_offsets: self.key_offsets,
+            key_counts: self.key_counts,
+            key_variances: self.key_variances,
+            global_offset: self.global_offset,
+            total_observations: self.total_observations,
+            lm_scale: self.lm_scale,
+            revert_ewma: self.revert_ewma,
+        }
+    }
+
+    fn restore_portrait(&mut self, bucket: OrientationCalibration) {
+        self.key_offsets = bucket.key_offsets;
+        self.key_counts = bucket.key_counts;
+        self.key_variances = bucket.key_variances;
+        self.global_offset = bucket.global_offset;
+        self.total_observations = bucket.total_observations;
+        self.lm_scale = bucket.lm_scale;
+        self.revert_ewma = bucket.revert_ewma;
     }
 
     fn observations_for_posture(&self, posture: GlidePosture) -> u32 {
@@ -467,6 +512,34 @@ impl GlideKeyCalibrator {
             raw_centers,
             GlidePosture::from_landscape(landscape),
         )
+    }
+
+    /// 带撤回快照记录的四握姿落点偏移更新：若同一提交内重复触及同一握姿，仅保留首次改前状态。
+    pub fn observe_alignment_for_posture_tracked(
+        &mut self,
+        aligned: &[(usize, f32, f32)],
+        raw_centers: &[(f32, f32); 26],
+        posture: GlidePosture,
+        undo: &mut GlideCalibrationUndo,
+    ) -> bool {
+        let already_recorded = undo.posture_snapshots.iter().any(|(p, _)| *p == posture);
+        if !already_recorded {
+            let snapshot = if posture == GlidePosture::Portrait {
+                Some(self.portrait())
+            } else {
+                self.extra_bucket(posture).cloned()
+            };
+            undo.posture_snapshots.push((posture, snapshot));
+        }
+        if self.observe_alignment_for_posture(aligned, raw_centers, posture) {
+            undo.dirty_delta = undo.dirty_delta.saturating_add(1);
+            true
+        } else {
+            if !already_recorded {
+                undo.posture_snapshots.pop();
+            }
+            false
+        }
     }
 
     /// 用一次已确认上屏词的对齐结果按四握姿分桶更新偏移模型。
@@ -648,8 +721,73 @@ impl GlideKeyCalibrator {
         self.word_counts.get(reading).copied().unwrap_or(0)
     }
 
+    /// 带撤回快照记录的个人滑行词频累加：保留首次改前计数并收集因容量上限被淘汰的旧词，供秒删无损还原。
+    pub fn observe_confirmed_word_tracked(
+        &mut self,
+        reading: &str,
+        undo: &mut GlideCalibrationUndo,
+    ) {
+        let normalized = normalize_learned_reading(reading);
+        if normalized.is_empty() {
+            return;
+        }
+        if !undo.word_previous.iter().any(|(k, _)| k == &normalized) {
+            let prev = self.word_counts.get(&normalized).copied();
+            undo.word_previous.push((normalized.clone(), prev));
+        }
+        if !self.word_counts.contains_key(&normalized) && self.word_counts.len() >= MAX_LEARNED_WORDS
+        {
+            self.prune_word_counts_collecting(Some(&mut undo.evicted_words));
+        }
+        let entry = self.word_counts.entry(normalized).or_insert(0);
+        *entry = entry.saturating_add(1).min(100_000);
+        self.dirty_updates = self.dirty_updates.saturating_add(1);
+        undo.dirty_delta = undo.dirty_delta.saturating_add(1);
+    }
+
+    /// 撤回单次确认提交带来的全部校准偏移、个人词频与被挤出旧词；若本次提交已触发落盘则同步修正磁盘文件。
+    pub fn undo_confirmed_batch(&mut self, undo: GlideCalibrationUndo, path: &Path) {
+        for (posture, snapshot) in undo.posture_snapshots.into_iter().rev() {
+            match posture {
+                GlidePosture::Portrait => self.restore_portrait(snapshot.unwrap_or_default()),
+                GlidePosture::Landscape => self.landscape = snapshot.map(Box::new),
+                GlidePosture::OneHandedLeft => self.one_handed_left = snapshot.map(Box::new),
+                GlidePosture::OneHandedRight => self.one_handed_right = snapshot.map(Box::new),
+            }
+        }
+        for (key, prev) in undo.word_previous.into_iter().rev() {
+            if let Some(count) = prev {
+                self.word_counts.insert(key, count);
+            } else {
+                self.word_counts.remove(&key);
+            }
+        }
+        for (key, count) in undo.evicted_words {
+            self.word_counts.insert(key, count);
+        }
+        if undo.flushed_to_disk || self.dirty_updates == 0 {
+            self.dirty_updates = 1;
+            self.save(path);
+        } else {
+            self.dirty_updates = self.dirty_updates.saturating_sub(undo.dirty_delta);
+        }
+    }
+
+    /// 重置全部握姿校准偏移、自适应 `LM_SCALE` 与个人滑行词频至非个性化基线；若提供路径且文件存在则同步清理/覆写。
+    #[allow(dead_code)]
+    pub fn reset(&mut self, path: Option<&Path>) {
+        *self = Self::default();
+        if let Some(p) = path.filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     /// 淘汰词频最低的旧条目，使个人滑行词频表长期稳定在上限以内。
     fn prune_word_counts(&mut self) {
+        self.prune_word_counts_collecting(None);
+    }
+
+    fn prune_word_counts_collecting(&mut self, mut evicted_out: Option<&mut Vec<(String, u32)>>) {
         if self.word_counts.len() < MAX_LEARNED_WORDS {
             return;
         }
@@ -661,8 +799,11 @@ impl GlideKeyCalibrator {
             .collect();
         pairs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let drop_count = pairs.len().saturating_sub(target);
-        for (key, _) in pairs.into_iter().take(drop_count) {
+        for (key, count) in pairs.into_iter().take(drop_count) {
             self.word_counts.remove(&key);
+            if let Some(out) = evicted_out.as_deref_mut() {
+                out.push((key, count));
+            }
         }
     }
 
@@ -829,5 +970,71 @@ mod posture_tests {
             loaded.effective_offset_for_posture(0, GlidePosture::OneHandedRight),
             cal.effective_offset_for_posture(0, GlidePosture::OneHandedRight)
         );
+    }
+
+    #[test]
+    fn eviction_rollback_and_posture_clamping_and_reset_restore_clean_baseline() {
+        let mut cal = GlideKeyCalibrator::default();
+        for i in 0..MAX_LEARNED_WORDS {
+            let mut u = GlideCalibrationUndo::default();
+            let a = char::from(b'a' + (i / 26) as u8);
+            let b = char::from(b'a' + (i % 26) as u8);
+            cal.observe_confirmed_word_tracked(&format!("ci{a}{b}"), &mut u);
+        }
+        let before = cal.word_counts.clone();
+        let raw_centers = [(0.0f32, 0.0f32); 26];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cal_undo.json");
+
+        // 触发容量淘汰并记录撤销快照，未落盘时不创建文件，撤回后完整恢复所有被挤出的旧词。
+        let mut undo = GlideCalibrationUndo::default();
+        cal.observe_confirmed_word_tracked("xin'ci", &mut undo);
+        assert!(cal.observe_alignment_for_posture_tracked(
+            &[(0, 0.45, -0.45), (1, 0.45, -0.45)],
+            &raw_centers,
+            GlidePosture::Portrait,
+            &mut undo,
+        ));
+        assert!(!undo.evicted_words.is_empty());
+        cal.undo_confirmed_batch(undo, &path);
+        assert_eq!(cal.word_counts, before);
+        assert_eq!(cal.total_observations(), 0);
+        assert!(!path.exists(), "未触发落盘的撤回不得写磁盘文件");
+
+        // 极端偏置样本必须受 MAX_EFFECTIVE_OFFSET (0.35) 硬封顶保护，且四握姿互相隔离。
+        for posture in [
+            GlidePosture::Portrait,
+            GlidePosture::Landscape,
+            GlidePosture::OneHandedLeft,
+            GlidePosture::OneHandedRight,
+        ] {
+            for _ in 0..16 {
+                assert!(cal.observe_alignment_for_posture(
+                    &[(0, 0.50, -0.50), (1, 0.50, -0.50)],
+                    &raw_centers,
+                    posture,
+                ));
+            }
+            let (ox, oy) = cal.effective_offset_for_posture(0, posture);
+            assert!(
+                ox.abs() <= MAX_EFFECTIVE_OFFSET + 1e-6 && oy.abs() <= MAX_EFFECTIVE_OFFSET + 1e-6,
+                "posture={posture:?} 偏移超限: ({ox}, {oy})"
+            );
+        }
+
+        cal.save(&path);
+        assert!(path.exists());
+        cal.reset(Some(&path));
+        assert!(!path.exists());
+        assert_eq!(cal.total_observations(), 0);
+        for posture in [
+            GlidePosture::Portrait,
+            GlidePosture::Landscape,
+            GlidePosture::OneHandedLeft,
+            GlidePosture::OneHandedRight,
+        ] {
+            assert_eq!(cal.effective_offset_for_posture(0, posture), (0.0, 0.0));
+            assert_eq!(cal.adaptive_lm_scale_for_posture(posture), 1.0);
+        }
     }
 }

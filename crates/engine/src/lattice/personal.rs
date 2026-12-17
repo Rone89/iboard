@@ -183,8 +183,7 @@ impl PersonalNgram {
         self.triple_totals.add(context, count);
     }
 
-    /// Takes back what `add` added (PN:208-218). The store removes journal rows pair by pair and triple by triple, so only the tests take back a whole transition.
-    #[cfg(test)]
+    /// 对称撤销 `add` 写入的二元与三元计数，供 `PersonalNgramStore::unrecord` 与单测共用。
     pub fn remove(&mut self, transition: &PersonalTransition) {
         if transition.word.is_empty() || transition.times == 0 {
             return;

@@ -215,3 +215,173 @@ fn nine_key_snapshot_restored_glide_still_splits_following_tap() {
     assert!(s.command(crate::Command::Backspace).handled);
     assert_eq!(s.snapshot().preedit, "58");
 }
+
+#[test]
+fn nine_key_step_back_two_to_six_strokes_verifies_full_state_and_locked_spelling() {
+    let keyboard = nine_key_keyboard();
+    let mut h = test_session(UNDO_SQL);
+    let s = &mut h.session;
+
+    #[derive(Clone, PartialEq, Debug)]
+    struct StepState {
+        preedit: String,
+        editing_text: String,
+        splits: Vec<usize>,
+        reading: String,
+        spellings: Vec<String>,
+        caret: Option<usize>,
+        words: Vec<(String, String, String)>,
+    }
+
+    let mut history = Vec::new();
+    for digits in ["9468", "98", "8664", "9468", "98", "8664"] {
+        assert!(
+            s.glide(&keyboard, &stroke_digits(&keyboard, digits))
+                .handled
+        );
+        let snap = s.snapshot();
+        history.push(StepState {
+            preedit: snap.preedit.clone(),
+            editing_text: snap.editing_text.clone(),
+            splits: s.splits.clone(),
+            reading: snap.nine_key_reading.clone(),
+            spellings: snap.nine_key_spellings.clone(),
+            caret: s.caret,
+            words: snap
+                .candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.word.to_string(),
+                        c.canonical_pinyin.to_string(),
+                        c.pinyin.to_string(),
+                    )
+                })
+                .collect(),
+        });
+    }
+
+    // 从 6 笔逐次按笔退回至第 1 笔，核对每一步全部状态与候选身份完全还原。
+    for expected in history[..5].iter().rev() {
+        let res = s.pop_last_glide_stroke().expect("应可退回上一笔");
+        assert!(res.handled && res.commit.is_none());
+        let snap = s.snapshot();
+        let actual = StepState {
+            preedit: snap.preedit,
+            editing_text: snap.editing_text,
+            splits: s.splits.clone(),
+            reading: snap.nine_key_reading,
+            spellings: snap.nine_key_spellings,
+            caret: s.caret,
+            words: snap
+                .candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.word.to_string(),
+                        c.canonical_pinyin.to_string(),
+                        c.pinyin.to_string(),
+                    )
+                })
+                .collect(),
+        };
+        assert_eq!(&actual, expected);
+    }
+
+    // 锁音（选取左侧拼音）必须清空历史撤销页，防止跨过已确认锁音退回旧页。
+    assert!(s.glide(&keyboard, &stroke_digits(&keyboard, "98")).handled);
+    assert!(s.glide_undo.is_some());
+    assert!(s.choose_spelling(0).handled);
+    assert!(s.glide_undo.is_none(), "锁音后必须使历史滑行撤销页失效");
+}
+
+#[test]
+fn nine_key_undo_last_learning_persists_rollback_across_restart_and_preserves_on_mismatch() {
+    let harness = test_session(
+        "CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+         INSERT INTO tbl_2_d VALUES('di''yi','dy','第一',2500000),('di''zhi','dz','地址',600000);",
+    );
+    let paths = crate::paths::RuntimePaths {
+        resources: harness.dir.clone(),
+        user_data: harness.dir.clone(),
+        cache: harness.dir.clone(),
+        dictionaries: harness.dir.clone(),
+    };
+    let kb = nine_key_keyboard();
+    let stroke = stroke_digits(&kb, "3494");
+
+    let (before_bonus, before_ctx);
+    {
+        let mut s = super::super::NineKeySession::new(
+            &paths,
+            true,
+            crate::types::FrequencyAdjustmentOptions::default(),
+            crate::types::FuzzyPinyinOptions::default(),
+            crate::types::EnglishInputOptions::default(),
+            true,
+            false,
+        );
+        s.personal_context = true;
+        for _ in 0..3 {
+            assert!(s.glide(&kb, &stroke).handled);
+            let pos = s
+                .snapshot()
+                .candidates
+                .iter()
+                .position(|c| c.word.as_str() == "地址")
+                .unwrap();
+            assert_eq!(s.select(pos).commit.as_deref(), Some("地址"));
+        }
+        before_bonus = s.glide_calibrator.as_ref().unwrap().word_bonus("地址");
+        let user_db = paths.user(crate::assets::USER_JOURNAL);
+        before_ctx = crate::user_dictionary::ngram_store::PersonalNgramStore::for_journal(&user_db)
+            .model()
+            .word_count("地址");
+
+        // 第 4 次触发落盘：先传错误期望词，不能消耗撤销机会；再传正确词，成功回滚。
+        assert!(s.glide(&kb, &stroke).handled);
+        let pos = s
+            .snapshot()
+            .candidates
+            .iter()
+            .position(|c| c.word.as_str() == "地址")
+            .unwrap();
+        assert_eq!(s.select(pos).commit.as_deref(), Some("地址"));
+        assert!(!s.undo_last_learning("第一"));
+        assert!(s.undo_last_learning("地址"));
+        assert!(!s.undo_last_learning("地址"));
+        let mem_after_ctx =
+            crate::user_dictionary::ngram_store::PersonalNgramStore::for_journal(&user_db)
+                .model()
+                .word_count("地址");
+        assert_eq!(
+            mem_after_ctx, before_ctx,
+            "内存中个人上下文计数应在 undo_last_learning 后立即回滚"
+        );
+    }
+
+    // 模拟进程重启重建会话：核对磁盘校准文件与个人上下文计数精确回到第 3 次确认后的状态。
+    let cal_disk = super::super::glide_adapt::NineKeyGlideCalibrator::load_or_default(
+        &paths.user("nine_key_glide_calibration.json"),
+    );
+    assert!(
+        (cal_disk.word_bonus("地址") - before_bonus).abs() < 1e-6,
+        "磁盘校准文件必须回滚至第 3 次确认后状态"
+    );
+    let restarted = super::super::NineKeySession::new(
+        &paths,
+        true,
+        crate::types::FrequencyAdjustmentOptions::default(),
+        crate::types::FuzzyPinyinOptions::default(),
+        crate::types::EnglishInputOptions::default(),
+        true,
+        false,
+    );
+    let _ = restarted;
+    crate::user_dictionary::ngram_store::release_all();
+    let user_db = paths.user(crate::assets::USER_JOURNAL);
+    let after_ctx = crate::user_dictionary::ngram_store::PersonalNgramStore::for_journal(&user_db)
+        .model()
+        .word_count("地址");
+    assert_eq!(after_ctx, before_ctx);
+}

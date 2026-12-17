@@ -437,8 +437,15 @@ impl PersonalNgramStore {
         if let Some(connection) = writer.connection.as_ref() {
             unwrite_transitions(connection, transitions)?;
         }
-        drop(writer);
-        self.forget_removed(transitions);
+        if !self.stale() {
+            {
+                let mut model = self.model_write();
+                for row in transitions {
+                    model.remove(row);
+                }
+            }
+            self.version.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -899,17 +906,18 @@ fn unwrite_transitions(connection: &Connection, transitions: &[PersonalTransitio
     let recency_enabled = has_recency_table(connection);
     connection.execute_batch("BEGIN IMMEDIATE")?;
     let undone = (|| -> Result<()> {
-        let mut dec_pair = connection.prepare_cached(
-            "UPDATE personal_bigram SET count = count - ?3 WHERE previous = ?1 AND word = ?2",
-        )?;
+        // 表定义带 `CHECK(count>0)` 约束：必须先删 `count <= times` 的行，再扣减剩余更大计数的行，否则触发约束报错导致整事务回滚。
         let mut del_pair = connection.prepare_cached(
-            "DELETE FROM personal_bigram WHERE previous = ?1 AND word = ?2 AND count <= 0",
+            "DELETE FROM personal_bigram WHERE previous = ?1 AND word = ?2 AND count <= ?3",
         )?;
-        let mut dec_triple = connection.prepare_cached(
-            "UPDATE personal_trigram SET count = count - ?4 WHERE earlier = ?1 AND previous = ?2 AND word = ?3",
+        let mut dec_pair = connection.prepare_cached(
+            "UPDATE personal_bigram SET count = count - ?3 WHERE previous = ?1 AND word = ?2 AND count > ?3",
         )?;
         let mut del_triple = connection.prepare_cached(
-            "DELETE FROM personal_trigram WHERE earlier = ?1 AND previous = ?2 AND word = ?3 AND count <= 0",
+            "DELETE FROM personal_trigram WHERE earlier = ?1 AND previous = ?2 AND word = ?3 AND count <= ?4",
+        )?;
+        let mut dec_triple = connection.prepare_cached(
+            "UPDATE personal_trigram SET count = count - ?4 WHERE earlier = ?1 AND previous = ?2 AND word = ?3 AND count > ?4",
         )?;
         let mut del_recency = if recency_enabled {
             Some(connection.prepare_cached(
@@ -923,27 +931,40 @@ fn unwrite_transitions(connection: &Connection, transitions: &[PersonalTransitio
                 continue;
             }
             let previous = or_start(&transition.previous);
-            dec_pair.execute(params![previous, transition.word, transition.times])?;
-            if del_pair.execute(params![previous, transition.word])? > 0 {
+            if del_pair.execute(params![previous, transition.word, transition.times])? > 0 {
                 if let Some(stmt) = del_recency.as_mut() {
                     stmt.execute(params![
                         RECENCY_SCOPE_BIGRAM,
                         bigram_recency_key(previous, &transition.word)
                     ])?;
                 }
+            } else {
+                dec_pair.execute(params![previous, transition.word, transition.times])?;
             }
             if previous == SENTENCE_START {
                 continue;
             }
             let earlier = or_start(&transition.earlier);
-            dec_triple.execute(params![earlier, previous, transition.word, transition.times])?;
-            if del_triple.execute(params![earlier, previous, transition.word])? > 0 {
+            if del_triple.execute(params![
+                earlier,
+                previous,
+                transition.word,
+                transition.times
+            ])? > 0
+            {
                 if let Some(stmt) = del_recency.as_mut() {
                     stmt.execute(params![
                         RECENCY_SCOPE_TRIGRAM,
                         trigram_recency_key(earlier, previous, &transition.word)
                     ])?;
                 }
+            } else {
+                dec_triple.execute(params![
+                    earlier,
+                    previous,
+                    transition.word,
+                    transition.times
+                ])?;
             }
         }
         Ok(())
