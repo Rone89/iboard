@@ -46,6 +46,29 @@ const INVALID_DICTIONARY_KEY: &str = "Invalid pinyin dictionary key";
 pub struct PinyinDatabase {
     connection: Option<Connection>,
     data_version: Option<i64>,
+    /// 同连接写入版本号（`insert_word` 等写操作后递增）；与 `PRAGMA data_version` 组合判定只读行缓存是否失效。
+    local_write_epoch: std::cell::Cell<u64>,
+}
+
+/// 仅当连接处于自动提交模式时开启只读事务，避免一次批量查库反复加锁、检查热日志与解锁；若外部已开 `RowCacheBatch` 则保持空操作。
+struct AutocommitReadGuard<'a>(&'a Connection);
+
+impl<'a> AutocommitReadGuard<'a> {
+    fn enter(connection: &'a Connection) -> Option<Self> {
+        if connection.is_autocommit() && connection.execute_batch("BEGIN").is_ok() {
+            Some(Self(connection))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for AutocommitReadGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_autocommit() {
+            let _ = self.0.execute_batch("COMMIT");
+        }
+    }
 }
 
 impl PinyinDatabase {
@@ -54,6 +77,7 @@ impl PinyinDatabase {
         let mut database = Self {
             connection: open_connection(path),
             data_version: None,
+            local_write_epoch: std::cell::Cell::new(0),
         };
         // The reference constructor records the version, so the first poll after opening already compares (QD:268).
         database.database_changed();
@@ -118,6 +142,11 @@ impl PinyinDatabase {
         let connection = self.connection.as_ref()?;
         let mut statement = connection.prepare_cached("PRAGMA data_version").ok()?;
         statement.query_row((), |row| row.get::<_, i64>(0)).ok()
+    }
+
+    /// 同连接通过当前 `PinyinDatabase` 写入后的单调递增纪元（`PRAGMA data_version` 仅观测其他连接写入）。
+    pub fn local_write_epoch(&self) -> u64 {
+        self.local_write_epoch.get()
     }
 
     /// Runs the cascade for `n` and `ni` once so the first keystroke does not pay for statement preparation (QQ:1052-1065).
@@ -501,6 +530,7 @@ impl PinyinDatabase {
         if keys.is_empty() {
             return result;
         }
+        let _read_tx = AutocommitReadGuard::enter(connection);
         let mut keys_by_table: BTreeMap<String, (usize, Vec<&str>)> = BTreeMap::new();
         let mut seen =
             (keys.len() > SMALL_QUERY_KEY_BATCH).then(|| HashSet::with_capacity(keys.len()));
@@ -602,6 +632,7 @@ impl PinyinDatabase {
         if keys.is_empty() || per_key_limit == 0 {
             return result;
         }
+        let _read_tx = AutocommitReadGuard::enter(connection);
         let mut keys_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         let mut seen =
             (keys.len() > SMALL_QUERY_KEY_BATCH).then(|| HashSet::with_capacity(keys.len()));
@@ -745,9 +776,13 @@ impl PinyinDatabase {
         per_key_limit: usize,
     ) -> HashMap<String, Vec<DictRow>> {
         let mut result: HashMap<String, Vec<DictRow>> = HashMap::new();
-        if self.connection.is_none() || keys.is_empty() || per_key_limit == 0 {
+        let Some(connection) = &self.connection else {
+            return result;
+        };
+        if keys.is_empty() || per_key_limit == 0 {
             return result;
         }
+        let _read_tx = AutocommitReadGuard::enter(connection);
         let mut keys_by_table: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         let mut seen =
             (keys.len() > SMALL_QUERY_KEY_BATCH).then(|| HashSet::with_capacity(keys.len()));
@@ -985,6 +1020,8 @@ impl PinyinDatabase {
         connection
             .prepare_cached(&insert_word_sql(&table))?
             .execute((key, jp.as_str(), value, INSERTED_WEIGHT))?;
+        self.local_write_epoch
+            .set(self.local_write_epoch.get().wrapping_add(1));
         Ok(())
     }
 

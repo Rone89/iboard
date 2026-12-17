@@ -1902,3 +1902,70 @@ fn long_row_cache_batch_lets_a_waiting_writer_commit() {
 
 #[path = "path_page_compaction_tests.rs"]
 mod path_page_compaction_tests;
+
+#[test]
+fn glide_weight_cache_matches_direct_and_invalidates_on_same_or_external_write() {
+    let fixture = Fixture::new();
+    fixture.insert("ni'hao", "你好", 5000);
+    let mut dictionary = QuanpinDictionary::new(&fixture.paths);
+
+    // 1. 首次查询存在项（`ni'hao`）与未命中项（`ni'men` / `ni'de`，先写入 `None` 缓存），并二次命中校验一致。
+    let keys = vec!["ni'hao".to_owned(), "ni'men".to_owned(), "ni'de".to_owned()];
+    let w1 = dictionary.best_weights_with_context(&keys, None);
+    let w2 = dictionary.best_weights_with_context(&keys, None);
+    assert_eq!(w1, w2);
+    assert_eq!(w1.get("ni'hao").copied(), Some(5000));
+    assert!(!w1.contains_key("ni'men"));
+    assert!(!w1.contains_key("ni'de"));
+
+    // 有语境分支同样走 top3 缓存并保持一致，同时将 `ni'men`/`ni'de` 空行写入 top3 缓存。
+    let ctx1 = dictionary.best_weights_with_context(&keys, Some("你好"));
+    let ctx2 = dictionary.best_weights_with_context(&keys, Some("你好"));
+    assert_eq!(ctx1, ctx2);
+    assert!(ctx1.get("ni'hao").copied().unwrap_or(0) >= 5000);
+    assert!(!ctx1.contains_key("ni'men"));
+    assert!(!ctx1.contains_key("ni'de"));
+
+    // 2. 同连接 `insert_word` 推进 `local_write_epoch`，即使 `PRAGMA data_version` 不变也必须立即失效缓存。
+    dictionary
+        .database
+        .insert_word("ni'men", "你们")
+        .expect("insert_word");
+    let after_local = dictionary.best_weights_with_context(&keys, None);
+    assert!(
+        after_local.contains_key("ni'men"),
+        "同连接写入后滑行查权缓存必须失效: {after_local:?}"
+    );
+    let after_local_ctx = dictionary.best_weights_with_context(&keys, Some("你好"));
+    assert!(
+        after_local_ctx.contains_key("ni'men"),
+        "同连接写入后有语境滑行查权缓存必须失效: {after_local_ctx:?}"
+    );
+
+    // 3. 外部连接写入使 `PRAGMA data_version` 变化后，原本缓存为 `None` 的 `ni'de` 同样必须立即生效。
+    let external = rusqlite::Connection::open(fixture.database()).expect("external open");
+    external
+        .execute(
+            "INSERT INTO tbl_2_n (key, jp, value, weight) VALUES ('ni''de', 'nd', '你的', 9000)",
+            [],
+        )
+        .expect("external insert");
+    drop(external);
+    let ext_keys = vec!["ni'de".to_owned()];
+    assert_eq!(
+        dictionary
+            .best_weights_with_context(&ext_keys, None)
+            .get("ni'de")
+            .copied(),
+        Some(9000)
+    );
+    assert!(
+        dictionary
+            .best_weights_with_context(&ext_keys, Some("你好"))
+            .get("ni'de")
+            .copied()
+            .unwrap_or(0)
+            >= 9000
+    );
+    dictionary.reset_cache();
+}

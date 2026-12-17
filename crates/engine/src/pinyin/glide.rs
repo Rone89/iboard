@@ -30,6 +30,59 @@ pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::GlideKeyCalibrator;
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
 pub use lexicon::{GlideLexiconEntry, GlideMatcher};
+
+#[derive(Debug, Clone, Default)]
+pub struct GlideProfileSample {
+    pub matcher_ms: f64,
+    pub beam_ms: f64,
+    pub beam_hit_hurry: bool,
+    pub beam_hit_hard: bool,
+    pub lex_regular_ms: f64,
+    pub lex_buckets: usize,
+    pub lex_regular_evals: usize,
+    pub lex_regular_timed_out: bool,
+    pub lex_long_ms: f64,
+    pub lex_long_evals: usize,
+    pub lex_long_overlap_evals: usize,
+    pub lex_long_timed_out: bool,
+    pub compositional_ms: f64,
+    pub sqlite_or_fallback_ms: f64,
+    pub dict_rank_ms: f64,
+    pub rerank_ms: f64,
+    pub post_decode_ms: f64,
+}
+
+std::thread_local! {
+    static GLIDE_PROFILE: std::cell::RefCell<GlideProfileSample> = std::cell::RefCell::new(GlideProfileSample::default());
+}
+
+static GLIDE_PROFILE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_glide_profile_enabled(enabled: bool) {
+    GLIDE_PROFILE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+pub fn glide_profile_enabled() -> bool {
+    GLIDE_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn reset_glide_profile() {
+    if glide_profile_enabled() {
+        GLIDE_PROFILE.with(|p| *p.borrow_mut() = GlideProfileSample::default());
+    }
+}
+
+pub fn with_glide_profile_mut(f: impl FnOnce(&mut GlideProfileSample)) {
+    if glide_profile_enabled() {
+        GLIDE_PROFILE.with(|p| f(&mut p.borrow_mut()));
+    }
+}
+
+pub fn take_glide_profile() -> GlideProfileSample {
+    GLIDE_PROFILE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
 pub use shuangpin::{
     rank_shuangpin_by_dictionary_with_prefix, ShuangpinGlideLexiconEntry, ShuangpinGlideMatcher,
     ShuangpinGlideTable,
@@ -176,7 +229,7 @@ pub struct GlideHypothesis {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     pub(super) x: f32,
     pub(super) y: f32,
     pub(super) dwell: bool,
@@ -671,6 +724,98 @@ impl SyllableTrie {
         len
     }
 
+    /// 增量计算增加末尾字母后的最小音节先验代价：`dp[0..len]` 由前驱前缀直接继承，只扫描跨越新末尾 `len` 的最后至多 6 个起始位置，零堆分配且与全量 `segmentation_prior` 逐位一致。
+    fn extend_segmentation_prior(
+        &self,
+        letters: &[u8],
+        dp: &mut [(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
+        bigram: Option<&GlideLexiconBin>,
+    ) -> f32 {
+        let len = letters.len();
+        if len == 0 || len > MAX_GLIDE_LETTERS {
+            return 0.0;
+        }
+        dp[len] = (f32::INFINITY, u16::MAX, 0);
+        let mut best_partial = f32::INFINITY;
+        let mut best_partial_start = 0usize;
+        let min_start = len.saturating_sub(MAX_SYLLABLE_LENGTH);
+        for start in min_start..len {
+            let (base, prev_syl, _) = dp[start];
+            if !base.is_finite() {
+                continue;
+            }
+            let mut node = 0usize;
+            for &letter in &letters[start..len] {
+                let child = self.children[node][usize::from(letter)];
+                if child == 0 {
+                    node = 0;
+                    break;
+                }
+                node = usize::from(child);
+            }
+            if node == 0 {
+                continue;
+            }
+            if self.intact[node] {
+                let mut step = self.intact_prior[node];
+                if start > 0 && len - start == 1 {
+                    step += SINGLE_VOWEL_TAIL_PENALTY;
+                }
+                let next_syl = self.syl_id[node];
+                if let Some(bg) = bigram {
+                    if prev_syl != u16::MAX && next_syl != u16::MAX {
+                        step += bg.syllable_bigram_penalty(
+                            usize::from(prev_syl),
+                            usize::from(next_syl),
+                        );
+                    }
+                }
+                let next_cost = base + step;
+                if next_cost < dp[len].0 {
+                    dp[len] = (next_cost, next_syl, start as u8);
+                }
+            }
+            let mut partial = self.min_subtree_prior[node];
+            if start > 0 && len - start == 1 && self.intact[node] && self.masks[node] == 0 {
+                partial += SINGLE_VOWEL_TAIL_PENALTY;
+            }
+            let next_cost = base + partial;
+            if next_cost < best_partial {
+                best_partial = next_cost;
+                best_partial_start = start;
+            }
+        }
+        let complete_wins = dp[len].0 <= best_partial;
+        let result = dp[len].0.min(best_partial);
+        if !result.is_finite() {
+            return 0.0;
+        }
+        if let Some(bg) = bigram.filter(|b| b.has_word_trie()) {
+            let mut syl_rev = [0u16; 16];
+            let mut count = 0usize;
+            let mut cursor = if complete_wins {
+                len
+            } else {
+                best_partial_start
+            };
+            while cursor > 0 && count < syl_rev.len() {
+                let (_, syl_id, prev) = dp[cursor];
+                if syl_id == u16::MAX {
+                    break;
+                }
+                syl_rev[count] = syl_id;
+                count += 1;
+                cursor = usize::from(prev);
+            }
+            if count > 0 {
+                syl_rev[..count].reverse();
+                let astar_bonus = bg.word_trie_phrase_bonus(&syl_rev[..count], complete_wins);
+                return result - astar_bonus;
+            }
+        }
+        result
+    }
+
     /// 计算字母前缀在所有合法音节切分（可含末尾未完音节）下的最小先验代价，零堆分配；
     /// 传入离线 `msime-glide.bin` 时同步叠加 `421×421` 音节 Bigram 转移先验与 `MSGL` v2 全拼音节词前缀树 A* 下界减免，
     /// 使束搜索在剪枝阶段优先保住真实高频多音节词与连词短语。
@@ -811,10 +956,13 @@ struct Prefix {
     states_len: u8,
     costs: Vec<(usize, f32)>,
     prior: f32,
+    seg_dp: [(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
 }
 
 impl Prefix {
     fn empty() -> Self {
+        let mut seg_dp = [(f32::INFINITY, u16::MAX, 0); MAX_GLIDE_LETTERS + 1];
+        seg_dp[0] = (0.0, u16::MAX, 0);
         Self {
             letters: [0; MAX_GLIDE_LETTERS],
             letters_len: 0,
@@ -822,6 +970,7 @@ impl Prefix {
             states_len: 0,
             costs: Vec::new(),
             prior: 0.0,
+            seg_dp,
         }
     }
 
@@ -836,10 +985,10 @@ impl Prefix {
     }
 }
 
-/// `prune` 跨 beam 轮次复用的临时容器，避免每轮为采样点和前缀重新建嵌套向量。
+/// `prune` 跨 beam 轮次复用的临时容器，避免每轮为采样点和前缀重新建嵌套向量；`keep` 用 `u128` 位图替代 `Vec<Vec<bool>>`（`MAX_SAMPLES == 128`），零内层堆分配。
 struct PruneScratch {
     at: Vec<Vec<(f32, usize, usize)>>,
-    keep: Vec<Vec<bool>>,
+    keep: Vec<u128>,
 }
 
 impl PruneScratch {
@@ -856,10 +1005,37 @@ struct Decoder {
     align: [Option<Vec<f32>>; 26],
     /// 离各字母键 [`NEAR_DISTANCE`] 以内的采样点，升序：字母只对齐到这些地方。
     reach: [Vec<usize>; 26],
-    /// 字母对 `from * 26 + to` 的逐点累计代价：偏离两键连线、沿连线往回走、跳过停留；第 `j` 项覆盖采样点 `0..=j`。只为两个字母都靠近笔画的字母对填写。
-    lines: Vec<Option<Vec<f32>>>,
+    centers: [(f32, f32); 26],
+    norm_xy: Box<[(f32, f32)]>,
+    base_step_pen: Box<[f32]>,
+    tangents: Box<[(f32, bool)]>,
+    turn_damp_weight: Box<[f32]>,
+    weight: f32,
+    iso_x: f32,
+    iso_y: f32,
+    near_slot: [u8; 26],
+    near_count: usize,
+    /// 仅针对可达字母对 `sf * near_count + st` 的惰性内联连线前缀池（`OnceLock<[f32; MAX_SAMPLES]>`），
+    /// 既避免预计算几百条未用边，又保证 `score()` / `beam` 期间零堆分配。
+    line_slots: Box<[OnceLock<[f32; MAX_SAMPLES]>]>,
+    seed_lines: Vec<Option<Vec<f32>>>,
+    weight_bits: u32,
+    start_limit_bits: u32,
+    samples_snapshot: Vec<Sample>,
     samples_xy: Vec<(f32, f32)>,
     count: usize,
+}
+
+#[inline]
+fn sample_bit_eq(a: &Sample, b: &Sample) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.dwell == b.dwell
+        && a.slow == b.slow
+        && a.corner == b.corner
+        && a.turn.to_bits() == b.turn.to_bits()
+        && a.rel_speed.to_bits() == b.rel_speed.to_bits()
+        && a.slow_valley.to_bits() == b.slow_valley.to_bits()
 }
 
 impl Decoder {
@@ -870,6 +1046,30 @@ impl Decoder {
         iso_x: f32,
         iso_y: f32,
     ) -> Self {
+        Self::new_with_incremental_prefix(
+            centers,
+            samples,
+            raw_samples_xy,
+            iso_x,
+            iso_y,
+            0,
+            (0.0, 0.0),
+            None,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_incremental_prefix(
+        centers: [(f32, f32); 26],
+        samples: &[Sample],
+        raw_samples_xy: Vec<(f32, f32)>,
+        iso_x: f32,
+        iso_y: f32,
+        keyboard_fp: u64,
+        shift: (f32, f32),
+        prev: Option<&stream_cache::IncrementalDecoderState>,
+    ) -> (Self, bool) {
         let length: f32 = samples
             .windows(2)
             .map(|pair| ((pair[0].x - pair[1].x).powi(2) + (pair[0].y - pair[1].y).powi(2)).sqrt())
@@ -879,127 +1079,306 @@ impl Decoder {
         let near = NEAR_DISTANCE * NEAR_DISTANCE;
         let endpoint_near = ENDPOINT_NEAR_DISTANCE * ENDPOINT_NEAR_DISTANCE;
         let last = samples.len() - 1;
-        let squared: [Vec<f32>; 26] = std::array::from_fn(|letter| {
-            let (cx, cy) = centers[letter];
-            samples
-                .iter()
-                .map(|s| (s.x - cx).powi(2) + (s.y - cy).powi(2))
-                .collect()
-        });
-        let start_limit = if (0..26).any(|l| squared[l][0] <= endpoint_near) {
+        let start_limit = if (0..26).any(|l| {
+            let (cx, cy) = centers[l];
+            (samples[0].x - cx).powi(2) + (samples[0].y - cy).powi(2) <= endpoint_near
+        }) {
             endpoint_near
         } else {
             near
         };
-        let end_limit = if (0..26).any(|l| squared[l][last] <= endpoint_near) {
+        let end_limit = if (0..26).any(|l| {
+            let (cx, cy) = centers[l];
+            (samples[last].x - cx).powi(2) + (samples[last].y - cy).powi(2) <= endpoint_near
+        }) {
             endpoint_near
         } else {
             near
         };
-        let reach: [Vec<usize>; 26] = std::array::from_fn(|letter| {
-            (0..samples.len())
-                .filter(|&j| {
-                    let limit = if j == 0 {
-                        start_limit
-                    } else if j == last {
-                        end_limit
-                    } else if samples[j].turn >= 0.45 {
-                        // 跨键盘急转弯（如 `a→o→s`、`u→a→i`）在自然圆角切弯时拐点可退缩至 1.7–2.0 键；
-                        // 仅在急转弯采样点按曲率动态放宽可达半径，直线段保持 1.65 不增加束搜索扇出。
-                        let r = NEAR_DISTANCE + 0.45 * samples[j].turn;
-                        r * r
-                    } else {
-                        near
-                    };
-                    squared[letter][j] <= limit
-                })
-                .collect()
-        });
-        let align: [Option<Vec<f32>>; 26] = std::array::from_fn(|letter| {
-            (!reach[letter].is_empty()).then(|| {
-                squared[letter]
+
+        // 仅当键盘指纹、采样步长、共模平移、起点半径及非末点前缀完全位级一致时才复用前缀几何。
+        let stable_len = prev
+            .filter(|p| {
+                p.keyboard_fp == keyboard_fp
+                    && p.weight_bits == weight.to_bits()
+                    && p.start_limit_bits == start_limit.to_bits()
+                    && p.shift_bits == (shift.0.to_bits(), shift.1.to_bits())
+                    && p.iso_bits == (iso_x.to_bits(), iso_y.to_bits())
+            })
+            .map(|p| {
+                let max_prefix = p.samples.len().saturating_sub(1).min(last);
+                samples[..max_prefix]
                     .iter()
-                    .enumerate()
-                    .map(|(j, &d)| {
-                        if j == 0 || j == last {
+                    .zip(&p.samples[..max_prefix])
+                    .take_while(|(a, b)| sample_bit_eq(a, b))
+                    .count()
+            })
+            .unwrap_or(0);
+        let reused = stable_len >= 4;
+        let reuse_n = if reused { stable_len } else { 0 };
+        let prev_reused = if reused { prev } else { None };
+
+        let limit_at = |j: usize| -> f32 {
+            if j == 0 {
+                start_limit
+            } else if j == last {
+                end_limit
+            } else if samples[j].turn >= 0.45 {
+                let r = NEAR_DISTANCE + 0.45 * samples[j].turn;
+                r * r
+            } else {
+                near
+            }
+        };
+
+        let mut reach: [Vec<usize>; 26] = std::array::from_fn(|_| Vec::new());
+        let mut align: [Option<Vec<f32>>; 26] = std::array::from_fn(|_| None);
+        for letter in 0..26usize {
+            let (cx, cy) = centers[letter];
+            if let Some(p) = prev_reused {
+                let prev_has = p.align[letter].as_deref();
+                let mut r_list = Vec::new();
+                for j in reuse_n..samples.len() {
+                    let d = (samples[j].x - cx).powi(2) + (samples[j].y - cy).powi(2);
+                    if d <= limit_at(j) {
+                        r_list.push(j);
+                    }
+                }
+                if prev_has.is_none() && r_list.is_empty() {
+                    continue;
+                }
+                // `0..reuse_n` 内凡进过 `reach` 的采样点可直接沿用旧 `align` 或旧可达条件；若旧 `align` 为空则补扫 `0..reuse_n`。
+                let mut full_reach = Vec::new();
+                let mut costs = Vec::with_capacity(samples.len());
+                if let Some(prev_costs) = prev_has {
+                    for j in 0..reuse_n {
+                        if (samples[j].x - cx).powi(2) + (samples[j].y - cy).powi(2) <= limit_at(j) {
+                            full_reach.push(j);
+                        }
+                    }
+                    costs.extend_from_slice(&prev_costs[..reuse_n]);
+                } else {
+                    for j in 0..reuse_n {
+                        let d = (samples[j].x - cx).powi(2) + (samples[j].y - cy).powi(2);
+                        let cost = if j == 0 {
                             (d / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT
                         } else {
                             geometry::interior_align_cost(d, ALIGN_SCALE, &samples[j])
-                        }
-                    })
-                    .collect()
-            })
-        });
-        let tangents = geometry::compute_stabilized_tangents(samples, iso_x, iso_y);
-        let mut lines = vec![None; 26 * 26];
-        for from in 0..26 {
-            for to in 0..26 {
-                if align[from].is_none() || align[to].is_none() {
-                    continue;
+                        };
+                        costs.push(cost);
+                    }
                 }
-                let a = centers[from];
-                let b = centers[to];
-                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-                let span = dx * dx + dy * dy;
-                let length = span.sqrt();
-                let ideal_angle = (from != to && length > 1e-4)
-                    .then(|| (dy * iso_y).atan2(dx * iso_x));
-                let mut total = 0.0;
-                let mut previous: Option<&Sample> = None;
-                lines[from * 26 + to] = Some(
-                    samples
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, s)| {
-                            if let Some(p) = previous.filter(|_| length > 0.0) {
-                                let along = ((s.x - p.x) * dx + (s.y - p.y) * dy) / length;
-                                total += (-along).max(0.0) * BACKTRACK_COST;
-                            }
-                            previous = Some(s);
-                            let t = if span > 0.0 {
-                                (((s.x - a.0) * dx + (s.y - a.1) * dy) / span).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let off = (s.x - a.0 - dx * t).powi(2) + (s.y - a.1 - dy * t).powi(2);
-                            total += off / LINE_SCALE * weight;
-                            if let Some(ideal) = ideal_angle {
-                                if let Some(&(theta, true)) = tangents.get(idx) {
-                                    let dtheta = geometry::wrap_angle_diff(theta, ideal).abs();
-                                    let excess = (dtheta - geometry::TRANSIT_ANGLE_DEADZONE).max(0.0);
-                                    if excess > 0.0 {
-                                        let corner_damp = (1.0 - 0.75 * s.turn).max(0.20);
-                                        total += geometry::TRANSIT_ANGLE_WEIGHT
-                                            * excess
-                                            * excess
-                                            * corner_damp
-                                            * weight;
-                                    }
+                full_reach.extend_from_slice(&r_list);
+                for j in reuse_n..samples.len() {
+                    let d = (samples[j].x - cx).powi(2) + (samples[j].y - cy).powi(2);
+                    let cost = if j == 0 || j == last {
+                        (d / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT
+                    } else {
+                        geometry::interior_align_cost(d, ALIGN_SCALE, &samples[j])
+                    };
+                    costs.push(cost);
+                }
+                if !full_reach.is_empty() {
+                    reach[letter] = full_reach;
+                    align[letter] = Some(costs);
+                }
+            } else {
+                let mut r_list = Vec::new();
+                let mut squared_tail = Vec::with_capacity(samples.len());
+                for (j, s) in samples.iter().enumerate() {
+                    let d = (s.x - cx).powi(2) + (s.y - cy).powi(2);
+                    squared_tail.push(d);
+                    if d <= limit_at(j) {
+                        r_list.push(j);
+                    }
+                }
+                if !r_list.is_empty() {
+                    reach[letter] = r_list;
+                    align[letter] = Some(
+                        squared_tail
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, d)| {
+                                if j == 0 || j == last {
+                                    (d / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT
+                                } else {
+                                    geometry::interior_align_cost(d, ALIGN_SCALE, &samples[j])
                                 }
-                            }
-                            if s.dwell {
-                                total += SKIPPED_DWELL_COST;
-                            } else {
-                                let slow_pen = if s.slow { SKIPPED_SLOW_COST } else { 0.0 };
-                                let valley_pen = s.slow_valley * geometry::SKIPPED_SLOW_VALLEY_COST;
-                                total += slow_pen.max(valley_pen);
-                            }
-                            if s.corner && !s.dwell {
-                                total += SKIPPED_CORNER_COST;
-                            }
-                            total
-                        })
-                        .collect(),
-                );
+                            })
+                            .collect(),
+                    );
+                }
             }
         }
-        Self {
+
+        let tangents = geometry::compute_stabilized_tangents(samples, iso_x, iso_y).into_boxed_slice();
+        let norm_xy: Box<[(f32, f32)]> = samples.iter().map(|s| (s.x, s.y)).collect();
+        let base_step_pen: Box<[f32]> = samples
+            .iter()
+            .map(|s| {
+                let mut pen = if s.dwell {
+                    SKIPPED_DWELL_COST
+                } else {
+                    let slow_pen = if s.slow { SKIPPED_SLOW_COST } else { 0.0 };
+                    let valley_pen = s.slow_valley * geometry::SKIPPED_SLOW_VALLEY_COST;
+                    slow_pen.max(valley_pen)
+                };
+                if s.corner && !s.dwell {
+                    pen += SKIPPED_CORNER_COST;
+                }
+                pen
+            })
+            .collect();
+        let turn_damp_weight: Box<[f32]> = samples
+            .iter()
+            .map(|s| {
+                let corner_damp = (1.0 - 0.75 * s.turn).max(0.20);
+                geometry::TRANSIT_ANGLE_WEIGHT * corner_damp * weight
+            })
+            .collect();
+        let mut near_slot = [u8::MAX; 26];
+        let mut near_count = 0usize;
+        for letter in 0..26 {
+            if align[letter].is_some() {
+                near_slot[letter] = near_count as u8;
+                near_count += 1;
+            }
+        }
+        let line_slots: Box<[OnceLock<[f32; MAX_SAMPLES]>]> =
+            (0..(near_count * near_count)).map(|_| OnceLock::new()).collect();
+        let mut seed_lines = Vec::new();
+        if let Some(p) = prev_reused {
+            seed_lines.resize(near_count * near_count, None);
+            for (from_u8, to_u8, prefix) in &p.line_prefixes {
+                let from = usize::from(*from_u8);
+                let to = usize::from(*to_u8);
+                let sf = near_slot[from];
+                let st = near_slot[to];
+                if sf != u8::MAX && st != u8::MAX && prefix.len() >= reuse_n {
+                    let idx = usize::from(sf) * near_count + usize::from(st);
+                    seed_lines[idx] = Some(prefix[..reuse_n].to_vec());
+                }
+            }
+        }
+        let decoder = Self {
             align,
             reach,
-            lines,
+            centers,
+            norm_xy,
+            base_step_pen,
+            tangents,
+            turn_damp_weight,
+            weight,
+            iso_x,
+            iso_y,
+            near_slot,
+            near_count,
+            line_slots,
+            seed_lines,
+            weight_bits: weight.to_bits(),
+            start_limit_bits: start_limit.to_bits(),
+            samples_snapshot: if prev.is_some() || keyboard_fp != 0 {
+                samples.to_vec()
+            } else {
+                Vec::new()
+            },
             samples_xy: raw_samples_xy,
             count: samples.len(),
+        };
+        (decoder, reused)
+    }
+
+    pub(super) fn export_incremental_state(
+        &self,
+        keyboard_fp: u64,
+        shift: (f32, f32),
+    ) -> stream_cache::IncrementalDecoderState {
+        let mut line_prefixes = Vec::new();
+        for from in 0..26usize {
+            let sf = self.near_slot[from];
+            if sf == u8::MAX {
+                continue;
+            }
+            for to in 0..26usize {
+                let st = self.near_slot[to];
+                if st == u8::MAX {
+                    continue;
+                }
+                let idx = usize::from(sf) * self.near_count + usize::from(st);
+                if let Some(arr) = self.line_slots[idx].get() {
+                    line_prefixes.push((from as u8, to as u8, arr[..self.count].to_vec()));
+                }
+            }
         }
+        stream_cache::IncrementalDecoderState {
+            keyboard_fp,
+            weight_bits: self.weight_bits,
+            start_limit_bits: self.start_limit_bits,
+            shift_bits: (shift.0.to_bits(), shift.1.to_bits()),
+            iso_bits: (self.iso_x.to_bits(), self.iso_y.to_bits()),
+            samples: self.samples_snapshot.clone(),
+            align: self.align.clone(),
+            line_prefixes,
+        }
+    }
+
+    #[inline]
+    pub(super) fn line(&self, from: usize, to: usize) -> Option<&[f32]> {
+        let sf = self.near_slot[from];
+        let st = self.near_slot[to];
+        if sf == u8::MAX || st == u8::MAX {
+            return None;
+        }
+        let idx = usize::from(sf) * self.near_count + usize::from(st);
+        let seed = self.seed_lines.get(idx).and_then(|v| v.as_deref());
+        let arr = self.line_slots[idx].get_or_init(|| self.compute_line(from, to, seed));
+        Some(&arr[..self.count])
+    }
+
+    fn compute_line(&self, from: usize, to: usize, seed: Option<&[f32]>) -> [f32; MAX_SAMPLES] {
+        let a = self.centers[from];
+        let b = self.centers[to];
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let span = dx * dx + dy * dy;
+        let length = span.sqrt();
+        let ideal_angle =
+            (from != to && length > 1e-4).then(|| (dy * self.iso_y).atan2(dx * self.iso_x));
+        let mut out = [0.0f32; MAX_SAMPLES];
+        let (start_idx, mut total, mut previous) = if let Some(prefix) = seed {
+            let n = prefix.len();
+            out[..n].copy_from_slice(prefix);
+            (n, prefix[n - 1], Some(self.norm_xy[n - 1]))
+        } else {
+            (0, 0.0f32, None)
+        };
+        for idx in start_idx..self.count {
+            let (sx, sy) = self.norm_xy[idx];
+            if let Some((px, py)) = previous.filter(|_| length > 0.0) {
+                let along = ((sx - px) * dx + (sy - py) * dy) / length;
+                total += (-along).max(0.0) * BACKTRACK_COST;
+            }
+            previous = Some((sx, sy));
+            let t = if span > 0.0 {
+                (((sx - a.0) * dx + (sy - a.1) * dy) / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let off = (sx - a.0 - dx * t).powi(2) + (sy - a.1 - dy * t).powi(2);
+            total += off / LINE_SCALE * self.weight;
+            if let Some(ideal) = ideal_angle {
+                let (theta, valid) = self.tangents[idx];
+                if valid {
+                    let dtheta = geometry::wrap_angle_diff(theta, ideal).abs();
+                    let excess = (dtheta - geometry::TRANSIT_ANGLE_DEADZONE).max(0.0);
+                    if excess > 0.0 {
+                        total += excess * excess * self.turn_damp_weight[idx];
+                    }
+                }
+            }
+            total += self.base_step_pen[idx];
+            out[idx] = total;
+        }
+        out
     }
 
     fn run(&self, limit: usize) -> Vec<GlideHypothesis> {
@@ -1047,8 +1426,11 @@ impl Decoder {
         let near: Vec<u8> = (0..26u8)
             .filter(|&letter| self.align[usize::from(letter)].is_some())
             .collect();
+        let near_mask: u32 = near.iter().fold(0u32, |mask, &l| mask | (1u32 << l));
         let mut states = [0u16; MAX_TRIE_STATES];
         let mut level: Vec<Prefix> = Vec::new();
+        let mut next: Vec<Prefix> = Vec::new();
+        let mut order: Vec<(f32, usize)> = Vec::new();
         for &letter in &near {
             // 第一个字母在第一个采样点上。
             if self.reach[usize::from(letter)].first() != Some(&0) {
@@ -1065,7 +1447,7 @@ impl Decoder {
             prefix.states = states;
             prefix.states_len = states_len as u8;
             prefix.costs.push((0, cost));
-            prefix.prior = trie.segmentation_prior(&[letter], bigram);
+            prefix.prior = trie.extend_segmentation_prior(&[letter], &mut prefix.seg_dp, bigram);
             level.push(prefix);
         }
         let mut finals: Vec<GlideHypothesis> = Vec::new();
@@ -1079,18 +1461,29 @@ impl Decoder {
             // 硬时间预算守护：超时接近时自动切入紧缩束宽（`hurriedBeam`），超时且已有可行解时立刻收尾返回，保证抬手与拖动零卡顿。
             let elapsed = started.elapsed();
             if elapsed >= hard_budget && !finals.is_empty() {
+                with_glide_profile_mut(|p| p.beam_hit_hard = true);
                 break;
             }
             if elapsed >= hard_budget + std::time::Duration::from_millis(8) {
+                with_glide_profile_mut(|p| p.beam_hit_hard = true);
                 break;
             }
             if elapsed >= hurry_budget {
+                with_glide_profile_mut(|p| p.beam_hit_hurry = true);
                 beam = hurried_beam;
                 tokens_per_sample = hurried_tokens;
             }
             floors.fill(f32::INFINITY);
-            let mut next = Vec::new();
-            for prefix in &level {
+            // 优先扩展综合代价更低的前缀，尽快收紧各采样点 `floors[j]` 以减少后续高价前缀的先验与写入开销；仅对 `(cost, index)` 排序，避免搬运约 300B 的 `Prefix`。
+            order.clear();
+            for (idx, prefix) in level.iter().enumerate() {
+                let min_cost = prefix.costs.iter().map(|&(_, c)| c).fold(f32::INFINITY, f32::min);
+                order.push((min_cost + prefix.prior, idx));
+            }
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            next.clear();
+            for &(_, p_idx) in &order {
+                let prefix = &level[p_idx];
                 let p_letters = prefix.letters_slice();
                 let p_states = prefix.states_slice();
                 let from = usize::from(*p_letters.last().expect("prefixes are never empty"));
@@ -1102,28 +1495,29 @@ impl Decoder {
                 } else {
                     (prefix.prior - max_step_prior_drop).max(0.0)
                 };
-                for &letter in &near {
+                let mut allowed = followers & near_mask;
+                while allowed != 0 {
+                    let letter = allowed.trailing_zeros() as u8;
+                    allowed &= allowed - 1;
                     let is_repeat = usize::from(letter) == from;
                     let is_vowel = matches!(letter, 0 | 4 | 8 | 14 | 20);
                     let boundary_consonant_repeat =
                         is_repeat && !is_vowel && at_syllable_boundary;
                     // 只扩展音节允许接在后面、并且键位在前缀最早对齐点之后还会被经过的字母（边界同辅音连字允许复对齐到同一采样点）。
                     let last_reach = self.reach[usize::from(letter)].last();
-                    if followers & 1 << letter == 0
-                        || if boundary_consonant_repeat {
-                            last_reach < Some(&earliest)
-                        } else {
-                            last_reach <= Some(&earliest)
-                        }
-                    {
+                    if if boundary_consonant_repeat {
+                        last_reach < Some(&earliest)
+                    } else {
+                        last_reach <= Some(&earliest)
+                    } {
                         continue;
                     }
                     let states_len = trie.extend(p_states, letter, &mut states);
                     if states_len == 0 {
                         continue;
                     }
-                    let lines = self.lines[from * 26 + usize::from(letter)]
-                        .as_deref()
+                    let lines = self
+                        .line(from, usize::from(letter))
                         .expect("lines are filled for every pair of near letters");
                     let align = self.align[usize::from(letter)].as_deref().expect("near");
                     let step = if boundary_consonant_repeat {
@@ -1135,10 +1529,18 @@ impl Decoder {
                     };
                     let mut candidate = recycled.pop().unwrap_or_else(Prefix::empty);
                     candidate.costs.clear();
-                    // 先跑轻量几何扫描，以数学严格可容许下界 `prior_lb` 筛掉绝不可能进束的分支，仅对存活分支计算精确 `segmentation_prior`。
+                    let reach_to = &self.reach[usize::from(letter)];
+                    let start_idx = reach_to.partition_point(|&j| {
+                        if boundary_consonant_repeat {
+                            j < earliest
+                        } else {
+                            j <= earliest
+                        }
+                    });
+                    // 先跑轻量几何扫描，以数学严格可容许下界 `prior_lb` 筛掉绝不可能进束的分支，仅对存活分支计算增量 `extend_segmentation_prior`。
                     let mut best = f32::INFINITY;
                     let mut taken = 0;
-                    for &j in &self.reach[usize::from(letter)] {
+                    for &j in &reach_to[start_idx..] {
                         while taken < prefix.costs.len() && prefix.costs[taken].0 < j {
                             let (i, cost) = prefix.costs[taken];
                             best = best.min(cost - lines[i]);
@@ -1171,7 +1573,13 @@ impl Decoder {
                     candidate.letters[..p_letters.len()].copy_from_slice(p_letters);
                     candidate.letters[p_letters.len()] = letter;
                     candidate.letters_len = next_len as u8;
-                    let exact_prior = trie.segmentation_prior(candidate.letters_slice(), bigram);
+                    candidate.seg_dp[..=p_letters.len()]
+                        .copy_from_slice(&prefix.seg_dp[..=p_letters.len()]);
+                    let exact_prior = trie.extend_segmentation_prior(
+                        &candidate.letters[..next_len],
+                        &mut candidate.seg_dp,
+                        bigram,
+                    );
                     candidate.prior = exact_prior;
                     candidate.costs.retain(|&(j, cost)| {
                         let ranked_cost = cost + exact_prior;
@@ -1225,23 +1633,24 @@ impl Decoder {
                 for prefix in &mut next {
                     prefix.costs.retain(|&(_, cost)| cost < ceiling);
                 }
-                let current = std::mem::take(&mut next);
-                next = current
-                    .into_iter()
-                    .filter_map(|prefix| {
-                        if prefix.costs.is_empty() {
-                            recycled.push(prefix);
-                            None
-                        } else {
-                            Some(prefix)
+                let mut write = 0usize;
+                for read in 0..next.len() {
+                    if next[read].costs.is_empty() {
+                        let placeholder = Prefix::empty();
+                        recycled.push(std::mem::replace(&mut next[read], placeholder));
+                    } else {
+                        if write != read {
+                            next.swap(write, read);
                         }
-                    })
-                    .collect();
+                        write += 1;
+                    }
+                }
+                next.truncate(write);
             }
             if next.is_empty() {
                 break;
             }
-            level = next;
+            std::mem::swap(&mut level, &mut next);
         }
         finals.sort_by(|a, b| {
             a.cost
@@ -1261,20 +1670,19 @@ fn prune(
     tokens_per_sample: usize,
     beam: f32,
 ) {
+    debug_assert!(scratch.at.len() <= MAX_SAMPLES);
     for tokens in &mut scratch.at {
         tokens.clear();
     }
     for (p, prefix) in prefixes.iter().enumerate() {
         let prior = prefix.prior;
+        debug_assert!(prefix.costs.len() <= 128);
         for (entry, &(j, cost)) in prefix.costs.iter().enumerate() {
             scratch.at[j].push((cost + prior, p, entry));
         }
     }
-    scratch.keep.resize_with(prefixes.len(), Vec::new);
-    for (prefix, keep) in prefixes.iter().zip(&mut scratch.keep) {
-        keep.clear();
-        keep.resize(prefix.costs.len(), false);
-    }
+    scratch.keep.clear();
+    scratch.keep.resize(prefixes.len(), 0u128);
     for tokens in &mut scratch.at {
         if tokens.len() > tokens_per_sample {
             tokens.select_nth_unstable_by(tokens_per_sample - 1, |a, b| a.0.total_cmp(&b.0));
@@ -1286,25 +1694,35 @@ fn prune(
             .fold(f32::INFINITY, f32::min);
         for &(cost, p, entry) in tokens.iter() {
             if cost <= floor + beam {
-                scratch.keep[p][entry] = true;
+                scratch.keep[p] |= 1u128 << entry;
             }
         }
     }
-    for (prefix, keep) in prefixes.iter_mut().zip(&scratch.keep) {
-        let mut flags = keep.iter();
-        prefix
-            .costs
-            .retain(|_| *flags.next().expect("one flag per entry"));
-    }
-    let current = std::mem::take(prefixes);
-    *prefixes = Vec::with_capacity(current.len());
-    for prefix in current {
-        if prefix.costs.is_empty() {
-            recycled.push(prefix);
-        } else {
-            prefixes.push(prefix);
+    let mut write = 0usize;
+    for read in 0..prefixes.len() {
+        let mask = scratch.keep[read];
+        if mask == 0 {
+            let placeholder = Prefix::empty();
+            recycled.push(std::mem::replace(&mut prefixes[read], placeholder));
+            continue;
         }
+        let mut idx = 0usize;
+        prefixes[read].costs.retain(|_| {
+            let keep = (mask & (1u128 << idx)) != 0;
+            idx += 1;
+            keep
+        });
+        if prefixes[read].costs.is_empty() {
+            let placeholder = Prefix::empty();
+            recycled.push(std::mem::replace(&mut prefixes[read], placeholder));
+            continue;
+        }
+        if write != read {
+            prefixes.swap(write, read);
+        }
+        write += 1;
     }
+    prefixes.truncate(write);
 }
 
 /// 把 `letters` 切成完整音节的各种切法，至多 `limit` 种。

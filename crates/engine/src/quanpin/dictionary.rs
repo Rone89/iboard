@@ -91,6 +91,40 @@ pub const ROW_CACHE_CAPACITY: usize = 512;
 pub const SENTENCE_DECODE_CACHE_CAPACITY: usize = 512;
 /// `RowCacheBatch` 一段读事务最长持续的时间。词典的忙等待上限 `BUSY_TIMEOUT` 是 250 ms，这一段要远小于它，别的连接提交时才不会因为一次长刷新等到超时。
 const ROW_CACHE_BATCH_SPAN: Duration = Duration::from_millis(20);
+/// 滑行查权轻量缓存容量（`max_weights` 与 `top3_rows` 各保留最近 2048 个规范全拼键）。
+const GLIDE_WEIGHT_CACHE_CAPACITY: usize = 2048;
+
+/// 滑行解码批量查权（`best_weights_with_context`）的跨笔只读行缓存；
+/// 同时校验 `PRAGMA data_version`（跨连接写）与 `local_write_epoch`（同连接 `insert_word` 写），保证与直查完全一致。
+struct GlideWeightCache {
+    version: Option<(i64, u64)>,
+    max_weights: FifoCache<String, Option<i64>>,
+    top3_rows: FifoCache<String, Vec<DictRow>>,
+}
+
+impl GlideWeightCache {
+    fn new() -> Self {
+        Self {
+            version: None,
+            max_weights: FifoCache::new(GLIDE_WEIGHT_CACHE_CAPACITY),
+            top3_rows: FifoCache::new(GLIDE_WEIGHT_CACHE_CAPACITY),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.version = None;
+        self.max_weights.clear();
+        self.top3_rows.clear();
+    }
+
+    fn sync_version(&mut self, version: (i64, u64)) {
+        if self.version != Some(version) {
+            self.max_weights.clear();
+            self.top3_rows.clear();
+            self.version = Some(version);
+        }
+    }
+}
 /// A single-letter query returns at most this many rows until `expand_initial_candidates`.
 pub const INITIAL_CANDIDATE_LIMIT: usize = 24;
 pub const SPARSE_FALLBACK_THRESHOLD: usize = 8;
@@ -294,6 +328,8 @@ pub struct QuanpinDictionary {
     touch_tuning: TouchTuning,
     /// 按起手字母（`a..=z`）懒加载的 26 键滑行词典直评缓存，词库重置时随缓存一起清空。
     glide_lexicon_cache: RefCell<[Option<Vec<crate::pinyin::glide::GlideLexiconEntry>>; 26]>,
+    /// 滑行解码批量查权缓存（含 `data_version` + `local_write_epoch` 失效校验）。
+    glide_weight_cache: RefCell<GlideWeightCache>,
     touch_signature: Option<String>,
 }
 
@@ -358,6 +394,7 @@ impl QuanpinDictionary {
             touch_input: String::new(),
             key_geometry: None,
             glide_lexicon_cache: RefCell::new(std::array::from_fn(|_| None)),
+            glide_weight_cache: RefCell::new(GlideWeightCache::new()),
             touch_tuning: TouchTuning::default(),
             touch_signature: None,
         };
@@ -794,7 +831,43 @@ impl QuanpinDictionary {
         let extra = extra_context.unwrap_or("").trim();
         let has_context = !self.rescoring_context.is_empty() || !extra.is_empty();
         if !has_personal && !has_context {
-            return self.database.query_max_weights(keys);
+            let db_ver = self
+                .database
+                .data_version()
+                .map(|v| (v, self.database.local_write_epoch()));
+            let Some(ver) = db_ver else {
+                return self.database.query_max_weights(keys);
+            };
+            let mut result = HashMap::with_capacity(keys.len());
+            let mut missing = Vec::new();
+            {
+                let mut cache = self.glide_weight_cache.borrow_mut();
+                cache.sync_version(ver);
+                for key in keys {
+                    if let Some(cached) = cache.max_weights.get_ref(key) {
+                        if let Some(weight) = *cached {
+                            result.insert(key.clone(), weight);
+                        }
+                    } else {
+                        missing.push(key.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                missing.sort_unstable();
+                missing.dedup();
+                let fetched = self.database.query_max_weights(&missing);
+                let mut cache = self.glide_weight_cache.borrow_mut();
+                cache.sync_version(ver);
+                for key in missing {
+                    let val = fetched.get(&key).copied();
+                    if let Some(weight) = val {
+                        result.insert(key.clone(), weight);
+                    }
+                    cache.max_weights.insert(key, val);
+                }
+            }
+            return result;
         }
         // 组合已上屏上文与当前组字前缀词，取末尾至多 6 字作为语境窗口。
         let mut combined_context = String::new();
@@ -830,8 +903,48 @@ impl QuanpinDictionary {
             });
         let gram_config = crate::lattice::octagram::GramConfig::default();
         // 语境或个人模型存在时每键取前 3 个同音词，避免高贴合上文的次选同音词（如「时间/事件/实践」）被首行遮挡。
-        self.database
-            .query_top_rows_per_key(keys, 3)
+        let db_ver = self
+            .database
+            .data_version()
+            .map(|v| (v, self.database.local_write_epoch()));
+        let raw_rows: Vec<(String, Vec<DictRow>)> = if let Some(ver) = db_ver {
+            let mut collected = Vec::with_capacity(keys.len());
+            let mut missing = Vec::new();
+            {
+                let mut cache = self.glide_weight_cache.borrow_mut();
+                cache.sync_version(ver);
+                for key in keys {
+                    if let Some(rows) = cache.top3_rows.get_ref(key) {
+                        if !rows.is_empty() {
+                            collected.push((key.clone(), rows.clone()));
+                        }
+                    } else {
+                        missing.push(key.clone());
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                missing.sort_unstable();
+                missing.dedup();
+                let mut fetched = self.database.query_top_rows_per_key(&missing, 3);
+                let mut cache = self.glide_weight_cache.borrow_mut();
+                cache.sync_version(ver);
+                for key in missing {
+                    let rows = fetched.remove(&key).unwrap_or_default();
+                    if !rows.is_empty() {
+                        collected.push((key.clone(), rows.clone()));
+                    }
+                    cache.top3_rows.insert(key, rows);
+                }
+            }
+            collected
+        } else {
+            self.database
+                .query_top_rows_per_key(keys, 3)
+                .into_iter()
+                .collect()
+        };
+        raw_rows
             .into_iter()
             .filter_map(|(key, rows)| {
                 let mut best_weight = 0.0f64;
@@ -1171,6 +1284,11 @@ impl QuanpinDictionary {
         slot
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_series_len(&self) -> usize {
+        self.series_cache.len()
+    }
+
     /// Clears everything except the resolution memo (QD:1400-1407).
     pub fn reset_cache(&mut self) {
         self.cache.clear();
@@ -1193,6 +1311,7 @@ impl QuanpinDictionary {
         self.segment_row_cache.clear();
         self.longer_row_cache.clear();
         self.fuzzy_row_cache.clear();
+        self.glide_weight_cache.borrow_mut().clear();
     }
 
     /// 九键一次刷新要连着查几十条切分。批开始时开一个读事务（见 `PinyinDatabase::begin_read`），在事务里对一次版本，之后到返回的 `RowCacheBatch` 被丢弃为止的查询都读同一份快照，行缓存也不再逐条对版本。词典是回滚日志模式，读事务拿着共享锁时别的连接提交不了，只能在 `BUSY_TIMEOUT` 内忙等，所以每段事务最多持续 `ROW_CACHE_BATCH_SPAN`，到时在下一次真正计算查询前提交、重开并重新对版本，别的连接写词典最多多等这一段。批在 `Drop` 里结束，查询中途 panic（宿主在 FFI 边界 `catch_unwind` 后继续运行）也不会把事务和共享锁留在连接上。

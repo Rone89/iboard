@@ -71,6 +71,11 @@ impl<K: Hash + Eq, V: Clone> FifoCache<K, V> {
         self.entries.pop(key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }

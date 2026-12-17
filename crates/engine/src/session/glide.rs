@@ -292,6 +292,26 @@ impl InputSession {
         resolved
     }
 
+    /// 只读返回当前会话的滑行引擎路径证明，不改变任何缓存或候选状态。
+    pub(crate) fn glide_runtime_provenance(&mut self, nine_key: bool) -> String {
+        let bin = self.glide_lexicon_bin();
+        let sentence_scorer = self.engine.sentence_scorer().is_some();
+        let neural_keyboard = self.engine.sentence_association_options().neural_keyboard;
+        match bin {
+            Some(bin) => format!(
+                "backend=builtin_rust_engine nine_key={nine_key} glide_bin=mapped qp_entries={} en_entries={} bigram={} word_trie_nodes={} nine_key_index={} external_scorer={sentence_scorer} builtin_neural_keyboard={neural_keyboard}",
+                bin.quanpin_entry_count(),
+                bin.english_entry_count(),
+                bin.has_bigram(),
+                bin.word_trie_node_count(),
+                bin.has_nine_key_index(),
+            ),
+            None => format!(
+                "backend=builtin_rust_engine nine_key={nine_key} glide_bin=missing_fallback_sqlite external_scorer={sentence_scorer} builtin_neural_keyboard={neural_keyboard}"
+            ),
+        }
+    }
+
     /// 导出当前姿态（竖屏或横屏）下 26 键学习到的归一化拇指偏移（键宽/键高单位），供外部滑行引擎（如 GlideBeam）共享校准。
     pub(crate) fn glide_calibration_offsets(&self, landscape: bool) -> Option<[(f32, f32); 26]> {
         self.glide_calibrator.effective_offsets_for_all(landscape)
@@ -911,24 +931,43 @@ impl InputSession {
             GlideDecodeMode::Preview => PREVIEW_GLIDE_HYPOTHESES,
         };
         let bin = self.glide_lexicon_bin();
+        let profile_on = crate::pinyin::glide::glide_profile_enabled();
+        let beam_t0 = profile_on.then(std::time::Instant::now);
         let mut hypotheses =
             matcher.decode_quanpin_with_mode_and_bigram(limit, mode, bin.as_deref());
+        if let Some(t0) = beam_t0 {
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.beam_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            });
+        }
         let mut lexicon_hits = Vec::new();
         if let Some(bin_ref) = bin.as_deref().filter(|b| b.quanpin_entry_count() > 0) {
             lexicon_hits.extend(matcher.score_binary_lexicon(bin_ref, limit, mode));
             // 长笔画（3–4 字及以上）叠加双段组合词召回，覆盖未作为整体收录进 `msime-glide.bin` 的常用多字组合（如谷歌邮箱、快递单号）。
+            let comp_t0 = profile_on.then(std::time::Instant::now);
             lexicon_hits.extend(matcher.score_compositional_two_part(
                 bin_ref,
                 16,
                 mode,
                 f32::INFINITY,
             ));
+            if let Some(t0) = comp_t0 {
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.compositional_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            }
         } else {
+            let sq_t0 = profile_on.then(std::time::Instant::now);
             let starting = matcher.lexicon_starting_letters();
             self.engine
                 .with_quanpin_glide_lexicon(&starting, |entries| {
                     lexicon_hits.extend(matcher.score_lexicon_with_mode(entries, limit, mode));
                 });
+            if let Some(t0) = sq_t0 {
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.sqlite_or_fallback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                });
+            }
         }
         // 同步扫描个人词库自造词/常用词缓存（按 `MAX(rowid)` 惰性刷新，命中零 SQLite 扫描开销）。
         let user_entries = self.glide_user_lexicon.entries(&self.journal_path);
@@ -1663,7 +1702,8 @@ impl InputSession {
         let neural_arg = backend
             .as_mut()
             .map(|b| (combined_ctx.as_str(), b, uncond_cache));
-        rerank::rerank_cross_pinyin_candidates_with_lm(
+        let rerank_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
+        let outcome = rerank::rerank_cross_pinyin_candidates_with_lm(
             batches,
             profile,
             |words| {
@@ -1674,7 +1714,13 @@ impl InputSession {
                 }
             },
             neural_arg,
-        )
+        );
+        if let Some(t0) = rerank_t0 {
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.rerank_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            });
+        }
+        outcome
     }
 
     /// 若当前活跃组字为纯连续全拼滑行（`1..MAX_QUANPIN_LATTICE_STROKES` 笔、光标在尾、无点按段、无模糊音/辅助码），
@@ -1796,13 +1842,13 @@ impl InputSession {
         let use_cache = external_readings.is_empty();
         let ctx_fp = if use_cache {
             let (extra_context, prefix_syllables) = self.active_glide_context();
-            let rejected_len = self.rejected_glide_readings.as_deref().map_or(0, Vec::len);
+            let rejected = self.rejected_glide_readings.as_deref().map_or(&[][..], Vec::as_slice);
             crate::pinyin::glide::stream_cache::preview_context_fingerprint(
                 self.engine.rescoring_context(),
                 extra_context.as_deref(),
                 prefix_syllables.as_deref(),
                 self.engine.fuzzy_pinyin_options().rules,
-                rejected_len,
+                rejected,
             )
         } else {
             0
@@ -1815,8 +1861,10 @@ impl InputSession {
                 self.dedicated_english,
                 ctx_fp,
             ) {
+                self.glide_preview_cache.note_hit();
                 return Some(hit);
             }
+            self.glide_preview_cache.note_miss();
         }
         let computed =
             self.preview_glide_uncached(keyboard, points, external_readings, external_scores);
@@ -1904,8 +1952,24 @@ impl InputSession {
                 });
                 (ext_geom, ranked, has_real_scores)
             } else {
-                let matcher = GlideMatcher::new(&calibrated, points)?;
+                let profile_on = crate::pinyin::glide::glide_profile_enabled();
+                let m_t0 = profile_on.then(std::time::Instant::now);
+                let kb_fp =
+                    crate::pinyin::glide::stream_cache::keyboard_fingerprint(&calibrated);
+                let (matcher, reused) = GlideMatcher::new_with_incremental(
+                    &calibrated,
+                    points,
+                    kb_fp,
+                    self.glide_preview_cache.incremental(),
+                )?;
+                if let Some(t0) = m_t0 {
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.matcher_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    });
+                }
                 let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Preview);
+                self.glide_preview_cache
+                    .store_incremental(matcher.export_incremental_state(kb_fp), reused);
                 let geom_costs: std::collections::HashMap<String, f32> = hypotheses
                     .iter()
                     .map(|h| (h.letters.clone(), h.cost))
@@ -1927,9 +1991,15 @@ impl InputSession {
                     source: GlideRankSource::Geometric,
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                 };
+                let d_t0 = profile_on.then(std::time::Instant::now);
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
                 });
+                if let Some(t0) = d_t0 {
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.dict_rank_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    });
+                }
                 (geom_costs, ranked, false)
             }
         };
@@ -2005,6 +2075,13 @@ impl InputSession {
             }
         }
         Some((reading, words))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glide_preview_cache_stats(
+        &self,
+    ) -> crate::pinyin::glide::stream_cache::PreviewCacheStats {
+        self.glide_preview_cache.stats()
     }
 
     pub(super) fn glide(
@@ -2167,35 +2244,51 @@ impl InputSession {
                 } else {
                     (std::collections::HashMap::new(), Vec::new(), false)
                 }
-            } else if let Some(matcher) = GlideMatcher::new(&calibrated, points) {
-                let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
-                let geom_costs: std::collections::HashMap<String, f32> = hypotheses
-                    .iter()
-                    .map(|h| (h.letters.clone(), h.cost))
-                    .collect();
-                let engine = &self.engine;
-                let calibrator = &self.glide_calibrator;
-                let bonus_fn = |key: &str| {
-                    let b = calibrator.word_bonus(key);
-                    if has_context {
-                        (b * 0.30).min(0.45)
-                    } else {
-                        b
-                    }
-                };
-                let opts = GlideRankOptions {
-                    prefix_syllables: prefix_syllables.as_deref(),
-                    fuzzy,
-                    word_bonus: Some(&bonus_fn),
-                    source: GlideRankSource::Geometric,
-                    lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
-                };
-                let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
-                    engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
-                });
-                (geom_costs, ranked, false)
             } else {
-                (std::collections::HashMap::new(), Vec::new(), false)
+                let profile_on = crate::pinyin::glide::glide_profile_enabled();
+                let m_t0 = profile_on.then(std::time::Instant::now);
+                let matcher_opt = GlideMatcher::new(&calibrated, points);
+                if let Some(t0) = m_t0 {
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.matcher_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    });
+                }
+                if let Some(matcher) = matcher_opt {
+                    let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+                    let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+                        .iter()
+                        .map(|h| (h.letters.clone(), h.cost))
+                        .collect();
+                    let engine = &self.engine;
+                    let calibrator = &self.glide_calibrator;
+                    let bonus_fn = |key: &str| {
+                        let b = calibrator.word_bonus(key);
+                        if has_context {
+                            (b * 0.30).min(0.45)
+                        } else {
+                            b
+                        }
+                    };
+                    let opts = GlideRankOptions {
+                        prefix_syllables: prefix_syllables.as_deref(),
+                        fuzzy,
+                        word_bonus: Some(&bonus_fn),
+                        source: GlideRankSource::Geometric,
+                        lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                    };
+                    let d_t0 = profile_on.then(std::time::Instant::now);
+                    let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+                        engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+                    });
+                    if let Some(t0) = d_t0 {
+                        crate::pinyin::glide::with_glide_profile_mut(|p| {
+                            p.dict_rank_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        });
+                    }
+                    (geom_costs, ranked, false)
+                } else {
+                    (std::collections::HashMap::new(), Vec::new(), false)
+                }
             }
         };
         let prev_stroke_spelling = self
@@ -2207,6 +2300,7 @@ impl InputSession {
         if ranked.is_empty() {
             return KeyResult::unhandled();
         }
+        let post_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
         let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
             let batches = self.collect_single_stroke_batches(scheme, &ranked, fuzzy);
             let reranked = self.run_cross_pinyin_rerank(
@@ -2220,6 +2314,11 @@ impl InputSession {
         } else {
             (Vec::new(), None)
         };
+        if let Some(t0) = post_t0 {
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.post_decode_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            });
+        }
         // 2–6 笔纯连续全拼滑行优先走全局词网格 + 共享神经整句终审；其余（双拼/点滑混合/模糊音）沿用相邻 2 笔回溯。
         let multi_lattice = if had_composition && scheme == SchemeType::Quanpin {
             let curr_alts: Vec<(String, f32)> = ranked

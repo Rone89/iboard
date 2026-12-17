@@ -1,3 +1,6 @@
+mod lexicon_equivalence;
+mod preview_equivalence;
+
 use std::collections::HashMap;
 
 use super::*;
@@ -17,6 +20,46 @@ fn an_english_word_uses_the_shared_geometry_and_collapses_repeated_letters() {
     let matcher = GlideMatcher::new(&keyboard(), &points).unwrap();
     assert_eq!(matcher.score("hello"), matcher.score("helo"));
     assert!(matcher.score("hello-world").is_none());
+}
+
+#[test]
+fn sparse_alignment_matches_dense_costs() {
+    // 独立遍历全部前驱，验证滚动缓冲不会把隔层可达的旧值带入新字母。
+    fn dense(matcher: &GlideMatcher, word: &str) -> Option<f32> {
+        let decoder = &matcher.decoder;
+        let mut keys: Vec<_> = word.bytes().map(|b| usize::from(b - b'a')).collect();
+        keys.dedup();
+        if !decoder.reach[keys[0]].contains(&0) {
+            return None;
+        }
+        let mut costs = vec![f32::INFINITY; decoder.count];
+        costs[0] = decoder.align[keys[0]].as_ref()?[0] + LETTER_COST;
+        for pair in keys.windows(2) {
+            let line = decoder.line(pair[0], pair[1])?;
+            let align = decoder.align[pair[1]].as_ref()?;
+            let mut next = vec![f32::INFINITY; decoder.count];
+            for &at in &decoder.reach[pair[1]] {
+                if at > 0 {
+                    let best = (0..at).map(|i| costs[i] - line[i]).fold(f32::INFINITY, f32::min);
+                    next[at] = best + line[at - 1] + align[at] + LETTER_COST;
+                }
+            }
+            costs = next;
+        }
+        let score = *costs.last()?;
+        score.is_finite().then_some(score)
+    }
+
+    let words = ["nihao", "nihaoo", "niho", "nhihao", "nonghao", "shangdian", "shaodeng",
+                 "shanghang", "xiangjiao", "zhaoshang", "zhuanzhang", "hello", "hehe", "helol"];
+    for trace in words {
+        for noise in [0.0, 0.25] {
+            let matcher = GlideMatcher::new(&keyboard(), &stroke(trace, noise, &[])).unwrap();
+            for word in words {
+                assert_eq!(matcher.score(word), dense(&matcher, word), "{trace} → {word}");
+            }
+        }
+    }
 }
 
 /// 各移动宿主画的 26 键布局：第二行缩进半个键，第三行越过 Shift 缩进一个半键。
@@ -1515,6 +1558,12 @@ fn msime_glide_bin_builds_loads_mmap_and_rejects_corrupt_files() {
         .unwrap();
 
     let stats = build_glide_lexicon_bin(&py_path, Some(&en_path), &bin_path).expect("build bin");
+    let rebuilt = dir.path().join("rebuilt.bin");
+    build_glide_lexicon_bin(&py_path, Some(&en_path), &rebuilt).expect("rebuild bin");
+    assert!(
+        std::fs::read(&bin_path).unwrap() == std::fs::read(&rebuilt).unwrap(),
+        "相同词典重建的滑行索引必须逐字节一致"
+    );
     assert!(stats.quanpin_entries >= 5);
     assert_eq!(stats.english_entries, 4);
     assert!(stats.bigram_nonzero_pairs >= 4);
@@ -1938,6 +1987,43 @@ fn rank_by_dictionary_protects_low_weight_long_words_with_compositional_dp() {
         ])
     });
     assert_eq!(ranked3[0].letters, "mingtianjian");
+}
+
+#[test]
+fn incremental_segmentation_prior_matches_full_dp_bit_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let py_path = dir.path().join("pinyin.db");
+    let bin_path = dir.path().join("msime-glide.bin");
+    {
+        let conn = rusqlite::Connection::open(&py_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE tbl_2_z (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_3_z (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             INSERT INTO tbl_2_z VALUES ('zhao''shang', 'zs', '招商', 500000);
+             INSERT INTO tbl_3_z VALUES ('zhao''shang''ju', 'zsj', '招商局', 300000);",
+        )
+        .expect("seed sqlite");
+    }
+    build_glide_lexicon_bin(&py_path, None, &bin_path).expect("build glide bin");
+    let bin = GlideLexiconBin::load(&bin_path).expect("load glide bin");
+    let trie = syllable_trie();
+
+    for word in ["zhaoshangju", "gugeyouxiang", "kuaididanhao", "shuangpin", "xian"] {
+        let bytes: Vec<u8> = word.bytes().map(|b| b - b'a').collect();
+        for bg in [None, Some(&bin)] {
+            let mut dp = [(f32::INFINITY, u16::MAX, 0u8); MAX_GLIDE_LETTERS + 1];
+            dp[0] = (0.0, u16::MAX, 0);
+            for len in 1..=bytes.len() {
+                let inc = trie.extend_segmentation_prior(&bytes[..len], &mut dp, bg);
+                let full = trie.segmentation_prior(&bytes[..len], bg);
+                assert_eq!(
+                    inc.to_bits(),
+                    full.to_bits(),
+                    "增量先验 DP 必须与全量计算逐位一致: {word} len={len}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -75,7 +75,12 @@ pub(crate) const SYLLABLE_BIGRAM_MAX_PENALTY: f32 = 0.42;
 /// 进程级只读映射缓存（记住缺失文件，避免每次滑行重复 `stat`）。
 static SHARED: OnceLock<Mutex<LruCache<PathBuf, Option<Arc<GlideLexiconBin>>>>> = OnceLock::new();
 
+#[cfg(target_has_atomic = "64")]
+mod phrase_cache;
+
 pub struct GlideLexiconBin {
+    #[cfg(target_has_atomic = "64")]
+    phrase_cache: Option<phrase_cache::PhraseCache>,
     bytes: Mmap,
     syllable_count: usize,
     has_bigram: bool,
@@ -365,6 +370,8 @@ impl GlideLexiconBin {
             en_arena_offset,
             en_arena_bytes,
             en_the_weight,
+            #[cfg(target_has_atomic = "64")]
+            phrase_cache: word_trie.map(|_| phrase_cache::PhraseCache::new()),
             word_trie,
             nine_key_index,
         })
@@ -489,13 +496,23 @@ impl GlideLexiconBin {
         self.word_trie.map_or(0, |wt| wt.node_count)
     }
 
+    #[inline]
+    pub fn has_bigram(&self) -> bool {
+        self.has_bigram
+    }
+
     /// 零拷贝查询一段全拼音节序列的词级 A* 引导减免值（仅 `MSGL` v2 含词前缀树时生效，v1 返回 `0.0`）。
     #[inline]
     pub(crate) fn word_trie_phrase_bonus(&self, syl_ids: &[u16], complete_end: bool) -> f32 {
-        match self.word_trie {
-            Some(wt) => wt.phrase_astar_bonus(&self.bytes, syl_ids, complete_end),
-            None => 0.0,
+        let Some(trie) = self.word_trie else {
+            return 0.0;
+        };
+        let compute = || trie.phrase_astar_bonus(&self.bytes, syl_ids, complete_end);
+        #[cfg(target_has_atomic = "64")]
+        if let Some(cache) = &self.phrase_cache {
+            return cache.get(syl_ids, complete_end, compute);
         }
+        compute()
     }
 
     /// 零拷贝在词前缀树中从 `node` 沿 `syl_id` 步进到子节点（无词前缀树或无出边时返回 `None`）。
@@ -621,15 +638,15 @@ impl GlideLexiconBin {
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶（同时按位掩码与 `min_len..=max_len` O(1) 过滤，
     /// `max_matched > 0` 仅统计通过长度与掩码过滤后的实际评估条目，避免长轨迹大桶被高频短词占满预算而漏扫 4 字词）。
-    pub(crate) fn for_each_quanpin_bucket_len_filtered_budgeted(
-        &self,
+    pub(crate) fn for_each_quanpin_bucket_len_filtered_budgeted<'a>(
+        &'a self,
         first: usize,
         last: usize,
         near_mask: u32,
         min_len: usize,
         max_len: &mut usize,
         max_matched: usize,
-        mut f: impl FnMut(&str, &mut usize) -> bool,
+        mut f: impl FnMut(&'a str, &mut usize) -> bool,
     ) -> bool {
         if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
             return true;
@@ -673,8 +690,8 @@ impl GlideLexiconBin {
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶中满足 `syms >= min_syms` 且 `l_len >= min_len` 的长词条目，
     /// 供长笔画直扫 3–4 字常用词而不受桶前段 2 字词 `per_bucket_cap` 截断影响。
-    pub(crate) fn for_each_quanpin_bucket_long_words(
-        &self,
+    pub(crate) fn for_each_quanpin_bucket_long_words<'a>(
+        &'a self,
         first: usize,
         last: usize,
         near_mask: u32,
@@ -682,7 +699,7 @@ impl GlideLexiconBin {
         min_len: usize,
         max_len: &mut usize,
         max_matched: usize,
-        mut f: impl FnMut(&str, &mut usize) -> bool,
+        mut f: impl FnMut(&'a str, &mut usize) -> bool,
     ) -> bool {
         if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
             return true;
@@ -727,15 +744,15 @@ impl GlideLexiconBin {
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶中音节数 `<= max_syms` 的高频词，
     /// 向回调提供 `(letters, weight_q, syms)`，供长笔画双段组合桥接器零分配检索前后半词。
-    pub(crate) fn for_each_quanpin_bucket_by_syms(
-        &self,
+    pub(crate) fn for_each_quanpin_bucket_by_syms<'a>(
+        &'a self,
         first: usize,
         last: usize,
         near_mask: u32,
         max_syms: u8,
         min_weight_q: u16,
         max_matched: usize,
-        mut f: impl FnMut(&str, u16, u8),
+        mut f: impl FnMut(&'a str, u16, u8),
     ) {
         if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
             return;
@@ -1119,7 +1136,9 @@ pub fn build_glide_lexicon_bin(
             }
         }
     }
-    let trie_entries: Vec<(String, i64)> = trie_dedup.into_iter().collect();
+    // 词树按插入次序分配节点编号。先固定键序，避免哈希表的随机种子改变同一词库的产物摘要。
+    let mut trie_entries: Vec<(String, i64)> = trie_dedup.into_iter().collect();
+    trie_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let built_trie = build_word_trie(&trie_entries, &syl_index);
     let built_nk = build_nine_key_index(&trie_entries);
 
@@ -1403,4 +1422,98 @@ pub fn build_glide_lexicon_bin(
         nine_key_paths: built_nk.paths.len(),
         total_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_corrupt_magic_and_truncated_files_fail_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        assert!(GlideLexiconBin::load(&missing).is_none());
+
+        let bad_magic = dir.path().join("bad_magic.bin");
+        std::fs::write(&bad_magic, vec![0u8; 256]).unwrap();
+        assert!(GlideLexiconBin::load(&bad_magic).is_none());
+
+        let truncated = dir.path().join("truncated.bin");
+        let mut head = Vec::from(&MAGIC[..]);
+        head.extend_from_slice(&VERSION_V3.to_le_bytes());
+        head.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&truncated, head).unwrap();
+        assert!(GlideLexiconBin::load(&truncated).is_none());
+    }
+
+    fn seed_test_bin(path: &Path, ni_hao_weight: u64, ni_hao_ma_weight: u64) {
+        let dir = path.parent().unwrap();
+        let db = dir.join(format!("py-{ni_hao_weight}.db"));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE tbl_2_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_3_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             INSERT INTO tbl_2_n VALUES ('ni''hao', 'nh', '你好', {ni_hao_weight});
+             INSERT INTO tbl_3_n VALUES ('ni''hao''ma', 'nhm', '你好吗', {ni_hao_ma_weight});"
+        ))
+        .unwrap();
+        build_glide_lexicon_bin(&db, None, path).unwrap();
+    }
+
+    fn syl_id(name: &str) -> u16 {
+        crate::pinyin::syllables::intact_pinyin_list()
+            .iter()
+            .position(|&s| s == name)
+            .expect("syllable id") as u16
+    }
+
+    #[test]
+    fn phrase_cache_matches_unbounded_trie_and_isolates_reloads_and_lexicons() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_a_path = dir.path().join("a.bin");
+        let bin_b_path = dir.path().join("b.bin");
+        seed_test_bin(&bin_a_path, 500_000, 300_000);
+        seed_test_bin(&bin_b_path, 80_000, 950_000);
+
+        let bin_a = GlideLexiconBin::load(&bin_a_path).unwrap();
+        let trie_a = bin_a.word_trie.expect("word trie A");
+        let ni = syl_id("ni");
+        let hao = syl_id("hao");
+        let ma = syl_id("ma");
+
+        // 1. 整词与前缀区分 + 命中/绕过缓存位级一致（同时覆盖无 64 位原子目标回退分支逻辑）
+        for (seq, complete) in [
+            (&[ni, hao][..], false),
+            (&[ni, hao][..], true),
+            (&[ni, hao, ma][..], true),
+        ] {
+            let uncached = trie_a.phrase_astar_bonus(&bin_a.bytes, seq, complete);
+            let cached_1 = bin_a.word_trie_phrase_bonus(seq, complete);
+            let cached_2 = bin_a.word_trie_phrase_bonus(seq, complete);
+            assert_eq!(cached_1.to_bits(), uncached.to_bits());
+            assert_eq!(cached_2.to_bits(), uncached.to_bits());
+        }
+        assert_ne!(
+            bin_a.word_trie_phrase_bonus(&[ni, hao], true).to_bits(),
+            bin_a.word_trie_phrase_bonus(&[ni, hao], false).to_bits(),
+            "整词结束与前缀继续不得共享同一缓存值"
+        );
+
+        // 2. 切换词库实例绝不复用旧词库分数
+        let bin_b = GlideLexiconBin::load(&bin_b_path).unwrap();
+        let trie_b = bin_b.word_trie.expect("word trie B");
+        let a_score = bin_a.word_trie_phrase_bonus(&[ni, hao], true);
+        let b_uncached = trie_b.phrase_astar_bonus(&bin_b.bytes, &[ni, hao], true);
+        let b_score = bin_b.word_trie_phrase_bonus(&[ni, hao], true);
+        assert_eq!(b_score.to_bits(), b_uncached.to_bits());
+        assert_ne!(a_score.to_bits(), b_score.to_bits());
+
+        // 3. 模拟内存压力释放后从磁盘重新加载，缓存重建干净且位级一致
+        drop(bin_a);
+        let reloaded_a = GlideLexiconBin::load(&bin_a_path).unwrap();
+        assert_eq!(
+            reloaded_a.word_trie_phrase_bonus(&[ni, hao], true).to_bits(),
+            a_score.to_bits()
+        );
+    }
 }

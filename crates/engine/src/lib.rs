@@ -80,7 +80,10 @@ pub use nine_key::{GridHelpcodeOp, KeyGrid};
 pub use paths::RuntimePaths;
 pub use pinyin::glide::{GlideKeyboard, GlidePoint, GlidePosture};
 #[doc(hidden)]
-pub use pinyin::glide::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
+pub use pinyin::glide::{
+    build_glide_lexicon_bin, reset_glide_profile, set_glide_profile_enabled, take_glide_profile,
+    GlideBinBuildStats, GlideLexiconBin, GlideProfileSample,
+};
 pub use punctuation::{BracketMarks, PunctuationMarks, QuoteMarks};
 pub use session::{Clock, HelpcodeTrigger, Session, SessionOptions, SessionSnapshot};
 pub use types::{
