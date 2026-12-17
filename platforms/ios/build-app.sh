@@ -12,10 +12,6 @@ case "$variant" in
   *) echo "Unsupported iOS variant: $variant" >&2; exit 2 ;;
 esac
 
-# 完整开发包预取附加词库，瘦包由主应用按用户操作下载安装。
-if [ "${MSIME_IOS_OMIT_ON_DEMAND:-0}" != 1 ]; then
-  python3 "$repo_root/scripts/fetch_language_dictionaries.py" >/dev/null
-fi
 bash "$repo_root/platforms/ios/stage-resources.sh" "$resource_dir"
 bash "$repo_root/platforms/ios/build-native.sh" "$native_variant"
 
@@ -38,32 +34,5 @@ xcodebuild "${build_container[@]}" \
   -derivedDataPath "$repo_root/target/ios/derived-$variant" \
   CODE_SIGNING_ALLOWED=NO ARCHS=arm64 ONLY_ACTIVE_ARCH=YES build
 
-# 完整包核对扩展内每份已暂存的语言词库及许可证。
-staged_languages="$repo_root/target/ios/language-dictionaries"
-keyboard_languages="$repo_root/target/ios/derived-$variant/Build/Products/Release-$sdk/MSIMEApp.app/PlugIns/MSIMEKeyboardExtension.appex/language-dictionaries"
-for pair in msime-cantonese.db:msime-rime_cantonese_LICENSE.txt msime-zhuyin.db:msime-libchewing_data_LICENSE.txt msime-stroke.db:msime-rime_stroke_LICENSE.txt; do
-  [ -f "$staged_languages/${pair%%:*}" ] || continue
-  if [ ! -s "$keyboard_languages/${pair%%:*}" ] || [ ! -f "$keyboard_languages/${pair#*:}" ]; then
-    echo "$keyboard_languages lacks ${pair%%:*} or ${pair#*:} although both were staged" >&2
-    exit 1
-  fi
-done
-
-# 两档逐键重排模型要和打开了 onnx-rerank 的 host 库一起进键盘扩展；project.yml 把它们标成 optional，缺了 xcodegen 不报错，这里补上这道检查。
 keyboard_bundle="$repo_root/target/ios/derived-$variant/Build/Products/Release-$sdk/MSIMEApp.app/PlugIns/MSIMEKeyboardExtension.appex"
-for directory in rerank-model rerank-model-small; do
-  for name in lm_step.ort model.json vocab.json; do
-    [ -s "$keyboard_bundle/$directory/$name" ] || { echo "$keyboard_bundle lacks $directory/$name" >&2; exit 1; }
-  done
-done
-
-# 验收最终内嵌扩展，防止旧构建资源残留让瘦包继续带附加词库。
-if [ "${MSIME_IOS_OMIT_ON_DEMAND:-0}" = 1 ]; then
-  keyboard_resources="${keyboard_languages%/language-dictionaries}/EngineResources"
-  for name in msime-japanese.dat msime-mozc_LICENSE.txt msime-mozc_dictionary_oss_README.txt; do
-    [ ! -e "$keyboard_resources/$name" ] || { echo "slim iOS bundle still contains $name" >&2; exit 1; }
-  done
-  for name in msime-cantonese.db msime-zhuyin.db msime-stroke.db; do
-    [ ! -e "$keyboard_languages/$name" ] || { echo "slim iOS bundle still contains $name" >&2; exit 1; }
-  done
-fi
+python3 "$repo_root/platforms/ios/scripts/keyboard_resources.py" verify "$keyboard_bundle"
