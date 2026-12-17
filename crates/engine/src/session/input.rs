@@ -58,6 +58,13 @@ pub(super) struct CreatingWordProgress {
     pub can_store: bool,
 }
 
+/// 26 键最近一次滑行确认产生的校准与避重回滚快照。
+#[derive(Debug, Clone, Default)]
+pub(super) struct LastGlideLearningUndo {
+    pub calibration: crate::pinyin::glide::GlideCalibrationUndo,
+    pub rejected_readings: Vec<String>,
+}
+
 /// 26 键最近一次选词上屏产生的自动学习快照，供秒删时回滚权重、新造词与个人二元/三元转移。
 #[derive(Debug, Clone, Default)]
 pub(super) struct LastSessionLearning {
@@ -65,6 +72,7 @@ pub(super) struct LastSessionLearning {
     pub weight_rollback: Option<(crate::types::PersonalDictionaryKind, String, String, i64)>,
     pub inserted_words: Vec<crate::user_dictionary::rollback::InsertedUserWord>,
     pub personal_transitions: Vec<crate::lattice::personal::PersonalTransition>,
+    pub glide_undo: Option<LastGlideLearningUndo>,
 }
 
 pub(super) struct InputSession {

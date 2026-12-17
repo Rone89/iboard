@@ -318,7 +318,7 @@ impl InputSession {
     }
 
     /// 将被用户刚退格或取消的滑行读音/双笔组合记入短期拒绝列表（上限 8 条）。
-    fn push_rejected_reading(&mut self, reading: String) {
+    pub(super) fn push_rejected_reading(&mut self, reading: String) {
         if reading.is_empty() {
             return;
         }
@@ -351,8 +351,10 @@ impl InputSession {
         if let Some(pair) = pair_spelling {
             self.push_rejected_reading(pair);
         }
-        self.glide_calibrator
-            .observe_outcome_for_posture(posture, true);
+        if self.learning_enabled {
+            self.glide_calibrator
+                .observe_outcome_for_posture(posture, true);
+        }
     }
 
     /// 用户手动键入或退格后同步校验点按 + 滑行混合网格：
@@ -792,6 +794,7 @@ impl InputSession {
         &mut self,
         stroke: &GlideStrokeNode,
         syllables: &[String],
+        undo: &mut crate::pinyin::glide::GlideCalibrationUndo,
     ) {
         if syllables.is_empty() {
             return;
@@ -847,10 +850,11 @@ impl InputSession {
             pairs
         };
         let raw_centers = stroke.raw_keyboard.normalized_centers();
-        let _ = self.glide_calibrator.observe_alignment_for_posture(
+        let _ = self.glide_calibrator.observe_alignment_for_posture_tracked(
             &aligned,
             &raw_centers,
             stroke.raw_keyboard.resolved_posture(),
+            undo,
         );
     }
 
@@ -881,14 +885,26 @@ impl InputSession {
         if confirmed_syllables.is_empty() {
             return;
         }
+        let mut cal_undo = crate::pinyin::glide::GlideCalibrationUndo::default();
+        let mut rejected_readings = Vec::new();
+        let full_letters = confirmed_syllables.concat();
+        if !full_letters.is_empty() {
+            rejected_readings.push(full_letters);
+        }
         // 记录整词个人滑行频度（限 1..=5 音节高频常用词，避免把长句塞进词频表）。
         if confirmed_syllables.len() <= 5 {
             let full_key = confirmed_syllables.join("'");
-            self.glide_calibrator.observe_confirmed_word(&full_key);
+            self.glide_calibrator
+                .observe_confirmed_word_tracked(&full_key, &mut cal_undo);
         }
         if lattice.segments.len() == 1 {
             if let GlideSegment::Stroke { node, .. } = &lattice.segments[0] {
-                self.observe_single_stroke_calibration(node, &confirmed_syllables);
+                if !node.chosen_spelling.is_empty()
+                    && !rejected_readings.iter().any(|r| r == &node.chosen_spelling)
+                {
+                    rejected_readings.push(node.chosen_spelling.clone());
+                }
+                self.observe_single_stroke_calibration(node, &confirmed_syllables, &mut cal_undo);
             }
         } else {
             // 多笔连滑或点按 + 滑行混合：各段音节数之和精确匹配最终上屏词音节数时，跳过 `Typed` 段、逐笔校准每个 `Stroke` 段并记录其子词频。
@@ -903,9 +919,15 @@ impl InputSession {
                 for (seg, count) in lattice.segments.iter().zip(counts) {
                     let slice = &confirmed_syllables[offset..offset + count];
                     if let GlideSegment::Stroke { node, .. } = seg {
-                        self.observe_single_stroke_calibration(node, slice);
+                        if !node.chosen_spelling.is_empty()
+                            && !rejected_readings.iter().any(|r| r == &node.chosen_spelling)
+                        {
+                            rejected_readings.push(node.chosen_spelling.clone());
+                        }
+                        self.observe_single_stroke_calibration(node, slice, &mut cal_undo);
                         if slice.len() <= 5 {
-                            self.glide_calibrator.observe_confirmed_word(&slice.join("'"));
+                            self.glide_calibrator
+                                .observe_confirmed_word_tracked(&slice.join("'"), &mut cal_undo);
                         }
                     }
                     offset += count;
@@ -915,6 +937,14 @@ impl InputSession {
         if self.glide_calibrator.should_flush() {
             let path = self.paths.user("glide_calibration.json");
             self.glide_calibrator.save(&path);
+            cal_undo.mark_flushed();
+        }
+        if !cal_undo.is_empty() || !rejected_readings.is_empty() {
+            let slot = self.last_learning.get_or_insert_with(Default::default);
+            slot.glide_undo = Some(super::input::LastGlideLearningUndo {
+                calibration: cal_undo,
+                rejected_readings,
+            });
         }
     }
 
@@ -943,18 +973,30 @@ impl InputSession {
         let mut lexicon_hits = Vec::new();
         if let Some(bin_ref) = bin.as_deref().filter(|b| b.quanpin_entry_count() > 0) {
             lexicon_hits.extend(matcher.score_binary_lexicon(bin_ref, limit, mode));
-            // 长笔画（3–4 字及以上）叠加双段组合词召回，覆盖未作为整体收录进 `msime-glide.bin` 的常用多字组合（如谷歌邮箱、快递单号）。
-            let comp_t0 = profile_on.then(std::time::Instant::now);
-            lexicon_hits.extend(matcher.score_compositional_two_part(
-                bin_ref,
-                16,
-                mode,
-                f32::INFINITY,
-            ));
-            if let Some(t0) = comp_t0 {
-                crate::pinyin::glide::with_glide_profile_mut(|p| {
-                    p.compositional_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                });
+            let best_lex_cost = lexicon_hits
+                .iter()
+                .map(|h| h.cost)
+                .fold(f32::INFINITY, f32::min);
+            // 当词典直评已拿到紧致低代价实词匹配（<= 7.0）时，无需再跑双段组合合成；
+            // 其余情况以 `best_lex_cost + 11.5` 真实上界启动双段组合召回。
+            if !(best_lex_cost <= 7.0) {
+                let comp_t0 = profile_on.then(std::time::Instant::now);
+                let comp_cutoff = if best_lex_cost.is_finite() {
+                    best_lex_cost + 11.5
+                } else {
+                    f32::INFINITY
+                };
+                lexicon_hits.extend(matcher.score_compositional_two_part(
+                    bin_ref,
+                    16,
+                    mode,
+                    comp_cutoff,
+                ));
+                if let Some(t0) = comp_t0 {
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.compositional_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    });
+                }
             }
         } else {
             let sq_t0 = profile_on.then(std::time::Instant::now);
@@ -998,7 +1040,22 @@ impl InputSession {
                 .total_cmp(&b.cost)
                 .then_with(|| a.letters.cmp(&b.letters))
         });
-        hypotheses.truncate(limit * 2);
+        if let Some(best_geom) = hypotheses.first().map(|h| h.cost) {
+            let (max_keep, min_keep, margin) = match mode {
+                GlideDecodeMode::Preview => (limit, 10usize, 12.0f32),
+                GlideDecodeMode::Final => (limit * 2, 32usize, 18.0f32),
+            };
+            let mut keep = 0usize;
+            for h in &hypotheses {
+                if keep >= max_keep || (keep >= min_keep && h.cost > best_geom + margin) {
+                    break;
+                }
+                keep += 1;
+            }
+            hypotheses.truncate(keep);
+        } else {
+            hypotheses.truncate(limit * 2);
+        }
         hypotheses
     }
 
@@ -1300,6 +1357,7 @@ impl InputSession {
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                    max_splits: 0,
                 };
                 rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1577,8 +1635,8 @@ impl InputSession {
                     }
                 }
                 rows.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.word.cmp(&b.word)));
-                // 词典无精确整词（如词表外多词短语「早上好」「谷歌邮箱」）时，仅对该读音回退完整整句解码。
-                if rows.is_empty() && idx < 2 {
+                // 词典无精确整词（如词表外多词短语「早上好」「谷歌邮箱」）且前面尚无命中读音时，才回退完整整句解码。
+                if rows.is_empty() && batches.is_empty() && idx < 2 {
                     let raw_rows = self
                         .engine
                         .query_raw_candidates(&hyp.letters, &hyp.letters);
@@ -1946,6 +2004,7 @@ impl InputSession {
                         GlideRankSource::Geometric
                     },
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                    max_splits: 4,
                 };
                 let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -1990,6 +2049,7 @@ impl InputSession {
                     word_bonus: Some(&bonus_fn),
                     source: GlideRankSource::Geometric,
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                    max_splits: 4,
                 };
                 let d_t0 = profile_on.then(std::time::Instant::now);
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
@@ -2038,7 +2098,7 @@ impl InputSession {
             fuzzy,
             extra_context.as_deref(),
             external_scored,
-            true,
+            false,
         ) {
             let reading = outcome
                 .candidates
@@ -2195,6 +2255,7 @@ impl InputSession {
                             GlideRankSource::Geometric
                         },
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                        max_splits: 0,
                     };
                     rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                         let weights = engine
@@ -2236,6 +2297,7 @@ impl InputSession {
                         word_bonus: Some(&bonus_fn),
                         source: GlideRankSource::Geometric,
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                        max_splits: 0,
                     };
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                         engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2275,6 +2337,7 @@ impl InputSession {
                         word_bonus: Some(&bonus_fn),
                         source: GlideRankSource::Geometric,
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                        max_splits: 0,
                     };
                     let d_t0 = profile_on.then(std::time::Instant::now);
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {

@@ -522,3 +522,197 @@ fn tap_after_glide_separates_syllable_and_single_backspace_restores_glide() {
     assert!(sp_session.character(b'e', false).handled);
     assert!(!sp_session.snapshot().editing_text.contains('\''));
 }
+
+#[test]
+fn quanpin_multi_stroke_two_to_six_step_back_verifies_state_and_learning_disabled_isolation() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_w VALUES('wo','w','我',90000);\
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('men','m','们',50000);\
+         CREATE TABLE tbl_1_j(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_j VALUES('jin','j','今',60000);\
+         CREATE TABLE tbl_1_t(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_t VALUES('tian','t','天',70000);\
+         CREATE TABLE tbl_1_q(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_q VALUES('qu','q','去',80000);\
+         CREATE TABLE tbl_1_k(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_k VALUES('kan','k','看',40000);\
+         CREATE TABLE tbl_2_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',500000);\
+         CREATE TABLE tbl_2_j(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_j VALUES('jin''tian','jt','今天',600000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session_with(|options| {
+        options.learning = false;
+    });
+    let mut snapshots = Vec::new();
+    for syl in ["wo", "men", "jin", "tian", "qu", "kan"] {
+        assert!(session.glide(&kb, &stroke(syl, 0.0, &[])).handled);
+        let snap = session.snapshot();
+        snapshots.push((
+            snap.editing_text.clone(),
+            snap.preedit.clone(),
+            words(&session),
+        ));
+    }
+
+    for i in (0..5).rev() {
+        let popped = session
+            .pop_last_glide_stroke()
+            .expect("连续 2-6 笔滑行应可逐笔退回");
+        assert!(popped.handled);
+        assert_eq!(session.snapshot().editing_text, snapshots[i].0);
+        assert_eq!(session.snapshot().preedit, snapshots[i].1);
+        assert_eq!(
+            session.input.caret_position(),
+            session.input.editing_text_len()
+        );
+        assert!(session.input.lattice_matches_active_tail());
+        assert!(!words(&session).is_empty());
+        assert!(!session.input.glide_calibrator.is_dirty());
+        assert_eq!(
+            session
+                .input
+                .glide_calibrator
+                .adaptive_lm_scale_for_posture(crate::pinyin::glide::GlidePosture::Portrait),
+            1.0
+        );
+    }
+
+    let last_pop = session
+        .pop_last_glide_stroke()
+        .expect("最后一笔退回后应清空组字");
+    assert!(last_pop.handled);
+    assert!(!session.input.has_composition());
+    assert!(!session.input.glide_calibrator.is_dirty());
+}
+
+#[test]
+fn quanpin_glide_undo_last_learning_reverts_calibration_evicted_words_context_and_disk_restart() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_2_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_z VALUES('zhe''bu','zb','这不',900000);\
+         CREATE TABLE tbl_2_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',800000);\
+         CREATE TABLE tbl_2_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_r VALUES('ri''li','rl','日历',30000),('rui''li','rl','瑞丽',25000);",
+    );
+    let kb = keyboard();
+    let shifted_nihao = || {
+        let mut pts = stroke("nihao", 0.0, &[]);
+        for p in &mut pts {
+            p.x += kb.key_width * 0.25;
+        }
+        pts
+    };
+
+    let (before_obs, before_bonus, before_ctx);
+    {
+        let mut session = fixture.session_with(|options| {
+            options.learning = true;
+            options.personal_context = true;
+        });
+        // 先确认 3 次累积基线并停留在下次即触发落盘的状态。
+        for _ in 0..3 {
+            assert!(session.glide(&kb, &shifted_nihao()).handled);
+            assert_eq!(session.select(0).commit.as_deref(), Some("你好"));
+        }
+        session.input.glide_calibrator.save(&fixture.paths().user("glide_calibration.json"));
+        before_obs = session.input.glide_calibrator.total_observations();
+        before_bonus = session.input.glide_calibrator.word_bonus("zhe'bu");
+        before_ctx = session.input.personal_context.model().word_count("这不");
+
+        // 第 4 次确认 `这不`，触发落盘；先传错词不消耗，再传对词完整回滚。
+        assert!(session.glide(&kb, &stroke("zhebu", 0.0, &[])).handled);
+        assert_eq!(session.select(0).commit.as_deref(), Some("这不"));
+        assert!(!session.undo_last_learning("你好"));
+        assert!(session.input.glide_calibrator.word_bonus("zhe'bu") > before_bonus);
+        assert!(session.undo_last_learning("这不"));
+        assert!(!session.undo_last_learning("这不"));
+        assert_eq!(session.input.glide_calibrator.total_observations(), before_obs);
+        assert_eq!(session.input.glide_calibrator.word_bonus("zhe'bu"), before_bonus);
+        assert_eq!(
+            session.input.personal_context.model().word_count("这不"),
+            before_ctx,
+            "内存中个人上下文计数应在 undo_last_learning 后立即回滚"
+        );
+        assert!(
+            session
+                .input
+                .rejected_glide_readings
+                .as_deref()
+                .is_some_and(|r| r.iter().any(|x| x == "zhebu")),
+            "撤销上屏滑行后应把被拒读音写入短期避重列表"
+        );
+    }
+
+    // 释放全局 store 后模拟进程重启重建会话：核对磁盘恢复的校准文件与个人上下文均已彻底回滚。
+    crate::user_dictionary::ngram_store::release_all();
+    let restarted = fixture.session_with(|options| {
+        options.learning = true;
+        options.personal_context = true;
+    });
+    assert_eq!(
+        restarted.input.glide_calibrator.total_observations(),
+        before_obs
+    );
+    assert_eq!(
+        restarted.input.glide_calibrator.word_bonus("zhe'bu"),
+        before_bonus
+    );
+    assert_eq!(
+        restarted.input.personal_context.model().word_count("这不"),
+        before_ctx
+    );
+}
+
+#[test]
+fn external_glide_fallback_takes_over_builtin_at_most_once_and_preserves_composition() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_x VALUES('xi','x','西',50000);\
+         CREATE TABLE tbl_1_a(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_a VALUES('an','a','安',40000);\
+         CREATE TABLE tbl_2_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_x VALUES('xi''an','xa','西安',500000);",
+    );
+    let kb = keyboard();
+    let an_pts = stroke("an", 0.0, &[]);
+
+    // 1. 已有前缀 `xi` 时传入全无词典命中的外部读音（`vvv`/`iii` 非有效拼音声母），内置几何路径单次接管并保留既有组字生成 `xi'an` 与「西安」。
+    let mut fallback_session = fixture.session();
+    type_text(&mut fallback_session, "xi");
+    let res_fallback = fallback_session.glide_with_readings_and_scores(
+        &kb,
+        &an_pts,
+        &["vvv".to_owned(), "iii".to_owned()],
+        &[0.0, -1.0],
+    );
+    assert!(res_fallback.handled);
+    assert_eq!(fallback_session.snapshot().editing_text, "xi'an");
+    assert_eq!(words(&fallback_session), {
+        let mut builtin_session = fixture.session();
+        type_text(&mut builtin_session, "xi");
+        assert!(builtin_session.glide(&kb, &an_pts).handled);
+        assert_eq!(builtin_session.snapshot().editing_text, "xi'an");
+        words(&builtin_session)
+    });
+
+    // 2. 中英混滑传入全无词典命中的外部读音，同样保留既有组字且与纯内置路径一致。
+    let mut bi_fallback = fixture.session();
+    type_text(&mut bi_fallback, "xi");
+    assert!(
+        bi_fallback
+            .bilingual_glide_with_readings_and_scores(
+                &kb,
+                &an_pts,
+                &["vvv".to_owned()],
+                &[0.0],
+            )
+            .handled
+    );
+    assert_eq!(bi_fallback.snapshot().editing_text, "xi'an");
+    assert_eq!(words(&bi_fallback).first().map(String::as_str), Some("西安"));
+}

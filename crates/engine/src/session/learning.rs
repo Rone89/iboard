@@ -861,6 +861,20 @@ impl InputSession {
             self.chain.reset();
             rolled_back = true;
         }
+        if let Some(glide_undo) = record.glide_undo {
+            if !glide_undo.calibration.is_empty() {
+                let path = self.paths.user("glide_calibration.json");
+                self.glide_calibrator
+                    .undo_confirmed_batch(glide_undo.calibration, &path);
+                rolled_back = true;
+            }
+            if !glide_undo.rejected_readings.is_empty() {
+                for reading in glide_undo.rejected_readings {
+                    self.push_rejected_reading(reading);
+                }
+                rolled_back = true;
+            }
+        }
         rolled_back
     }
 

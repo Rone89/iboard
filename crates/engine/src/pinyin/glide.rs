@@ -27,7 +27,7 @@ mod shuangpin;
 pub(crate) mod stream_cache;
 mod word_trie;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
-pub use calibration::GlideKeyCalibrator;
+pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
 pub use lexicon::{GlideLexiconEntry, GlideMatcher};
 
@@ -147,10 +147,10 @@ const NEAR_DISTANCE: f32 = 1.65;
 const ENDPOINT_NEAR_DISTANCE: f32 = 1.25;
 /// 每个采样点保留的前缀数（正式精解 vs 拖动实时预览）。
 const TOKENS_PER_SAMPLE: usize = 12;
-const PREVIEW_TOKENS_PER_SAMPLE: usize = 6;
+const PREVIEW_TOKENS_PER_SAMPLE: usize = 5;
 /// 比同一采样点上最便宜的前缀贵出这么多的前缀会被丢掉。
 const BEAM: f32 = 12.0;
-const PREVIEW_BEAM: f32 = 9.0;
+const PREVIEW_BEAM: f32 = 7.5;
 
 /// 滑行解码算力档位：`Final` 用于抬手精解（满束宽 + 锐角/圆角双模板）；`Preview` 用于拖动中 55ms 节拍快速预览（对齐 Y 键盘 `hurriedBeam` 思路）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,17 +579,22 @@ fn resample(points: &[GlidePoint]) -> Vec<Sample> {
                 .filter(|&(_, dist_sq)| dist_sq <= DWELL_RADIUS * DWELL_RADIUS)
                 .map(|(i, _)| i)
         };
+        // 先计算几何转角，再抑制急转拐点制动区内的伪停顿/伪减速，避免圆角切弯误罚目标词。
+        geometry::populate_turn_and_corners(&mut samples);
         for (dx, dy) in dwell_locations(raw) {
             if let Some(index) = nearest_interior(dx, dy, &samples) {
-                samples[index].dwell = true;
+                if !geometry::in_corner_braking_zone(&samples, index) {
+                    samples[index].dwell = true;
+                }
             }
         }
         for (sx, sy) in slow_locations(raw) {
             if let Some(index) = nearest_interior(sx, sy, &samples) {
-                samples[index].slow = true;
+                if !geometry::in_corner_braking_zone(&samples, index) {
+                    samples[index].slow = true;
+                }
             }
         }
-        geometry::populate_turn_and_corners(&mut samples);
         geometry::populate_speed_profile(&mut samples, &sample_times_ms, head, tail);
     }
     samples
@@ -731,6 +736,20 @@ impl SyllableTrie {
         dp: &mut [(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
         bigram: Option<&GlideLexiconBin>,
     ) -> f32 {
+        let mut cache = (u8::MAX, false, 0.0f32);
+        self.extend_segmentation_prior_cached(letters, dp, bigram, &mut cache)
+    }
+
+    /// 带父节点 `(start_cursor, complete_wins, astar_bonus)` 复用的增量音节先验计算：
+    /// 延伸未完音节时若 `(start_cursor, complete_wins)` 未变且 `start_cursor < len`，
+    /// 则 `dp[0..=start_cursor]` 回溯链与父节点逐字节一致，可直接复用缓存奖励，100% 位级等价。
+    fn extend_segmentation_prior_cached(
+        &self,
+        letters: &[u8],
+        dp: &mut [(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
+        bigram: Option<&GlideLexiconBin>,
+        astar_cache: &mut (u8, bool, f32),
+    ) -> f32 {
         let len = letters.len();
         if len == 0 || len > MAX_GLIDE_LETTERS {
             return 0.0;
@@ -791,13 +810,24 @@ impl SyllableTrie {
             return 0.0;
         }
         if let Some(bg) = bigram.filter(|b| b.has_word_trie()) {
-            let mut syl_rev = [0u16; 16];
-            let mut count = 0usize;
-            let mut cursor = if complete_wins {
+            let start_cursor = if complete_wins {
                 len
             } else {
                 best_partial_start
             };
+            if start_cursor == 0 {
+                *astar_cache = (0, complete_wins, 0.0);
+                return result;
+            }
+            if start_cursor < len
+                && start_cursor as u8 == astar_cache.0
+                && complete_wins == astar_cache.1
+            {
+                return result - astar_cache.2;
+            }
+            let mut syl_rev = [0u16; 16];
+            let mut count = 0usize;
+            let mut cursor = start_cursor;
             while cursor > 0 && count < syl_rev.len() {
                 let (_, syl_id, prev) = dp[cursor];
                 if syl_id == u16::MAX {
@@ -807,11 +837,14 @@ impl SyllableTrie {
                 count += 1;
                 cursor = usize::from(prev);
             }
-            if count > 0 {
+            let astar_bonus = if count > 0 {
                 syl_rev[..count].reverse();
-                let astar_bonus = bg.word_trie_phrase_bonus(&syl_rev[..count], complete_wins);
-                return result - astar_bonus;
-            }
+                bg.word_trie_phrase_bonus(&syl_rev[..count], complete_wins)
+            } else {
+                0.0
+            };
+            *astar_cache = (start_cursor as u8, complete_wins, astar_bonus);
+            return result - astar_bonus;
         }
         result
     }
@@ -956,6 +989,9 @@ struct Prefix {
     states_len: u8,
     costs: Vec<(usize, f32)>,
     prior: f32,
+    astar_cursor: u8,
+    astar_complete: bool,
+    astar_bonus: f32,
     seg_dp: [(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
 }
 
@@ -970,6 +1006,9 @@ impl Prefix {
             states_len: 0,
             costs: Vec::new(),
             prior: 0.0,
+            astar_cursor: u8::MAX,
+            astar_complete: false,
+            astar_bonus: 0.0,
             seg_dp,
         }
     }
@@ -1395,7 +1434,7 @@ impl Decoder {
         let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
         let (hurry_ms, hard_ms) = match mode {
             GlideDecodeMode::Final => (14 * debug_scale, 30 * debug_scale),
-            GlideDecodeMode::Preview => (7 * debug_scale, 16 * debug_scale),
+            GlideDecodeMode::Preview => (3 * debug_scale, 7 * debug_scale),
         };
         self.run_with_mode_and_budget(
             limit,
@@ -1417,7 +1456,7 @@ impl Decoder {
         let has_lexicon_bin = bigram.is_some_and(|b| b.quanpin_entry_count() > 0);
         let (mut beam, hurried_beam, mut tokens_per_sample, hurried_tokens) = match mode {
             GlideDecodeMode::Final => (BEAM, 8.5f32, TOKENS_PER_SAMPLE, 6usize),
-            GlideDecodeMode::Preview => (PREVIEW_BEAM, 6.5f32, PREVIEW_TOKENS_PER_SAMPLE, 4usize),
+            GlideDecodeMode::Preview => (PREVIEW_BEAM, 5.5f32, PREVIEW_TOKENS_PER_SAMPLE, 3usize),
         };
         let started = std::time::Instant::now();
         let trie = syllable_trie();
@@ -1447,7 +1486,16 @@ impl Decoder {
             prefix.states = states;
             prefix.states_len = states_len as u8;
             prefix.costs.push((0, cost));
-            prefix.prior = trie.extend_segmentation_prior(&[letter], &mut prefix.seg_dp, bigram);
+            let mut astar_cache = (u8::MAX, false, 0.0f32);
+            prefix.prior = trie.extend_segmentation_prior_cached(
+                &[letter],
+                &mut prefix.seg_dp,
+                bigram,
+                &mut astar_cache,
+            );
+            prefix.astar_cursor = astar_cache.0;
+            prefix.astar_complete = astar_cache.1;
+            prefix.astar_bonus = astar_cache.2;
             level.push(prefix);
         }
         let mut finals: Vec<GlideHypothesis> = Vec::new();
@@ -1457,7 +1505,11 @@ impl Decoder {
         // 严格可容许下界：无词前缀树时 `segmentation_prior >= 0`，单步下降不超过 `3.5`；
         // 有词前缀树时单步新增一个完整音节至多带来 ~3.0 词级 A* 奖励与 `0.85` 单元音释放，取宽松 `5.5` 下界确保 100% 数学无损。
         let max_step_prior_drop: f32 = if has_lexicon_bin { 5.5 } else { 3.5 };
-        for _ in 1..MAX_GLIDE_LETTERS {
+        let max_depth = match mode {
+            GlideDecodeMode::Final => MAX_GLIDE_LETTERS,
+            GlideDecodeMode::Preview => 14,
+        };
+        for _ in 1..max_depth {
             // 硬时间预算守护：超时接近时自动切入紧缩束宽（`hurriedBeam`），超时且已有可行解时立刻收尾返回，保证抬手与拖动零卡顿。
             let elapsed = started.elapsed();
             if elapsed >= hard_budget && !finals.is_empty() {
@@ -1575,12 +1627,21 @@ impl Decoder {
                     candidate.letters_len = next_len as u8;
                     candidate.seg_dp[..=p_letters.len()]
                         .copy_from_slice(&prefix.seg_dp[..=p_letters.len()]);
-                    let exact_prior = trie.extend_segmentation_prior(
+                    let mut astar_cache = (
+                        prefix.astar_cursor,
+                        prefix.astar_complete,
+                        prefix.astar_bonus,
+                    );
+                    let exact_prior = trie.extend_segmentation_prior_cached(
                         &candidate.letters[..next_len],
                         &mut candidate.seg_dp,
                         bigram,
+                        &mut astar_cache,
                     );
                     candidate.prior = exact_prior;
+                    candidate.astar_cursor = astar_cache.0;
+                    candidate.astar_complete = astar_cache.1;
+                    candidate.astar_bonus = astar_cache.2;
                     candidate.costs.retain(|&(j, cost)| {
                         let ranked_cost = cost + exact_prior;
                         if ranked_cost <= floors[j] + beam {
@@ -1622,14 +1683,25 @@ impl Decoder {
                 })
             }));
             // 给尚未走完的多音节长词保留 `LONGER_WORD_MARGIN` 几何余量，防止短词在词典重排前提前把长词剪死。
-            if finals.len() >= limit {
-                finals.select_nth_unstable_by(limit - 1, |a, b| a.cost.total_cmp(&b.cost));
-                finals.truncate(limit);
-                let ceiling = finals
-                    .iter()
-                    .map(|hypothesis| hypothesis.cost)
-                    .fold(f32::NEG_INFINITY, f32::max)
-                    + LONGER_WORD_MARGIN;
+            let preview_early_prune =
+                mode == GlideDecodeMode::Preview && finals.len() >= 4 && finals.len() < limit;
+            if finals.len() >= limit || preview_early_prune {
+                let ceiling = if finals.len() >= limit {
+                    finals.select_nth_unstable_by(limit - 1, |a, b| a.cost.total_cmp(&b.cost));
+                    finals.truncate(limit);
+                    finals
+                        .iter()
+                        .map(|hypothesis| hypothesis.cost)
+                        .fold(f32::NEG_INFINITY, f32::max)
+                        + LONGER_WORD_MARGIN
+                } else {
+                    finals
+                        .iter()
+                        .map(|hypothesis| hypothesis.cost)
+                        .fold(f32::INFINITY, f32::min)
+                        + LONGER_WORD_MARGIN
+                        + 3.0
+                };
                 for prefix in &mut next {
                     prefix.costs.retain(|&(_, cost)| cost < ceiling);
                 }
@@ -1829,6 +1901,8 @@ pub struct GlideRankOptions<'a> {
     pub source: GlideRankSource,
     /// 自适应语言模型倍率（冷启动 1.0，成熟期 `[0.82, 1.20]`；<= 0 时按 1.0 兜底）。
     pub lm_scale: f32,
+    /// 单条读音至多展开的音节切分数量（`0` 表示默认 `8`；实时预览可用 `4` 降低 SQLite 查键数）。
+    pub max_splits: usize,
 }
 
 impl Default for GlideRankOptions<'_> {
@@ -1839,6 +1913,7 @@ impl Default for GlideRankOptions<'_> {
             word_bonus: None,
             source: GlideRankSource::Geometric,
             lm_scale: 1.0,
+            max_splits: 0,
         }
     }
 }
@@ -1868,12 +1943,17 @@ pub fn rank_by_dictionary_with_options(
     const SPLITS: usize = 8;
     const MAX_COMP_SYLLABLES: usize = 6;
     const MAX_FUZZY_VARIANTS_PER_KEY: usize = 6;
+    let max_splits = if options.max_splits > 0 {
+        options.max_splits
+    } else {
+        SPLITS
+    };
     let prefix_syllables = options.prefix_syllables.filter(|p| !p.is_empty());
     let fuzzy = options.fuzzy;
     let has_fuzzy = fuzzy.rules != 0;
     let splits: Vec<SyllableSplits<'_>> = hypotheses
         .iter()
-        .map(|hypothesis| syllable_splits(&hypothesis.letters, SPLITS))
+        .map(|hypothesis| syllable_splits(&hypothesis.letters, max_splits))
         .collect();
     let key_capacity = splits
         .iter()

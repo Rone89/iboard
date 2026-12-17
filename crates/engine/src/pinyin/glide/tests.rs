@@ -1699,6 +1699,7 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
         word_bonus: None,
         source: GlideRankSource::Geometric,
         lm_scale: 1.0,
+        max_splits: 0,
     };
     let ranked_fuzzy = rank_by_dictionary_with_options(hyps.clone(), &fuzzy_opts, weights);
     assert_eq!(ranked_fuzzy[0].letters, "zongguo");
@@ -1760,6 +1761,7 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
             word_bonus: Some(&bonus_fn),
             source: GlideRankSource::Geometric,
             lm_scale: 1.0,
+            max_splits: 0,
         },
         equal_weights,
     );
@@ -2013,13 +2015,25 @@ fn incremental_segmentation_prior_matches_full_dp_bit_exact() {
         for bg in [None, Some(&bin)] {
             let mut dp = [(f32::INFINITY, u16::MAX, 0u8); MAX_GLIDE_LETTERS + 1];
             dp[0] = (0.0, u16::MAX, 0);
+            let mut astar_cache = (u8::MAX, false, 0.0f32);
             for len in 1..=bytes.len() {
                 let inc = trie.extend_segmentation_prior(&bytes[..len], &mut dp, bg);
+                let cached = trie.extend_segmentation_prior_cached(
+                    &bytes[..len],
+                    &mut dp,
+                    bg,
+                    &mut astar_cache,
+                );
                 let full = trie.segmentation_prior(&bytes[..len], bg);
                 assert_eq!(
                     inc.to_bits(),
                     full.to_bits(),
                     "增量先验 DP 必须与全量计算逐位一致: {word} len={len}"
+                );
+                assert_eq!(
+                    cached.to_bits(),
+                    full.to_bits(),
+                    "带 A* 缓存复用的增量先验必须与全量计算逐位一致: {word} len={len}"
                 );
             }
         }
@@ -2122,4 +2136,91 @@ fn glide_syllable_keys_and_dictionary_ranking_normalize_lue_and_nue_aliases() {
     assert!(canonical_matches_spelling_fuzzy("nve", "lue", nl));
     assert!(canonical_matches_spelling_fuzzy("lve", "nue", nl));
     assert!(!canonical_matches_spelling_fuzzy("lv", "lu", nl));
+}
+
+fn corner_cut_stroke_with_turn_slowdown(word: &str, cut_ratio: f32) -> Vec<GlidePoint> {
+    let kb = keyboard();
+    let mut raw: Vec<(f32, f32)> = Vec::new();
+    for b in word.bytes() {
+        if !b.is_ascii_lowercase() {
+            continue;
+        }
+        let center = kb.centers[usize::from(b - b'a')];
+        if raw.last().copied() != Some(center) {
+            raw.push(center);
+        }
+    }
+    let mut waypoints = Vec::new();
+    waypoints.push(raw[0]);
+    for i in 1..(raw.len() - 1) {
+        let prev = raw[i - 1];
+        let cur = raw[i];
+        let next = raw[i + 1];
+        let a = (
+            cur.0 + (prev.0 - cur.0) * cut_ratio,
+            cur.1 + (prev.1 - cur.1) * cut_ratio,
+        );
+        let b = (
+            cur.0 + (next.0 - cur.0) * cut_ratio,
+            cur.1 + (next.1 - cur.1) * cut_ratio,
+        );
+        waypoints.push(a);
+        waypoints.push(((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5));
+        waypoints.push(b);
+    }
+    waypoints.push(*raw.last().unwrap());
+    let mut points = Vec::new();
+    let mut time_ms = 0u32;
+    for (seg_idx, pair) in waypoints.windows(2).enumerate() {
+        for step in 0..=6 {
+            if seg_idx > 0 && step == 0 {
+                continue;
+            }
+            let t = step as f32 / 6.0;
+            points.push(GlidePoint {
+                x: pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                y: pair[0].1 + (pair[1].1 - pair[0].1) * t,
+                time_ms: Some(time_ms),
+            });
+            time_ms += 10;
+        }
+    }
+    points
+}
+
+#[test]
+fn strong_corner_cut_rescues_cut_apex_keys_and_ignores_turn_braking_dwell() {
+    let kb = keyboard();
+    // 1. 强切角 `jinnian`（cut_ratio = 0.36）：`a` 被内缩切掉超 2.5 键，仍应进入外法向掩码且大幅领先 `jifen`。
+    let pts_jn = corner_cut_stroke_with_turn_slowdown("jinnian", 0.36);
+    let m_jn = GlideMatcher::new(&kb, &pts_jn).expect("jinnian matcher");
+    assert!(
+        m_jn.matches_lexicon_masks(
+            GlideLexiconEntry::from_key("jin'nian").unwrap().letter_mask,
+            b'n' - b'a',
+        ),
+        "急转拐点外法向扩域应覆盖被切掉的边缘键 a"
+    );
+    let jn_cost = m_jn.score_pinyin_dual("jinnian").expect("jinnian score");
+    assert!(
+        jn_cost.is_finite(),
+        "jinnian 经拐点外法向扩域后应返回有限双通道代价 ({jn_cost:.2})"
+    );
+
+    // 2. `weilai` 与 `youle` 切角时在弯道中段减速不应生成伪停顿锚点拖垮代价。
+    let pts_wl = corner_cut_stroke_with_turn_slowdown("weilai", 0.28);
+    let m_wl = GlideMatcher::new(&kb, &pts_wl).expect("weilai matcher");
+    let wl_cost = m_wl.score_pinyin_dual("weilai").expect("weilai score");
+    assert!(
+        wl_cost < 7.0,
+        "weilai ({wl_cost:.2}) 不应再承受弯道伪停顿惩罚"
+    );
+
+    let pts_yl = corner_cut_stroke_with_turn_slowdown("youle", 0.28);
+    let m_yl = GlideMatcher::new(&kb, &pts_yl).expect("youle matcher");
+    let yl_cost = m_yl.score_pinyin_dual("youle").expect("youle score");
+    assert!(
+        yl_cost < 8.0,
+        "youle ({yl_cost:.2}) 不应再承受弯道伪停顿惩罚"
+    );
 }

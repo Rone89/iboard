@@ -70,6 +70,25 @@ pub(super) fn uncovered_pause_penalty(anchors: &[PauseAnchor], coords: &[(f32, f
 
 /// 中段拐点对齐尺度放宽系数：`turn == 0`（直线）倍率 1.0，`turn == 0.5`（90°）倍率 `1.38`，`turn == 1.0`（180° 折返）倍率 `1.75`。
 pub(super) const CORNER_ALIGN_RELAX: f32 = 0.75;
+/// 判定中段急转拐点减速区的局部转角阈值（约 85° 折弯，与 `Decoder::limit_at` 一致）。
+pub(super) const CORNER_BRAKING_TURN_THRESHOLD: f32 = 0.45;
+/// 急转拐点减速区的采样半窗（±3 点 ≈ ±0.75 键宽），覆盖人手入弯制动到出弯加速区间。
+const CORNER_BRAKING_WINDOW: usize = 3;
+
+/// 判断采样点 `idx` 是否位于急转拐点减速区内：
+/// 物理上人手在急转/折返处必然减速，且圆角切弯会把速度极小值内缩到偏离目标键 0.8–2.6 键的位置；
+/// 仅在直线/平缓弧段上的减速或停留才是区分共线中段键的蓄意信号。
+#[inline]
+pub(super) fn in_corner_braking_zone(samples: &[Sample], idx: usize) -> bool {
+    if samples.is_empty() || idx >= samples.len() {
+        return false;
+    }
+    let lo = idx.saturating_sub(CORNER_BRAKING_WINDOW);
+    let hi = (idx + CORNER_BRAKING_WINDOW).min(samples.len() - 1);
+    samples[lo..=hi]
+        .iter()
+        .any(|s| s.turn >= CORNER_BRAKING_TURN_THRESHOLD)
+}
 /// 判定中段高速路过的相对速度门槛（相对整笔中位速度）。
 pub(super) const FAST_PASS_SPEED_RATIO: f32 = 1.50;
 /// 高速路过键位的对齐额外罚分系数（上界钳位到 `2.0 * FAST_PASS_ALIGN_PENALTY`）。
@@ -222,7 +241,10 @@ pub(super) fn populate_speed_profile(
         }
         let ratio = (v / median).clamp(0.1, 4.0);
         samples[i].rel_speed = ratio;
-        if ratio <= SLOW_VALLEY_SPEED_RATIO && window_dt[i] >= SLOW_VALLEY_MIN_WINDOW_MS {
+        if !in_corner_braking_zone(samples, i)
+            && ratio <= SLOW_VALLEY_SPEED_RATIO
+            && window_dt[i] >= SLOW_VALLEY_MIN_WINDOW_MS
+        {
             // `ratio` 从 0.62 降到 0.35 线性映射到强度 `0.25..=1.0`。
             let depth = ((SLOW_VALLEY_SPEED_RATIO - ratio) / (SLOW_VALLEY_SPEED_RATIO - 0.35))
                 .clamp(0.0, 1.0);
@@ -553,5 +575,48 @@ mod tests {
         let tangents = compute_stabilized_tangents(&samples, 1.0, 1.0);
         assert!(tangents[4].1, "平滑直线切向角应有效");
         assert!(tangents[4].0.abs() < 1e-4, "水平向右轨迹切向角应为 0");
+    }
+
+    #[test]
+    fn corner_braking_zone_suppresses_false_slow_valley_while_keeping_straight_valley() {
+        // 构造带有 115° 圆角急转且弯道处明显减速的轨迹：拐点速度虽低，但属于正常制动区，不得生成伪停顿锚点。
+        let pts = [
+            (0.0, 0.0),
+            (0.25, 0.0),
+            (0.50, 0.0),
+            (0.75, 0.0),
+            (1.00, 0.0),
+            (1.25, 0.0),
+            (1.40, 0.18),
+            (1.42, 0.42),
+            (1.30, 0.64),
+            (1.18, 0.86),
+            (1.06, 1.08),
+            (0.94, 1.30),
+            (0.82, 1.52),
+        ];
+        let mut cornered: Vec<Sample> = pts.iter().map(|&(x, y)| sample(x, y)).collect();
+        populate_turn_and_corners(&mut cornered);
+        let mut t = 0.0f32;
+        let mut times = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            times.push(Some(t));
+            t += if (5..=9).contains(&i) { 45.0 } else { 10.0 };
+        }
+        populate_speed_profile(
+            &mut cornered,
+            &times,
+            GlidePoint { x: 0.0, y: 0.0, time_ms: Some(0) },
+            GlidePoint { x: 0.82, y: 1.52, time_ms: Some(t as u32) },
+        );
+        assert!(
+            in_corner_braking_zone(&cornered, 7),
+            "急转拐点中段应判定在拐点制动区内"
+        );
+        assert!(
+            cornered.iter().all(|s| s.slow_valley == 0.0),
+            "急转拐点减速不得生成伪减速谷锚点: {:?}",
+            cornered.iter().map(|s| s.slow_valley).collect::<Vec<_>>()
+        );
     }
 }

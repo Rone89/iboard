@@ -42,10 +42,15 @@ pub(super) const SHAPE_POINTS: usize = 24;
 /// 形状与位置带状 DTW 的时间偏移带宽（±2 步，约 ±8% 弧长弹性，吸收快慢不均与不对称切弯）。
 const DTW_BAND: usize = 2;
 const PREVIEW_SHARP_THRESHOLD: f32 = 3.8;
-const SHAPE_OUT_OF_REACH_PENALTY: f32 = 1.5;
+const SHAPE_OUT_OF_REACH_PENALTY: f32 = 0.75;
 /// 词典直评通道对缩手/圆角切弯的放宽邻域半径（键宽单位）：避免单手滑长词时边缘键（`a`/`q`/`i`/`o`）被硬拒。
 pub(super) const LEXICON_NEAR_DISTANCE: f32 = 2.45;
 pub(super) const LEXICON_ENDPOINT_NEAR: f32 = 1.65;
+/// 急转拐点沿外角平分线方向触发扩域的转角阈值、额外半径系数（`turn == 1.0` 时由 `2.45` 放宽至 `2.95` 键）
+/// 与窄扇区余弦平方阈值（`cos >= 0.65`，约 ±49° 外侧扇区），精准救回被强切角切掉的边缘顶点键且减少侧向杂键。
+const LEXICON_CORNER_OUTWARD_TURN: f32 = 0.50;
+const LEXICON_CORNER_OUTWARD_EXTRA: f32 = 0.50;
+const LEXICON_CORNER_OUTWARD_COS_SQ: f32 = 0.4225;
 /// 形状归一化均方误差、绝对位置均方误差、局部峰值偏移、方向一致性、弧长比例与基础偏置，对齐束搜索几何代价尺度（防止干净笔画上形状通道反超精确位置匹配）。
 const SHAPE_MSE_SCALE: f32 = 34.0;
 const LOC_MSE_SCALE: f32 = 4.2;
@@ -481,6 +486,49 @@ impl GlideMatcher {
                 lex_near_mask |= 1u32 << letter;
             }
         }
+        // 急转拐点外法向窄锥扩域：仅在 `turn >= 0.50` 的弯道顶点沿外角平分线 ±49° 扇区适度外扩，
+        // 救回强切角被内缩切掉的外侧边缘键，直线笔画与弯道内侧零扩域。
+        for i in 2..samples.len().saturating_sub(2) {
+            let turn = samples[i].turn;
+            if turn < LEXICON_CORNER_OUTWARD_TURN {
+                continue;
+            }
+            let span = if i >= 3 && i + 3 < samples.len() { 3 } else { 2 };
+            let ax = samples[i].x - samples[i - span].x;
+            let ay = samples[i].y - samples[i - span].y;
+            let bx = samples[i + span].x - samples[i].x;
+            let by = samples[i + span].y - samples[i].y;
+            let al = ax.hypot(ay);
+            let bl = bx.hypot(by);
+            if al < 0.25 || bl < 0.25 {
+                continue;
+            }
+            let ox = ax / al - bx / bl;
+            let oy = ay / al - by / bl;
+            let olen = ox.hypot(oy);
+            if olen < 0.25 {
+                continue;
+            }
+            let ux = ox / olen;
+            let uy = oy / olen;
+            let r_out = LEXICON_NEAR_DISTANCE + LEXICON_CORNER_OUTWARD_EXTRA * turn;
+            let r_out_sq = r_out * r_out;
+            for letter in 0..26 {
+                let bit = 1u32 << letter;
+                if (lex_near_mask & bit) != 0 {
+                    continue;
+                }
+                let vx = centers[letter].0 - samples[i].x;
+                let vy = centers[letter].1 - samples[i].y;
+                let d2 = vx * vx + vy * vy;
+                if d2 <= r_out_sq && d2 > 1e-6 {
+                    let dot = vx * ux + vy * uy;
+                    if dot > 0.0 && dot * dot >= LEXICON_CORNER_OUTWARD_COS_SQ * d2 {
+                        lex_near_mask |= bit;
+                    }
+                }
+            }
+        }
         let sample_coords: Vec<(f32, f32)> = samples.iter().map(|s| (s.x, s.y)).collect();
         let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) = resample_polyline(&sample_coords);
         let (raw_env_min, raw_env_max) = compute_dtw_envelope(&stroke_raw);
@@ -703,7 +751,7 @@ impl GlideMatcher {
             let endpoint_lb = (d_pair_sq / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT;
             if !in_strict_ends
                 && cutoff.is_finite()
-                && SHAPE_BASE_BIAS + 1.5 + endpoint_lb + 2.0 * SHAPE_LETTER_SCALE >= cutoff
+                && SHAPE_BASE_BIAS + SHAPE_OUT_OF_REACH_PENALTY + endpoint_lb + 2.0 * SHAPE_LETTER_SCALE >= cutoff
             {
                 continue;
             }
@@ -780,15 +828,41 @@ impl GlideMatcher {
         if will_run_long {
             let long_budget = std::time::Duration::from_millis(12 * debug_scale);
             let long_started = std::time::Instant::now();
-            let long_limit = limit.min(24);
+            let long_limit = limit.min(12);
             let mut long_results: Vec<(&str, f32)> = Vec::with_capacity(long_limit + 1);
-            let mut long_cutoff = f32::INFINITY;
-            let mut long_max_len = MAX_GLIDE_LETTERS;
+            let best_reg_cost = results
+                .iter()
+                .map(|h| h.1)
+                .fold(f32::INFINITY, f32::min);
+            // 词典重排中 3–5 字词相对 1–2 字词的音节与词频增益上限不超过 ~10 几何单位，留足 12.5 余量确保长词召回零损失。
+            let mut long_cutoff = if best_reg_cost.is_finite() {
+                best_reg_cost + 12.5
+            } else {
+                f32::INFINITY
+            };
+            let mut long_max_len = if long_cutoff.is_finite() {
+                ((long_cutoff / 0.45).floor() as usize).clamp(9, MAX_GLIDE_LETTERS)
+            } else {
+                MAX_GLIDE_LETTERS
+            };
             let mut long_eval = 0usize;
             let mut long_timed_out = false;
-            for &(first, last, _) in bucket_pairs.iter().take(4) {
+            for &(first, last, d_pair_sq) in bucket_pairs.iter().take(4) {
                 if long_timed_out {
                     break;
+                }
+                let in_strict_ends = (self.start_mask & (1u32 << first)) != 0
+                    && (self.end_mask & (1u32 << last)) != 0;
+                let endpoint_lb = (d_pair_sq / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT;
+                if !in_strict_ends
+                    && long_cutoff.is_finite()
+                    && SHAPE_BASE_BIAS
+                        + SHAPE_OUT_OF_REACH_PENALTY
+                        + endpoint_lb
+                        + 9.0 * SHAPE_LETTER_SCALE
+                        >= long_cutoff
+                {
+                    continue;
                 }
                 let keep = bin.for_each_quanpin_bucket_long_words(
                     first,
@@ -911,39 +985,60 @@ impl GlideMatcher {
         mode: GlideDecodeMode,
         max_cost: f32,
     ) -> Option<f32> {
-        let tight = self.score_pinyin(word);
-        let unique_len = word
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter(|&(i, &b)| i == 0 || word.as_bytes()[i - 1] != b)
-            .count();
-        if let Some(t) = tight {
-            // 形状通道代价数学下界为 `SHAPE_BASE_BIAS + unique_len * SHAPE_LETTER_SCALE`，严格位置 DP 已低于下界时必胜，直接短路省去模板重采样与 DTW。
-            if t <= SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE {
-                return Some(t);
+        let bytes = word.as_bytes();
+        let mut unique_len = 0usize;
+        let mut repeats = 0usize;
+        let mut prev_b = 0u8;
+        for (i, &b) in bytes.iter().enumerate() {
+            if i == 0 || b != prev_b {
+                unique_len += 1;
+                prev_b = b;
+            } else {
+                repeats += 1;
             }
-            // 短词在干净笔画上保持严格位置 DP；当大角度圆角切弯拉高 `t`（如单手缩手滑 `hao`/`men`/`woqu`）时同样允许形状通道兜底。
-            if unique_len < 5 && t < unique_len as f32 * 1.45 {
-                return Some(t);
+        }
+        let repeat_cost = repeats as f32 * BOUNDARY_CONSONANT_REPEAT_COST;
+        let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE;
+        // 短词（`unique_len < 5`）无界逻辑会在 `t < unique_len * 1.45` 时直接返回 `Some(t)` 不跑形状通道；
+        // 仅当 `max_cost` 低于 `shape_floor`、或已达 `unique_len * 1.45`、或长词（>= 5）时才允许位置 DP 提前超界返回 `AboveBound`。
+        let allow_early_prune =
+            unique_len >= 5 || max_cost <= shape_floor || max_cost >= unique_len as f32 * 1.45;
+        match self.score_strict_bounded(word, max_cost, repeat_cost, allow_early_prune) {
+            BoundedTightScore::Within(t) => {
+                // 形状通道代价数学下界为 `SHAPE_BASE_BIAS + unique_len * SHAPE_LETTER_SCALE`，严格位置 DP 已低于下界时必胜，直接短路省去模板重采样与 DTW。
+                if t <= shape_floor {
+                    return Some(t);
+                }
+                // 短词在干净笔画上保持严格位置 DP；当大角度圆角切弯拉高 `t`（如单手缩手滑 `hao`/`men`/`woqu`）时同样允许形状通道兜底。
+                if unique_len < 5 && t < unique_len as f32 * 1.45 {
+                    return Some(t);
+                }
+                let shape_cap = max_cost.min(t);
+                if let Some(s) = self.score_shape_channel_bounded(word, mode, true, shape_cap) {
+                    return Some(t.min(s));
+                }
+                Some(t)
             }
-            let shape_cap = max_cost.min(t);
-            if let Some(s) = self.score_shape_channel_bounded(word, mode, true, shape_cap) {
-                return Some(t.min(s));
+            BoundedTightScore::AboveBound => {
+                if max_cost <= shape_floor {
+                    return None;
+                }
+                self.score_shape_channel_bounded(word, mode, true, max_cost)
             }
-            return Some(t);
+            BoundedTightScore::OutOfReach => {
+                if unique_len == 2 {
+                    return self
+                        .score_two_letter_fallback(word)
+                        .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY);
+                }
+                let shape_cap = max_cost - SHAPE_OUT_OF_REACH_PENALTY;
+                if shape_cap <= shape_floor {
+                    return None;
+                }
+                self.score_shape_channel_bounded(word, mode, true, shape_cap)
+                    .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
+            }
         }
-        if unique_len == 2 {
-            return self
-                .score_two_letter_fallback(word)
-                .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY);
-        }
-        let shape_cap = max_cost - SHAPE_OUT_OF_REACH_PENALTY;
-        if shape_cap <= SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE {
-            return None;
-        }
-        self.score_shape_channel_bounded(word, mode, true, shape_cap)
-            .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
     }
 
     /// 2 字母高频全拼短词（如 `ta`/`ma`/`wo`/`ni`/`bu`/`qu`/`de`/`le`）单手边缘缩手兜底：
@@ -1018,32 +1113,47 @@ impl GlideMatcher {
         mode: GlideDecodeMode,
         max_cost: f32,
     ) -> Option<f32> {
-        let tight = self.score(word);
-        let unique_len = word
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter(|&(i, &b)| i == 0 || word.as_bytes()[i - 1] != b)
-            .count();
-        if let Some(t) = tight {
-            if t <= SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE {
-                return Some(t);
+        let bytes = word.as_bytes();
+        let mut unique_len = 0usize;
+        let mut prev_b = 0u8;
+        for (i, &b) in bytes.iter().enumerate() {
+            if i == 0 || b != prev_b {
+                unique_len += 1;
+                prev_b = b;
             }
-            if unique_len < 5 && t < unique_len as f32 * 1.45 {
-                return Some(t);
-            }
-            let shape_cap = max_cost.min(t);
-            if let Some(s) = self.score_shape_channel_bounded(word, mode, false, shape_cap) {
-                return Some(t.min(s));
-            }
-            return Some(t);
         }
-        let shape_cap = max_cost - SHAPE_OUT_OF_REACH_PENALTY;
-        if shape_cap <= SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE {
-            return None;
+        let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE;
+        let allow_early_prune =
+            unique_len >= 5 || max_cost <= shape_floor || max_cost >= unique_len as f32 * 1.45;
+        match self.score_strict_bounded(word, max_cost, 0.0, allow_early_prune) {
+            BoundedTightScore::Within(t) => {
+                if t <= shape_floor {
+                    return Some(t);
+                }
+                if unique_len < 5 && t < unique_len as f32 * 1.45 {
+                    return Some(t);
+                }
+                let shape_cap = max_cost.min(t);
+                if let Some(s) = self.score_shape_channel_bounded(word, mode, false, shape_cap) {
+                    return Some(t.min(s));
+                }
+                Some(t)
+            }
+            BoundedTightScore::AboveBound => {
+                if max_cost <= shape_floor {
+                    return None;
+                }
+                self.score_shape_channel_bounded(word, mode, false, max_cost)
+            }
+            BoundedTightScore::OutOfReach => {
+                let shape_cap = max_cost - SHAPE_OUT_OF_REACH_PENALTY;
+                if shape_cap <= shape_floor {
+                    return None;
+                }
+                self.score_shape_channel_bounded(word, mode, false, shape_cap)
+                    .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
+            }
         }
-        self.score_shape_channel_bounded(word, mode, false, shape_cap)
-            .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
     }
 
     /// 返回按首尾距键心平方和升序排列的 `(first, last)` 合法双端桶，供英文滑行优先扫描最近桶并尽早收紧分支定界上界。
@@ -1430,17 +1540,6 @@ impl GlideMatcher {
         Some(result)
     }
 
-    /// 为中文词典直评计分：与 `score` 共用零分配 DP，但对音节边界折叠的相邻重复辅音（如 `dian'nao`、`zhong'guo`）加记温和重复代价，保持与束搜索同一几何尺度。
-    fn score_pinyin(&self, word: &str) -> Option<f32> {
-        let base = self.score(word)?;
-        let repeats = word
-            .as_bytes()
-            .windows(2)
-            .filter(|pair| pair[0] == pair[1])
-            .count();
-        Some(base + repeats as f32 * BOUNDARY_CONSONANT_REPEAT_COST)
-    }
-
     /// O(1) 严格位置通道位掩码预检：与 `score` 内对终点键与可达字母集的判定完全等价，供英文滑行词表零分配剪枝。
     #[allow(dead_code)]
     #[inline]
@@ -1448,60 +1547,96 @@ impl GlideMatcher {
         (self.end_mask & (1u32 << last)) != 0 && (letter_mask & !self.near_mask) == 0
     }
 
+    #[allow(dead_code)]
     pub fn score(&self, word: &str) -> Option<f32> {
+        match self.score_strict_bounded(word, f32::INFINITY, 0.0, false) {
+            BoundedTightScore::Within(cost) => Some(cost),
+            BoundedTightScore::AboveBound | BoundedTightScore::OutOfReach => None,
+        }
+    }
+
+    /// 带无损早退的严格位置通道 DP：
+    /// 区分 `OutOfReach`（未通过掩码/单调可达链）与 `AboveBound`（严格可达但已知高于 `max_cost`），
+    /// 避免在双通道计分中把超界词误判成“出界”而错误叠加 `SHAPE_OUT_OF_REACH_PENALTY`。
+    fn score_strict_bounded(
+        &self,
+        word: &str,
+        max_cost: f32,
+        extra_cost: f32,
+        allow_early_prune: bool,
+    ) -> BoundedTightScore {
         let bytes = word.as_bytes();
         if !(2..=MAX_GLIDE_LETTERS).contains(&bytes.len()) {
-            return None;
+            return BoundedTightScore::OutOfReach;
         }
         let first_byte = bytes[0];
         let last_byte = bytes[bytes.len() - 1];
         if !first_byte.is_ascii_lowercase() || !last_byte.is_ascii_lowercase() {
-            return None;
+            return BoundedTightScore::OutOfReach;
         }
         let first = usize::from(first_byte - b'a');
         let last = usize::from(last_byte - b'a');
         if (self.start_mask & (1u32 << first)) == 0 || (self.end_mask & (1u32 << last)) == 0 {
-            return None;
+            return BoundedTightScore::OutOfReach;
         }
         // 栈上原地去重并同步检查所有字母是否均靠近轨迹，避免每词堆分配 Vec。
         let mut letters = [0usize; MAX_GLIDE_LETTERS];
         let mut len = 0usize;
         for &b in bytes {
             if !b.is_ascii_lowercase() {
-                return None;
+                return BoundedTightScore::OutOfReach;
             }
             let idx = usize::from(b - b'a');
             if (self.near_mask & (1u32 << idx)) == 0 {
-                return None;
+                return BoundedTightScore::OutOfReach;
             }
             if len == 0 || letters[len - 1] != idx {
                 letters[len] = idx;
                 len += 1;
             }
         }
+        if len < 2 {
+            return BoundedTightScore::OutOfReach;
+        }
         // 单调可达预检：若 `letters[1..]` 在各键可达点中无法形成严格递增链，数学上必然不可达，跳过 1KB DP 行初始化。
         let mut min_idx = 0usize;
         for &to in &letters[1..len] {
             let Some(next_min) = self.decoder.reach[to].iter().copied().find(|&idx| idx > min_idx)
             else {
-                return None;
+                return BoundedTightScore::OutOfReach;
             };
             min_idx = next_min;
         }
         let count = self.decoder.count;
-        let first_align = self.decoder.align[first].as_ref()?;
+        let Some(first_align) = self.decoder.align[first].as_ref() else {
+            return BoundedTightScore::OutOfReach;
+        };
+        let Some(last_align) = self.decoder.align[last].as_ref() else {
+            return BoundedTightScore::OutOfReach;
+        };
+        let last_align_end = last_align[count - 1];
+        // 在初始化 1KB DP 行之前先做 O(1) 严格可容许下界预检。
+        let base_lb = first_align[0] + last_align_end + (len as f32) * LETTER_COST + extra_cost;
+        if allow_early_prune && base_lb >= max_cost {
+            return BoundedTightScore::AboveBound;
+        }
         // 上一层只有可达点可能有有限代价。按原来的采样顺序扫描这些点即可，
         // 当前层的可达点每次都写入（包括无穷大），其余位置不会被下一层读取。
         let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
         let [mut costs, mut next] = rows.each_mut();
         costs[0] = first_align[0] + LETTER_COST;
         let mut from = first;
-        for &to in &letters[1..len] {
-            let line = self.decoder.line(from, to)?;
-            let align = self.decoder.align[to].as_deref()?;
+        for (step_idx, &to) in letters[1..len].iter().enumerate() {
+            let Some(line) = self.decoder.line(from, to) else {
+                return BoundedTightScore::OutOfReach;
+            };
+            let Some(align) = self.decoder.align[to].as_deref() else {
+                return BoundedTightScore::OutOfReach;
+            };
             let prior = &self.decoder.reach[from];
             let mut best = f32::INFINITY;
             let mut cursor = 0usize;
+            let mut row_min = f32::INFINITY;
             for &at in &self.decoder.reach[to] {
                 while cursor < prior.len() && prior[cursor] < at {
                     let index = prior[cursor];
@@ -1510,19 +1645,46 @@ impl GlideMatcher {
                     }
                     cursor += 1;
                 }
-                next[at] = if best.is_finite() {
-                    best + line[at - 1] + align[at] + LETTER_COST
+                if best.is_finite() {
+                    let val = best + line[at - 1] + align[at] + LETTER_COST;
+                    next[at] = val;
+                    if val < row_min {
+                        row_min = val;
+                    }
                 } else {
-                    f32::INFINITY
-                };
+                    next[at] = f32::INFINITY;
+                }
             }
-            if !best.is_finite() {
-                return None;
+            if !row_min.is_finite() {
+                return BoundedTightScore::OutOfReach;
+            }
+            let remaining = len - 2 - step_idx;
+            if allow_early_prune
+                && remaining > 0
+                && row_min + (remaining as f32) * LETTER_COST + last_align_end + extra_cost
+                    >= max_cost
+            {
+                return BoundedTightScore::AboveBound;
             }
             std::mem::swap(&mut costs, &mut next);
             from = to;
         }
         let score = costs[count - 1];
-        score.is_finite().then_some(score)
+        if !score.is_finite() {
+            return BoundedTightScore::OutOfReach;
+        }
+        let total = score + extra_cost;
+        if allow_early_prune && total >= max_cost {
+            BoundedTightScore::AboveBound
+        } else {
+            BoundedTightScore::Within(total)
+        }
     }
+}
+
+/// 严格位置通道有界计算结果。
+enum BoundedTightScore {
+    OutOfReach,
+    AboveBound,
+    Within(f32),
 }

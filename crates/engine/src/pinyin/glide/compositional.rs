@@ -92,12 +92,14 @@ impl GlideMatcher {
 
         let mut left_zones: [Vec<HalfMatch<'_>>; SPLIT_ZONES] = std::array::from_fn(|_| Vec::new());
         let mut right_zones: [Vec<HalfMatch<'_>>; SPLIT_ZONES] = std::array::from_fn(|_| Vec::new());
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
         let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
         let half_budget = std::time::Duration::from_millis((COMPOSITIONAL_BUDGET_MS / 2) * debug_scale);
         let started_left = std::time::Instant::now();
 
         // 1. 前半词分带检索：`first` 贴近起点，`end_letter` 贴近中段切分区。
         let start_letters: Vec<(usize, f32)> = self.sorted_mask_letters(self.lex_start_mask, self.start_point);
+        let mut left_evals = 0usize;
         'left_scan: for (anchor_rank, &(first, _)) in start_letters.iter().take(3).enumerate() {
             // 外层提前过滤不在严格起点的首字母，跳过整组 26 个无效桶。
             if self.decoder.reach[first].first() != Some(&0) {
@@ -116,7 +118,9 @@ impl GlideMatcher {
                 else {
                     continue;
                 };
-                if anchor_rank > 0 && started_left.elapsed() >= half_budget {
+                if (anchor_rank > 0 || left_evals >= 1024)
+                    && started_left.elapsed() >= half_budget
+                {
                     break 'left_scan;
                 }
                 bin.for_each_quanpin_bucket_by_syms(
@@ -127,11 +131,13 @@ impl GlideMatcher {
                     MIN_HALF_WEIGHT_Q,
                     cap,
                     |letters, weight_q, syms| {
-                        if let Some((split_idx, dp_cost)) = self.score_prefix_to_interior(
+                        left_evals += 1;
+                        if let Some((split_idx, dp_cost)) = self.score_prefix_to_interior_with_rows(
                             letters,
                             min_split,
                             max_end_at,
                             &cum_arc,
+                            &mut dp_rows,
                         ) {
                             let zone = split_zone(split_idx, min_split, max_split);
                             // 同分带内按几何代价扣除词频先验与跨度偏置，避免生僻词/单字挤掉高频双字前半词。
@@ -160,6 +166,7 @@ impl GlideMatcher {
         // 2. 后半词分带检索：`last_letter` 贴近终点，`start_letter` 贴近中段切分区。
         let started_right = std::time::Instant::now();
         let end_letters: Vec<(usize, f32)> = self.sorted_mask_letters(self.lex_end_mask, self.end_point);
+        let mut right_evals = 0usize;
         'right_scan: for (anchor_rank, &(last_letter, _)) in end_letters.iter().take(3).enumerate() {
             if self.decoder.reach[last_letter].last() != Some(&last) {
                 continue;
@@ -176,7 +183,9 @@ impl GlideMatcher {
                 else {
                     continue;
                 };
-                if anchor_rank > 0 && started_right.elapsed() >= half_budget {
+                if (anchor_rank > 0 || right_evals >= 1024)
+                    && started_right.elapsed() >= half_budget
+                {
                     break 'right_scan;
                 }
                 bin.for_each_quanpin_bucket_by_syms(
@@ -187,12 +196,14 @@ impl GlideMatcher {
                     MIN_HALF_WEIGHT_Q,
                     cap,
                     |letters, weight_q, syms| {
-                        if let Some((split_idx, dp_cost)) = self.score_suffix_from_interior(
+                        right_evals += 1;
+                        if let Some((split_idx, dp_cost)) = self.score_suffix_from_interior_with_rows(
                             letters,
                             min_start_at,
                             max_split,
                             &cum_arc,
                             total_arc,
+                            &mut dp_rows,
                         ) {
                             let zone = split_zone(split_idx, min_split, max_split);
                             let freq_bonus = (f32::from(weight_q) / 512.0) * 0.25
@@ -343,12 +354,25 @@ impl GlideMatcher {
 
     /// 前向前缀 DP：计算词 `word` 从采样点 `0` 出发、结束在 `[min_split, max_end_at]` 内某个采样点的最优 `(split_idx, cost)`。
     /// 若某个内侧字母因大角度切弯暂时不在 `reach` 中，允许至多 2 次松弛跳过以便候选进入整笔 SHARK2 复评。
+    #[allow(dead_code)]
     pub(super) fn score_prefix_to_interior(
         &self,
         word: &str,
         min_split: usize,
         max_end_at: usize,
         cum_arc: &[f32; MAX_SAMPLES],
+    ) -> Option<(usize, f32)> {
+        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        self.score_prefix_to_interior_with_rows(word, min_split, max_end_at, cum_arc, &mut rows)
+    }
+
+    fn score_prefix_to_interior_with_rows(
+        &self,
+        word: &str,
+        min_split: usize,
+        max_end_at: usize,
+        cum_arc: &[f32; MAX_SAMPLES],
+        rows: &mut [[f32; MAX_SAMPLES]; 2],
     ) -> Option<(usize, f32)> {
         let mut letters = [0usize; MAX_GLIDE_LETTERS];
         let len = dedup_word_letters(word, &mut letters)?;
@@ -380,7 +404,6 @@ impl GlideMatcher {
             }
         }
         let first_align = self.decoder.align[first].as_ref()?;
-        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
         let [mut costs, mut next] = rows.each_mut();
         for &idx in &self.decoder.reach[first] {
             costs[idx] = f32::INFINITY;
@@ -490,6 +513,7 @@ impl GlideMatcher {
     }
 
     /// 后向后缀 DP：计算词 `word` 起始于 `[min_start_at, max_split]` 内某个采样点、结束于 `last` 的最优 `(split_idx, cost)`。
+    #[allow(dead_code)]
     pub(super) fn score_suffix_from_interior(
         &self,
         word: &str,
@@ -497,6 +521,26 @@ impl GlideMatcher {
         max_split: usize,
         cum_arc: &[f32; MAX_SAMPLES],
         total_arc: f32,
+    ) -> Option<(usize, f32)> {
+        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        self.score_suffix_from_interior_with_rows(
+            word,
+            min_start_at,
+            max_split,
+            cum_arc,
+            total_arc,
+            &mut rows,
+        )
+    }
+
+    fn score_suffix_from_interior_with_rows(
+        &self,
+        word: &str,
+        min_start_at: usize,
+        max_split: usize,
+        cum_arc: &[f32; MAX_SAMPLES],
+        total_arc: f32,
+        rows: &mut [[f32; MAX_SAMPLES]; 2],
     ) -> Option<(usize, f32)> {
         let mut letters = [0usize; MAX_GLIDE_LETTERS];
         let len = dedup_word_letters(word, &mut letters)?;
@@ -528,7 +572,6 @@ impl GlideMatcher {
             }
         }
         let last_align = self.decoder.align[last_letter].as_ref()?;
-        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
         let [mut costs, mut next] = rows.each_mut();
         for &idx in &self.decoder.reach[last_letter] {
             costs[idx] = f32::INFINITY;
