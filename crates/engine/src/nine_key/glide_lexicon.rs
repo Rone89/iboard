@@ -2301,7 +2301,7 @@ pub(super) fn rank_joint_nine_key_candidates(
 }
 
 #[inline]
-fn collapsed_digits_eq(a: &str, b: &str) -> bool {
+pub(super) fn collapsed_digits_eq(a: &str, b: &str) -> bool {
     let mut ia = a.bytes();
     let mut ib = b.bytes();
     let next_collapsed = |iter: &mut std::str::Bytes<'_>, prev: &mut u8| -> Option<u8> {

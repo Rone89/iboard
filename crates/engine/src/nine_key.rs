@@ -3,6 +3,7 @@
 //! The digits stay the composition: a chosen spelling only rewrites its span of digits and is remembered in `locked`, and every candidate's `pinyin` is the run of digits it consumes, so selection advances the same way whichever reading produced the row.
 
 mod glide;
+pub(crate) use glide::set_nine_key_glide_diagnose_enabled;
 mod glide_adapt;
 mod glide_english;
 mod glide_lattice;
@@ -10,9 +11,11 @@ mod glide_lexicon;
 mod glide_lm;
 mod glide_prune;
 mod glide_stream;
+mod glide_undo;
 mod glide_user_words;
 mod grid_helpcode;
 mod sentence_pool;
+mod short_english;
 mod syllable_edit;
 mod tap_adapt;
 mod tap_touch;
@@ -59,10 +62,10 @@ use crate::session::{LocalClock, SessionSnapshot};
 use crate::stroke;
 use crate::text::{count_utf8_chars, is_all_han, is_han_phrase, last_characters};
 use crate::types::{
-    CandidateSource, Command, EnglishInputOptions, FirstPageRows, FrequencyAdjustmentMode,
-    FrequencyAdjustmentOptions, FuzzyPinyinOptions, KeyResult, LocalInputMode,
-    MixedExpressiveOptions, PersonalDictionaryKind, SchemeType, SentenceAssociationOptions,
-    SharedString, WordItem,
+    CandidateEdge, CandidateSource, Command, EnglishInputOptions, FirstPageRows,
+    FrequencyAdjustmentMode, FrequencyAdjustmentOptions, FuzzyPinyinOptions, KeyResult,
+    LocalInputMode, MixedExpressiveOptions, PersonalDictionaryKind, SchemeType,
+    SentenceAssociationOptions, SharedString, WordItem,
 };
 use crate::user_dictionary::positions;
 use crate::user_dictionary::ranking::{self, RankingRequest};
@@ -486,6 +489,8 @@ pub struct NineKeySession {
     glide_prefix_alts: Vec<(String, String)>,
     /// 连续多笔九键滑行的紧凑词网格笔段队列（对标 Gboard Multi-Stroke Word Lattice），支持任意 2–6 笔联合 Viterbi 回溯。
     glide_strokes: Vec<glide_lattice::GlideStrokeSegment>,
+    /// 当前无锁定的连续九键滑行历史；没有有效页时不保存历史的候选容器。
+    glide_undo: Option<Vec<glide_undo::GlideUndoPage>>,
     /// 九键 8 键分横竖屏拇指偏移校准器与个人滑行词频（惰性从 `nine_key_glide_calibration.json` 载入）。
     glide_calibrator: Option<glide_adapt::NineKeyGlideCalibrator>,
     /// 个人词库（`user_dictionary_operations`）的九键滑行直评缓存（O(1) `MAX(rowid)` 水位同步）。
@@ -497,7 +502,7 @@ pub struct NineKeySession {
     /// 九键滑行落笔后紧接点按数字键时自动插入的音节分隔偏移，供回删首枚追加数字时同步清除自动 `'`。
     auto_glide_split: Option<usize>,
     /// 最近一次已上屏的九键滑行 `(word, canonical_pinyin)`，供秒删回滚（`undo_last_learning`）同步记为误滑拒绝。
-    last_committed_glide: Option<(String, String)>,
+    last_committed_glide: Option<glide_adapt::CommittedGlide>,
     /// 当前输入尝试中被用户取消或退格拒绝的滑行词/读音，成功选词上屏或切换输入框后清空。
     rejected_glide: glide_adapt::NineKeyRejectedGlide,
     /// 最近一次九键选词产生的自动学习记录，用于上屏后秒删一键回滚防误学。
@@ -665,6 +670,7 @@ impl NineKeySession {
             glide_alt_spellings: Vec::new(),
             glide_prefix_alts: Vec::new(),
             glide_strokes: Vec::new(),
+            glide_undo: None,
             glide_calibrator: None,
             glide_user_words: glide_user_words::NineKeyUserGlideCache::default(),
             glide_english_cache: glide_english::NineKeyEnglishCache::default(),
@@ -692,9 +698,31 @@ impl NineKeySession {
         }
     }
 
+    pub(crate) fn prefers_exact_readings(&self) -> bool {
+        self.prefer_exact_readings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_lookup_series_len(&self) -> usize {
+        self.dictionary
+            .as_ref()
+            .map_or(0, QuanpinDictionary::cached_series_len)
+    }
+
+    /// 宿主补清首轮内存告警时，只释放不再显示的九键查词页。保留词库句柄和正常打字的缓存容量。
+    pub(crate) fn reset_idle_lookup_cache(&mut self) {
+        if self.active() {
+            return;
+        }
+        if let Some(dictionary) = self.dictionary.as_mut() {
+            dictionary.reset_cache();
+        }
+    }
+
     /// 按内存压力等级裁剪九键会话的可重建缓存，不打断正在进行的组字。
     pub fn trim_memory(&mut self, level: u8) {
         if level >= 1 {
+            self.glide_undo = None;
             self.glide_preview_cache.clear();
             self.glide_lm_uncond_cache.clear();
             self.glide_lm_uncond_cache.shrink_to_fit();
@@ -723,6 +751,8 @@ impl NineKeySession {
     /// 配置只读资源回退目录：当在线更新目录未附带 `glide-lexicon/msime-glide.bin` 时从包内目录加载。
     pub fn set_helpcode_fallback_resources(&mut self, path: Option<PathBuf>) {
         if self.helpcode_fallback_resources != path {
+            self.glide_undo = None;
+            self.glide_preview_cache.clear();
             self.glide_bin = None;
         }
         self.helpcode_fallback_resources = path;
@@ -740,6 +770,9 @@ impl NineKeySession {
 
     /// 候选混输总开关（`SessionOptions::mixed_candidates`）；与英文选项一样只在建会话时设置。
     pub fn set_mixed_candidates_enabled(&mut self, enabled: bool) {
+        if self.mixed_candidates_enabled != enabled {
+            self.glide_undo = None;
+        }
         self.mixed_candidates_enabled = enabled;
     }
 
@@ -757,6 +790,7 @@ impl NineKeySession {
         if self.sentence_association == association && self.sentence_alternatives == alternatives {
             return;
         }
+        self.glide_preview_cache.clear();
         self.sentence_association = association.clone();
         self.sentence_alternatives = alternatives;
         if !association.neural_keyboard {
@@ -781,6 +815,8 @@ impl NineKeySession {
     ) {
         let next = crate::ordering::SentenceScorerHandle(scorer);
         if self.sentence_scorer != next {
+            self.glide_undo = None;
+            self.glide_preview_cache.clear();
             self.sentence_scorer = next;
             self.glide_lm_uncond_cache.clear();
         }
@@ -845,6 +881,7 @@ impl NineKeySession {
     pub fn set_rescoring_context(&mut self, context: &str) {
         let trimmed = last_characters(context, CONTEXT_CHARACTERS);
         if self.rescoring_context != trimmed {
+            self.glide_undo = None;
             self.rescoring_context.clear();
             self.rescoring_context.push_str(trimmed);
         }
@@ -888,6 +925,8 @@ impl NineKeySession {
 
     /// 清空当前输入尝试中的九键误滑拒绝记忆（切换输入框、移动光标或切换键盘模式时调用，防止跨输入框串扰）。
     pub fn clear_rejected_glide(&mut self) {
+        self.glide_undo = None;
+        self.glide_preview_cache.clear();
         self.rejected_glide.clear();
         self.last_committed_glide = None;
     }
@@ -1048,6 +1087,10 @@ impl NineKeySession {
     }
 
     fn set_caret(&mut self, caret: usize) {
+        // 只有光标在末尾才续滑当前前缀。单独移动光标不会触发 refresh。
+        if (self.caret_position() == self.digits.len()) != (caret >= self.digits.len()) {
+            self.glide_preview_cache.clear();
+        }
         self.caret = (caret < self.digits.len()).then_some(caret);
     }
 
@@ -1274,6 +1317,31 @@ impl NineKeySession {
         Some(undo.choices)
     }
 
+    /// 纯拼音九键以词定字：只提交选中词的首或末汉字，不把整词记入任何学习记录。
+    pub(crate) fn select_edge(&mut self, index: usize, edge: CandidateEdge) -> KeyResult {
+        if !self.active() || self.grid != KeyGrid::NineKey || self.english_only || !self.pinyin {
+            return KeyResult::unhandled();
+        }
+        let Some(selected) = self.candidates.get(index) else {
+            return KeyResult::unhandled();
+        };
+        // 没有规范拼音的混排结果（日期、符号和占位行）继续按整行动作处理。
+        if selected.canonical_pinyin.is_empty()
+            || !(selected.source.is_dictionary() || selected.source.is_sentence_learning())
+        {
+            return KeyResult::unhandled();
+        }
+        let character = edge.character(&selected.word).to_owned();
+        if character.is_empty() {
+            return KeyResult::unhandled();
+        }
+        self.clear_composition();
+        self.clear_rejected_glide();
+        self.last_learning = None;
+        self.refresh();
+        KeyResult::committed(character)
+    }
+
     pub fn select(&mut self, index: usize) -> KeyResult {
         let Some(selected) = self.candidates.get(index) else {
             return KeyResult::unhandled();
@@ -1286,9 +1354,9 @@ impl NineKeySession {
         let selected_canonical_pinyin = if self.learning
             && (selected_source.is_dictionary() || selected_source.is_sentence_learning())
         {
-            selected.canonical_pinyin.to_string()
+            selected.canonical_pinyin.clone()
         } else {
-            String::new()
+            SharedString::new()
         };
         // 用过的简拼行在九键里的位置只由个人上下文模型里的计数决定（`boost_used_initials`）。这一行会记进模型时不再调全局词频：两边都挪的话一次选词挪两次，全局权重还会连带改掉 26 键里这个词的位置（#6185）。
         let recorded_initials =
@@ -1308,7 +1376,7 @@ impl NineKeySession {
             let (changed, diag) = self.adjust_frequency_tracked(index, false);
             if changed && !selected_canonical_pinyin.is_empty() {
                 weight_rollback = Some((
-                    selected_canonical_pinyin.clone(),
+                    selected_canonical_pinyin.to_string(),
                     selected_word.to_string(),
                     selected_previous_weight,
                 ));
@@ -1337,7 +1405,7 @@ impl NineKeySession {
                 if err.is_none() {
                     recent_positions.push((
                         ctx,
-                        selected_canonical_pinyin.clone(),
+                        selected_canonical_pinyin.to_string(),
                         selected_word.to_string(),
                     ));
                 }
@@ -1360,7 +1428,7 @@ impl NineKeySession {
                     if err.is_none() {
                         recent_positions.push((
                             unlocked_context,
-                            selected_canonical_pinyin.clone(),
+                            selected_canonical_pinyin.to_string(),
                             selected_word.to_string(),
                         ));
                     }
@@ -1369,6 +1437,7 @@ impl NineKeySession {
             }
         }
         let confirmed_glide_stroke = self.active_glide_stroke.take();
+        let mut glide_undo = None;
         self.consume(selected_pinyin_length);
         if self.learning {
             if let Some(ref stroke) = confirmed_glide_stroke {
@@ -1381,12 +1450,12 @@ impl NineKeySession {
                     let cal = self.glide_calibrator.get_or_insert_with(|| {
                         glide_adapt::NineKeyGlideCalibrator::load_or_default(&cal_path)
                     });
-                    if cal.observe_confirmed_stroke(
+                    glide_undo = cal.observe_confirmed_stroke(
                         stroke,
                         &selected_word,
                         &selected_canonical_pinyin,
-                    ) && cal.should_flush()
-                    {
+                    ).map(Box::new);
+                    if cal.should_flush() {
                         cal.save_if_dirty(&cal_path);
                     }
                 }
@@ -1394,8 +1463,11 @@ impl NineKeySession {
         }
         if !self.active() {
             self.rejected_glide.clear();
-            self.last_committed_glide = confirmed_glide_stroke
-                .map(|_| (selected_word.to_string(), selected_canonical_pinyin.clone()));
+            self.last_committed_glide = confirmed_glide_stroke.map(|_| glide_adapt::CommittedGlide {
+                word: selected_word.to_string(),
+                reading: selected_canonical_pinyin.to_string(),
+                undo: glide_undo,
+            });
         } else {
             self.last_committed_glide = None;
         }
@@ -1557,23 +1629,24 @@ impl NineKeySession {
 
     /// 撤销最近一次九键选词产生的自动学习（调频权重、第 1 槽最近选择、个人计数）。
     pub fn undo_last_learning(&mut self, expected_word: &str) -> bool {
-        if let Some((word, reading)) = self.last_committed_glide.take() {
-            if expected_word.is_empty() || word == expected_word {
-                self.rejected_glide.record(&word, &reading);
+        let mut rolled_back = false;
+        if let Some(glide) = self.last_committed_glide.take_if(|glide| {
+            expected_word.is_empty() || glide.word == expected_word
+        }) {
+            self.rejected_glide.record(&glide.word, &glide.reading);
+            if let (Some(cal), Some(undo)) = (self.glide_calibrator.as_mut(), glide.undo) {
+                let path = self.paths.user("nine_key_glide_calibration.json");
+                cal.undo_confirmed_stroke(&glide.word, *undo, &path);
+                rolled_back = true;
             }
         }
-        let matches = self.last_learning.as_ref().is_some_and(|record| {
+        let Some(record) = self.last_learning.take_if(|record| {
             expected_word.is_empty() || record.committed_word == expected_word
-        });
-        if !matches {
-            return false;
-        }
-        let Some(record) = self.last_learning.take() else {
-            return false;
+        }) else {
+            return rolled_back;
         };
         let main_db = self.paths.dictionary(assets::MAIN_DICTIONARY);
         let user_db = self.paths.user(assets::USER_JOURNAL);
-        let mut rolled_back = false;
         if let Some((entry_key, word, previous_weight)) = record.weight_rollback {
             if ranking::restore_candidate_weight(
                 &main_db,
@@ -1798,6 +1871,7 @@ impl NineKeySession {
 
     /// 清空最近一笔滑行附带的同路径次优拼音选项。
     fn clear_glide_alt_spellings(&mut self) {
+        self.glide_undo = None;
         self.glide_alt_offset = 0;
         self.glide_alt_base_digits.clear();
         self.glide_alt_spellings.clear();
@@ -2102,6 +2176,9 @@ impl NineKeySession {
     }
 
     fn refresh(&mut self) {
+        self.glide_undo = None;
+        // 换选同码拼音或调整首词时数字串不变，但续滑要用新的前缀读音和候选。
+        self.glide_preview_cache.clear();
         self.candidates.clear();
         self.contests.clear();
         self.reading.clear();
@@ -2538,21 +2615,37 @@ impl NineKeySession {
         // 没有任何拼音读法时（77 拼不出音节），列表本来是空的，混输开关和最短前缀保护的「拼音列表的可读性」无从谈起；这时照样给英文九键词，否则 QQ 这类词只能切到全键盘去打。
         let unanswered = candidates.is_empty();
         // 首字母和筛选都只针对拼音读法，英文词一概不列。
-        let english = if initial.is_some() || filtering {
-            Vec::new()
+        let (english, short_exact_english) = if initial.is_some() || filtering {
+            (Vec::new(), false)
         } else {
-            self.english_candidates(unanswered)
+            let prefix_english = self.english_candidates(unanswered);
+            if prefix_english.is_empty() && !unanswered {
+                (self.exact_short_english_candidates(), true)
+            } else {
+                (prefix_english, false)
+            }
         };
         if !english.is_empty() {
             let journal = self.paths.user(assets::USER_JOURNAL);
-            seat_nine_key_english(
-                &mut candidates,
-                english,
-                self.digits.len(),
-                &journal,
-                self.english_options.first_page_count,
-                self.first_page_rows.get(),
-            );
+            if short_exact_english {
+                short_english::seat_short_english_candidates(
+                    &mut candidates,
+                    english,
+                    self.digits.len(),
+                    &journal,
+                    self.english_options.first_page_count,
+                    self.first_page_rows.get(),
+                );
+            } else {
+                seat_nine_key_english(
+                    &mut candidates,
+                    english,
+                    self.digits.len(),
+                    &journal,
+                    self.english_options.first_page_count,
+                    self.first_page_rows.get(),
+                );
+            }
         }
         let mut candidates = insert_expressive_rows(candidates, emoji, kaomoji, symbols);
         // 选了首字母或在筛选时用户是在逐字拼，不加日期时间行。
@@ -6685,6 +6778,67 @@ mod tests {
     fn type_digits(session: &mut NineKeySession, digits: &str) {
         for digit in digits.bytes() {
             assert!(session.character(digit).handled, "digit {digit} unhandled");
+        }
+    }
+
+    #[test]
+    fn nine_key_edge_selects_one_han_and_leaves_learning_unchanged() {
+        for (edge, expected) in [
+            (CandidateEdge::FirstHan, "你"),
+            (CandidateEdge::LastHan, "好"),
+        ] {
+            let fixture = fixture_with(
+                "CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',1000);",
+            );
+            let mut session = open(&fixture.paths, true, mixed());
+            type_digits(&mut session, "64426");
+            let selected = session
+                .candidates
+                .iter()
+                .position(|r| r.word == "你好")
+                .expect("fixture");
+            let raw = session.digits.clone();
+            let valid_row = session.candidates[selected].clone();
+            for no_edge in [
+                item("星期六", "64426", 0, CandidateSource::Generated),
+                item("english", "64426", 0, CandidateSource::EnglishDictionary),
+                item("云候选等待", "64426", 0, CandidateSource::CloudPending),
+            ] {
+                let index = session.candidates.len();
+                session.candidates.push(no_edge);
+                assert!(!session.select_edge(index, edge).handled);
+                assert_eq!(session.digits, raw);
+                assert_eq!(session.candidates[selected], valid_row);
+            }
+            assert!(!session.select_edge(usize::MAX, edge).handled);
+            assert_eq!(session.digits, raw);
+            let journal = fixture.paths.user(assets::USER_JOURNAL);
+            let before = std::fs::read(&journal).ok();
+            let result = session.select_edge(selected, edge);
+            assert!(result.handled);
+            assert_eq!(result.commit.as_deref(), Some(expected));
+            assert!(!session.active());
+            assert!(session.candidates.is_empty());
+            assert!(
+                session.reading.is_empty()
+                    && session.spellings.is_empty()
+                    && session.strokes.is_empty()
+            );
+            assert!(session.last_learning.is_none());
+            assert!(session.last_committed_glide.is_none());
+            assert_eq!(std::fs::read(&journal).ok(), before);
+            assert!(!session.undo_last_learning(expected));
+            assert!(!session.select_edge(selected, edge).handled);
+            type_digits(&mut session, "64426");
+            assert_eq!(
+                session
+                    .candidates
+                    .iter()
+                    .find(|r| r.word == "你好")
+                    .unwrap()
+                    .weight,
+                valid_row.weight
+            );
         }
     }
 

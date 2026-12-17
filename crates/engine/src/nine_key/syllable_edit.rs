@@ -243,34 +243,34 @@ pub(super) fn constrained_initials_codes(
         }
     }
 
-    let mut codes = vec![String::with_capacity(total_len)];
+    // 一次只保留一条前缀，到叶子才分配结果；展开顺序仍是前缀优先、键内按原字母顺序。
+    // 只从刷新入口调用，递归深度不超过组码上限 DIGIT_LIMIT。
+    fn expand(grid: KeyGrid, digits: &[u8], prefix: &mut String, codes: &mut Vec<String>) {
+        let Some((&digit, rest)) = digits.split_first() else {
+            codes.push(prefix.clone());
+            return;
+        };
+        for letter in initials_for_digit(grid, digit) {
+            prefix.push(char::from(letter));
+            expand(grid, rest, prefix, codes);
+            prefix.pop();
+        }
+    }
+
+    let mut prefix = String::with_capacity(total_len);
     for seg in locked {
-        let lead = char::from(seg.as_bytes()[0]);
-        for code in &mut codes {
-            code.push(lead);
-        }
+        prefix.push(char::from(seg.as_bytes()[0]));
     }
-    for (idx, digit) in remaining.bytes().enumerate() {
-        if idx == 0 {
-            if let Some(letter) = initial {
-                for code in &mut codes {
-                    code.push(char::from(letter));
-                }
-                continue;
-            }
-        }
-        codes = codes
-            .iter()
-            .flat_map(|code| {
-                initials_for_digit(grid, digit).map(move |letter| {
-                    let mut next = String::with_capacity(total_len);
-                    next.push_str(code);
-                    next.push(char::from(letter));
-                    next
-                })
-            })
-            .collect();
+    if remaining.is_empty() {
+        return Some(vec![prefix]);
     }
+    let mut digits = remaining.as_bytes();
+    if let Some(letter) = initial {
+        prefix.push(char::from(letter));
+        digits = &digits[1..];
+    }
+    let mut codes = Vec::with_capacity(total);
+    expand(grid, digits, &mut prefix, &mut codes);
     Some(codes)
 }
 
@@ -482,6 +482,62 @@ mod tests {
             false,
         );
         (dir, session)
+    }
+
+    #[test]
+    fn constrained_codes_only_allocate_final_rows_and_a_prefix() {
+        let g = KeyGrid::NineKey;
+        for digits in ["68", "2356", "64426", "99999", "88888888", "999999", "99!"] {
+            // 未锁定且不筛首字母时，原先的逐层展开与双拼的简拼枚举一致。
+            let (expected, old) = crate::ime::personal_rerank::allocations::count(|| {
+                super::super::initials_codes(g, digits, 1024)
+            });
+            let (actual, count) = crate::ime::personal_rerank::allocations::count(|| {
+                constrained_initials_codes(g, &[], digits, &[], false, None, 1024)
+            });
+            assert_eq!(actual, expected);
+            let budget = actual.as_ref().map_or(0, |rows| rows.len() + 2);
+            eprintln!("简拼 {digits}: {old} → {count} 次申请，上限 {budget}");
+            assert!(count <= budget, "{digits}: {count} > {budget}");
+        }
+    }
+
+    #[test]
+    fn constrained_codes_preserve_order_locks_and_budget() {
+        let mut grids = vec![KeyGrid::NineKey, KeyGrid::FourteenKey, KeyGrid::EighteenKey];
+        for kind in crate::types::NineKeyShuangpinKind::BUILTIN {
+            let table = crate::nine_key_shuangpin::builtin_table(kind).unwrap();
+            let table = crate::nine_key_shuangpin::nine_key_shuangpin(&table).unwrap();
+            grids.push(KeyGrid::NineKeyShuangpin(table));
+        }
+        for grid in grids {
+            let keys: Vec<_> = (0..=127).filter(|&k| !grid.letters(k).is_empty()).collect();
+            for &a in &keys {
+                for &b in &keys {
+                    for &c in &keys {
+                        let digits = [a, b, c];
+                        let s = std::str::from_utf8(&digits).unwrap();
+                        let expected = super::super::initials_codes(grid, s, 1024);
+                        let actual = constrained_initials_codes(grid, &[], s, &[], false, None, 1024);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+        let g = KeyGrid::NineKey;
+        let w = ["w".to_owned()];
+        let wx = ["w".to_owned(), "x".to_owned()];
+        let codes = |locked: &[String], s: &str, initial, limit| {
+            constrained_initials_codes(g, locked, s, &[], false, initial, limit).unwrap()
+        };
+        assert_eq!(codes(&w, "9", None, 4), ["ww", "wx", "wy", "wz"]);
+        assert_eq!(codes(&wx, "", None, 1), ["wx"]);
+        assert_eq!(codes(&[], "99", Some(b'w'), 4), ["ww", "wx", "wy", "wz"]);
+        assert_eq!(
+            codes(&[], &"8".repeat(DIGIT_LIMIT), None, 1),
+            ["t".repeat(DIGIT_LIMIT)]
+        );
+        assert!(constrained_initials_codes(g, &w, "9", &[], false, None, 3).is_none());
     }
 
     #[test]

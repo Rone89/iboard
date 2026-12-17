@@ -219,6 +219,16 @@ impl Session {
         self.inner.promote_nine_key_seed(candidate_index);
     }
 
+    /// 只读返回当前会话的滑行引擎路径证明（后端、索引映射、词树、九键索引与打分器状态）。
+    pub fn glide_runtime_provenance(&mut self) -> String {
+        self.inner.glide_runtime_provenance()
+    }
+
+    /// 开关九键滑行只读诊断日志（不改变任何打分或候选顺序）。
+    pub fn set_nine_key_glide_diagnose(&self, enabled: bool) {
+        crate::nine_key::set_nine_key_glide_diagnose_enabled(enabled);
+    }
+
     /// 按模型给刚上屏之后的联想排序，同 [`crate::Session::order_prediction`]。
     pub fn order_prediction(
         &mut self,
@@ -621,6 +631,11 @@ impl Session {
         self.inner.set_nine_key_prefer_exact(enabled);
     }
 
+    /// 九键宿主是否开启精确拼音优先；后续展示排序不能覆盖这项设置。
+    pub fn nine_key_prefers_exact_readings(&self) -> bool {
+        self.inner.nine_key_prefers_exact_readings()
+    }
+
     /// Live update of the neural rescoring context without a rebuild.
     pub fn set_rescoring_context(&mut self, context: &str) {
         self.inner.set_rescoring_context(context);
@@ -822,6 +837,14 @@ impl Session {
     /// 九键智能音节/候选退格，见 [`crate::Session::nine_key_segment_backspace`]。
     pub fn nine_key_segment_backspace(&mut self) -> Result<Option<EngineResult>> {
         Ok(self.inner.nine_key_segment_backspace().map(result_for))
+    }
+
+    /// 九键按笔撤回直接还原旧候选时，产品运行时沿用滑行展示顺序。
+    pub fn nine_key_segment_backspace_with_order(&mut self) -> Result<Option<(EngineResult, bool)>> {
+        Ok(self
+            .inner
+            .nine_key_segment_backspace_with_order()
+            .map(|(result, restored)| (result_for(result), restored)))
     }
 
     /// 滑行的一笔，见 [`crate::Session::glide`]。

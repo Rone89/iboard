@@ -244,16 +244,32 @@ impl Session {
     /// 九键组字下的音节/候选智能退格（供 `SegmentCommand::Backspace` 调用）：
     /// 末尾存在已确认候选拼音/浏览态/首字母限定时单步撤销确认保留数字供重选；否则按笔或按未确认音节删除。
     pub fn nine_key_segment_backspace(&mut self) -> Option<KeyResult> {
+        self.nine_key_segment_backspace_with_order()
+            .map(|(result, _)| result)
+    }
+
+    /// 产品运行时借这一个结果位区分原样恢复的滑行词序与普通组字后的重新查询。
+    pub(crate) fn nine_key_segment_backspace_with_order(&mut self) -> Option<(KeyResult, bool)> {
         if !self.nine_key.active() {
             return None;
         }
         if !self.nine_key.has_spelling_undo_at_end() {
-            if let Some(result) = self.nine_key.pop_last_glide_stroke() {
-                return Some(self.after_nine_key(result));
+            if let Some((result, restored)) = self.nine_key.pop_last_glide_with_order() {
+                if restored {
+                    self.candidates_may_change();
+                }
+                return Some((self.after_nine_key(result), restored));
             }
         }
         let result = self.nine_key.backspace_syllable_or_undo();
-        Some(self.after_nine_key(result))
+        Some((self.after_nine_key(result), false))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glide_preview_cache_stats(
+        &self,
+    ) -> crate::pinyin::glide::stream_cache::PreviewCacheStats {
+        self.input.glide_preview_cache_stats()
     }
 
     /// 只读实时滑行预览：不改动正在进行的组字、预测或学习状态，返回当前轨迹最可能的读音与顶栏候选。
@@ -437,6 +453,10 @@ impl Session {
     /// 设置九键多键输入是否优先完整覆盖当前按键的精确读音（iOS 原生九键开启）。
     pub fn set_nine_key_prefer_exact(&mut self, enabled: bool) {
         self.nine_key.set_prefer_exact_readings(enabled);
+    }
+
+    pub(crate) fn nine_key_prefers_exact_readings(&self) -> bool {
+        self.nine_key.prefers_exact_readings()
     }
 
     /// 换触屏的组码网格，先丢掉网格里的组字，所以在换键盘布局、没有组字时调用。英文九键和注音九键只在九键下打开（注音组字会被丢掉）：14 键的英文模式画全键盘，注音没有 14 键。
@@ -726,7 +746,8 @@ impl Session {
             return KeyResult::unhandled();
         }
         if self.nine_key.active() {
-            return KeyResult::unhandled();
+            let result = self.nine_key.select_edge(index, edge);
+            return self.after_nine_key(result);
         }
         self.input.select_candidate_edge(index, edge)
     }
@@ -882,12 +903,15 @@ impl Session {
 
     /// 不改组字、按现在的整句池和整句打分器重新查一遍候选（`SchemeKey::Requery`），词库缓存不动，与 [`Self::reset_cache`] 不同。宿主停顿时才把逐键模型交给引擎、带着它重解一次时用，见 `msime_input_runtime::Runtime::settle_deferred_scorer`。
     pub fn recompute_candidates(&mut self) {
+        self.nine_key.invalidate_glide_undo();
         self.candidates_may_change();
         self.input.recompute_candidates();
     }
 
     /// 宿主的清缓存动作（维护快捷键、iOS 键盘扩展的内存告警）：清掉本会话各方案的候选缓存，并放掉进程级缓存里的日文模型和没有会话在用的个人学习模型，让不再用它们的进程能交还内存；本会话若正持有模型，照常用到会话结束。
     pub fn reset_cache(&mut self) {
+        self.nine_key.invalidate_glide_undo();
+        self.nine_key.reset_idle_lookup_cache();
         self.candidates_may_change();
         self.prediction.clear();
         self.input.reset_cache();
@@ -992,6 +1016,12 @@ impl Session {
     /// 运行时逐键重排挑出九键更优候选后，将其切分读音置顶回九键种子束，供后续按键沿正确前缀续解。
     pub fn promote_nine_key_seed(&mut self, candidate_index: usize) {
         self.nine_key.promote_sentence_seed(candidate_index);
+    }
+
+    /// 只读返回当前会话的滑行引擎路径证明。
+    pub fn glide_runtime_provenance(&mut self) -> String {
+        let nine_key = self.key_grid == Some(KeyGrid::NineKey);
+        self.input.glide_runtime_provenance(nine_key)
     }
 
     /// 按模型给刚上屏之后的联想排序：词库续写按「接在上文后面」的总对数概率重排（[`crate::ordering::prediction_order`]），个人习惯行原样留在前面，最后仍只给 8 条。`before` 是这次上屏之前的文字，刚上屏的那一段由会话自己接上。每次上屏只排一次，之后的调用、没有打开候选池（[`Self::set_prediction_pool`]）或没有联想时什么都不做。返回显示的行变了没有。

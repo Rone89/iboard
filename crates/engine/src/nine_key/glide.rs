@@ -10,6 +10,18 @@ use super::glide_english::{
     english_should_lead_mixed, select_secondary_mixed_english, EnglishGlideMode,
     NineKeyEnglishCache, NineKeyEnglishHit,
 };
+pub(crate) static NK_DIAGNOSE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_nine_key_glide_diagnose_enabled(enabled: bool) {
+    NK_DIAGNOSE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn nk_diagnose_enabled() -> bool {
+    NK_DIAGNOSE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 use super::glide_lattice::{
     build_stroke_segment, decode_multi_stroke_lattice, GlideStrokeSegment, MultiStrokeLatticeResult,
     MAX_LATTICE_STROKES,
@@ -101,7 +113,7 @@ impl DecodeConfig {
 
 const DWELL_MS: u32 = 115;
 const DWELL_RADIUS: f32 = 0.35;
-const SLOW_WINDOW_MS: u32 = 55;
+pub(super) const SLOW_WINDOW_MS: u32 = 55;
 const SLOW_SPEED_RATIO: f32 = 0.30;
 pub(super) const ENDPOINT_EXEMPT_RADIUS: f32 = 0.55;
 pub(super) const CORNER_COS: f32 = 0.1736; // cos(80°)
@@ -2214,6 +2226,8 @@ impl NineKeySession {
         let glide_bin = self.glide_lexicon_bin();
         self.ensure_glide_calibrator();
         let prev_is_english_glide = self.is_active_english_glide();
+        // 仅在显式开启「中英混合滑行」（`bilingual == true`）时才并行解码英文，与 26 键滑行开关语义一致；
+        // 关闭中英混合滑行后，即便「中英混输」开着也不再在九键滑行里混出英文候选（包括 65 → OK）。
         // 完整词滑行不复用逐键前缀补全的 `english_options.minimum_prefix`（iOS 默认 5），
         // 避免把 `good`/`home`/`love`/`time`/`work`/`test`/`nice`/`yes`/`ok` 等 2–4 字母高频完整英文词全部截断。
         let allow_mixed_en = !self.english_only
@@ -2221,7 +2235,7 @@ impl NineKeySession {
             && (!self.active() || prev_is_english_glide)
             && self.locked.is_empty()
             && self.grid.spells_english()
-            && (bilingual || (self.mixed_candidates_enabled && self.english_options.mixed_candidates));
+            && bilingual;
         if allow_mixed_en && glide_bin.as_deref().is_none_or(|b| b.english_entry_count() == 0) {
             let _ = self.open_english();
         }
@@ -2703,6 +2717,23 @@ impl NineKeySession {
             lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
+        if nk_diagnose_enabled() {
+            let paths: Vec<String> = batch
+                .scored
+                .iter()
+                .take(10)
+                .map(|h| {
+                    let keys: Vec<&str> = h.top_full_keys.iter().take(3).map(|(k, _, _)| k.as_str()).collect();
+                    format!("{}(s={:.2},g={:.2},keys={keys:?})", h.digits, h.score, h.geom_cost)
+                })
+                .collect();
+            let pre_lm: Vec<String> = ranked
+                .iter()
+                .take(12)
+                .map(|c| format!("{}:{}:{:.2}(g={:.2},w={})", c.word, c.canonical_pinyin, c.joint_score, c.geom_cost, c.weight))
+                .collect();
+            eprintln!("[NK_DIAG_SINGLE] paths={paths:?} query_keys={} pre_lm={pre_lm:?}", query_keys.len());
+        }
 
         // 当存在明确前文语境且已挂载键盘神经模型（宿主共享 `SentenceScorer` 或内置 `neural_keyboard`）时，
         // 对几何护栏内的同路径竞争候选执行贝叶斯 PMI 语义消歧，打破同路径高频词静态词频死锁。
@@ -2748,6 +2779,18 @@ impl NineKeySession {
                     }
                 }
             }
+        }
+        self.rejected_glide.promote_unseen_alternative(&mut ranked);
+        if !has_context && !self.rejected_glide.words.is_empty() {
+            self.rejected_glide.diversify_retry_choices(&mut ranked, &inputs);
+        }
+        if nk_diagnose_enabled() {
+            let post_lm: Vec<String> = ranked
+                .iter()
+                .take(12)
+                .map(|c| format!("{}:{}:{:.2}", c.word, c.canonical_pinyin, c.joint_score))
+                .collect();
+            eprintln!("[NK_DIAG_SINGLE_POST] post_lm={post_lm:?}");
         }
         ranked
     }
@@ -3177,6 +3220,10 @@ impl NineKeySession {
     /// - 多笔滑行（`2..=6` 笔）：弹出最后一笔、将末尾被拒词写入 `rejected_glide`，并以单次调用恢复前 `m-1` 笔的最优组字，
     ///   完整保留前序 `glide_strokes` 供用户紧随重滑最后一笔时继续跨笔回溯。
     pub(crate) fn pop_last_glide_stroke(&mut self) -> Option<KeyResult> {
+        self.pop_last_glide_with_order().map(|(result, _)| result)
+    }
+
+    pub(crate) fn pop_last_glide_with_order(&mut self) -> Option<(KeyResult, bool)> {
         if !self.active()
             || self.grid != KeyGrid::NineKey
             || self.caret_position() != self.digits.len()
@@ -3187,6 +3234,7 @@ impl NineKeySession {
         {
             return None;
         }
+        self.glide_preview_cache.clear();
         if let Some(stroke) = self.active_glide_stroke.take() {
             if !stroke.top_word.is_empty() || !stroke.top_reading.is_empty() {
                 self.rejected_glide
@@ -3195,7 +3243,17 @@ impl NineKeySession {
         }
         if self.glide_strokes.len() <= 1 {
             self.clear_composition();
-            return Some(KeyResult::handled());
+            return Some((KeyResult::handled(), false));
+        }
+
+        if self.glide_undo.as_ref().is_some_and(|pages| !pages.is_empty()) {
+            if let Some(popped) = self.glide_strokes.pop() {
+                if let Some(first) = popped.options.first() {
+                    self.rejected_glide.record("", &first.reading);
+                }
+            }
+            self.restore_glide_undo_page();
+            return Some((KeyResult::handled(), true));
         }
 
         let mut remaining = self.glide_strokes.clone();
@@ -3221,7 +3279,7 @@ impl NineKeySession {
                     remaining,
                 );
                 if result.handled {
-                    return Some(result);
+                    return Some((result, false));
                 }
             }
         } else if let Some(first_seg) = remaining.first() {
@@ -3302,7 +3360,7 @@ impl NineKeySession {
                             self.push_glide_digits_fast(&top_digits, Vec::new(), joint_cands);
                         if result.handled {
                             self.glide_strokes = remaining;
-                            return Some(result);
+                            return Some((result, false));
                         }
                     }
                 }
@@ -3310,7 +3368,7 @@ impl NineKeySession {
         }
 
         self.clear_composition();
-        Some(KeyResult::handled())
+        Some((KeyResult::handled(), false))
     }
 
     /// 连续 2–6 笔九键滑行词网格解码：将已有笔段与本笔拼成跨笔 DAG，统一执行 K-Best Viterbi + 键盘神经 LM 整句终审。
@@ -3579,6 +3637,7 @@ impl NineKeySession {
             bilingual,
             self.english_only || !self.pinyin,
             &self.rejected_glide.words,
+            &self.rejected_glide.readings,
         );
         if let Some(hit) = self.glide_preview_cache.lookup(keyboard, points, ctx_fp) {
             return Some(hit);
@@ -3896,6 +3955,19 @@ impl NineKeySession {
             let mut trial = self.glide_strokes.clone();
             trial.push(current_stroke_seg.clone());
             let lattice = self.decode_lattice_for_batch(&trial, 16, true);
+            if nk_diagnose_enabled() {
+                let seg_opts: Vec<String> = current_stroke_seg
+                    .options
+                    .iter()
+                    .map(|o| format!("{}:{}:{:.2}", o.digits, o.reading, o.geom_cost))
+                    .collect();
+                let lat_top: Vec<String> = lattice
+                    .iter()
+                    .take(10)
+                    .map(|r| format!("{}:{}:{:.2}", r.candidate.word, r.full_digits, r.candidate.joint_score))
+                    .collect();
+                eprintln!("[NK_DIAG_MULTI] step={} seg_opts={seg_opts:?} lattice={lat_top:?}", trial.len());
+            }
             if let Some(best_lat) = lattice.first() {
                 if !best_lat.full_digits.is_empty()
                     && best_lat.full_digits.len() <= DIGIT_LIMIT
@@ -3911,6 +3983,7 @@ impl NineKeySession {
                         .map(|r| (r.candidate, r.is_single_whole_word))
                         .collect();
                     let digits_before = self.digits.len();
+                    let undo = self.take_glide_undo_page();
                     let result = self.push_glide_lattice_fast(
                         &full_digits,
                         split_offsets,
@@ -3918,6 +3991,7 @@ impl NineKeySession {
                         trial,
                     );
                     if result.handled && self.active() {
+                        self.glide_undo = Some(undo);
                         let (top_word, top_reading) = self
                             .candidates
                             .first()
@@ -4199,9 +4273,12 @@ impl NineKeySession {
                         .get_or_insert_with(|| open_dictionary(paths, options));
                     dictionary.set_rescoring_context(rescoring_context);
                     let extra_ctx = context.extra_context.as_deref();
-                    rerank_same_digit_candidates_by_context(&mut self.candidates, full_len, |words| {
-                        dictionary.context_log_bonuses(words, extra_ctx)
-                    });
+                    rerank_same_digit_candidates_by_context(
+                        &mut self.candidates,
+                        &mut self.contests,
+                        full_len,
+                        |words| dictionary.context_log_bonuses(words, extra_ctx),
+                    );
                 }
                 self.sync_reading_and_spellings_from_leader();
             }
@@ -4232,6 +4309,7 @@ impl NineKeySession {
                 && !current_stroke_seg.options.is_empty()
             {
                 self.glide_strokes = vec![current_stroke_seg];
+                self.glide_undo = Some(Vec::new());
             }
             let (top_word, top_reading) = self
                 .candidates

@@ -5,7 +5,7 @@
 //!    按 `(first_9key, last_9key, collapsed_path_u64)` 去重归桶，每条物理轨迹仅算一次 DP/DTW 几何评分，
 //!    将中文九键每次滑行的混滑英文扫描开销压至 `< 0.1ms`（对中文主路径零延迟拖累）；
 //! 2. **纯英文九键模式（`english_only` / `!pinyin`）**：完整支持实时预览、抬手落字、连滑自动空格上屏与退格撤销；
-//! 3. **中文九键中英混滑（`mixed_candidates` 开启）**：
+//! 3. **中文九键中英混滑（显式 `bilingual` 开启）**：
 //!    - 当轨迹无合理中文整词匹配（或中文严重绕路失配而高频英文精确命中）时，英文直接胜出首位；
 //!    - 当轨迹存在清晰中文候选时，英文仅在极紧几何与高频门控下排入第 4 位起（绝不触碰中文 Top1–Top3）。
 
@@ -565,7 +565,8 @@ mod tests {
              INSERT INTO english_words VALUES('thanks','thanks',800000);\
              INSERT INTO english_words VALUES('good','good',920000);\
              INSERT INTO english_words VALUES('home','home',780000);\
-             INSERT INTO english_words VALUES('iphone','iPhone',760000);",
+             INSERT INTO english_words VALUES('iphone','iPhone',760000);\
+             INSERT INTO english_words VALUES('ok','OK',910000);",
         )
         .unwrap();
     }
@@ -627,11 +628,11 @@ mod tests {
         let apple_pts = stroke_digits(&kb, "2753");
         let preview = harness
             .session
-            .preview_glide(&kb, &apple_pts)
-            .expect("中文九键中英混滑应直接预览 apple");
+            .preview_glide_with_bilingual(&kb, &apple_pts, true)
+            .expect("中文九键开启中英混合滑行时应直接预览 apple");
         assert_eq!(preview.1.first().map(String::as_str), Some("apple"));
 
-        let res_en = harness.session.glide(&kb, &apple_pts);
+        let res_en = harness.session.glide_with_bilingual(&kb, &apple_pts, true);
         assert!(res_en.handled);
         assert_eq!(
             harness
@@ -647,7 +648,7 @@ mod tests {
         assert!(!harness.session.active());
 
         let nihao_pts = stroke_digits(&kb, "6426");
-        let res_cn = harness.session.glide(&kb, &nihao_pts);
+        let res_cn = harness.session.glide_with_bilingual(&kb, &nihao_pts, true);
         assert!(res_cn.handled);
         assert_eq!(
             harness
@@ -661,6 +662,56 @@ mod tests {
     }
 
     #[test]
+    fn nine_key_glide_without_bilingual_does_not_surface_english_even_when_mixed_candidates_enabled() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_n VALUES('ni','n','你',80000);\
+             CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('neng''li','nl','能力',500000);",
+        );
+        write_test_english_db(&harness.dir);
+        harness.session.english_options.mixed_candidates = true;
+        let kb = nine_key_keyboard();
+
+        // 关闭中英混合滑行（bilingual = false）时，滑行 65 不得出现 OK。
+        let ok_pts = stroke_digits(&kb, "65");
+        if let Some((_, words)) = harness.session.preview_glide_with_bilingual(&kb, &ok_pts, false) {
+            assert!(
+                !words.iter().any(|w| w.eq_ignore_ascii_case("ok")),
+                "关闭中英混合滑行时预览 65 不应出 OK：{words:?}"
+            );
+        }
+        let res_ok = harness.session.glide_with_bilingual(&kb, &ok_pts, false);
+        if res_ok.handled {
+            let snap = harness.session.snapshot();
+            assert!(
+                !snap.candidates.iter().any(|c| c.source == CandidateSource::EnglishDictionary),
+                "关闭中英混合滑行时滑行 65 不应包含英文候选：{:?}",
+                snap.candidates.iter().map(|c| c.word.as_ref()).collect::<Vec<_>>()
+            );
+        }
+        harness.session.command(crate::Command::Cancel);
+
+        // 滑行 2753（apple）在关闭中英混合滑行时也不得混出英文。
+        let apple_pts = stroke_digits(&kb, "2753");
+        if let Some((_, words)) = harness.session.preview_glide_with_bilingual(&kb, &apple_pts, false) {
+            assert!(
+                !words.iter().any(|w| w.eq_ignore_ascii_case("apple")),
+                "关闭中英混合滑行时预览 apple 不应出英文：{words:?}"
+            );
+        }
+        let res_apple = harness.session.glide_with_bilingual(&kb, &apple_pts, false);
+        if res_apple.handled {
+            let snap = harness.session.snapshot();
+            assert!(
+                !snap.candidates.iter().any(|c| c.source == CandidateSource::EnglishDictionary),
+                "关闭中英混合滑行时滑行 apple 不应包含英文候选：{:?}",
+                snap.candidates.iter().map(|c| c.word.as_ref()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn nine_key_mixed_glide_ignores_prefix_limit_sets_reading_and_supports_bilingual_and_handoff() {
         let mut harness = test_session(
             "CREATE TABLE tbl_1_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
@@ -671,13 +722,13 @@ mod tests {
              INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',500000);",
         );
         write_test_english_db(&harness.dir);
-        // 复现 iOS 真实默认参数：minimum_prefix = 5 时，完整短英文词（如 4 字母 good）仍可滑出。
+        // 复现 iOS 真实默认参数：minimum_prefix = 5 时，开启中英混合滑行仍可滑出完整短英文词（如 4 字母 good）。
         harness.session.english_options.mixed_candidates = true;
         harness.session.english_options.minimum_prefix = 5;
         let kb = nine_key_keyboard();
 
         let good_pts = stroke_digits(&kb, "463");
-        let res_good = harness.session.glide(&kb, &good_pts);
+        let res_good = harness.session.glide_with_bilingual(&kb, &good_pts, true);
         assert!(res_good.handled);
         let snap_good = harness.session.snapshot();
         assert_eq!(
@@ -691,7 +742,7 @@ mod tests {
 
         // 连滑第二笔英文（world）自动上屏 `good ` 并开始新英文词。
         let world_pts = stroke_digits(&kb, "96753");
-        let res_world = harness.session.glide(&kb, &world_pts);
+        let res_world = harness.session.glide_with_bilingual(&kb, &world_pts, true);
         assert!(res_world.handled);
         assert_eq!(res_world.commit.as_deref(), Some("good "));
         assert_eq!(
@@ -706,7 +757,7 @@ mod tests {
 
         // 紧接着滑中文（你好）自动上屏 `world` 并以全新空态承接中文滑行。
         let nihao_pts = stroke_digits(&kb, "6426");
-        let res_cn = harness.session.glide(&kb, &nihao_pts);
+        let res_cn = harness.session.glide_with_bilingual(&kb, &nihao_pts, true);
         assert!(res_cn.handled);
         assert_eq!(res_cn.commit.as_deref(), Some("world"));
         assert_eq!(

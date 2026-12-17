@@ -523,7 +523,8 @@ pub(super) fn decode_multi_stroke_lattice(
     if finals.is_empty() {
         return Vec::new();
     }
-    prune_lattice_beam(&mut finals, limit.max(LATTICE_BEAM_WIDTH));
+    let final_width = limit.max(LATTICE_BEAM_WIDTH).max(48);
+    prune_lattice_beam_with_tail_cap(&mut finals, final_width, 5);
 
     // 4) 转为联合候选结构，应用误滑拒绝罚分，并用键盘神经 LM 做整句终审重排。
     let mut meta_by_word: HashMap<String, (String, Vec<usize>, bool)> =
@@ -650,6 +651,15 @@ fn single_stroke_phrase_terms(
 }
 
 fn prune_lattice_beam(list: &mut Vec<BeamPath>, width: usize) {
+    let per_tail_cap = (width / 3).max(4);
+    prune_lattice_beam_with_tail_cap(list, width, per_tail_cap);
+}
+
+fn prune_lattice_beam_with_tail_cap(
+    list: &mut Vec<BeamPath>,
+    width: usize,
+    per_tail_cap: usize,
+) {
     list.sort_by(|a, b| {
         a.score
             .total_cmp(&b.score)
@@ -659,9 +669,8 @@ fn prune_lattice_beam(list: &mut Vec<BeamPath>, width: usize) {
     let mut seen: HashSet<String> = HashSet::with_capacity(width * 2);
     let mut kept: Vec<BeamPath> = Vec::with_capacity(width);
     let mut deferred: Vec<BeamPath> = Vec::new();
-    // 限制单一尾词最多占一半束宽，为同前缀的次高频同音续字（如「去楼下+取」vs「去楼下+去」）留出存活席位，
-    // 使其能够活到下一笔被强语境搭配（如「取+快递」）与神经 LM 挽救翻盘。
-    let per_tail_cap = (width / 3).max(4);
+    // 限制单一尾词的槽位占比，为同前缀的次高频同音续字与跨路径尾词（如「找我们+老师」「我想吃+草莓」）留出存活席位，
+    // 使其能够进入下一笔或神经 LM 终审挽救翻盘。
     let mut tail_counts: HashMap<String, usize> = HashMap::with_capacity(width);
     for path in list.drain(..) {
         if !seen.insert(path.word.clone()) {
@@ -757,5 +766,48 @@ mod tests {
         let (bonus_cross, pen_cross) = single_stroke_phrase_terms(2, 2, 4, 5, 0.72, 0.40, &from_len);
         assert_eq!(bonus_cross, 0.85);
         assert_eq!(pen_cross, 0.0);
+    }
+
+    #[test]
+    fn prune_lattice_beam_prevents_three_tail_words_from_starving_fourth_tail() {
+        // 模拟 3 个高频尾词（老是/考试/看似）各配 10 个不同前缀占满前 30 槽，第 4 个尾词（老师）配主前缀「找我们」排在第 31+：
+        // 终态多笔剪枝必须保护足够多不同尾词进入终审，避免第 4 尾词在进神经 LM 前就被截断丢失。
+        let mut finals = Vec::new();
+        let prefixes = [
+            "找我们", "小我们", "先我们", "展我们", "一我们",
+            "招我们", "照我们", "早我们", "造我们", "站我们",
+        ];
+        for (t_idx, tail) in ["老是", "考试", "看似"].iter().enumerate() {
+            for (p_idx, pref) in prefixes.iter().enumerate() {
+                finals.push(BeamPath {
+                    word: format!("{pref}{tail}"),
+                    canonical_pinyin: "zhao'wo'men'lao'shi".to_string(),
+                    digits: "942696636526744".to_string(),
+                    split_offsets: vec![4, 9],
+                    last_word: (*tail).to_string(),
+                    geom_cost: 2.0,
+                    score: -0.5 + (p_idx * 3 + t_idx) as f32 * 0.04,
+                    min_weight: 500_000,
+                    span_count: 3,
+                });
+            }
+        }
+        finals.push(BeamPath {
+            word: "找我们老师".to_string(),
+            canonical_pinyin: "zhao'wo'men'lao'shi".to_string(),
+            digits: "942696636526744".to_string(),
+            split_offsets: vec![4, 9],
+            last_word: "老师".to_string(),
+            geom_cost: 2.0,
+            score: 1.25,
+            min_weight: 99_000,
+            span_count: 3,
+        });
+        let final_width = 16usize.max(LATTICE_BEAM_WIDTH).max(48);
+        prune_lattice_beam_with_tail_cap(&mut finals, final_width, 5);
+        assert!(
+            finals.iter().any(|p| p.word == "找我们老师"),
+            "终态剪枝不应让 3 个尾词占满槽位并饿死第 4 个尾词「找我们老师」"
+        );
     }
 }

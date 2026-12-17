@@ -316,6 +316,7 @@ fn expand_by_rank_sum<'a>(slots: &[SlotReadings<'a>], output_limit: usize) -> Ve
 /// 仅在存在非零语境加成时触发，且严格保留已有固定位（`fixed_position > 0`）与同位稳定顺序。
 pub(super) fn rerank_same_digit_candidates_by_context<F>(
     candidates: &mut [WordItem],
+    contests: &mut [u8],
     full_digit_len: usize,
     context_bonuses: F,
 ) where
@@ -334,6 +335,7 @@ pub(super) fn rerank_same_digit_candidates_by_context<F>(
                 && item.fixed_position == 0
                 && item.weight > 0
                 && item.pinyin.len() == full_digit_len
+                && item.pinyin == candidates[0].pinyin
         })
         .count();
     if head_len < 2 {
@@ -348,23 +350,28 @@ pub(super) fn rerank_same_digit_candidates_by_context<F>(
         return;
     }
 
-    // 按 `ln(weight) + 1.15 * context_bonus` 降序重排：
-    // 静态权重差在 ~3×（ln ≈ 1.1）以内的同码高频词对（如 医院/资源、老师/老是）可被明确二元语境稳定翻盘。
-    let mut order: Vec<(usize, f32)> = (0..head_len)
-        .map(|idx| {
-            let base_ln = (candidates[idx].weight.max(1) as f32).ln_1p();
-            let bonus = bonuses[idx].max(0.0);
-            (idx, base_ln + bonus * 1.15)
-        })
-        .collect();
-    order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    if order.iter().enumerate().all(|(pos, &(orig, _))| pos == orig) {
+    // 原顺序已包含滑行和学习信号。只有后项的前文优势能覆盖词频差时才允许超越，
+    // 避免尾部一项得到加分就让整个列表退回静态词频排序。
+    if bonuses.iter().any(|b| !b.is_finite()) {
         return;
     }
-    let snapshot: Vec<WordItem> = candidates[..head_len].to_vec();
-    for (pos, &(orig, _)) in order.iter().enumerate() {
-        candidates[pos] = snapshot[orig].clone();
+    let mut bonuses = bonuses;
+    let mut scores = [0.0; 8];
+    for i in 0..head_len {
+        bonuses[i] = bonuses[i].max(0.0);
+        scores[i] = (candidates[i].weight as f32).ln_1p() + bonuses[i] * 1.15;
+    }
+    for i in 1..head_len {
+        let mut j = i;
+        while j > 0 && bonuses[j] > bonuses[j - 1] && scores[j] > scores[j - 1] {
+            candidates.swap(j, j - 1);
+            if contests.len() == candidates.len() {
+                contests.swap(j, j - 1);
+            }
+            scores.swap(j, j - 1);
+            bonuses.swap(j, j - 1);
+            j -= 1;
+        }
     }
 }
 
@@ -407,6 +414,29 @@ mod tests {
     }
 
     #[test]
+    fn context_only_promotes_supported_rows_and_keeps_contest_identity() {
+        let mut rows = vec![
+            WordItem::new("949826", "医院", 320_000, CandidateSource::Database, "yi'yuan"),
+            WordItem::new("949826", "资源", 500_000, CandidateSource::Database, "zi'yuan"),
+            WordItem::new("949826", "意愿", 180_000, CandidateSource::Database, "yi'yuan"),
+            WordItem::new("526744", "老师", 900_000, CandidateSource::Database, "lao'shi"),
+        ];
+        let mut contests = [1, 0, 1, 0];
+        for bonuses in [vec![0.0, 0.0, 0.1], vec![0.5; 3], vec![0.0, f32::NAN, 1.0]] {
+            rerank_same_digit_candidates_by_context(&mut rows, &mut contests, 6, |words| {
+                assert_eq!(words, ["医院", "资源", "意愿"]);
+                bonuses
+            });
+            assert_eq!(rows[0].word.as_str(), "医院");
+            assert_eq!(contests, [1, 0, 1, 0]);
+        }
+        rerank_same_digit_candidates_by_context(&mut rows, &mut contests, 6, |_| vec![0.0, 1.0, 0.0]);
+        assert_eq!(rows[0].word.as_str(), "资源");
+        assert_eq!(contests, [0, 1, 1, 0]);
+        assert_eq!(rows[3].word.as_str(), "老师");
+    }
+
+    #[test]
     fn context_reranks_same_digit_candidates_without_moving_fixed_rows() {
         let mut rows = vec![
             WordItem::new("949826", "资源", 500_000, CandidateSource::Database, "zi'yuan"),
@@ -416,7 +446,7 @@ mod tests {
         for r in &mut rows {
             r.scheme = SchemeType::Quanpin;
         }
-        rerank_same_digit_candidates_by_context(&mut rows, 6, |words| {
+        rerank_same_digit_candidates_by_context(&mut rows, &mut [], 6, |words| {
             words
                 .iter()
                 .map(|&w| if w == "医院" { 1.2 } else { 0.0 })

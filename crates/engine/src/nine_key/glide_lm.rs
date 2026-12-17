@@ -81,9 +81,10 @@ fn select_neural_pool(
         }
         return picked;
     }
-    let mut prefix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
-    let mut suffix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
-    let suffix_cap = (limit / 3).max(3);
+    // 三阶段选池（广度保护不同前缀 -> 主前缀深度保护第 2–5 尾词 -> 空槽顺序补齐），
+    // 既阻止少数低频前缀占满打分池，又保证最优主前缀的第 3/4 尾词（如「我想吃草莓」「找我们老师」）进入神经终审。
+    let mut meta: Vec<(usize, String, String)> = Vec::with_capacity(eligible.len());
+    let mut prefix_ranks: HashMap<String, usize> = HashMap::with_capacity(16);
     for idx in eligible {
         let chars: Vec<char> = candidates[idx].word.chars().collect();
         let n_chars = chars.len();
@@ -91,27 +92,94 @@ fn select_neural_pool(
         let prefix: String = chars[..prefix_len].iter().collect();
         let suffix_len = if n_chars >= 5 { 3 } else { 2 }.min(n_chars);
         let suffix: String = chars[n_chars - suffix_len..].iter().collect();
-        let p_cnt = prefix_counts.get(&prefix).copied().unwrap_or(0);
-        let s_ok = if n_chars >= 4 {
-            suffix_counts.get(&suffix).copied().unwrap_or(0) < suffix_cap
-        } else {
-            true
-        };
-        if p_cnt < 2 && s_ok && picked.len() < limit {
-            *prefix_counts.entry(prefix).or_insert(0) += 1;
+        let next_rank = prefix_ranks.len();
+        prefix_ranks.entry(prefix.clone()).or_insert(next_rank);
+        meta.push((idx, prefix, suffix));
+    }
+
+    let mut prefix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
+    let mut suffix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
+    let suffix_cap = (limit / 3).max(3);
+    let breadth_budget = if limit >= 16 {
+        8
+    } else {
+        (limit * 2 / 3).max(6).min(limit)
+    };
+    let top_prefix_cap = if limit >= 16 { 5 } else { 3 };
+    let mut used = vec![false; meta.len()];
+
+    // 1) 广度优先：前 `breadth_budget` 个不同前缀各取 1 槽。
+    for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
+        if picked.len() >= breadth_budget {
+            break;
+        }
+        let n_chars = candidates[*idx].word.chars().count();
+        let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+        let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+        if p_cnt == 0 && s_ok {
+            *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
             if n_chars >= 4 {
-                *suffix_counts.entry(suffix).or_insert(0) += 1;
+                *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
             }
-            picked.push(idx);
-        } else {
-            deferred.push(idx);
+            picked.push(*idx);
+            used[m_idx] = true;
         }
     }
-    for idx in deferred {
+
+    // 2a) 优先回填前三主前缀（`p_rank < 3`）至 `top_prefix_cap` 槽，防止后续弱前缀次优尾词抢占主前缀第 3/4 尾词席位。
+    for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
         if picked.len() >= limit {
             break;
         }
-        picked.push(idx);
+        if used[m_idx] {
+            continue;
+        }
+        let p_rank = prefix_ranks.get(prefix).copied().unwrap_or(usize::MAX);
+        if p_rank >= 3 {
+            continue;
+        }
+        let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+        let n_chars = candidates[*idx].word.chars().count();
+        let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+        if p_cnt < top_prefix_cap && s_ok {
+            *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+            if n_chars >= 4 {
+                *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+            }
+            picked.push(*idx);
+            used[m_idx] = true;
+        }
+    }
+
+    // 2b) 其余前缀各最多补至 2 槽，仍遵守后缀上限。
+    for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
+        if picked.len() >= limit {
+            break;
+        }
+        if used[m_idx] {
+            continue;
+        }
+        let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+        let n_chars = candidates[*idx].word.chars().count();
+        let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+        if p_cnt < 2 && s_ok {
+            *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+            if n_chars >= 4 {
+                *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+            }
+            picked.push(*idx);
+            used[m_idx] = true;
+        }
+    }
+
+    // 3) 空槽补齐：按原始综合排序顺序填满剩余席位。
+    for (m_idx, (idx, _, _)) in meta.iter().enumerate() {
+        if picked.len() >= limit {
+            break;
+        }
+        if !used[m_idx] {
+            picked.push(*idx);
+        }
     }
     picked
 }
@@ -157,15 +225,14 @@ pub(super) fn rerank_joint_candidates_with_neural_lm(
         candidates[cand_idx].joint_score += pen;
     }
     // 未进入本轮打分池的尾部候选按最大神经惩罚上界对齐，防止被挤到本轮最差竞争词之前。
-    let mut in_pool = [false; 64];
+    let mut in_pool = vec![false; candidates.len()];
     for &idx in &eligible_indices {
         if idx < in_pool.len() {
             in_pool[idx] = true;
         }
     }
     for (idx, cand) in candidates.iter_mut().enumerate() {
-        let scored = idx < in_pool.len() && in_pool[idx];
-        if !scored {
+        if !in_pool[idx] {
             cand.joint_score += tail_bump;
         }
     }
@@ -446,6 +513,55 @@ mod tests {
             pool.iter().any(|&idx| list[idx].word == "去超市买水果"),
             "多笔后缀多样性保护应阻止单一错尾占满 12 槽，实际池={:?}",
             pool.iter().map(|&i| &list[i].word).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn multi_stroke_pool_allows_top_prefix_third_and_fourth_tail_words() {
+        // 模拟前 2 个主前缀各有 4 个尾词（目标词位于第 3、4 位），后续另有 9 个弱前缀各占 2 槽（共 18 条）：
+        // 20 槽打分池在保证前 6–8 个不同前缀广度的同时，必须允许主前缀的第 3/4 个尾词进入神经终审，不能被前 2 槽硬限踢出。
+        let mut list = Vec::new();
+        for (j, tail) in ["奥迪", "报废", "保底", "草莓"].iter().enumerate() {
+            list.push(cand(
+                &format!("我想吃{tail}"),
+                "wo'xiang'chi'cao'mei",
+                2.0,
+                -0.6 + j as f32 * 0.25,
+            ));
+        }
+        for (j, tail) in ["老是", "考试", "看似", "老师"].iter().enumerate() {
+            list.push(cand(
+                &format!("找我们{tail}"),
+                "zhao'wo'men'lao'shi",
+                2.0,
+                -0.4 + j as f32 * 0.25,
+            ));
+        }
+        for (i, pref) in [
+            "我想比", "我相比", "我想爱", "我想次", "小我们", "先我们", "先问", "小文", "站稳",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (j, tail) in ["老是", "考试"].iter().enumerate() {
+                list.push(cand(
+                    &format!("{pref}{tail}"),
+                    "weak'prefix",
+                    2.1,
+                    -0.35 + (i * 2 + j) as f32 * 0.03,
+                ));
+            }
+        }
+        list.sort_by(|a, b| a.joint_score.total_cmp(&b.joint_score));
+        let pool = select_neural_pool(&list, true, 20);
+        let picked_words: Vec<&str> = pool.iter().map(|&i| list[i].word.as_str()).collect();
+        assert!(
+            picked_words.contains(&"我想吃草莓"),
+            "主前缀第 4 尾词「我想吃草莓」必须进入 20 槽池: {picked_words:?}"
+        );
+        assert!(
+            picked_words.contains(&"找我们老师"),
+            "主前缀第 4 尾词「找我们老师」必须进入 20 槽池: {picked_words:?}"
         );
     }
 }

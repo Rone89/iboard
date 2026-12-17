@@ -1,5 +1,5 @@
 //! 九键滑行自适应层（项 2 + 项 3）：
-//! 1. **误滑防重复记忆（`NineKeyRejectedGlide`）**：用户取消或退格删空刚滑出的误判词后记录该词与读音，
+//! 1. **误滑防重复记忆（`NineKeyRejectedGlide`）**：用户取消或退格删空刚滑出的误判词后记录该词，无词时记录读音，
 //!    紧随其后的重滑自动对其降权，令次优词（如拒「第一」后「地址」、拒「保底」后「草莓」）直接升至首位；
 //!    成功选词上屏或切换输入框（`reset_commit_context`）时立即清空，绝不跨输入框污染。
 //! 2. **8 键分横竖屏拇指偏移校准与个人滑行词频（`NineKeyGlideCalibrator`）**：
@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use super::glide_lexicon::{collapsed_digits_eq, JointCandidateInput, JointNineKeyCandidate};
 
 use super::KEYPAD;
 use crate::pinyin::glide::GlidePosture;
@@ -119,11 +121,72 @@ impl NineKeyRejectedGlide {
             }
             self.words.push(word.to_owned());
         }
-        if !reading.is_empty() && !self.readings.iter().any(|r| r == reading) {
+        // 拒绝一个词并不代表拒绝所有同音词。仅有笔段读音时才按读音降权。
+        if word.is_empty() && !reading.is_empty() && !self.readings.iter().any(|r| r == reading) {
             if self.readings.len() >= MAX_REJECTED_ITEMS {
                 self.readings.remove(0);
             }
             self.readings.push(reading.to_owned());
+        }
+    }
+
+    /// 高频词在扣分后仍可能反复领跑。只在前三项找同轨迹的未拒候选，
+    /// 保留被拒词供点选，避免为了换词把残缺路径或模糊音顶到首位。
+    pub fn promote_unseen_alternative(&self, ranked: &mut [JointNineKeyCandidate]) {
+        if self.words.is_empty() || ranked.len() < 2 {
+            return;
+        }
+        let leader = &ranked[0];
+        if !self.words.contains(&leader.word) {
+            return;
+        }
+        let alternative = ranked.iter().take(3).position(|c| {
+            !c.fuzzy
+                && !self.words.contains(&c.word)
+                && !self.readings.contains(&c.canonical_pinyin)
+                && collapsed_digits_eq(&leader.digits, &c.digits)
+        });
+        if let Some(index) = alternative {
+            ranked[..=index].rotate_right(1);
+        }
+    }
+
+    /// 空上文重滑时只交换第二、三项。被拒词与前两项都是单字或同尾字时，
+    /// 让另一种同轨迹解释更靠前；被拒词仍可点选。
+    pub fn diversify_retry_choices(
+        &self,
+        ranked: &mut [JointNineKeyCandidate],
+        inputs: &[JointCandidateInput<'_>],
+    ) {
+        let [first, second, third, ..] = ranked else {
+            return;
+        };
+        if third.fuzzy
+            || self.words.contains(&third.word)
+            || self.readings.contains(&third.canonical_pinyin)
+            || !collapsed_digits_eq(&first.digits, &third.digits)
+        {
+            return;
+        }
+        let single_pair = !first.canonical_pinyin.contains('\'')
+            && !second.canonical_pinyin.contains('\'')
+            && third.canonical_pinyin.contains('\'');
+        let ending = first.word.chars().next_back();
+        let same_ending = second.word.chars().next_back() == ending
+            && third.word.chars().next_back() != ending;
+        let second_rejected = self.words.contains(&second.word);
+        if !second_rejected && !single_pair && !same_ending {
+            return;
+        }
+        // 拒绝记忆可能来自另一条轨迹，不能据此改动新输入的候选栏。
+        if inputs.iter().any(|item| {
+            self.words.iter().any(|w| w == item.word)
+                && collapsed_digits_eq(item.digits, &first.digits)
+                && (second_rejected
+                    || (single_pair && !item.canonical_pinyin.contains('\''))
+                    || (same_ending && item.word.chars().next_back() == ending))
+        }) {
+            ranked.swap(1, 2);
         }
     }
 
@@ -295,6 +358,21 @@ impl NineKeyOrientationCalibration {
             self.revert_ewma = self.revert_ewma.clamp(0.0, 1.0);
         }
     }
+}
+
+/// 仅保留最近一次上屏的滑行，用于核对宿主请求撤回的词。
+pub(super) struct CommittedGlide {
+    pub word: String,
+    pub reading: String,
+    pub undo: Option<Box<StrokeUndo>>,
+}
+
+/// 仅保存最近一次确认改动的姿态和词频，避免每次选词复制整个个人词表。
+pub(super) struct StrokeUndo {
+    posture: GlidePosture,
+    orientation: Option<NineKeyOrientationCalibration>,
+    previous_count: Option<u32>,
+    evicted: Option<(String, u32)>,
 }
 
 /// 九键 8 键分横竖屏拇指偏移、逐键方差、自适应 `LM_SCALE` 与个人滑行词频表。
@@ -483,68 +561,99 @@ impl NineKeyGlideCalibrator {
         (((count as f32) + 1.0).ln() * LEARNED_WORD_BONUS_SCALE).min(LEARNED_WORD_BONUS_MAX)
     }
 
-    /// 记录一次确认选词的轨迹对齐与个人词频，返回是否产生状态变更。
+    fn portrait(&self) -> NineKeyOrientationCalibration {
+        NineKeyOrientationCalibration {
+            key_offsets: self.key_offsets,
+            key_counts: self.key_counts,
+            key_variances: self.key_variances,
+            global_offset: self.global_offset,
+            total_observations: self.total_observations,
+            lm_scale: self.lm_scale,
+            revert_ewma: self.revert_ewma,
+        }
+    }
+
+    fn restore_portrait(&mut self, bucket: NineKeyOrientationCalibration) {
+        self.key_offsets = bucket.key_offsets;
+        self.key_counts = bucket.key_counts;
+        self.key_variances = bucket.key_variances;
+        self.global_offset = bucket.global_offset;
+        self.total_observations = bucket.total_observations;
+        self.lm_scale = bucket.lm_scale;
+        self.revert_ewma = bucket.revert_ewma;
+    }
+
+    /// 确认一笔滑行，返回仅在当前会话内有效的撤回记录。
     pub fn observe_confirmed_stroke(
         &mut self,
         stroke: &ActiveNineKeyGlideStroke,
         selected_word: &str,
         canonical_pinyin: &str,
-    ) -> bool {
-        let mut changed = false;
+    ) -> Option<StrokeUndo> {
+        let posture = stroke.posture;
+        let orientation = if posture == GlidePosture::Portrait {
+            Some(self.portrait())
+        } else {
+            self.extra_bucket(posture).cloned()
+        };
+        let mut updated = false;
         if let Some(keys) = canonical_pinyin_to_collapsed_keys(canonical_pinyin) {
             if let Some(aligned) =
                 align_collapsed_keys_to_samples(&keys, &stroke.sample_points, &stroke.raw_centers)
             {
-                let updated = if let Some(bucket) = self.extra_bucket_mut(stroke.posture) {
-                    bucket.observe_alignment(&aligned, &stroke.raw_centers)
-                } else {
-                    let mut bucket = NineKeyOrientationCalibration {
-                        key_offsets: self.key_offsets,
-                        key_counts: self.key_counts,
-                        key_variances: self.key_variances,
-                        global_offset: self.global_offset,
-                        total_observations: self.total_observations,
-                        lm_scale: self.lm_scale,
-                        revert_ewma: self.revert_ewma,
-                    };
-                    let ok = bucket.observe_alignment(&aligned, &stroke.raw_centers);
-                    if ok {
-                        self.key_offsets = bucket.key_offsets;
-                        self.key_counts = bucket.key_counts;
-                        self.key_variances = bucket.key_variances;
-                        self.global_offset = bucket.global_offset;
-                        self.total_observations = bucket.total_observations;
-                    }
-                    ok
-                };
+                let mut bucket = orientation.clone().unwrap_or_default();
+                updated = bucket.observe_alignment(&aligned, &stroke.raw_centers);
                 if updated {
-                    changed = true;
+                    if let Some(dest) = self.extra_bucket_mut(posture) {
+                        *dest = bucket;
+                    } else {
+                        self.restore_portrait(bucket);
+                    }
                 }
             }
         }
+        let mut evicted = None;
+        let previous_count = self.word_counts.get(selected_word).copied();
         if !selected_word.is_empty() && !selected_word.is_ascii() {
-            let entry = self
-                .word_counts
-                .entry(selected_word.to_owned())
-                .or_insert(0);
-            *entry = entry.saturating_add(1);
+            let count = previous_count.unwrap_or(0).saturating_add(1);
+            self.word_counts.insert(selected_word.to_owned(), count);
             if self.word_counts.len() > MAX_LEARNED_WORDS {
-                if let Some(min_key) = self
-                    .word_counts
-                    .iter()
-                    .min_by_key(|&(_, &c)| c)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.word_counts.remove(&min_key);
+                if let Some(key) = self.word_counts.iter().min_by_key(|&(_, &c)| c).map(|(k, _)| k.clone()) {
+                    evicted = self.word_counts.remove_entry(&key);
                 }
             }
-            changed = true;
+            updated = true;
         }
-        self.observe_outcome_for_posture(stroke.posture, false);
-        if changed {
-            self.dirty_updates = self.dirty_updates.saturating_add(1);
+        if !updated {
+            return None;
         }
-        changed
+        self.observe_outcome_for_posture(posture, false);
+        self.dirty_updates = self.dirty_updates.saturating_add(1);
+        Some(StrokeUndo { posture, orientation, previous_count, evicted })
+    }
+
+    pub fn undo_confirmed_stroke(&mut self, word: &str, undo: StrokeUndo, path: &Path) {
+        match undo.posture {
+            GlidePosture::Portrait => self.restore_portrait(undo.orientation.unwrap_or_default()),
+            GlidePosture::Landscape => self.landscape = undo.orientation.map(Box::new),
+            GlidePosture::OneHandedLeft => self.one_handed_left = undo.orientation.map(Box::new),
+            GlidePosture::OneHandedRight => self.one_handed_right = undo.orientation.map(Box::new),
+        }
+        if let Some((key, count)) = undo.evicted {
+            self.word_counts.insert(key, count);
+        }
+        if let Some(count) = undo.previous_count {
+            self.word_counts.insert(word.to_owned(), count);
+        } else {
+            self.word_counts.remove(word);
+        }
+        // 如果确认恰好触发了批量写入，立即修正磁盘；否则只需抵消本笔脏计数。
+        if self.dirty_updates == 0 {
+            self.dirty_updates = 1;
+            self.save_if_dirty(path);
+        } else {
+            self.dirty_updates -= 1;
+        }
     }
 
     /// 返回当前姿态下的自适应 `LM_SCALE`（兼容既有调用）。
@@ -600,21 +709,9 @@ impl NineKeyGlideCalibrator {
     }
 
     fn sanitize(&mut self) {
-        let mut bucket = NineKeyOrientationCalibration {
-            key_offsets: self.key_offsets,
-            key_counts: self.key_counts,
-            key_variances: self.key_variances,
-            global_offset: self.global_offset,
-            total_observations: self.total_observations,
-            lm_scale: self.lm_scale,
-            revert_ewma: self.revert_ewma,
-        };
+        let mut bucket = self.portrait();
         bucket.sanitize();
-        self.key_offsets = bucket.key_offsets;
-        self.key_variances = bucket.key_variances;
-        self.global_offset = bucket.global_offset;
-        self.lm_scale = bucket.lm_scale;
-        self.revert_ewma = bucket.revert_ewma;
+        self.restore_portrait(bucket);
         if let Some(l) = self.landscape.as_deref_mut() {
             l.sanitize();
         }
@@ -703,6 +800,7 @@ pub(super) fn align_collapsed_keys_to_samples(
 
 #[cfg(test)]
 mod tests {
+    use crate::nine_key::glide::tests::{nine_key_keyboard, stroke_digits, test_session};
     use super::*;
 
     fn standard_nine_key_centers() -> [(f32, f32); 8] {
@@ -716,6 +814,66 @@ mod tests {
             (1.5, 2.5), // 8
             (2.5, 2.5), // 9
         ]
+    }
+
+    #[test]
+    fn undo_glide_restores_personal_bonus_after_flush_and_mismatch() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+             INSERT INTO tbl_2_d VALUES('di''yi','dy','第一',2500000),('di''zhi','dz','地址',600000);",
+        );
+        let s = &mut harness.session;
+        s.learning = true;
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "3494");
+        let path = s.paths.user("nine_key_glide_calibration.json");
+        let mut previous = 0.0;
+        for index in 0..4 {
+            assert!(s.glide(&kb, &stroke).handled);
+            previous = s.glide_calibrator.as_ref().unwrap().word_bonus("地址");
+            let pos = s.snapshot().candidates.iter().position(|c| c.word.as_str() == "地址").unwrap();
+            assert_eq!(s.select(pos).commit.as_deref(), Some("地址"));
+            if index == 0 {
+                assert_eq!(previous, 0.0);
+            }
+        }
+        let learned = NineKeyGlideCalibrator::load_or_default(&path).word_bonus("地址");
+        assert!(learned > previous);
+        assert!(!s.undo_last_learning("第一"));
+        assert_eq!(s.glide_calibrator.as_ref().unwrap().word_bonus("地址"), learned);
+        assert!(s.undo_last_learning("地址"));
+        assert_eq!(s.glide_calibrator.as_ref().unwrap().word_bonus("地址"), previous);
+        assert_eq!(NineKeyGlideCalibrator::load_or_default(&path).word_bonus("地址"), previous);
+        assert!(!s.rejected_glide.is_empty());
+        assert!(!s.undo_last_learning("地址"));
+    }
+
+    #[test]
+    fn undo_restores_evicted_word_and_orientation_without_writing_unflushed_changes() {
+        let mut cal = NineKeyGlideCalibrator::default();
+        for i in 0..MAX_LEARNED_WORDS {
+            cal.word_counts.insert(format!("测试{i}"), 1);
+        }
+        let before = cal.word_counts.clone();
+        let raw = standard_nine_key_centers();
+        let stroke = ActiveNineKeyGlideStroke {
+            raw_centers: raw,
+            sample_points: vec![raw[1], raw[2], raw[7], raw[2]],
+            posture: GlidePosture::Landscape,
+            top_word: "地址".to_owned(),
+            top_reading: "di'zhi".to_owned(),
+            digits_offset: 0,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.json");
+        let undo = cal.observe_confirmed_stroke(&stroke, "地址", "di'zhi").unwrap();
+        assert!(cal.landscape.is_some());
+        assert!(undo.evicted.is_some());
+        cal.undo_confirmed_stroke("地址", undo, &path);
+        assert_eq!(cal.word_counts, before);
+        assert!(cal.landscape.is_none());
+        assert_eq!(cal.dirty_updates, 0);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -736,7 +894,7 @@ mod tests {
             digits_offset: 0,
         };
         for _ in 0..8 {
-            assert!(cal.observe_confirmed_stroke(&stroke, "地址", "di'zhi"));
+            assert!(cal.observe_confirmed_stroke(&stroke, "地址", "di'zhi").is_some());
         }
         let (ox, oy) = cal.effective_offset_for(1, false);
         assert!(ox > 0.10 && ox <= MAX_EFFECTIVE_OFFSET, "ox={ox}");
@@ -790,12 +948,135 @@ mod tests {
         assert_eq!(loaded.word_bonus("草莓"), cal.word_bonus("草莓"));
     }
 
+    fn candidate(word: &str, reading: &str, digits: &str, fuzzy: bool) -> JointNineKeyCandidate {
+        JointNineKeyCandidate {
+            word: word.to_owned(),
+            canonical_pinyin: reading.to_owned(),
+            digits: digits.to_owned(),
+            weight: 100_000,
+            geom_cost: 0.0,
+            joint_score: 0.0,
+            fuzzy,
+        }
+    }
+
+    #[test]
+    fn retry_diversity_requires_same_path_and_keeps_leader() {
+        let mut ranked = [
+            candidate("秒", "miao", "6426", false),
+            candidate("面", "mian", "6426", false),
+            candidate("你好", "ni'hao", "64426", false),
+        ];
+        let mut rejected = NineKeyRejectedGlide::default();
+        let mut inputs = [JointCandidateInput {
+            word: "年",
+            canonical_pinyin: "nian",
+            digits: "6426",
+            weight: 100_000,
+            geom_cost: 0.0,
+        }];
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "面");
+        rejected.record("年", "nian");
+        inputs[0].digits = "642";
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "面");
+        inputs[0].digits = "6426";
+        ranked[2].fuzzy = true;
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "面");
+        ranked[2].fuzzy = false;
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked.each_ref().map(|c| c.word.as_str()), ["秒", "你好", "面"]);
+    }
+
+    #[test]
+    fn retry_diversity_checks_rejected_suffix_and_does_not_restore_rejected_words() {
+        let mut ranked = [
+            candidate("站上", "zhan'shang", "942674264", false),
+            candidate("献上", "xian'shang", "942674264", false),
+            candidate("招商", "zhao'shang", "942674264", false),
+        ];
+        let mut rejected = NineKeyRejectedGlide::default();
+        let mut inputs = [JointCandidateInput {
+            word: "展商",
+            canonical_pinyin: "zhan'shang",
+            digits: "942674264",
+            weight: 100_000,
+            geom_cost: 0.0,
+        }];
+        rejected.record("展商", "zhan'shang");
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "献上");
+        inputs[0].word = "线上";
+        inputs[0].canonical_pinyin = "xian'shang";
+        rejected.record("线上", "xian'shang");
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "招商");
+        ranked.swap(1, 2);
+        rejected.record("招商", "zhao'shang");
+        rejected.diversify_retry_choices(&mut ranked, &inputs);
+        assert_eq!(ranked[1].word, "献上");
+    }
+
+    #[test]
+    fn retry_only_promotes_unseen_exact_path_and_keeps_other_candidates_in_order() {
+        let mut ranked = [
+            candidate("第一", "di'yi", "3494", false),
+            candidate("低", "di", "34", false),
+            candidate("敌意", "di'yi", "3494", false),
+            candidate("地质", "di'zhi", "34944", true),
+            candidate("地址", "di'zhi", "34944", false),
+        ];
+        let mut rejected = NineKeyRejectedGlide::default();
+        rejected.record("敌意", "di'yi");
+        rejected.promote_unseen_alternative(&mut ranked);
+        assert_eq!(ranked[0].word, "第一");
+        rejected.record("第一", "di'yi");
+        rejected.promote_unseen_alternative(&mut ranked);
+        assert_eq!(ranked[0].word, "第一");
+        ranked.swap(2, 3);
+        rejected.promote_unseen_alternative(&mut ranked);
+        assert_eq!(ranked[0].word, "第一");
+        ranked.swap(2, 4);
+        rejected.promote_unseen_alternative(&mut ranked);
+        assert_eq!(
+            ranked.each_ref().map(|c| c.word.as_str()),
+            ["地址", "第一", "低", "敌意", "地质"]
+        );
+        ranked[..3].rotate_left(1);
+        rejected.record("", "di'zhi");
+        rejected.promote_unseen_alternative(&mut ranked);
+        assert_eq!(ranked[0].word, "第一");
+    }
+
+    #[test]
+    fn retry_keeps_homophones_until_individually_rejected() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_2_d(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_d VALUES('di''yi','dy','第一',2500000),\
+             ('di''yi','dy','敌意',1800000),('di''zhi','dz','地址',600000);",
+        );
+        let s = &mut harness.session;
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "3494");
+        for expected in ["第一", "敌意", "地址"] {
+            assert!(s.glide(&kb, &stroke).handled);
+            assert_eq!(s.snapshot().candidates[0].word.as_str(), expected);
+            s.command(crate::types::Command::Cancel);
+        }
+    }
+
     #[test]
     fn rejected_glide_records_dedupes_caps_and_clears() {
         let mut rej = NineKeyRejectedGlide::default();
         rej.record("第一", "di'yi");
         rej.record("第一", "di'yi");
         assert_eq!(rej.words.len(), 1);
+        assert!(rej.readings.is_empty());
+        rej.record("", "di'yi");
+        rej.record("", "di'yi");
+        assert_eq!(rej.readings, ["di'yi"]);
         for i in 0..10 {
             rej.record(&format!("词{i}"), &format!("ci{i}"));
         }
