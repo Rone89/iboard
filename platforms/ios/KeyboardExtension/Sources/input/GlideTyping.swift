@@ -465,6 +465,36 @@ enum GlideTyping {
     return (dx >= guardedHorizontal && dx >= dy * 0.85) || dy >= rect.height * 1.45
   }
 
+  /// 九键短滑可能直到抬手才到达邻键中心。仅补判已有连续移动证据的快滑，
+  /// 禁止键缝起手、贴边结束、折返或只有按下和抬手两个点的触摸。
+  static func startsNineKeyAtLift(
+    downKey: Int, samples: [Sample], frames: [CGRect], pathLength: CGFloat,
+    rapidTyping: Bool, startedInGap: Bool, timeSinceLastTap: TimeInterval?,
+    curve: StartThresholdCurve
+  ) -> Bool {
+    guard !startedInGap, samples.count >= 3, isNineKeyFrames(frames),
+          frames.indices.contains(downKey), let first = samples.first, let last = samples.last,
+          (14...100).contains(last.milliseconds), frames[downKey].contains(CGPoint(x: first.x, y: first.y))
+    else { return false }
+    let down = CGPoint(x: first.x, y: first.y)
+    let end = CGPoint(x: last.x, y: last.y)
+    guard let target = keyIndex(at: end, in: frames), frames[target] != frames[downKey] else { return false }
+    let rect = frames[target]
+    let span = min(rect.width, rect.height)
+    let distance = hypot(end.x - down.x, end.y - down.y)
+    let elapsed = last.milliseconds / 1000
+    guard rect.insetBy(dx: rect.width * 0.25, dy: rect.height * 0.25).contains(end),
+          distance >= span * 0.85, pathLength <= distance * 1.2,
+          samples.dropFirst().dropLast().contains(where: {
+            $0.milliseconds > 0 && $0.milliseconds < last.milliseconds
+              && hypot($0.x - end.x, $0.y - end.y) <= distance * 0.65
+          }) else { return false }
+    return startsGlide(
+      downKey: downKey, down: down, current: end, frames: frames,
+      rapidTyping: rapidTyping, velocity: distance / CGFloat(elapsed),
+      timeSinceLastTap: timeSinceLastTap, elapsedSinceDown: elapsed, thresholdCurve: curve)
+  }
+
   /// 抬手前的超短误滑兜底：过滤极短瞬时蹭键，不提交给滑行解码器。
   /// - 26 键：总时长 < 65ms、起止净位移 < 0.85 倍键宽且累计路径 < 1.15 倍键宽；
   /// - 九键（保守阈值，绝不拦正常 `7→4` 56pt 快速竖滑）：总时长 < 55ms、净位移 < 0.55 倍键短边（~27pt）且累计路径 < 0.72 倍键短边（~35pt）。
@@ -719,6 +749,15 @@ enum GlideTyping {
     samples.append(sample)
   }
 
+  /// 每笔预览只保存一份布局。分号、姿态、轨迹和候选等动态字段仍由每次请求单独编码。
+  final class RequestLayoutCache {
+    fileprivate var entry: (frames: [CGRect], prefix: String)?
+
+    func clear() {
+      entry = nil
+    }
+  }
+
   /// `msime_client_glide` 的请求 JSON：`keys` 是 a..z 各键的中心，`key_width`/`key_height` 是一个字母键的大小（取二十六个键里最小的宽和高），`points` 是至多 `pointLimit` 个 `[x, y, ms]`；
   /// 可选附带 `readings` / `reading_scores`（外部滑行引擎预解出的纯小写拼音候选与真实分数）、`preview`（只读实时预览快速档）、`english_only`（纯英文独立滑行）、`semicolon`（微软双拼第 27 键 `;` 中心）及 `landscape`（横竖屏姿态分桶校准）。
   static func request(
@@ -731,29 +770,35 @@ enum GlideTyping {
     englishOnly: Bool = false,
     semicolon: CGRect? = nil,
     landscape: Bool = false,
-    posture: KeyboardPosture? = nil
+    posture: KeyboardPosture? = nil,
+    layoutCache: RequestLayoutCache? = nil
   ) -> Data? {
     guard frames.count == letters.count, samples.count >= 2,
-          frames.allSatisfy({ !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite }),
-          samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.milliseconds.isFinite }),
-          let width = frames.map(\.width).min(), let height = frames.map(\.height).min(),
-          width > 0, height > 0 else { return nil }
+          samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.milliseconds.isFinite }) else { return nil }
     let encodedSamples = downsampled(samples)
     var payload = String()
     payload.reserveCapacity(512 + encodedSamples.count * 20)
-    payload.append("{\"keys\":[")
-    for (index, frame) in frames.enumerated() {
-      if index > 0 { payload.append(",") }
-      payload.append("[")
-      appendRoundedTenth(frame.midX, to: &payload)
-      payload.append(",")
-      appendRoundedTenth(frame.midY, to: &payload)
-      payload.append("]")
+    if let entry = layoutCache?.entry, entry.frames == frames {
+      payload.append(entry.prefix)
+    } else {
+      guard frames.allSatisfy({ !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite }),
+            let width = frames.map(\.width).min(), let height = frames.map(\.height).min(),
+            width > 0, height > 0 else { return nil }
+      payload.append("{\"keys\":[")
+      for (index, frame) in frames.enumerated() {
+        if index > 0 { payload.append(",") }
+        payload.append("[")
+        appendRoundedTenth(frame.midX, to: &payload)
+        payload.append(",")
+        appendRoundedTenth(frame.midY, to: &payload)
+        payload.append("]")
+      }
+      payload.append("],\"key_width\":")
+      appendRoundedTenth(width, to: &payload)
+      payload.append(",\"key_height\":")
+      appendRoundedTenth(height, to: &payload)
+      layoutCache?.entry = (frames, payload)
     }
-    payload.append("],\"key_width\":")
-    appendRoundedTenth(width, to: &payload)
-    payload.append(",\"key_height\":")
-    appendRoundedTenth(height, to: &payload)
     payload.append(",\"points\":[")
     for (index, sample) in encodedSamples.enumerated() {
       if index > 0 { payload.append(",") }

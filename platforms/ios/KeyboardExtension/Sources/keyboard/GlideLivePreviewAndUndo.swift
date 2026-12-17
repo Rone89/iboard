@@ -114,12 +114,26 @@ struct GlideLivePreviewCoalescer {
     let pathLength: CGFloat?
   }
 
+  /// 单笔滑行预览调度匿名计数（零用户输入内容，仅内存统计）。
+  struct Metrics: Equatable {
+    var requestsReceived = 0
+    var decodesStarted = 0
+    var coalescedOverwrites = 0
+    var staleDrops = 0
+    var firstPreviewLatencyMs: Double?
+    var primaryCandidateFlips = 0
+  }
+
   private(set) var generation: UInt64 = 0
   private(set) var inFlight = false
   private(set) var lastDecodeStartTime: TimeInterval = -.infinity
   private(set) var lastDecodeDuration: TimeInterval = 0
   private(set) var lastDecodedPoint: CGPoint?
+  let layoutCache = GlideTyping.RequestLayoutCache()
   private(set) var pending: PendingStroke?
+  private(set) var metrics = Metrics()
+  private var gestureStartedAt: TimeInterval?
+  private var lastRenderedPrimary: String?
 
   /// 新手势开始或旧手势结束/取消时重置在途态、递增代次并丢弃所有未发轨迹。
   mutating func reset() {
@@ -128,7 +142,11 @@ struct GlideLivePreviewCoalescer {
     lastDecodeStartTime = -.infinity
     lastDecodeDuration = 0
     lastDecodedPoint = nil
+    layoutCache.clear()
     pending = nil
+    metrics = Metrics()
+    gestureStartedAt = nil
+    lastRenderedPrimary = nil
   }
 
   /// 收到新一帧移动轨迹时判断是否立即发出一轮预览：
@@ -141,7 +159,14 @@ struct GlideLivePreviewCoalescer {
     now: TimeInterval
   ) -> Bool {
     guard let last = samples.last else { return false }
+    metrics.requestsReceived += 1
+    if gestureStartedAt == nil {
+      gestureStartedAt = now
+    }
     if inFlight {
+      if pending != nil {
+        metrics.coalescedOverwrites += 1
+      }
       pending = PendingStroke(samples: samples, frames: frames, pathLength: pathLength)
       return false
     }
@@ -167,10 +192,29 @@ struct GlideLivePreviewCoalescer {
       return false
     }
     inFlight = true
+    metrics.decodesStarted += 1
     lastDecodeStartTime = now
     lastDecodedPoint = lastPoint
     pending = nil
     return true
+  }
+
+  /// 记录一次因跨代次或切框被丢弃的过期预览回调。
+  mutating func noteStaleDrop() {
+    metrics.staleDrops += 1
+  }
+
+  /// 记录预览实际交付渲染的首帧延迟与首选词跳变次数。
+  mutating func notePreviewRendered(primary: String?, now: TimeInterval) {
+    if metrics.firstPreviewLatencyMs == nil, let started = gestureStartedAt {
+      metrics.firstPreviewLatencyMs = max(0, (now - started) * 1_000)
+    }
+    if let primary, !primary.isEmpty {
+      if let previous = lastRenderedPrimary, previous != primary {
+        metrics.primaryCandidateFlips += 1
+      }
+      lastRenderedPrimary = primary
+    }
   }
 
   /// 一轮异步预览返回后记录耗时并释放 `inFlight`；若期间有更新轨迹到达且仍属当前代次，取出最新一帧供调用方补刷。
@@ -229,11 +273,11 @@ struct GlideUndoTracker: Equatable {
   }
 
   /// 紧接着的一次 ⌫ 校验文档身份与光标前后缀：匹配则消费并返回整词文本，否则清空并返回 `nil`。
-  mutating func consumeCommittedUndo(beforeCursor: String?, document: UUID?) -> String? {
+  mutating func consumeCommittedUndo(beforeCursor: @autoclosure () -> String?, document: UUID?) -> String? {
     guard let last = lastCommittedGlide else { return nil }
     lastCommittedGlide = nil
     guard last.document == document,
-          let beforeCursor,
+          let beforeCursor = beforeCursor(),
           beforeCursor.hasSuffix(last.text) else {
       return nil
     }

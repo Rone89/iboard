@@ -222,6 +222,7 @@ final class GlideStartReplayTests: XCTestCase {
     XCTAssertEqual(touch.events[1].milliseconds, 8.33, accuracy: 0.0001)
     XCTAssertFalse(touch.events[1].allowVertical)
     XCTAssertEqual(touch.began, 1)
+    XCTAssertEqual(touch.beganKind, .move)
     XCTAssertEqual(touch.outcome, .glide)
     XCTAssertEqual(touch.end?.milliseconds, 120)
     XCTAssertEqual(touch.path, 63.5)
@@ -252,6 +253,79 @@ final class GlideStartReplayTests: XCTestCase {
     var booleanWhereANumberBelongs = valid
     booleanWhereANumberBelongs["path"] = true
     XCTAssertThrowsError(try GlideStartReplay.decode(booleanWhereANumberBelongs))
+  }
+
+  func testNineKeyLiftDecisionDistinguishesLiftFromMoveAndMarksIncompleteAsUndecidable() throws {
+    let rects = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+      let x = CGFloat((digit - 1) % 3) * 86
+      let y = CGFloat((digit - 1) / 3) * 56
+      return (digit, CGRect(x: x, y: y, width: 80, height: 49))
+    })
+    let nkFrames = GlideTyping.nineKeyFrames(from: rects)
+    let key7 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 7)!
+    let key4 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 4)!
+    let p7 = CGPoint(x: nkFrames[key7].midX, y: nkFrames[key7].midY)
+    let p4 = CGPoint(x: nkFrames[key4].midX, y: nkFrames[key4].midY)
+    // 中间点留在 7 键内（不触发移动起滑，距终点 32pt <= 0.65*56），抬手直接落在 4 键中心：走九键抬手补判。
+    let midInside7 = CGPoint(x: p7.x, y: p7.y - 24)
+    let events = [
+      Event(point: p7, milliseconds: 0, allowVertical: true),
+      Event(point: midInside7, milliseconds: 20, allowVertical: true),
+    ]
+    let end = Event(point: p4, milliseconds: 40, allowVertical: true)
+    let touch = GlideStartReplay.Touch(
+      curve: .smoothDecay,
+      downKey: key7,
+      down: p7,
+      sinceTap: nil,
+      rapidTyping: false,
+      startedInGap: false,
+      frames: nkFrames,
+      semicolon: nil,
+      events: events,
+      began: nil,
+      beganKind: .lift,
+      liftAllowVertical: true,
+      liftHostReady: true,
+      outcome: .glide,
+      end: end,
+      path: hypot(p4.x - p7.x, p4.y - p7.y),
+      truncated: false
+    )
+    if case .lift(let start) = GlideStartReplay.decision(of: touch, curve: .smoothDecay) {
+      XCTAssertEqual(start.milliseconds, 40, accuracy: 0.01)
+    } else {
+      XCTFail("应判定为九键抬手补判起滑")
+    }
+    XCTAssertTrue(GlideStartReplay.isFaithful(touch))
+    XCTAssertEqual(GlideStartReplay.fate(of: touch, curve: .smoothDecay), .glide)
+
+    // 缺少宿主状态时标为不可判定。
+    var missingHost = touch
+    missingHost.liftHostReady = nil
+    if case .undecidable = GlideStartReplay.decision(of: missingHost, curve: .smoothDecay) {} else {
+      XCTFail("缺宿主状态时应不可判定")
+    }
+    XCTAssertEqual(GlideStartReplay.fate(of: missingHost, curve: .smoothDecay), .undecidable)
+
+    // 缺少中间移动采样时标为不可判定。
+    var noIntermediate = touch
+    noIntermediate.events = [events[0]]
+    if case .undecidable = GlideStartReplay.decision(of: noIntermediate, curve: .smoothDecay) {} else {
+      XCTFail("缺中间采样时应不可判定")
+    }
+
+    // 移动事件被截断时标为不可判定。
+    var truncated = touch
+    truncated.truncated = true
+    if case .undecidable = GlideStartReplay.decision(of: truncated, curve: .smoothDecay) {} else {
+      XCTFail("被截断记录应不可判定")
+    }
+
+    // 宿主不允许纵滑或未就绪时不起滑。
+    var disallowed = touch
+    disallowed.liftAllowVertical = false
+    XCTAssertEqual(GlideStartReplay.decision(of: disallowed, curve: .smoothDecay), .neverStarted)
   }
 
   private var g: CGPoint { center("g") }

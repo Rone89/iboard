@@ -117,6 +117,24 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
     XCTAssertFalse(coalescer.inFlight)
     XCTAssertEqual(trailing?.samples.count, latestStroke.count)
     XCTAssertEqual(coalescer.lastDecodeDuration, 0.040, accuracy: 0.0001)
+    XCTAssertEqual(coalescer.metrics.requestsReceived, 3)
+    XCTAssertEqual(coalescer.metrics.decodesStarted, 1)
+    XCTAssertEqual(coalescer.metrics.coalescedOverwrites, 1)
+
+    coalescer.notePreviewRendered(primary: "你", now: 1.045)
+    coalescer.notePreviewRendered(primary: "你好", now: 1.080)
+    XCTAssertEqual(try XCTUnwrap(coalescer.metrics.firstPreviewLatencyMs), 45, accuracy: 0.1)
+    XCTAssertEqual(coalescer.metrics.primaryCandidateFlips, 1)
+
+    // 抬手 `reset()` 必须清除待发轨迹与计数，并拒绝跨代次过期回调。
+    XCTAssertTrue(coalescer.submitOrCoalesce(samples: latestStroke, frames: frames, pathLength: nil, now: 1.120))
+    XCTAssertFalse(coalescer.submitOrCoalesce(samples: midStroke, frames: frames, pathLength: nil, now: 1.130))
+    let staleGen = coalescer.generation
+    coalescer.reset()
+    XCTAssertNil(coalescer.pending)
+    XCTAssertNil(coalescer.finishInFlight(generation: staleGen, now: 1.150))
+    coalescer.noteStaleDrop()
+    XCTAssertEqual(coalescer.metrics.staleDrops, 1)
 
     // 抬手或新手势调用 `reset()` 后，旧代次回调必须返回 nil 且不改状态。
     XCTAssertTrue(coalescer.submitOrCoalesce(samples: latestStroke, frames: frames, pathLength: nil, now: 1.130))
@@ -433,17 +451,23 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
 
     // 1. 滑行出组字后轻点 ⌫：默认逐字母回删（nihao -> niha -> nih），不再一次清空整段滑行组字。
     glide.onEnded(Self.stroke("nihao", in: frames), frames)
-    XCTAssertEqual(document.markedText.replacingOccurrences(of: "'", with: ""), "nihao")
+    // 中文全拼的未确认读音显示在顶栏，宿主输入框在选词前应保持原样。
+    let preedit = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "preeditButton" })
+    XCTAssertEqual(preedit.accessibilityValue?.filter(\.isLetter), "nihao")
+    XCTAssertEqual(document.markedText, "")
     delete.sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.markedText.replacingOccurrences(of: "'", with: ""), "niha", "滑后轻点一次退格应逐字母删掉末尾 o")
+    XCTAssertEqual(preedit.accessibilityValue?.filter(\.isLetter), "niha", "滑后轻点一次退格应逐字母删掉末尾 o")
     delete.sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.markedText.replacingOccurrences(of: "'", with: ""), "nih", "再次退格继续逐字母删掉 a")
+    XCTAssertEqual(preedit.accessibilityValue?.filter(\.isLetter), "nih", "再次退格继续逐字母删掉 a")
+    XCTAssertEqual(document.markedText, "")
     XCTAssertEqual(document.text, "前言")
 
-    // 清空残余组字。
-    while !document.markedText.isEmpty {
+    // 只清掉剩余三个字母，不能删除已上屏的前文。
+    for _ in 0..<3 {
       delete.sendActions(for: .touchUpInside)
     }
+    XCTAssertFalse(controller.hasComposition)
+    XCTAssertEqual(document.text, "前言")
 
     // 2. 再次滑行并用空格上屏多字词后轻点 ⌫：逐字删除末尾一个汉字，不再整词一键撤回。
     glide.onEnded(Self.stroke("nihao", in: frames), frames)

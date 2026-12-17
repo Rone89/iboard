@@ -22,6 +22,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   var startThresholdCurve: GlideTyping.StartThresholdCurve = .discrete
   /// 按下键是否已触发角标符号或长按弹窗；一旦触发立即放弃滑行判定，避免横移拖选时误抢手势。
   var shouldAbortBeforeStarting: @MainActor (Int) -> Bool = { _ in false }
+  /// 手指锁定到字母键或九键数字键时调用，供控制器在按下瞬间捕获编辑器与布局归属。
+  var onTouchDown: @MainActor () -> Void = {}
+  /// 即将进入起滑或抬手补判前校验归属与宿主状态是否仍与按下时一致。
+  var canBeginFromDown: @MainActor () -> Bool = { true }
+  var onReset: @MainActor () -> Void = {}
   var onBegan: @MainActor () -> Void = {}
   /// 滑行开始后每次移动都带着到目前为止的全部采样，用来画轨迹。
   var onMoved: @MainActor ([GlideTyping.Sample]) -> Void = { _ in }
@@ -159,6 +164,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         semicolon: semicolon
       )
     }
+    onTouchDown()
   }
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -213,7 +219,12 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
                                  thresholdCurve: startThresholdCurve,
                                  moveOrigin: moveOrigin,
                                  elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime) {
-        touchRecord?.markBegan()
+        guard canBeginFromDown() else {
+          finishTouchRecord("aborted")
+          state = .failed
+          return
+        }
+        touchRecord?.markBegan(kind: .move)
         state = .began
         unfinished = true
         onBegan()
@@ -225,12 +236,46 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
     super.touchesEnded(touches, with: event)
     guard let touch = tracked, touches.contains(touch) else { return }
-    guard isGliding else {
-      finishTouchRecord("tap", touch: touch, view: view)
-      state = .failed
-      return
+    if !isGliding {
+      guard state == .possible, let view, samples.count >= 2, !startedInGap,
+            GlideTyping.isNineKeyFrames(frames), isArmed(), !shouldAbortBeforeStarting(downKey),
+            keyFrames() == frames else {
+        touchRecord?.liftHostReady = false
+        finishTouchRecord("tap", touch: touch, view: view)
+        state = .failed
+        return
+      }
+      guard canBeginFromDown() else {
+        touchRecord?.liftHostReady = false
+        finishTouchRecord("aborted", touch: touch, view: view)
+        state = .failed
+        return
+      }
+      record(touch, in: view)
+      let end = touch.location(in: view)
+      let allowVerticalAtLift = allowsVerticalGlide(downKey, downLocation, end)
+      touchRecord?.liftHostReady = true
+      touchRecord?.liftAllowVertical = allowVerticalAtLift
+      guard allowVerticalAtLift,
+            GlideTyping.startsNineKeyAtLift(
+              downKey: downKey, samples: samples, frames: frames, pathLength: cumulativePathLength,
+              rapidTyping: rapidTypingAtDown, startedInGap: startedInGap,
+              timeSinceLastTap: timeSinceLastTapAtDown, curve: startThresholdCurve)
+      else {
+        finishTouchRecord("tap", touch: touch, view: view)
+        state = .failed
+        return
+      }
+      // 补判成功也要撤销按键并绑定按下时已核验的编辑器，不把末点伪装成移动帧。
+      touchRecord?.markBegan(kind: .lift)
+      state = .began
+      guard isGliding else { return }
+      unfinished = true
+      onBegan()
+      guard isGliding else { return }
+    } else if let view {
+      record(touch, in: view)
     }
-    if let view { record(touch, in: view) }
     if GlideTyping.isAccidentalShortSlip(samples: samples, frames: frames, pathLength: cumulativePathLength) {
       finishTouchRecord("short_slip", touch: touch, view: view)
       onDropped("short_slip", samples, frames, cumulativePathLength)
@@ -277,6 +322,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     samples = []
     predictedPoints = []
     cumulativePathLength = 0
+    onReset()
   }
 
   /// 把这一笔的触摸记录写出去；没在录时什么都不做。`touch` 是抬手或被取消时的那个触摸，带上它才记得到终点和全程路径。

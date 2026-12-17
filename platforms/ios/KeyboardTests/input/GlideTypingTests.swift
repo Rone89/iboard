@@ -68,6 +68,53 @@ final class GlideTypingTests: XCTestCase {
 
   // MARK: - 判定
 
+  func testNineKeyLiftRescuesMissedFastMovesWithoutTurningTapsIntoGlides() {
+    let rects = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+      let x = CGFloat((digit - 1) % 3) * 86
+      let y = CGFloat((digit - 1) / 3) * 56
+      return (digit, CGRect(x: x, y: y, width: 80, height: 49))
+    })
+    let frames = GlideTyping.nineKeyFrames(from: rects)
+    let key = GlideTyping.nineKeyRepresentativeIndex(forDigit: 7)!
+    let down = CGPoint(x: frames[key].midX, y: frames[key].midY)
+    func sample(_ distance: CGFloat, _ ms: Double) -> GlideTyping.Sample {
+      .init(x: down.x, y: down.y - distance, milliseconds: ms)
+    }
+    func lift(_ samples: [GlideTyping.Sample], gap: Bool = false, path: CGFloat = 56,
+              since: TimeInterval = 0.05) -> Bool {
+      GlideTyping.startsNineKeyAtLift(
+        downKey: key, samples: samples, frames: frames, pathLength: path,
+        rapidTyping: since < GlideTyping.rapidTypingWindow, startedInGap: gap,
+        timeSinceLastTap: since, curve: .smoothDecay)
+    }
+    for since in [0.05, 1.0] {
+      for hz in [60.0, 120.0] {
+        for phase in 1...100 {
+          let step = 1000 / hz
+          let times = stride(from: Double(phase) * step / 100, to: 39.99999, by: step)
+          let points = [sample(0, 0)] + times.map { sample(56 * $0 / 40, $0) }
+          let started = points.dropFirst().contains { point in
+            GlideTyping.startsGlide(
+              downKey: key, down: down, current: CGPoint(x: point.x, y: point.y), frames: frames,
+              rapidTyping: since < GlideTyping.rapidTypingWindow,
+              velocity: point.milliseconds >= 14 ? 1400 : 0, timeSinceLastTap: since,
+              elapsedSinceDown: point.milliseconds / 1000, thresholdCurve: .smoothDecay)
+          }
+          XCTAssertTrue(started || lift(points + [sample(56, 40)], since: since))
+        }
+      }
+    }
+    let partial = [sample(0, 0), sample(24, 20)]
+    for distance: CGFloat in [0, 20, 33, 42] {
+      XCTAssertFalse(lift(partial + [sample(distance, 40)], path: distance))
+    }
+    XCTAssertFalse(lift([sample(0, 0), sample(56, 40)]))
+    XCTAssertFalse(lift([sample(0, 0), sample(1, 25), sample(56, 40)]))
+    XCTAssertFalse(lift(partial + [sample(56, 40)], gap: true))
+    XCTAssertFalse(lift(partial + [sample(56, 40)], path: 95))
+    XCTAssertFalse(lift(partial + [sample(56, 420)]))
+  }
+
   func testAGlideStartsOverAnotherLetterFarEnoughSideways() {
     let frames = Self.frames
     let g = GlideTyping.letters.firstIndex(of: "g")!
@@ -778,12 +825,19 @@ final class GlideTypingTests: XCTestCase {
 
   // MARK: - 会话
 
-  func testTheSessionTypesAQuanpinGlideAndRefusesOtherSchemes() throws {
+  func testQuanpinGlideAndWubiRefusalUseTheActualEngineScheme() throws {
     let state = FileManager.default.temporaryDirectory
       .appendingPathComponent("msime-glide-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    // 每次用新的状态目录，不会从共享容器捡到以前下载的五笔码表。
+    let resources = try XCTUnwrap(Bundle.main.resourceURL).appendingPathComponent("EngineResources", isDirectory: true)
+    let hasBundledWubi = FileManager.default.fileExists(
+      atPath: resources.appendingPathComponent("msime-wubi.db").path)
+    let bridge = MetasequoiaInputSessionBridge(resources: resources, stateRoot: state)
     _ = bridge.switch(toShuangpin: false)
+    let quanpin: UInt64 = 0
+    let wubi: UInt64 = 2
+    XCTAssertEqual(try bridge.activeEngineSchemeCode(), quanpin)
     let request = try XCTUnwrap(GlideTyping.request(frames: Self.frames, samples: Self.stroke("nihao")))
     let typed = bridge.glide(request)
     XCTAssertTrue(typed.isHandled, String(describing: typed.diagnosticText))
@@ -794,10 +848,24 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertFalse(bridge.glide(Data("{}".utf8)).isHandled, "Engine 拒绝不完整的请求")
     XCTAssertFalse(bridge.glide(Data()).isHandled)
 
-    _ = bridge.switchToWubi()
-    let refused = bridge.glide(request)
-    XCTAssertFalse(refused.isHandled, "只有全拼解码滑行")
-    XCTAssertTrue(refused.editingText.isEmpty)
+    let switchResult = bridge.switchToWubi()
+    let active = try bridge.activeEngineSchemeCode()
+    if hasBundledWubi {
+      XCTAssertNil(switchResult.diagnosticText)
+      XCTAssertEqual(active, wubi, "必须真的切进五笔，才能检验五笔拒收滑行")
+      let refused = bridge.glide(request)
+      XCTAssertFalse(refused.isHandled)
+      XCTAssertTrue(refused.editingText.isEmpty)
+      XCTAssertNil(refused.commitText)
+      XCTAssertEqual(try bridge.activeEngineSchemeCode(), wubi)
+    } else {
+      // iOS 评测/瘦包可以不带五笔。此时要验证真实的全拼回退，而不是把它误当成五笔。
+      XCTAssertEqual(active, quanpin)
+      let fallback = bridge.glide(request)
+      XCTAssertTrue(fallback.isHandled)
+      XCTAssertEqual(fallback.editingText, typed.editingText)
+      XCTAssertEqual(fallback.candidates, typed.candidates)
+    }
   }
 
   // MARK: - 键盘
@@ -913,6 +981,85 @@ final class GlideTypingTests: XCTestCase {
     // 3. 验证 Rust `msime_client_glide_calibration_offsets` C ABI 在 iOS 桥接层可安全读写。
     let freshOffsets = enController.currentGlideCalibrationOffsets(landscape: true)
     XCTAssertNil(freshOffsets, "未累积横屏滑行校准样本时应返回 nil")
+  }
+
+  func testChineseGlideDeliveryPreservesNextStrokePreview() async throws {
+    let previous = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = previous }
+    let controller = keyboard(.quanpin, glide: true)
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    controller.asynchronousInputEnabled = true
+    let frames = try gesture(controller).keyFrames()
+    XCTAssertEqual(frames.count, 26)
+    // 与第二笔起滑共用主线程轮次，让第一笔的异步结果在第二笔预览出现后交付。
+    controller.fallbackGlideToSession(Self.stroke("nihao", in: frames), frames: frames)
+    XCTAssertTrue(controller.hasPendingAsynchronousInput)
+    controller.glideActive = true
+    controller.beginGlideLivePreview()
+    let generation = controller.glideLivePreviewCoalescer.generation
+    controller.scheduleGlideLivePreview(samples: Self.stroke("shijie", in: frames), frames: frames)
+    let preview = try XCTUnwrap(controller.activeGlideLivePreview)
+    let drained = expectation(description: "首笔结果已交付")
+    MSIMEInputThread.shared.async { DispatchQueue.main.async { drained.fulfill() } }
+    await fulfillment(of: [drained], timeout: 10)
+    XCTAssertFalse(controller.hasPendingAsynchronousInput)
+    XCTAssertTrue(controller.hasComposition)
+    XCTAssertEqual(controller.activeGlideLivePreview, preview)
+    XCTAssertEqual(controller.glideLivePreviewCoalescer.generation, generation)
+    XCTAssertTrue(controller.glideLivePreviewCanQuerySession)
+    controller.endGlide()
+    XCTAssertNil(controller.activeGlideLivePreview)
+  }
+
+  func testAsyncEnglishGlideDropsOldFieldDeliveryAndKeepsSameFieldStrokes() async throws {
+    let first = Document()
+    let second = Document()
+    second.editor.text = "保留🙂"
+    var focusedDocument = first
+    let selector = #selector(getter: UIInputViewController.textDocumentProxy)
+    let inherited = try XCTUnwrap(class_getInstanceMethod(UIInputViewController.self, selector))
+    let original = method_getImplementation(inherited)
+    let block: @convention(block) (AnyObject) -> AnyObject = { _ in focusedDocument }
+    let replacement = imp_implementationWithBlock(block)
+    if !class_addMethod(KeyboardViewController.self, selector, replacement, method_getTypeEncoding(inherited)) {
+      method_setImplementation(try XCTUnwrap(class_getInstanceMethod(KeyboardViewController.self, selector)), replacement)
+    }
+    defer {
+      if let own = class_getInstanceMethod(KeyboardViewController.self, selector) { method_setImplementation(own, original) }
+      imp_removeBlock(replacement)
+    }
+    let previous = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = previous }
+    let controller = keyboard(.quanpin, glide: true)
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    if controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    controller.asynchronousInputEnabled = true
+    let glide = try gesture(controller)
+    let frames = glide.keyFrames()
+    XCTAssertTrue(glide.isArmed())
+
+    func drainDecodeQueue() async {
+      let drained = expectation(description: "输入线程和主队列已交付之前的滑行结果")
+      MSIMEInputThread.shared.async { DispatchQueue.main.async { drained.fulfill() } }
+      await fulfillment(of: [drained], timeout: 10)
+    }
+
+    glide.onEnded(Self.stroke("hello", in: frames), frames)
+    // 保持在同一主队列轮次，模拟宿主已换框而 UIKit 通知尚未到达。
+    focusedDocument = second
+    await drainDecodeQueue()
+    XCTAssertEqual(first.inserted, [])
+    XCTAssertEqual(second.inserted, [])
+    XCTAssertEqual(second.editor.text, "保留🙂")
+
+    second.editor.text = ""
+    second.inserted = []
+    glide.onEnded(Self.stroke("hello", in: frames), frames)
+    glide.onEnded(Self.stroke("world", in: frames), frames)
+    await drainDecodeQueue()
+    XCTAssertEqual(second.inserted.count, 2)
+    XCTAssertEqual(second.editor.text?.lowercased(), "hello world")
   }
 
   func testTheKeyboardMapsItsLetterKeysAndTypesTheStrokeOnLift() throws {
@@ -1446,5 +1593,60 @@ final class GlideTypingTests: XCTestCase {
       releaseUptime: endedAt + 0.075
     ))
     XCTAssertNil(controller.postGlideBounceGuard)
+  }
+}
+
+extension GlideTypingTests {
+  func testGlidePreviewLayoutCachePreservesRequestBytesAcrossLayoutAndModeChanges() throws {
+    var previews = GlideLivePreviewCoalescer()
+    let digitFrames = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+      (digit, CGRect(x: (digit - 1) % 3 * 86, y: (digit - 1) / 3 * 56, width: 80, height: 49))
+    })
+    let nine = GlideTyping.nineKeyFrames(from: digitFrames)
+    let shifted = nine.map { $0.offsetBy(dx: -12.5, dy: 0.75) }
+    let resized = shifted.map { $0.insetBy(dx: 3, dy: 1) }
+    var movedKey = Self.frames
+    movedKey[25].origin.x += 4
+    // 同一布局复用时轨迹、分号、握姿和候选会变，换布局时中心与键宽高也必须同步改变。
+    for frames in [nine, shifted, resized, Self.frames, movedKey] {
+      let short = Self.stroke("ni", in: frames)
+      let long = Self.stroke("nihao", in: frames)
+      let first = try XCTUnwrap(GlideTyping.request(frames: frames, samples: short, preview: true))
+      XCTAssertEqual(GlideTyping.request(
+        frames: frames, samples: short, preview: true, layoutCache: previews.layoutCache
+      ), first)
+      let second = try XCTUnwrap(GlideTyping.request(
+        frames: frames, samples: long, bilingual: true, readings: ["nihao"], readingScores: [-1.25],
+        preview: true, semicolon: frames[2], landscape: true, posture: .landscape
+      ))
+      XCTAssertEqual(GlideTyping.request(
+        frames: frames, samples: long, bilingual: true, readings: ["nihao"], readingScores: [-1.25],
+        preview: true, semicolon: frames[2], landscape: true, posture: .landscape,
+        layoutCache: previews.layoutCache
+      ), second)
+    }
+    previews.reset()
+    let samples = Self.stroke("hello")
+    let english = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, preview: true, englishOnly: true))
+    XCTAssertEqual(GlideTyping.request(
+      frames: Self.frames, samples: samples, preview: true, englishOnly: true, layoutCache: previews.layoutCache
+    ), english)
+  }
+
+  func testGlidePreviewLayoutCacheStillRejectsInvalidGeometryAndSamples() throws {
+    let cache = GlideTyping.RequestLayoutCache()
+    let samples = Self.stroke("nihao")
+    let expected = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, preview: true, layoutCache: cache))
+    var invalid = Self.frames
+    invalid[4] = .null
+    XCTAssertNil(GlideTyping.request(frames: invalid, samples: samples, preview: true, layoutCache: cache))
+    var broken = samples
+    broken[0].milliseconds = .nan
+    XCTAssertNil(GlideTyping.request(frames: Self.frames, samples: broken, preview: true, layoutCache: cache))
+    XCTAssertEqual(GlideTyping.request(
+      frames: Self.frames, samples: samples, preview: true, layoutCache: cache
+    ), expected)
   }
 }

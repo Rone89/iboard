@@ -95,6 +95,8 @@ func paired(_ values: [Double], _ fraction: Double) -> String {
 struct Bucket {
   var total = 0
   var fates: [GlideStartReplay.Fate: Int] = [:]
+  var moveCount = 0
+  var liftCount = 0
   var startMilliseconds: [Double] = []
   var distances: [Double] = []
   var deltaMilliseconds: [Double] = []
@@ -111,12 +113,21 @@ for entry in entries {
   let intent = GlideStartReplay.intent(of: touch)
   let recordedMilliseconds = touch.began.map { touch.events[$0].milliseconds }
   for curve in orderedCurves {
+    let decision = GlideStartReplay.decision(of: touch, curve: curve)
     let fate = GlideStartReplay.fate(of: touch, curve: curve)
-    let start = GlideStartReplay.start(of: touch, curve: curve)
+    let start: GlideStartReplay.Start? = switch decision {
+    case .move(let s), .lift(let s): s
+    case .neverStarted, .undecidable: nil
+    }
     let key = bucketKey(intent, touch.followsTap, curve)
     var bucket = buckets[key] ?? Bucket()
     bucket.total += 1
     bucket.fates[fate, default: 0] += 1
+    switch decision {
+    case .move: bucket.moveCount += 1
+    case .lift: bucket.liftCount += 1
+    case .neverStarted, .undecidable: break
+    }
     if let start {
       bucket.startMilliseconds.append(start.milliseconds)
       bucket.distances.append(start.distance)
@@ -166,18 +177,19 @@ for (intent, title) in intentTitles {
   for followsTap in [true, false] where orderedCurves.contains(where: { (buckets[bucketKey(intent, followsTap, $0)]?.total ?? 0) > 0 }) {
     print("## \(title)：\(followsTap ? "点按后" : "不紧跟点按")")
     print()
-    print("| 曲线 | 笔数 | 不起滑 | 起滑后被兜底丢弃 | 起滑成滑行 | 起滑但没终点 | 按下→起滑 ms p50 / p95 | 起滑时距按下点 p50（键宽） | 比录制曲线：晚 ms p50 / p95，多划键宽 p50 |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| 曲线 | 笔数 | 不起滑 | 移动起滑 | 抬手补判 | 不可判定 | 起滑后被兜底丢弃 | 起滑成滑行 | 起滑但没终点 | 按下→起滑 ms p50 / p95 | 起滑时距按下点 p50（键宽） | 比录制曲线：晚 ms p50 / p95，多划键宽 p50 |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for curve in orderedCurves {
       guard let bucket = buckets[bucketKey(intent, followsTap, curve)] else { continue }
       let never = bucket.fates[.neverStarted] ?? 0
+      let undecidable = bucket.fates[.undecidable] ?? 0
       let slip = bucket.fates[.shortSlip] ?? 0
       let glide = bucket.fates[.glide] ?? 0
       let noEnd = bucket.fates[.startedWithoutEnd] ?? 0
       let isRecorded = recorded.keys.count == 1 && recorded[curve] != nil
       let delta = isRecorded ? "—" : "\(paired(bucket.deltaMilliseconds, 0.5)) / \(paired(bucket.deltaMilliseconds, 0.95))，\(percentile(bucket.deltaDistances, 0.5))"
-      let started = bucket.total - never
-      print("| \(curve.rawValue)\(isRecorded ? "（录制用）" : "") | \(bucket.total) | \(never) | \(slip) | \(glide) | \(noEnd) | "
+      let started = bucket.moveCount + bucket.liftCount
+      print("| \(curve.rawValue)\(isRecorded ? "（录制用）" : "") | \(bucket.total) | \(never) | \(bucket.moveCount) | \(bucket.liftCount) | \(undecidable) | \(slip) | \(glide) | \(noEnd) | "
             + "\(started > 0 ? "\(percentile(bucket.startMilliseconds, 0.5)) / \(percentile(bucket.startMilliseconds, 0.95))" : "—") | "
             + "\(percentile(bucket.distances, 0.5)) | \(delta) |")
     }

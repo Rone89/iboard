@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreFoundation
+import QuartzCore
 import UIKit
 
 /// 滑行输入、实时预览、GlideBeam 异步解码与纯英文 26 键滑行模块。
@@ -76,14 +77,54 @@ extension KeyboardViewController {
             let key = self.glideLetterKeys[downKey] as? KeyboardKeyButton else { return false }
       return key.cornerHintTriggered
     }
+    glideGesture.onTouchDown = { [weak self] in
+      guard let self else { return }
+      let document = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+      self.glideTouchDownEditor = (
+        document: document,
+        epoch: self.inputDeliveryEpoch,
+        credential: self.isCredentialField,
+        nineKey: self.nineKeyGlideArmed,
+        scheme: self.inputScheme,
+        isChinese: self.isChineseMode
+      )
+    }
+    glideGesture.canBeginFromDown = { [weak self] in
+      guard let self, let down = self.glideTouchDownEditor else { return true }
+      let current = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+      guard self.inputDeliveryEpoch == down.epoch,
+            self.isCredentialField == down.credential,
+            self.inputScheme == down.scheme,
+            self.isChineseMode == down.isChinese,
+            self.nineKeyGlideArmed == down.nineKey else {
+        return false
+      }
+      if Bundle.main.bundleURL.pathExtension == "appex", down.document == nil {
+        return false
+      }
+      return current == down.document
+    }
+    glideGesture.onReset = { [weak self] in
+      self?.glideTouchDownEditor = nil
+    }
     glideGesture.onBegan = { [weak self, weak root] in
       guard let self, let root else { return }
       clearPostGlideBounceGuard()
+      nineKeyGlideStartEditor = nil
+      let didDiscardOldEditor: Bool
+      if nineKeyGlideArmed {
+        didDiscardOldEditor = discardStaleNineKeyCompositionAtControlBoundary()
+        let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+        asynchronousInputDocument = document
+        nineKeyGlideStartEditor = (document, inputDeliveryEpoch, isCredentialField)
+      } else {
+        didDiscardOldEditor = false
+      }
       glideActive = true
       updateKeyHitSuppression()
       // 空组字起滑即同步光标前文档上文：一方面保证实时预览与抬手提交共享一致语境、消除抬手候选跳变，
       // 另一方面利用拖动期 150–400ms 窗口提前触发后台 ONNX 上文 KV-Cache 预热。
-      if !hasComposition { syncSurroundingContext() }
+      if !hasComposition && !didDiscardOldEditor { syncSurroundingContext() }
       beginGlideLivePreview()
       if hapticsEnabled {
         let profile = hapticProfile
@@ -123,6 +164,19 @@ extension KeyboardViewController {
     }
     glideGesture.onEnded = { [weak self] samples, frames in
       guard let self else { return }
+      let began = nineKeyGlideStartEditor
+      nineKeyGlideStartEditor = nil
+      if let began {
+        let current = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+        if began.document != current || began.epoch != inputDeliveryEpoch || began.credential != isCredentialField {
+          clearPostGlideBounceGuard()
+          endGlide()
+          if began.epoch == inputDeliveryEpoch {
+            _ = discardStaleNineKeyCompositionAtControlBoundary()
+          }
+          return
+        }
+      }
       // 九键由 Rust 解码器先在原始轨迹上识别首/尾键回环重键（如 2→4 尾环打 chi=244、7→4 尾环打 shi=744），再做离屏回勾裁剪；
       // 仅对 26 键在 Swift 侧做统一预裁剪，避免把九键主动回环的收口点提前误删。
       let cleanedSamples = GlideTyping.isNineKeyFrames(frames)
@@ -137,6 +191,7 @@ extension KeyboardViewController {
       typeGlide(cleanedSamples, frames: frames)
     }
     glideGesture.onCancelled = { [weak self] in
+      self?.nineKeyGlideStartEditor = nil
       self?.clearPostGlideBounceGuard()
       self?.endGlide()
     }
@@ -230,8 +285,8 @@ extension KeyboardViewController {
     session.cancelPendingGlidePreviews()
     glideInflectionTracker.reset()
     // 只读 `"preview": true` / `"english_only": true` 路径不改动会话组字态，因此连续滑行与英文滑行期间同样可实时查询候选。
-    glideLivePreviewCanQuerySession = !hasPendingAsynchronousInput
-      && !isInLocalMode
+    // 上一笔可能仍在排队。每次发预览时检查积压，交付后本笔即可恢复只读查询。
+    glideLivePreviewCanQuerySession = !isInLocalMode
       && (englishGlideArmed
           || (isChineseMode && (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters)))
     candidateTransitionAnimator.beginGlideStroke()
@@ -317,8 +372,21 @@ extension KeyboardViewController {
     )
   }
 
+  private func nineKeyLivePreviewStillBelongsTo(
+    _ origin: (document: UUID?, epoch: UInt64, credential: Bool), document: UUID?
+  ) -> Bool {
+    isChineseMode && inputScheme == .nineKey && inputDeliveryEpoch == origin.epoch
+      && document != nil && document == origin.document && !origin.credential && !isCredentialField
+  }
+
+  func discardNineKeyLivePreviewAfterEditorChange(document: UUID?) {
+    guard let origin = nineKeyGlideStartEditor,
+          !nineKeyLivePreviewStillBelongsTo(origin, document: document) else { return }
+    stopGlideLivePreview()
+  }
+
   /// 节流并自适应合并的滑行实时预览：
-  /// - 26 键常态 55ms（忙时 80ms）、九键常态 80ms（忙时 100ms），在途期间仅保留最新一帧轨迹；
+  /// - 由 GlideLivePreviewPolicy 按布局和上轮耗时计算间隔，在途期间仅保留最新一帧轨迹；
   /// - 一轮预览完成后自动消费期间合并的最新轨迹，抬手时立即作废所有排队旧预览让位于提交。
   func scheduleGlideLivePreview(samples: [GlideTyping.Sample], frames: [CGRect], pathLength: CGFloat? = nil) {
     guard glideActive, glideTypingArmed, frames.count == GlideTyping.letters.count,
@@ -331,19 +399,43 @@ extension KeyboardViewController {
       now: now
     ) else { return }
 
+    // Check accepted previews, not every touch sample; non-nine-key gestures have no owner here.
+    let startEditor = nineKeyGlideStartEditor
+    if let startEditor, !nineKeyLivePreviewStillBelongsTo(
+         startEditor, document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+       ) {
+      stopGlideLivePreview()
+      return
+    }
     let generation = glideLivePreviewCoalescer.generation
     let canQuerySession = glideLivePreviewCanQuerySession && !hasPendingAsynchronousInput
     let landscape = isLandscape
     let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
 
     let completePreview: (MetasequoiaGlidePreview?) -> Void = { [weak self] preview in
-      guard let self, self.glideActive, self.glideLivePreviewCoalescer.generation == generation else { return }
+      guard let self else { return }
+      guard self.glideActive, self.glideLivePreviewCoalescer.generation == generation else {
+        self.glideLivePreviewCoalescer.noteStaleDrop()
+        return
+      }
+      if let startEditor, !self.nineKeyLivePreviewStillBelongsTo(
+           startEditor, document: KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+         ) {
+        self.glideLivePreviewCoalescer.noteStaleDrop()
+        self.stopGlideLivePreview()
+        return
+      }
+      let now = CACurrentMediaTime()
       let trailing = self.glideLivePreviewCoalescer.finishInFlight(
         generation: generation,
-        now: CACurrentMediaTime()
+        now: now
       )
       if let preview, !preview.isEmpty {
         self.setGlideLivePreview(preview)
+        self.glideLivePreviewCoalescer.notePreviewRendered(
+          primary: preview.candidates.first,
+          now: now
+        )
       }
       if let trailing {
         self.scheduleGlideLivePreview(
@@ -381,7 +473,8 @@ extension KeyboardViewController {
           readingScores: scores,
           preview: true,
           landscape: landscape,
-          posture: currentTouchPosture
+          posture: currentTouchPosture,
+          layoutCache: self.glideLivePreviewCoalescer.layoutCache
         ) {
           self.session.previewGlideAsync(request, maxCandidates: self.candidatePageSize) { preview in
             if let preview, !preview.isEmpty {
@@ -407,7 +500,8 @@ extension KeyboardViewController {
       englishOnly: !isChineseMode,
       semicolon: semicolonFrame,
       landscape: landscape,
-      posture: currentTouchPosture
+      posture: currentTouchPosture,
+      layoutCache: glideLivePreviewCoalescer.layoutCache
     ) {
       session.previewGlideAsync(request, maxCandidates: candidatePageSize) { preview in
         completePreview(preview)
@@ -614,7 +708,16 @@ extension KeyboardViewController {
   /// 抬手：把这一笔交给 Engine，回应像轻点字母键那样渲染。Engine 不处理（方案或模式不对、解不出音节）时丢掉这一笔，一个键也不输入。
   func typeGlide(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
     synchronizeInputSchemePreference()
-    if !hasComposition { syncSurroundingContext() }
+    var discardedOldEditor = false
+    if nineKeyGlideArmed {
+      let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      if let previous = asynchronousInputDocument ?? inputContext.documentIdentifier, previous != document {
+        discardNineKeyCompositionFromAnotherEditor(document: document)
+        discardedOldEditor = true
+      }
+      asynchronousInputDocument = document
+    }
+    if !hasComposition && !discardedOldEditor { syncSurroundingContext() }
     if !isChineseMode {
       typeEnglishGlide(samples, frames: frames)
       return
@@ -675,7 +778,50 @@ extension KeyboardViewController {
     let traceStrokeId: UInt64? = (inputScheme == .nineKey && NineKeyGlideTraceRecorder.shared.isEnabled)
       ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
       : nil
-    let traceStartedAt = traceStrokeId != nil ? CFAbsoluteTimeGetCurrent() : 0
+    let traceStartedAt = CACurrentMediaTime()
+    let perfStrokeId: UInt64? = GlidePerformanceTimelineRecorder.shared.isEnabled
+      ? GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
+      : nil
+    let perfGrid = inputScheme == .nineKey ? 9 : 26
+    let perfLiftAt = traceStartedAt
+    let perfSensitive = isCredentialField
+    let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt in
+      guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
+      let entry = GlidePerformanceTimelineRecorder.Entry(
+        strokeId: perfStrokeId,
+        grid: perfGrid,
+        deliveryPath: path,
+        handled: handled,
+        liftToEnqueueMs: max(0, (enqueuedAt - perfLiftAt) * 1_000),
+        queueWaitMs: max(0, (engineStartedAt - enqueuedAt) * 1_000),
+        engineMs: max(0, (engineFinishedAt - engineStartedAt) * 1_000),
+        mainHopMs: max(0, (deliveredAt - engineFinishedAt) * 1_000),
+        renderMs: max(0, (renderFinishedAt - deliveredAt) * 1_000),
+        firstFrameProxyMs: nil,
+        totalToRenderMs: max(0, (renderFinishedAt - perfLiftAt) * 1_000)
+      )
+      CATransaction.begin()
+      CATransaction.setCompletionBlock {
+        let proxyMs = max(0, (CACurrentMediaTime() - perfLiftAt) * 1_000)
+        GlidePerformanceTimelineRecorder.shared.record(
+          GlidePerformanceTimelineRecorder.Entry(
+            strokeId: entry.strokeId,
+            grid: entry.grid,
+            deliveryPath: entry.deliveryPath,
+            handled: entry.handled,
+            liftToEnqueueMs: entry.liftToEnqueueMs,
+            queueWaitMs: entry.queueWaitMs,
+            engineMs: entry.engineMs,
+            mainHopMs: entry.mainHopMs,
+            renderMs: entry.renderMs,
+            firstFrameProxyMs: proxyMs,
+            totalToRenderMs: entry.totalToRenderMs
+          ),
+          isSensitiveContext: perfSensitive
+        )
+      }
+      CATransaction.commit()
+    }
     let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot, NineKeyGlideTraceRecorder.StageTiming?) -> Void = { [weak self] snapshot, stageTiming in
       guard let self else { return }
       if self.inputScheme == .nineKey {
@@ -702,13 +848,20 @@ extension KeyboardViewController {
     if asynchronousInputEnabled {
       glideDecodeGeneration &+= 1
       let generation = glideDecodeGeneration
+      let previewGeneration = glideLivePreviewCoalescer.generation
+      let scopeNineKey = inputScheme == .nineKey
+      let expectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      let expectedEpoch = inputDeliveryEpoch
+      let expectedScheme = inputScheme
+      let expectedChinese = isChineseMode
+      let expectedCredential = isCredentialField
       var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
       let accepted = session.enqueueGlide(request, onTiming: { timing in
         asyncTiming = timing
       }) { [weak self] snapshot in
         guard let self else { return }
-        let deliveredAt = CFAbsoluteTimeGetCurrent()
-        let makeStageTiming: (CFAbsoluteTime) -> NineKeyGlideTraceRecorder.StageTiming? = { finishedAt in
+        let deliveredAt = CACurrentMediaTime()
+        let makeStageTiming: (CFTimeInterval) -> NineKeyGlideTraceRecorder.StageTiming? = { finishedAt in
           guard let t = asyncTiming else { return nil }
           return NineKeyGlideTraceRecorder.StageTiming(
             queueWaitMs: max(0, (t.engineStartedAt - t.enqueuedAt) * 1_000),
@@ -717,29 +870,47 @@ extension KeyboardViewController {
             renderMs: max(0, (finishedAt - deliveredAt) * 1_000)
           )
         }
-        guard self.glideDecodeGeneration == generation else {
-          self.stopGlideLivePreview()
+        guard self.glideDecodeGeneration == generation else { return }
+        let current = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+        guard self.inputDeliveryEpoch == expectedEpoch,
+              self.inputScheme == expectedScheme,
+              self.isChineseMode == expectedChinese,
+              self.isCredentialField == expectedCredential,
+              current == expectedDocument else {
+          if scopeNineKey {
+            self.discardNineKeyCompositionFromAnotherEditor(document: current)
+          } else {
+            self.stopGlideLivePreview()
+          }
           return
         }
+        // 上一笔的组字结果仍需交付，但第二笔已起滑时，只有第二笔可以清除自己的预览。
+        let ownsPreview = self.glideLivePreviewCoalescer.generation == previewGeneration
         guard snapshot.isHandled else {
           _ = NineKeyGlideTraceBridge.recordStroke(
             strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
             digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
             stageTiming: makeStageTiming(deliveredAt))
-          self.stopGlideLivePreview()
+          if let t = asyncTiming {
+            recordPerformanceTimeline("async", false, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, deliveredAt)
+          }
+          if ownsPreview { self.stopGlideLivePreview() }
           return
         }
-        self.clearGlideLivePreviewState()
+        if ownsPreview { self.clearGlideLivePreviewState() }
         if !snapshot.preedit.isEmpty { self.glideUndoTracker.markGlideDecoded() }
         self.render(snapshot, compositionOrigin: .glide)
-        let renderFinishedAt = CFAbsoluteTimeGetCurrent()
+        let renderFinishedAt = CACurrentMediaTime()
         recordNineKeyGlideUndo(snapshot, makeStageTiming(renderFinishedAt))
+        if let t = asyncTiming {
+          recordPerformanceTimeline("async", true, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, renderFinishedAt)
+        }
       }
       if accepted { return }
     }
-    let syncEngineStartedAt = CFAbsoluteTimeGetCurrent()
+    let syncEngineStartedAt = CACurrentMediaTime()
     let snapshot = session.glide(request)
-    let syncEngineFinishedAt = CFAbsoluteTimeGetCurrent()
+    let syncEngineFinishedAt = CACurrentMediaTime()
     guard snapshot.isHandled else {
       let stageTiming = NineKeyGlideTraceRecorder.StageTiming(
         queueWaitMs: 0,
@@ -751,13 +922,14 @@ extension KeyboardViewController {
         strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
         digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
         stageTiming: stageTiming)
+      recordPerformanceTimeline("sync", false, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncEngineFinishedAt)
       stopGlideLivePreview()
       return
     }
     clearGlideLivePreviewState()
     if !snapshot.preedit.isEmpty { glideUndoTracker.markGlideDecoded() }
     render(snapshot, compositionOrigin: .glide)
-    let syncRenderFinishedAt = CFAbsoluteTimeGetCurrent()
+    let syncRenderFinishedAt = CACurrentMediaTime()
     let syncStageTiming = NineKeyGlideTraceRecorder.StageTiming(
       queueWaitMs: 0,
       engineMs: max(0, (syncEngineFinishedAt - syncEngineStartedAt) * 1_000),
@@ -765,6 +937,7 @@ extension KeyboardViewController {
       renderMs: max(0, (syncRenderFinishedAt - syncEngineFinishedAt) * 1_000)
     )
     recordNineKeyGlideUndo(snapshot, syncStageTiming)
+    recordPerformanceTimeline("sync", true, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncRenderFinishedAt)
   }
 
   /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持上文二元/三元语境重排、智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。
@@ -782,15 +955,27 @@ extension KeyboardViewController {
     }
     syncSurroundingContext()
     if asynchronousInputEnabled {
-      glideDecodeGeneration &+= 1
+      guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
+        stopGlideLivePreview()
+        return
+      }
+      // 同一输入框的抬手结果按输入线程顺序提交，只有过期的预览可以丢弃。
       let generation = glideDecodeGeneration
+      let epoch = inputDeliveryEpoch
+      let scheme = inputScheme
+      let beganInCredentialField = isCredentialField
+      let previewGeneration = glideLivePreviewCoalescer.generation
       session.previewGlideAsync(request, maxCandidates: candidatePageSize) { [weak self] preview in
         guard let self else { return }
-        guard self.glideDecodeGeneration == generation, !self.isChineseMode else {
-          self.stopGlideLivePreview()
+        let ownsPreview = self.glideLivePreviewCoalescer.generation == previewGeneration
+        guard self.glideDecodeGeneration == generation, self.inputDeliveryEpoch == epoch,
+              !self.isChineseMode, self.inputScheme == scheme,
+              self.isCredentialField == beganInCredentialField,
+              KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy) == document else {
+          if ownsPreview { self.stopGlideLivePreview() }
           return
         }
-        self.commitEnglishGlidePreview(preview)
+        self.commitEnglishGlidePreview(preview, ownsPreview: ownsPreview)
       }
       return
     }
@@ -810,12 +995,12 @@ extension KeyboardViewController {
     }
   }
 
-  func commitEnglishGlidePreview(_ preview: MetasequoiaGlidePreview?) {
+  func commitEnglishGlidePreview(_ preview: MetasequoiaGlidePreview?, ownsPreview: Bool = true) {
     guard let preview, !preview.reading.isEmpty else {
-      stopGlideLivePreview()
+      if ownsPreview { stopGlideLivePreview() }
       return
     }
-    clearGlideLivePreviewState()
+    if ownsPreview { clearGlideLivePreviewState() }
     let caseState = letterCaseState
     let committedWord = applyEnglishGlideCasing(preview.reading, caseState: caseState)
     let alternatives: [String] = {
@@ -828,7 +1013,7 @@ extension KeyboardViewController {
       }
       return list
     }()
-    let before = textDocumentProxy.documentContextBeforeInput ?? ""
+    let before = isCredentialField ? "" : (textDocumentProxy.documentContextBeforeInput ?? "")
     let needsLeadingSpace: Bool = {
       guard let lastScalar = before.unicodeScalars.last else { return false }
       return CharacterSet.alphanumerics.contains(lastScalar)
@@ -849,15 +1034,20 @@ extension KeyboardViewController {
     englishSuggestionPrefix = committedWord
     englishSuggestionDocument = document
     englishSuggestionCorrected = false
-    updateCandidateStrip(preedit: "", candidates: alternatives)
+    if ownsPreview { updateCandidateStrip(preedit: "", candidates: alternatives) }
   }
 
   /// 点击纯英文滑行候选栏中的备选词，就地替换刚滑入的英文词，并保留单键 ⌫ 整词撤回能力。
   func useEnglishGlideCandidate(at index: Int) -> Bool {
     guard let tracked = lastEnglishGlideWord else { return false }
     lastEnglishGlideWord = nil
+    guard !isCredentialField, let document = tracked.document,
+          document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
+      glideUndoTracker.clearAll()
+      updateCandidateStrip(preedit: "", candidates: [])
+      return true
+    }
     guard visibleCandidates.indices.contains(index),
-          tracked.document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
           let before = textDocumentProxy.documentContextBeforeInput,
           before.hasSuffix(tracked.word) else {
       return false

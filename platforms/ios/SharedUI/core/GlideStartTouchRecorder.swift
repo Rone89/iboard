@@ -9,6 +9,12 @@ import Foundation
 /// 逐笔比较（包括起滑更晚的曲线），不必在手机上装两个包各打一遍。只记几何、时间和结局，不记候选和上屏的文字；
 /// 隐私模式和密码/凭据输入框下由调用方关掉；超过 8 MiB 轮转保留一份 `.1`，写入失败不影响输入。
 final class GlideStartTouchRecorder: @unchecked Sendable {
+  /// 起滑方式：移动中直接起滑，或九键抬手补判起滑。
+  enum StartKind: String {
+    case move
+    case lift
+  }
+
   /// 被跟踪的一根手指：识别器按下时建立，移动时追加事件，结束时写出。
   struct Touch {
     let curve: String
@@ -24,8 +30,13 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
     let semicolon: CGRect?
     /// 整笔触摸每次移动事件的 `[x, y, 自按下起的毫秒数, 是否允许纵向起滑]`，第一个是按下；起滑后继续追加至抬手或达上限，供离线回放起滑更晚的曲线。
     private(set) var events: [[Double]]
-    /// 起滑那次事件的下标；没起滑为 nil。
+    /// 起滑那次事件的下标（仅移动起滑）；抬手补判或没起滑为 nil。
     private(set) var began: Int?
+    /// 起滑方式（`"move"` 或 `"lift"`）；没起滑为 nil。
+    private(set) var beganKind: StartKind?
+    /// 抬手时刻是否允许纵向起滑与宿主状态是否仍就绪（供九键抬手补判离线回放校验）。
+    var liftAllowVertical: Bool?
+    var liftHostReady: Bool?
     var outcome = ""
     /// 抬手或被系统取消时的 `[x, y, 自按下起的毫秒数]`；手势没等到抬手就被重置时为 nil。
     var end: [Double]?
@@ -52,9 +63,10 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
       events.append([Self.number(x), Self.number(y), Self.number(milliseconds, digits: 2), allowVertical ? 1 : 0])
     }
 
-    /// 刚刚起滑：记下触发的那次事件。
-    mutating func markBegan() {
-      began = events.count - 1
+    /// 刚刚起滑：记下起滑方式（移动起滑记录触发事件下标，抬手补判不伪造移动事件）。
+    mutating func markBegan(kind: StartKind = .move) {
+      beganKind = kind
+      began = kind == .move ? events.count - 1 : nil
     }
 
     /// 事件数是否被截断。
@@ -81,6 +93,9 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
         result["semi"] = [Self.number(semicolon.minX), Self.number(semicolon.minY), Self.number(semicolon.width), Self.number(semicolon.height)]
       }
       if let began { result["began"] = began }
+      if let beganKind { result["began_kind"] = beganKind.rawValue }
+      if let liftAllowVertical { result["lift_allow_vertical"] = liftAllowVertical }
+      if let liftHostReady { result["lift_host_ready"] = liftHostReady }
       if let end { result["end"] = end.map { Self.number($0, digits: 2) } }
       if let path { result["path"] = Self.number(path, digits: 2) }
       if isTruncated { result["truncated"] = true }

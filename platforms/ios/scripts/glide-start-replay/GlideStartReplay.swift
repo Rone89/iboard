@@ -7,6 +7,12 @@ import Foundation
 /// 这里只复现识别器在起滑之前自己维护的那两样状态（首次移动的锁存和速度）。识别器改了那一段时，`isFaithful` 的保真自检会报出不一致。
 /// 不属于任何 App target：命令行 `glide-start-replay` 和 `MSIMEKeyboardTests` 各自把它编进去。
 enum GlideStartReplay {
+  /// 起滑方式：移动中直接起滑，或九键抬手补判起滑（独立定义，避免离线 CLI 依赖宿主录制器）。
+  enum StartKind: String {
+    case move
+    case lift
+  }
+
   struct Event: Equatable {
     var point: CGPoint
     /// 自按下起的毫秒数。
@@ -34,6 +40,9 @@ enum GlideStartReplay {
     var semicolon: CGRect?
     var events: [Event]
     var began: Int?
+    var beganKind: StartKind?
+    var liftAllowVertical: Bool?
+    var liftHostReady: Bool?
     var outcome: Outcome
     var end: Event?
     var path: CGFloat?
@@ -99,6 +108,11 @@ enum GlideStartReplay {
     }
     let began = try object["began"].map { try integer($0) }
     if let began, !events.indices.contains(began) || began == 0 { throw fail("起滑下标超出事件范围") }
+    let beganKindRaw = object["began_kind"] as? String
+    let beganKind = beganKindRaw.flatMap(StartKind.init(rawValue:))
+    if beganKindRaw != nil && beganKind == nil { throw fail("起滑方式不对") }
+    let liftAllowVertical = object["lift_allow_vertical"] as? Bool
+    let liftHostReady = object["lift_host_ready"] as? Bool
     return Touch(
       curve: curve,
       downKey: try integer(object["down_key"]),
@@ -110,6 +124,9 @@ enum GlideStartReplay {
       semicolon: try (object["semi"] as? [Any]).map(rect),
       events: events,
       began: began,
+      beganKind: beganKind,
+      liftAllowVertical: liftAllowVertical,
+      liftHostReady: liftHostReady,
       outcome: outcome,
       end: end,
       path: try object["path"].map { CGFloat(try number($0)) },
@@ -126,8 +143,74 @@ enum GlideStartReplay {
     var distance: Double
   }
 
-  /// 逐事件重放到起滑为止；这一笔始终没起滑时为 nil。
+  /// 某条曲线上这一笔的起滑方式与位置：区分移动中起滑与九键抬手补判起滑。
+  enum Decision: Equatable {
+    case move(Start)
+    case lift(Start)
+    case neverStarted
+    case undecidable(String)
+  }
+
+  /// 逐事件重放区分移动起滑、九键抬手补判、未起滑与不可判定。
+  static func decision(of touch: Touch, curve: GlideTyping.StartThresholdCurve) -> Decision {
+    if let moveStart = moveStart(of: touch, curve: curve) {
+      return .move(moveStart)
+    }
+    guard GlideTyping.isNineKeyFrames(touch.frames) else {
+      return .neverStarted
+    }
+    guard !touch.truncated else {
+      return .undecidable("移动事件被截断")
+    }
+    guard let end = touch.end, let path = touch.path else {
+      return .undecidable("缺少抬手终点或路径")
+    }
+    guard touch.events.count >= 2 else {
+      return .undecidable("缺少中间移动采样")
+    }
+    guard let hostReady = touch.liftHostReady, let allowVertical = touch.liftAllowVertical else {
+      return .undecidable("缺少抬手宿主状态")
+    }
+    guard hostReady else {
+      return .neverStarted
+    }
+    var samples = touch.events.map {
+      GlideTyping.Sample(x: $0.point.x, y: $0.point.y, milliseconds: $0.milliseconds)
+    }
+    if samples.last.map({ $0.x != end.point.x || $0.y != end.point.y || $0.milliseconds != end.milliseconds }) ?? true {
+      samples.append(GlideTyping.Sample(x: end.point.x, y: end.point.y, milliseconds: end.milliseconds))
+    }
+    guard allowVertical,
+          GlideTyping.startsNineKeyAtLift(
+            downKey: touch.downKey,
+            samples: samples,
+            frames: touch.frames,
+            pathLength: path,
+            rapidTyping: touch.rapidTyping,
+            startedInGap: touch.startedInGap,
+            timeSinceLastTap: touch.sinceTap.map { $0 / 1000 },
+            curve: curve
+          ) else {
+      return .neverStarted
+    }
+    let downRect = touch.frames[touch.downKey]
+    let distance = hypot(end.point.x - touch.down.x, end.point.y - touch.down.y)
+    return .lift(Start(
+      index: touch.events.count,
+      milliseconds: end.milliseconds,
+      distance: downRect.width > 0 ? Double(distance / downRect.width) : 0
+    ))
+  }
+
+  /// 逐事件重放到移动起滑为止；这一笔始终没在移动中起滑时为 nil。
   static func start(of touch: Touch, curve: GlideTyping.StartThresholdCurve) -> Start? {
+    switch decision(of: touch, curve: curve) {
+    case .move(let s), .lift(let s): return s
+    case .neverStarted, .undecidable: return nil
+    }
+  }
+
+  private static func moveStart(of touch: Touch, curve: GlideTyping.StartThresholdCurve) -> Start? {
     guard touch.frames.indices.contains(touch.downKey), !touch.frames[touch.downKey].isEmpty,
           let first = touch.events.first else { return nil }
     let downRect = touch.frames[touch.downKey]
@@ -172,9 +255,19 @@ enum GlideStartReplay {
     return nil
   }
 
-  /// 录制时实际起滑的那次事件，在当时的曲线上重放能不能复现。复现不了说明记录缺了输入，或者识别器的判定和这里已经不一样。
+  /// 录制时实际起滑的那次事件（以及移动/抬手补判方式），在当时的曲线上重放能不能复现。
   static func isFaithful(_ touch: Touch) -> Bool {
-    start(of: touch, curve: touch.curve)?.index == touch.began
+    switch decision(of: touch, curve: touch.curve) {
+    case .move(let start):
+      let expectedKind = touch.beganKind ?? .move
+      return expectedKind == .move && touch.began == start.index
+    case .lift:
+      return touch.beganKind == .lift && touch.began == nil
+    case .neverStarted:
+      return touch.began == nil && touch.beganKind == nil
+    case .undecidable:
+      return false
+    }
   }
 
   /// 按某条曲线重放后这一笔的结局。
@@ -187,17 +280,35 @@ enum GlideStartReplay {
     case shortSlip = "short_slip"
     /// 起滑了，记录里没有终点，兜底判不了。
     case startedWithoutEnd = "no_end"
+    /// 缺中间采样、截断或缺少宿主状态，无法判定。
+    case undecidable = "undecidable"
   }
 
   static func fate(of touch: Touch, curve: GlideTyping.StartThresholdCurve) -> Fate {
-    guard let start = start(of: touch, curve: curve) else { return .neverStarted }
-    guard touch.outcome.hasEnd, let end = touch.end else { return .startedWithoutEnd }
-    var samples = touch.events.prefix(start.index + 1).map {
-      GlideTyping.Sample(x: $0.point.x, y: $0.point.y, milliseconds: $0.milliseconds)
+    switch decision(of: touch, curve: curve) {
+    case .undecidable:
+      return .undecidable
+    case .neverStarted:
+      return .neverStarted
+    case .move(let start):
+      guard touch.outcome.hasEnd, let end = touch.end else { return .startedWithoutEnd }
+      var samples = touch.events.prefix(start.index + 1).map {
+        GlideTyping.Sample(x: $0.point.x, y: $0.point.y, milliseconds: $0.milliseconds)
+      }
+      samples.append(GlideTyping.Sample(x: end.point.x, y: end.point.y, milliseconds: end.milliseconds))
+      let accidental = GlideTyping.isAccidentalShortSlip(samples: samples, frames: touch.frames, pathLength: touch.path ?? 0)
+      return accidental ? .shortSlip : .glide
+    case .lift:
+      guard touch.outcome.hasEnd, let end = touch.end else { return .startedWithoutEnd }
+      var samples = touch.events.map {
+        GlideTyping.Sample(x: $0.point.x, y: $0.point.y, milliseconds: $0.milliseconds)
+      }
+      if samples.last.map({ $0.x != end.point.x || $0.y != end.point.y || $0.milliseconds != end.milliseconds }) ?? true {
+        samples.append(GlideTyping.Sample(x: end.point.x, y: end.point.y, milliseconds: end.milliseconds))
+      }
+      let accidental = GlideTyping.isAccidentalShortSlip(samples: samples, frames: touch.frames, pathLength: touch.path ?? 0)
+      return accidental ? .shortSlip : .glide
     }
-    samples.append(GlideTyping.Sample(x: end.point.x, y: end.point.y, milliseconds: end.milliseconds))
-    let accidental = GlideTyping.isAccidentalShortSlip(samples: samples, frames: touch.frames, pathLength: touch.path ?? 0)
-    return accidental ? .shortSlip : .glide
   }
 
   /// 记录里这一笔像什么。按录制时的实际结局和轨迹分，每条曲线共用同一份标签。

@@ -628,6 +628,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var asynchronousInputEnabled = Bundle.main.bundleURL.pathExtension == "appex"
   var inputDeliveryEpoch: UInt64 = 0
   var asynchronousInputDocument: UUID?
+  var nineKeyGlideStartEditor: (document: UUID?, epoch: UInt64, credential: Bool)?
+  var glideTouchDownEditor: (document: UUID?, epoch: UInt64, credential: Bool, nineKey: Bool, scheme: ChineseInputScheme, isChinese: Bool)?
   /// 连续异步按键（九键数字、26 键全拼和双拼字母）返回的中间组字只保留最新一帧，避免主线程逐个重画候选栏；含上屏文本的快照仍立即交付。
   var deferredInputSnapshot: MetasequoiaInputSnapshot?
   var deferredInputRenderScheduled = false
