@@ -100,7 +100,7 @@ Mac ARM64 Release，使用上一份已签名扩展的词典、二进制索引与
 
 - [x] **S1.1 边界。** 只补判仍处于等待状态的九键单指手势。按下在键内，时长 14–100 ms，至少三个采样，终点位于另一键宽和高的中央 50%，净位移至少为目标键短边的 0.85 倍，弧长不超过净位移的 1.2 倍。至少一个中间点到终点距离不超过净位移的 0.65 倍。继续执行原起滑曲线、角标、长按、布局和误滑检查。覆盖阈值两侧及恰好相等的情况。（已补齐 [NineKeyLiftAndEditorOwnershipTests](../platforms/ios/KeyboardTests/input/NineKeyLiftAndEditorOwnershipTests.swift) 边界单测并全绿）
 - [x] **S1.2 编辑器归属。** 控制器在 `onBegan` 捕获编辑器，末点补判可能在抬手才执行该回调。已新增 `onTouchDown` 与 `canBeginFromDown` 在按下时捕获并在起滑/补判前校验文档、输入代次、敏感框与布局，并将异步回调归属守卫扩至 26 键中文；已通过模拟器 `testEditorOwnershipChangeBetweenTouchDownAndBeginBlocksLiftAndAsyncCommit` 验证，真机人工复验仍待 S1.3。
-- [ ] **S1.3 真实交互。** 每个版本、每种九键布局各做至少 100 笔目标短滑和 100 次反例，标准与原生分别计数。再做 26 键点按、短滑对照。覆盖横竖斜、双指交错、连点后快划、长按、角标、键缝、主动回环、系统取消、旋转、键盘重载和后台切换。补判成功只允许一次起滑、一次结束、零次额外点按，不发无效尾帧预览。
+- [ ] **S1.3 真实交互。** 每个版本、每种九键布局各做至少 100 笔目标短滑和 100 次反例，标准与原生分别计数。再做 26 键点按、短滑对照。覆盖横竖斜、双指交错、连点后快划、长按、角标、键缝、主动回环、系统取消、旋转、键盘重载和后台切换。补判成功只允许一次起滑、一次结束、零次额外点按，不发无效尾帧预览。（已完成状态机 `unfinished`/合并采样加固、模拟器自动化矩阵单测与 `lift.csv` 逐字节复验；真机人工采样清单与执行步骤见 [S1.3 验收矩阵](measurements/2026-12-17-ios-glide/2026-12-18-s1-3-device-gesture-matrix.md)，真机人工采样待完成）
 - [x] **S1.4 回放一致性。** [起滑记录器](../platforms/ios/SharedUI/core/GlideStartTouchRecorder.swift)和[历史回放](../platforms/ios/scripts/glide-start-replay/GlideStartReplay.swift)已区分移动起滑（`.move`）、抬手补判（`.lift`）和未起滑，缺中间采样、已截断或缺宿主状态的记录标为 `undecidable`，独立 CLI `glide-start-replay.sh` 与 `GlideStartReplayTests`（9 项）全绿。
 - [x] **S1.5 时间线。** 已统一 `CACurrentMediaTime()` 单调时钟并新增匿名全链路记录器 [GlidePerformanceTimelineRecorder](../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)（受统一隐私闸默认关闭），覆盖 26 键与九键抬手→入队→排队→引擎→主线程→渲染→首帧提交代理；已通过单测校验不写敏感上下文。
 
@@ -118,45 +118,49 @@ Mac ARM64 Release，使用上一份已签名扩展的词典、二进制索引与
 - [x] **S2.1 调度。** [预览合并器](../platforms/ios/KeyboardExtension/Sources/keyboard/GlideLivePreviewAndUndo.swift)已新增 `Metrics`（`requestsReceived`、`decodesStarted`、`coalescedOverwrites`、`staleDrops`、`firstPreviewLatencyMs`、`primaryCandidateFlips`）并接入 [控制器](../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController+Glide.swift)，`GlideLivePreviewAndUndoTests`（18 tests）全绿。
 - [x] **S2.2 缓存。** [预览缓存](../crates/engine/src/pinyin/glide/stream_cache.rs)已新增 `PreviewCacheStats` 并补齐高频静止、沿原路折返、时间倒退、分号位置变化、拒绝读音替换、切换输入方案与清空失效 7 类边界单测（3/3 通过）。
 - [x] **S2.3 增量原型。** 已在 `Decoder::new_with_incremental_prefix` 与 `GlidePreviewCache::incremental` 实现仅在键盘指纹、采样步长、共模平移、起点半径与非末点前缀（`>= 4`）完全位级一致时复用 `align` 与 `seed_lines`；不满足条件时无损回退全量构建，抬手始终运行 `Final` 解码并清空缓存。
-- [x] **S2.4 等价性。** 已在 [preview_equivalence.rs](../crates/engine/src/pinyin/glide/tests/preview_equivalence.rs) 覆盖 25%–100% 与转角前后截断的逐位等价单测及抬手清缓存验证；实测 6 轮 AB/BA 中位数 `daily_preview_p50` 由 6.01 降至 **5.19 ms**（-13.8%，距 ≤4 ms 目标仍差 +1.19 ms），`context_preview_p50` 降至 **4.13 ms**（-26.2%）。
+- [x] **S2.4 等价性。** 已在 [preview_equivalence.rs](../crates/engine/src/pinyin/glide/tests/preview_equivalence.rs) 覆盖 25%–100% 与转角前后截断的逐位等价单测及抬手清缓存验证；经 Stage 2 延迟冲刺（确定性 `Preview` 束裁剪 + 次选读音无效全句解码消除 + `max_splits=4`）后，6 轮 AB/BA 中位数 `daily_preview_p50` 降至 **2.25 ms**（**达成 ≤4 ms 目标**），`context_preview_p50` 降至 **1.31 ms**。
 
 ### S3　正式索引与慢笔画
 
 - [x] **S3.1 拆分热点。** 为[束搜索](../crates/engine/src/pinyin/glide.rs)、[常规词桶和长词补扫](../crates/engine/src/pinyin/glide/lexicon.rs)、[双段组合](../crates/engine/src/pinyin/glide/compositional.rs)、SQLite 和 ONNX 分别计时（通过零开销 `AtomicBool` 只读剖析，详表见 [26 键剖析与只读诊断报告](measurements/2026-12-17-ios-glide/s3-s4-26key-diagnosis.md)；最慢笔画 50%–65% 耗时集中于 `lex_long` 重复扫描与 `comp`）。
 - [x] **S3.2 定位长尾。** 已确认 2 字长词因弧长 ≥27.5/28.0 键同时触发 `lex_long`（8,283–15,679 条线性扫描与 DTW 模板评估）与 `comp`；6 轮 AB/BA 配对基线及优化详情见 [S3 优化报告](measurements/2026-12-17-ios-glide/s3-optimization-report.md) 与 [s3-ab-runs.csv](measurements/2026-12-17-ios-glide/s3-ab-runs.csv)。
-- [x] **S3.3 一次只验证一种优化。** 已按单变量依次落地并验证零召回损失（46/48 · 23/24 · 16/16 · undo 16/16）：(a) 零拷贝 `&'a str` 桶回调 + 精确分复用；(b) `LB_Keogh` 包络下界 + 单趟段长 + 延迟切向开方 + `score()` 单调可达预检；(c) `compositional.rs` 外层端点剪枝 + 可证明弧长门控 + 双缓冲 DP。S3 首轮 6 轮 AB/BA：`daily_commit_p95` 28.50→24.48 ms、18.84 ms（multi_p95）、5.04 ms（preview_p50）。后续方向 1（Opt B1–B6：`Decoder` 惰性内联连线池、增量 `seg_dp`、`u128` 剪枝位图与索引排序、`26×26` 键心距离表 + Chaikin 弧长早退、稀疏 `compositional` DP、词库读事务合批 + 双保险查权缓存）6 轮 AB/BA 实测中位数：`daily_commit_p95` 25.38→**22.98 ms**（-9.5%，距 ≤20 ms 目标仍差 +2.98 ms）、`daily_preview_p50` 6.01→**5.19 ms**（-13.8%，距 ≤4 ms 目标仍差 +1.19 ms）、`context_commit_p95` 16.37→**14.05 ms**（-14.1%）、`context_preview_p50` 5.60→**4.13 ms**（-26.2%）、`multi_p95` 18.76→**16.80 ms**（-10.5%），准确率 100% 零漂移（见 [dir1-beam-s2-report.md](measurements/2026-12-17-ios-glide/dir1-beam-s2-report.md)）。
+- [x] **S3.3 一次只验证一种优化。** 已完成两轮渐进优化并验证零召回损失（46/48 · 23/24 · 16/16 · undo 16/16）：
+  1. 首轮与方向 1（Opt B1–B6 + S2）实测中位数：`daily_commit_p95` 28.50→22.98 ms、`daily_preview_p50` 6.01→5.19 ms（见 [dir1-beam-s2-report.md](measurements/2026-12-17-ios-glide/dir1-beam-s2-report.md)）。
+  2. **Stage 2 延迟冲刺**（无损 `score_strict_bounded` 早退、`lex_long` 以 `best_reg_cost + 12.5` 预热上界、`compositional` 干净词跳过与 `dp_rows` 复用、`Prefix` 级 `word_trie` A* 缓存、次选读音 OOV 无效全句回退消除、确定性 `Preview` 裁剪）：6 轮 AB/BA 实测中位数 `daily_commit_p95` 24.26→**18.24 ms**（-24.8%，**达成 ≤20 ms 目标**）、`daily_preview_p50` 5.24→**2.25 ms**（-57.1%，**达成 ≤4 ms 目标**）、`context_commit_p95` 14.51→**9.25 ms**、 `context_preview_p50` 4.24→**1.31 ms**、`multi_p95` 17.19→**13.89 ms**，`dev_26key` (205/217) 与 `holdout_26key` (591/617) 零回退（见 [2026-12-18-s4-stage2-latency-sprint.md](measurements/2026-12-17-ios-glide/2026-12-18-s4-stage2-latency-sprint.md)）。
 - [x] **S3.4 静态词树缓存。** [当前实现](../crates/engine/src/pinyin/glide/binary/phrase_cache.rs)每份带词树的索引使用 1024 个槽、8 KiB，仅复用一至三个音节的静态分数。已补齐 `concurrent_readers_and_writers_always_observe_exact_bits` 多线程争用测试与 [binary.rs](../crates/engine/src/pinyin/glide/binary.rs) 整词/前缀、切换词库、释放重载与无缓存位级等价测试（5/5 通过）。
 
 ### S4　先区分召回和排序，再调参数
 
-> 2026-12-17 只读诊断与 S4.4 冻结盲测报告已完成：[九键单笔与多笔诊断报告](measurements/2026-12-17-ios-glide/s4-nine-key-diagnosis.md) · [26 键剖析与只读诊断报告](measurements/2026-12-17-ios-glide/s3-s4-26key-diagnosis.md) · [S4 盲测与多笔多样性修复报告](measurements/2026-12-17-ios-glide/s4-blind-and-lattice-report.md)。S4.1–S4.3 只读诊断、S4.2 终态/神经打分池多样性修复与 S4.4 冻结开发/保留集（`s4-dataset-v1`，`holdout_26key=617`、`holdout_ninekey=461`）已完成；后续词频/切角专项调参待启动。
+> 2026-12-17 只读诊断与 S4.4 冻结盲测报告已完成：[九键单笔与多笔诊断报告](measurements/2026-12-17-ios-glide/s4-nine-key-diagnosis.md) · [26 键剖析与只读诊断报告](measurements/2026-12-17-ios-glide/s3-s4-26key-diagnosis.md) · [S4 盲测与多笔多样性修复报告](measurements/2026-12-17-ios-glide/s4-blind-and-lattice-report.md) · [Stage 1 26 键强切角专项调优报告](measurements/2026-12-17-ios-glide/2026-12-18-s4-stage1-corner-cut-tuning.md)。S4.1–S4.3 只读诊断、S4.2 终态/神经打分池多样性修复、S4.4 冻结开发/保留集（`s4-dataset-v1`，`holdout_26key=617`、`holdout_ninekey=461`）及 **Stage 1（26 键强切角拐点制动解耦 + 外法向窄锥扩域 + 形状越界罚分校准）** 已完成：`holdout_26key` 从 `576/617 (93.35%)` 跃升至 `591/617 (95.79%)`（`+15 wins / 0 losses`, `McNemar p = 0.0001`，`corner_cut` `59/80 -> 74/80`）。
 
 | 顺序 | 实验 | 产物和判断 |
 |---|---|---|
 | S4.1 九键单笔 | 对 16 个误选保存匿名样例号、目标数字串是否保留、拼音位置、重排前后目标名次、同路径候选分差 | 先看第 2–3 位的 11 条。目标已在前三时优先核对几何、词频、语境和个人分。第 11 位另查候选展示截断 |
-| S4.2 九键多笔 | 沿[数字路径剪枝](../crates/engine/src/nine_key/glide_prune.rs)、[多笔词网格](../crates/engine/src/nine_key/glide_lattice.rs)与[神经重排选池](../crates/engine/src/nine_key/glide_lm.rs)逐笔找首次分歧，分别检查前缀、分段、完整覆盖和输出上限 | 已完成通用多样性结构修复（终态放宽至 48/tail_cap=5、多笔选池广度优先+前三主前缀深回填）：`holdout_ninekey` 取得纯正净收益（`365->366` Top1、`425->427` Top3，`multi_stroke_2_to_6` `43/54->44/54`、`47->49` Top3，「下班一起走」由第 12 升至第 1）；固定 16 题里「我想吃草莓」「找我们老师」因静态词频差距仍待后续权重调参 |
-| S4.3 26 键 | 用[联合排序](../crates/engine/src/session/glide/rerank.rs)和[语言模型评分](../crates/engine/src/glide_lm.rs)拆解同音词与跨读音竞争 | 保留“这个工具非常方便＋实用”与“请按照说明书正确＋使用”（独立 `preserved_contrasts.jsonl`）。新增语境对照另计，禁止按短语写死规则 |
-| S4.4 盲测 | 已按词面、前文、书写者/扰动源分组冻结 `s4-dataset-v1`（[manifest.json](measurements/2026-12-17-ios-glide/s4-dataset-v1/manifest.json)），配对工具输出 Wilson 95% CI、分组自助法 95% CI、新赢/新输与 McNemar p 值 | 基线对比：`holdout_26key` `576/617`（`93.35%`, Wilson `[91.11%, 95.06%]`，强切角 `corner_cut` 为主要 `reading_miss`），`holdout_ninekey` `366/461`（`79.39%`, Wilson `[75.46%, 82.83%]`） |
+| S4.2 九键多笔 | 沿[数字路径剪枝](../crates/engine/src/nine_key/glide_prune.rs)、[多笔词网格](../crates/engine/src/nine_key/glide_lattice.rs)与[神经重排选池](../crates/engine/src/nine_key/glide_lm.rs)逐笔找首次分歧，分别检查前缀、分段、完整覆盖和输出上限 | 已完成通用多样性结构修复（终态放宽至 48/tail_cap=5、多笔选池广度优先+前三主前缀深回填）：`holdout_ninekey` 取得纯正净收益（`365->366` Top1、`425->427` Top3，`multi_stroke_2_to_6` `43/54->44/54`、`47->49` Top3，「下班一起走」由第 12 升至第 1）；固定 16 题里「我想吃草莓」「找我们老师」因静态词频差距留待后续词网格结构改版 |
+| S4.3 26 键 | 用[联合排序](../crates/engine/src/session/glide/rerank.rs)和[语言模型评分](../crates/engine/src/glide_lm.rs)拆解同音词与跨读音竞争 | 保留“这个工具非常方便＋实用”与“请按照说明书正确＋使用”（独立 `preserved_contrasts.jsonl`）。新增语境对照另计，禁止按短语写死规则；Stage 1 已通过拐点制动解耦与外法向窄锥扩域解决强切角 `reading_miss` |
+| S4.4 盲测 | 已按词面、前文、书写者/扰动源分组冻结 `s4-dataset-v1`（[manifest.json](measurements/2026-12-17-ios-glide/s4-dataset-v1/manifest.json)），配对工具输出 Wilson 95% CI、分组自助法 95% CI、新赢/新输与 McNemar p 值 | 基线对比：`holdout_26key` `576/617`（`93.35%`）→ **`591/617`（`95.79%`, Wilson `[93.90%, 97.11%]`, `+15/-0`, `corner_cut 59/80 -> 74/80`）**；`holdout_ninekey` `366/461`（`79.39%`, Wilson `[75.46%, 82.83%]`） |
 
 每笔按首次失败位置归类。依次检查手势、数字路径、拼音前五、词典或词网格、汉字前十、最终排序、宿主交付。不能观察的环节标记为未知，禁止将最终错误直接计为某层的失败。发现明显误差后先写可重复的失败测试，再改代码。
 
 ### S5　GlideBeam 接入决策
 
-- [ ] **S5.1 参考边界。** 既有 Gboard 18.6 Android ARM64 静态分析可见独立的布局更新、移动与抬手事件、轨迹解码和局部组字更新。对应 iBoard 的 S1 末点保护、S2 前缀复用实验、S4 分层归因。局部更新不能证明底层几何也按前缀复用，静态分析也无法给出训练集、权重或同机指标。GlideBeam 是独立候选后端，不能把它的结果标成 Gboard 成绩。
-- [ ] **S5.2 实验。** 仅在实验目标比较 A 内置、B 外部读音、C 低置信度时补召回。先限定中文 26 键全拼，九键另测。固定轨迹、汉字词库、候选上限与下游重排，分别记录后端自带的读音资源和分数尺度。核对[依赖校验](../platforms/ios/stage-glide-engine.sh)、编译条件、实际链接、初始化成功率与许可证。
-- [ ] **S5.3 决策。** 同时比较拼音前五、汉字首选、端到端 P95、首笔、峰值内存和包体。外部库未就绪、被释放或无结果时，同一笔只允许内置路径接管一次。仅在保留集收益稳定且满足安全预算时提出默认值变更。证据不足保留当前默认值。
+> 2026-12-18 完整实测与决策报告见 [S5 GlideBeam 接入决策报告](measurements/2026-12-17-ios-glide/2026-12-18-s5-glidebeam-decision.md)。
+
+- [x] **S5.1 参考边界。** 既有 Gboard 18.6 Android ARM64 静态分析可见独立的布局更新、移动与抬手事件、轨迹解码和局部组字更新。对应 iBoard 的 S1 末点保护、S2 前缀复用实验、S4 分层归因。局部更新不能证明底层几何也按前缀复用，静态分析也无法给出训练集、权重或同机指标。GlideBeam 是独立候选后端，不能把它的结果标成 Gboard 成绩。
+- [x] **S5.2 实验。** 已在模拟器调真实 `libglide_ios_bridge.a` 导出 `dev_26key` (217) 与 `holdout_26key` (617) 共 997 笔读音/分数，并在固定词库与 ONNX 重排下完成 A 内置 / B 外部 / C 低置信度补召回三组对照：`holdout_26key` 上 A 组 `591/617 (95.79%)` 显著优于 B 组 `473/617 (76.66%, +0/-118, p=0.0000)` 与 C 组 `551/617 (89.30%, +0/-40, p=0.0000)`；另核对 `stage-glide-engine.sh` SHA-256、上游 `xcframework` 缺失风险、包体（`glide.wmdict` 2.38 MiB）、模拟器 `phys_footprint`（`+2.44 MB`）、`3/3` 初始化及 CC BY-SA 4.0 许可。
+- [x] **S5.3 决策。** 已补齐 `decodeGlideWithGlideBeamAsync` / `scheduleGlideLivePreview` 五项编辑器归属守卫及单次接管单测；综合准确率、延迟（内置 `e2e P95 17.40 ms` vs C 组 `11.55 ms`）、包体与许可成本，**正式决定保留内置 `msime` 为出厂默认，生产扩展不接入 `GlideBeam`**。
 
 ### S6　学习、撤销与稳定性
 
 | 操作 | 必须验证 | 目前证据 |
 |---|---|---|
-| 组字中退回 | 从 2–6 笔逐次退回，核对编辑文本、分段、锁音、前缀、光标、候选身份和首选 | `pop-undo` 每组只退最后一笔并比较非空首选。[九键撤销页](../crates/engine/src/nine_key/glide_undo.rs)仍需状态级测试 |
-| 已经上屏后撤销 | 同一文档、代次、光标和文本匹配才允许删除本次输入。换框、外部编辑、重复撤销均不得删除无关文字 | 需在宿主与真机验证，不能用引擎首选恢复替代 |
-| 学习撤销 | 核对词频、校准、被挤出的旧词、个人上下文、落盘和重启。验证错误请求不消耗正确撤销机会 | 九键 `confirm` 与 `undo` 可复测首选变化，尚不能单独证明持久化完全恢复 |
+| 组字中退回 | 从 2–6 笔逐次退回，核对编辑文本、分段、锁音、前缀、光标、候选身份和首选 | [glide_undo.rs](../crates/engine/src/nine_key/glide_undo.rs) 与 [glide_adaptive.rs](../crates/engine/src/session/tests/glide_adaptive.rs) 已补齐九键与 26 键 2–6 笔逐笔状态机与锁音失效全量断言；模拟器 `GlideLivePreviewAndUndoTests` 已验 |
+| 已经上屏后撤销 | 同一文档、代次、光标和文本匹配才允许删除本次输入。换框、外部编辑、重复撤销均不得删除无关文字 | [GlideLivePreviewAndUndo.swift](../platforms/ios/KeyboardExtension/Sources/keyboard/GlideLivePreviewAndUndo.swift) 已加固非空文档、代次与上下文尾段校验并通过模拟器端到端防误删测试；真机人工复验仍待 S1.3 |
+| 学习撤销 | 核对词频、校准、被挤出的旧词、个人上下文、落盘和重启。验证错误请求不消耗正确撤销机会 | 九键与 26 键 `undo_last_learning`（含 `GlideCalibrationUndo` 淘汰恢复与 `PersonalNgramStore::unrecord` `CHECK(count>0)` 内存/磁盘对称修复）均已通过重启持久化与错词不消耗验证 |
 
-- [ ] 只对明确确认的本地反馈学习。分握姿限制校准偏移，验证关闭、重置、错选与撤销，先冻结非个性化基线。
-- [ ] 每版至少 30 分钟连续输入，覆盖横竖屏、切换宿主、低电量、重载、冷启动和内存压力。记录扩展进程峰值、压力前后常驻量和恢复后首笔。模拟器内存单列，不当作设备峰值。
-- [ ] 默认关闭详细录制。[现有九键记录器](../platforms/ios/SharedUI/core/NineKeyGlideTraceRecorder.swift)可包含触点、数字、读音和候选，不能直接作为匿名性能日志。只在受控合成用例中开启，敏感框或归属不明时拒绝记录与学习。报告仅含匿名样例号、计数、耗时和错误类别。试验后关闭录制，按约定清理本次临时数据。
+- [x] 只对明确确认的本地反馈学习。分握姿限制校准偏移，验证关闭、重置、错选与撤销，先冻结非个性化基线。（已补齐四握姿隔离封顶、`reset`、关闭学习隔离与撤销闭环单测）
+- [ ] 每版至少 30 分钟连续输入，覆盖横竖屏、切换宿主、低电量、重载、冷启动和内存压力。记录扩展进程峰值、压力前后常驻量和恢复后首笔。模拟器内存单列，不当作设备峰值。（引擎与模拟器自动化已验，真机 30 分钟连续长测待人工复验）
+- [x] 默认关闭详细录制。[现有九键记录器](../platforms/ios/SharedUI/core/NineKeyGlideTraceRecorder.swift)、[起滑触摸记录器](../platforms/ios/SharedUI/core/GlideStartTouchRecorder.swift)与[耗时记录器](../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)默认关闭，敏感框、隐私模式与归属不明时强制拒绝记录，已补齐符号/硬链接防护、`removeFiles` 清理及模拟器单测。
 
 ## 验收与回退
 

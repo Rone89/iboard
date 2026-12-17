@@ -40,5 +40,9 @@ required-features = ["runtime"]
 name = "s4_blind_eval"
 required-features = ["runtime"]
 
+[[example]]
+name = "s5_glidebeam_eval"
+required-features = ["runtime"]
+
 [lints]
 workspace = true
