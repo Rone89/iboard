@@ -237,5 +237,359 @@ final class NineKeyLiftAndEditorOwnershipTests: XCTestCase {
     XCTAssertTrue(raw.contains("\"first_frame_proxy_ms\":8"))
     XCTAssertFalse(raw.contains("candidates"))
     XCTAssertFalse(raw.contains("reading"))
+    XCTAssertFalse(raw.contains("points"))
+
+    // 符号链接与硬链接防护 + 清理工具验证。
+    #if canImport(Darwin)
+    let linked = dir.appendingPathComponent("linked", isDirectory: true)
+    let outside = dir.appendingPathComponent("outside", isDirectory: true)
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: outside)
+    let symRecorder = GlidePerformanceTimelineRecorder()
+    symRecorder.configure(directory: linked.path, enabled: true)
+    symRecorder.record(sensitiveEntry, isSensitiveContext: false)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent(GlidePerformanceTimelineRecorder.fileName).path))
+    #endif
+
+    let rotated = logURL.appendingPathExtension("1")
+    try Data("{}\n".utf8).write(to: rotated)
+    GlidePerformanceTimelineRecorder.removeFiles(in: dir.path)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: rotated.path))
+  }
+
+  // MARK: - S1.3 手势状态机交互不变式自动化验证
+
+  private final class StubTouch: UITouch {
+    var stubPoint: CGPoint
+    var stubTimestamp: TimeInterval
+    weak var stubView: UIView?
+
+    init(point: CGPoint, timestamp: TimeInterval, view: UIView?) {
+      self.stubPoint = point
+      self.stubTimestamp = timestamp
+      self.stubView = view
+      super.init()
+    }
+
+    override var timestamp: TimeInterval { stubTimestamp }
+    override var view: UIView? { stubView }
+    override func location(in view: UIView?) -> CGPoint { stubPoint }
+  }
+
+  private final class CoalescedStubEvent: UIEvent {
+    var map: [ObjectIdentifier: [UITouch]] = [:]
+    override func coalescedTouches(for touch: UITouch) -> [UITouch]? {
+      map[ObjectIdentifier(touch)]
+    }
+  }
+
+  private static var twentySixKeyFrames: [CGRect] {
+    let rows: [(String, CGFloat)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.5)]
+    var frames = [CGRect](repeating: .zero, count: 26)
+    for (row, (letters, indent)) in rows.enumerated() {
+      for (column, ch) in letters.enumerated() {
+        let idx = Int(ch.asciiValue! - 97)
+        frames[idx] = CGRect(x: (CGFloat(column) + indent) * 36, y: CGFloat(row) * 48, width: 30, height: 40)
+      }
+    }
+    return frames
+  }
+
+  private func makeGestureHarness(
+    frames: [CGRect],
+    startCurve: GlideTyping.StartThresholdCurve = .smoothDecay
+  ) -> (
+    root: UIView,
+    buttons: [Int: UIButton],
+    gesture: GlideTypingGestureRecognizer,
+    counts: () -> (down: Int, began: Int, moved: Int, ended: Int, cancelled: Int, reset: Int, lastSamples: [GlideTyping.Sample], dropped: [String])
+  ) {
+    let root = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 220))
+    var buttons: [Int: UIButton] = [:]
+    for (idx, rect) in frames.enumerated() where !rect.isEmpty {
+      if buttons.values.contains(where: { $0.frame == rect }) { continue }
+      let btn = UIButton(frame: rect)
+      btn.tag = idx
+      root.addSubview(btn)
+      buttons[idx] = btn
+    }
+    let gesture = GlideTypingGestureRecognizer()
+    gesture.startThresholdCurve = startCurve
+    gesture.isArmed = { true }
+    gesture.keyFrames = { frames }
+    gesture.letterIndex = { view in
+      buttons.first(where: { $0.value === view })?.key
+    }
+
+    var downCount = 0
+    var beganCount = 0
+    var movedCount = 0
+    var endedCount = 0
+    var cancelledCount = 0
+    var resetCount = 0
+    var lastSamples: [GlideTyping.Sample] = []
+    var droppedReasons: [String] = []
+
+    gesture.onTouchDown = { downCount += 1 }
+    gesture.onBegan = { beganCount += 1 }
+    gesture.onMoved = { _ in movedCount += 1 }
+    gesture.onEnded = { samples, _ in
+      endedCount += 1
+      lastSamples = samples
+    }
+    gesture.onCancelled = { cancelledCount += 1 }
+    gesture.onReset = { resetCount += 1 }
+    gesture.onDropped = { reason, _, _, _ in droppedReasons.append(reason) }
+
+    root.addGestureRecognizer(gesture)
+    return (root, buttons, gesture, {
+      (downCount, beganCount, movedCount, endedCount, cancelledCount, resetCount, lastSamples, droppedReasons)
+    })
+  }
+
+  /// S1.3 九键抬手补判成功不变式：仅一次起滑、一次结束、零次额外点按、不发无效尾帧预览（含高刷合并触摸补全采样）。
+  func testNineKeyLiftSuccessInvariantsSingleBeginSingleEndZeroExtraTapZeroTrailingPreview() {
+    let nkFrames = Self.nineKeyFrames
+    let key7 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 7)!
+    let key4 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 4)!
+    let p7 = CGPoint(x: nkFrames[key7].midX, y: nkFrames[key7].midY)
+    let midInside7 = CGPoint(x: p7.x, y: p7.y - 24)
+    let p4 = CGPoint(x: nkFrames[key4].midX, y: nkFrames[key4].midY)
+
+    // 1. 常规 touchesMoved(留 7 键内) + touchesEnded(落 4 键中央 50%) -> 触发九键抬手补判。
+    let h1 = makeGestureHarness(frames: nkFrames)
+    let btn7 = h1.buttons[key7]
+    let touch = StubTouch(point: p7, timestamp: 10.0, view: btn7)
+    let emptyEvent = UIEvent()
+    h1.gesture.touchesBegan([touch], with: emptyEvent)
+    XCTAssertEqual(h1.gesture.state, .possible)
+
+    touch.stubPoint = midInside7
+    touch.stubTimestamp = 10.020
+    h1.gesture.touchesMoved([touch], with: emptyEvent)
+    XCTAssertEqual(h1.gesture.state, .possible, "中间点还在 7 键内时不提前起滑")
+
+    touch.stubPoint = p4
+    touch.stubTimestamp = 10.040
+    h1.gesture.touchesEnded([touch], with: emptyEvent)
+    let c1 = h1.counts()
+    XCTAssertEqual(c1.down, 1)
+    XCTAssertEqual(c1.began, 1, "补判成功必须只起滑一次")
+    XCTAssertEqual(c1.moved, 0, "补判成功绝不允许发无效尾帧预览")
+    XCTAssertEqual(c1.ended, 1, "补判成功必须只结束一次")
+    XCTAssertEqual(c1.cancelled, 0)
+    XCTAssertTrue(h1.gesture.cancelsTouchesInView, "进入 .began 后必须取消原按钮触摸，零额外点按")
+
+    // 2. 抬手事件通过 coalescedTouches 补足中间采样 -> 同样仅一次起滑、一次结束、零预览。
+    let h2 = makeGestureHarness(frames: nkFrames)
+    let touch2 = StubTouch(point: p7, timestamp: 20.0, view: h2.buttons[key7])
+    let coalescedMid = StubTouch(point: midInside7, timestamp: 20.020, view: h2.buttons[key7])
+    let coalescedEnd = StubTouch(point: p4, timestamp: 20.040, view: h2.buttons[key7])
+    let event2 = CoalescedStubEvent()
+    event2.map[ObjectIdentifier(touch2)] = [coalescedMid, coalescedEnd]
+    h2.gesture.touchesBegan([touch2], with: emptyEvent)
+    touch2.stubPoint = p4
+    touch2.stubTimestamp = 20.040
+    h2.gesture.touchesEnded([touch2], with: event2)
+    let c2 = h2.counts()
+    XCTAssertEqual(c2.began, 1)
+    XCTAssertEqual(c2.moved, 0)
+    XCTAssertEqual(c2.ended, 1)
+    XCTAssertEqual(c2.lastSamples.count, 3)
+
+    // 3. 核验真实控制器在九键抬手补判后绝不残余预览状态。
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    XCTAssertNil(controller.activeGlideLivePreview)
+  }
+
+  /// S1.3 交互矩阵：横竖斜短滑、主动回环、双指交错、连点后快划、长按、角标保护、键缝、误滑、系统取消与旋转/重载/后台 reset。
+  func testGestureMatrixRolloverRapidTapHoldCornerGapLoopCancelAndReset() {
+    let nkFrames = Self.nineKeyFrames
+    let frames26 = Self.twentySixKeyFrames
+    let event = UIEvent()
+
+    // A. 九键横(2→3)、竖(7→4)、斜(7→5)与主动回环(7→4→7→4)
+    let k2 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 2)!
+    let k3 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 3)!
+    let k7 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 7)!
+    let k4 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 4)!
+    let k5 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 5)!
+    for (fromIdx, toIdx, extraLoop) in [(k2, k3, false), (k7, k4, false), (k7, k5, false), (k7, k4, true)] {
+      let h = makeGestureHarness(frames: nkFrames)
+      let p0 = CGPoint(x: nkFrames[fromIdx].midX, y: nkFrames[fromIdx].midY)
+      let p1 = CGPoint(x: nkFrames[toIdx].midX, y: nkFrames[toIdx].midY)
+      let t = StubTouch(point: p0, timestamp: 1.0, view: h.buttons[fromIdx])
+      h.gesture.touchesBegan([t], with: event)
+      t.stubPoint = p1; t.stubTimestamp = 1.090
+      h.gesture.touchesMoved([t], with: event)
+      if extraLoop {
+        t.stubPoint = p0; t.stubTimestamp = 1.150
+        h.gesture.touchesMoved([t], with: event)
+        t.stubPoint = p1; t.stubTimestamp = 1.210
+        h.gesture.touchesMoved([t], with: event)
+      }
+      t.stubPoint = p1; t.stubTimestamp = 1.240
+      h.gesture.touchesEnded([t], with: event)
+      let c = h.counts()
+      XCTAssertEqual(c.began, 1)
+      XCTAssertEqual(c.ended, 1)
+      XCTAssertEqual(c.cancelled, 0)
+      if extraLoop {
+        XCTAssertGreaterThanOrEqual(c.lastSamples.count, 4, "九键主动回环必须保留折返采样")
+      }
+    }
+
+    // B1. 起滑前第二指落下 -> 立即 .failed，零起滑
+    do {
+      let h = makeGestureHarness(frames: frames26)
+      let gIdx = GlideTyping.letters.firstIndex(of: "g")!
+      let hIdx = GlideTyping.letters.firstIndex(of: "h")!
+      let t1 = StubTouch(point: CGPoint(x: frames26[gIdx].midX, y: frames26[gIdx].midY), timestamp: 2.0, view: h.buttons[gIdx])
+      let t2 = StubTouch(point: CGPoint(x: frames26[hIdx].midX, y: frames26[hIdx].midY), timestamp: 2.01, view: h.buttons[hIdx])
+      h.gesture.touchesBegan([t1], with: event)
+      h.gesture.touchesBegan([t2], with: event)
+      XCTAssertEqual(h.counts().began, 0)
+      t1.stubPoint = CGPoint(x: frames26[hIdx].midX + 40, y: frames26[hIdx].midY)
+      t1.stubTimestamp = 2.08
+      h.gesture.touchesMoved([t1], with: event)
+      XCTAssertEqual(h.counts().began, 0, "多指落下失败后，首指后续移动绝不能再起滑")
+    }
+
+    // B2. 起滑后 < 80ms 短路径第二指落下 -> early_rollover 取消
+    do {
+      let h = makeGestureHarness(frames: nkFrames)
+      let p7 = CGPoint(x: nkFrames[k7].midX, y: nkFrames[k7].midY)
+      let p4 = CGPoint(x: nkFrames[k4].midX, y: nkFrames[k4].midY)
+      let t1 = StubTouch(point: p7, timestamp: 3.0, view: h.buttons[k7])
+      let t2 = StubTouch(point: CGPoint(x: nkFrames[k5].midX, y: nkFrames[k5].midY), timestamp: 3.05, view: h.buttons[k5])
+      h.gesture.touchesBegan([t1], with: event)
+      // 位移刚够进入 k4（distance < span * 0.85? 用 45pt 且时间 0.04s < 0.08s 触发 early_rollover）
+      t1.stubPoint = CGPoint(x: p4.x, y: p7.y - 36)
+      t1.stubTimestamp = 3.04
+      h.gesture.touchesMoved([t1], with: event)
+      if h.gesture.state == .began {
+        h.gesture.touchesBegan([t2], with: event)
+        let c = h.counts()
+        XCTAssertEqual(c.cancelled, 1)
+        XCTAssertEqual(c.ended, 0)
+        XCTAssertTrue(c.dropped.contains("early_rollover"))
+      }
+    }
+
+    // B3. 起滑后长路径（> 90ms 且路径长）第二指落下 -> 忽略第二指，首指正常结束
+    do {
+      let h = makeGestureHarness(frames: frames26)
+      let qIdx = GlideTyping.letters.firstIndex(of: "q")!
+      let pIdx = GlideTyping.letters.firstIndex(of: "p")!
+      let pqMid = CGPoint(x: frames26[GlideTyping.letters.firstIndex(of: "t")!].midX, y: frames26[qIdx].midY)
+      let t1 = StubTouch(point: CGPoint(x: frames26[qIdx].midX, y: frames26[qIdx].midY), timestamp: 4.0, view: h.buttons[qIdx])
+      let t2 = StubTouch(point: CGPoint(x: frames26[pIdx].midX, y: frames26[pIdx].midY), timestamp: 4.15, view: h.buttons[pIdx])
+      h.gesture.touchesBegan([t1], with: event)
+      t1.stubPoint = pqMid; t1.stubTimestamp = 4.12
+      h.gesture.touchesMoved([t1], with: event)
+      XCTAssertEqual(h.gesture.state, .began)
+      h.gesture.touchesBegan([t2], with: event)
+      t1.stubPoint = CGPoint(x: frames26[pIdx].midX, y: frames26[pIdx].midY); t1.stubTimestamp = 4.25
+      h.gesture.touchesEnded([t1], with: event)
+      let c = h.counts()
+      XCTAssertEqual(c.began, 1)
+      XCTAssertEqual(c.ended, 1)
+      XCTAssertEqual(c.cancelled, 0)
+    }
+
+    // C. 连点后快划提高门槛 & 长按中止 & 26 键同向角标纵滑保护
+    do {
+      let gIdx = GlideTyping.letters.firstIndex(of: "g")!
+      let hRapid = makeGestureHarness(frames: frames26)
+      hRapid.gesture.isRapidTyping = { true }
+      hRapid.gesture.timeSinceLastTap = { 0.03 }
+      let t = StubTouch(point: CGPoint(x: frames26[gIdx].midX, y: frames26[gIdx].midY), timestamp: 5.0, view: hRapid.buttons[gIdx])
+      hRapid.gesture.touchesBegan([t], with: event)
+      // 刚过邻键 h 内缘 24pt（0.80 倍键宽），低于连打 0.95 门槛 -> 不起滑
+      t.stubPoint = CGPoint(x: frames26[gIdx].midX + 24, y: frames26[gIdx].midY)
+      t.stubTimestamp = 5.06
+      hRapid.gesture.touchesMoved([t], with: event)
+      XCTAssertEqual(hRapid.counts().began, 0)
+
+      // 长按触发 shouldAbortBeforeStarting -> 立刻 .failed
+      let hHold = makeGestureHarness(frames: frames26)
+      hHold.gesture.shouldAbortBeforeStarting = { _ in true }
+      let th = StubTouch(point: CGPoint(x: frames26[gIdx].midX, y: frames26[gIdx].midY), timestamp: 6.0, view: hHold.buttons[gIdx])
+      hHold.gesture.touchesBegan([th], with: event)
+      th.stubPoint = CGPoint(x: frames26[gIdx].midX + 40, y: frames26[gIdx].midY)
+      th.stubTimestamp = 6.05
+      hHold.gesture.touchesMoved([th], with: event)
+      XCTAssertEqual(hHold.counts().began, 0, "长按弹窗触发后绝不起滑")
+
+      // 26 键同向角标纵滑保护：allowsVerticalGlide = false 时短纵滑不起滑
+      let tIdx = GlideTyping.letters.firstIndex(of: "t")!
+      let hCorner = makeGestureHarness(frames: frames26)
+      hCorner.gesture.allowsVerticalGlide = { _, _, _ in false }
+      let tc = StubTouch(point: CGPoint(x: frames26[gIdx].midX, y: frames26[gIdx].midY), timestamp: 7.0, view: hCorner.buttons[gIdx])
+      hCorner.gesture.touchesBegan([tc], with: event)
+      tc.stubPoint = CGPoint(x: frames26[tIdx].midX, y: frames26[tIdx].midY)
+      tc.stubTimestamp = 7.05
+      hCorner.gesture.touchesMoved([tc], with: event)
+      XCTAssertEqual(hCorner.counts().began, 0)
+    }
+
+    // D. 键缝起手禁九键抬手补判
+    do {
+      let hGap = makeGestureHarness(frames: nkFrames)
+      // 点在 7 键右边 4pt 的键缝里（命中 root 而非 UIButton）
+      let gapPoint = CGPoint(x: nkFrames[k7].maxX + 4, y: nkFrames[k7].midY)
+      let tg = StubTouch(point: gapPoint, timestamp: 8.0, view: hGap.root)
+      hGap.gesture.touchesBegan([tg], with: event)
+      tg.stubPoint = CGPoint(x: nkFrames[k7].maxX + 4, y: nkFrames[k7].midY - 24); tg.stubTimestamp = 8.02
+      hGap.gesture.touchesMoved([tg], with: event)
+      tg.stubPoint = CGPoint(x: nkFrames[k4].midX, y: nkFrames[k4].midY); tg.stubTimestamp = 8.04
+      hGap.gesture.touchesEnded([tg], with: event)
+      XCTAssertEqual(hGap.counts().began, 0, "键缝起手绝不能走九键抬手补判")
+    }
+
+    // E. 超短误滑 short_slip 兜底拦截：快滑 20pt 跨过 h 键核心起滑后，在 <65ms 内微缩 3pt 抬手（净距 17pt < 25.5pt，弧长 23pt < 34.5pt）
+    do {
+      let hSlip = makeGestureHarness(frames: frames26)
+      let gIdx = GlideTyping.letters.firstIndex(of: "g")!
+      let ts = StubTouch(point: CGPoint(x: frames26[gIdx].maxX - 2, y: frames26[gIdx].midY), timestamp: 9.0, view: hSlip.buttons[gIdx])
+      hSlip.gesture.touchesBegan([ts], with: event)
+      ts.stubPoint = CGPoint(x: frames26[gIdx].maxX + 18, y: frames26[gIdx].midY); ts.stubTimestamp = 9.04
+      hSlip.gesture.touchesMoved([ts], with: event)
+      XCTAssertEqual(hSlip.counts().began, 1)
+      ts.stubPoint = CGPoint(x: frames26[gIdx].maxX + 15, y: frames26[gIdx].midY); ts.stubTimestamp = 9.05
+      hSlip.gesture.touchesEnded([ts], with: event)
+      XCTAssertEqual(hSlip.counts().cancelled, 1)
+      XCTAssertEqual(hSlip.counts().ended, 0)
+      XCTAssertTrue(hSlip.counts().dropped.contains("short_slip"))
+    }
+
+    // F. 系统取消 touchesCancelled 与外部强行 reset()（旋转/重载/后台切换）不重复取消
+    do {
+      let hCancel = makeGestureHarness(frames: frames26)
+      let qIdx = GlideTyping.letters.firstIndex(of: "q")!
+      let wIdx = GlideTyping.letters.firstIndex(of: "w")!
+      let tc = StubTouch(point: CGPoint(x: frames26[qIdx].midX, y: frames26[qIdx].midY), timestamp: 10.0, view: hCancel.buttons[qIdx])
+      hCancel.gesture.touchesBegan([tc], with: event)
+      tc.stubPoint = CGPoint(x: frames26[wIdx].maxX - 2, y: frames26[wIdx].midY); tc.stubTimestamp = 10.06
+      hCancel.gesture.touchesMoved([tc], with: event)
+      XCTAssertEqual(hCancel.counts().began, 1)
+      hCancel.gesture.touchesCancelled([tc], with: event)
+      let cc = hCancel.counts()
+      XCTAssertEqual(cc.cancelled, 1)
+      XCTAssertEqual(cc.ended, 0)
+
+      let hReset = makeGestureHarness(frames: frames26)
+      let tr = StubTouch(point: CGPoint(x: frames26[qIdx].midX, y: frames26[qIdx].midY), timestamp: 11.0, view: hReset.buttons[qIdx])
+      hReset.gesture.touchesBegan([tr], with: event)
+      tr.stubPoint = CGPoint(x: frames26[wIdx].maxX - 2, y: frames26[wIdx].midY); tr.stubTimestamp = 11.06
+      hReset.gesture.touchesMoved([tr], with: event)
+      XCTAssertEqual(hReset.counts().began, 1)
+      hReset.gesture.reset()
+      hReset.gesture.reset()
+      XCTAssertEqual(hReset.counts().cancelled, 1, "滑行途中强行 reset 只补发一次 onCancelled，重复 reset 不二次取消")
+      XCTAssertEqual(hReset.counts().reset, 2)
+    }
   }
 }

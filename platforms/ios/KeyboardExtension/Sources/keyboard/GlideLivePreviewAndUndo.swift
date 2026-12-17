@@ -233,11 +233,14 @@ struct GlideLivePreviewCoalescer {
 
 /// 滑后退格一键撤整词状态跟踪器：
 /// 1. 刚滑行解出组字且用户尚未敲单字母或移动拼音光标时，轻点 ⌫ 一次清空整段滑行组字；
-/// 2. 滑行组字通过候选/空格/回车整词上屏（长度 >= 2）后，若紧接着的下一个动作是轻点 ⌫ 且光标前文本确实以该词结尾，一次退掉刚才上屏的整个词。
+/// 2. 滑行组字通过候选/空格/回车整词上屏（长度 >= 2）后，若紧接着的下一个动作是轻点 ⌫ 且文档身份、递送代次与光标上下文均匹配，一次退掉刚才上屏的整个词。
 struct GlideUndoTracker: Equatable {
   struct CommittedGlide: Equatable {
     let text: String
-    let document: UUID?
+    let document: UUID
+    let epoch: UInt64
+    let expectedContextTail: String?
+    let expectedExactBeforeCursor: String?
   }
 
   private(set) var hasActiveGlideComposition = false
@@ -261,24 +264,62 @@ struct GlideUndoTracker: Equatable {
     return true
   }
 
-  /// 当组字完成上屏时，若该组字源自滑行且完整上屏多字词，记下它供紧接着的一次 ⌫ 一键撤回。
-  mutating func recordCommittedIfFromGlide(text: String, stillComposing: Bool, document: UUID?) {
+  /// 当组字完成上屏时，若该组字源自滑行且完整上屏多字词、且编辑器归属明确（`document != nil`），记下它供紧接着的一次 ⌫ 一键撤回。
+  mutating func recordCommittedIfFromGlide(
+    text: String,
+    stillComposing: Bool,
+    document: UUID?,
+    epoch: UInt64 = 0,
+    beforeCommitContext: String? = nil
+  ) {
     guard hasActiveGlideComposition else { return }
     hasActiveGlideComposition = false
-    guard !stillComposing, text.count >= 2 else {
+    guard !stillComposing, text.count >= 2, let document else {
       lastCommittedGlide = nil
       return
     }
-    lastCommittedGlide = CommittedGlide(text: text, document: document)
+    let expectedExactBeforeCursor: String?
+    let expectedContextTail: String?
+    if let beforeCommitContext {
+      if beforeCommitContext.isEmpty {
+        expectedExactBeforeCursor = text
+        expectedContextTail = nil
+      } else {
+        expectedExactBeforeCursor = nil
+        expectedContextTail = String(beforeCommitContext.suffix(32)) + text
+      }
+    } else {
+      expectedExactBeforeCursor = nil
+      expectedContextTail = nil
+    }
+    lastCommittedGlide = CommittedGlide(
+      text: text,
+      document: document,
+      epoch: epoch,
+      expectedContextTail: expectedContextTail,
+      expectedExactBeforeCursor: expectedExactBeforeCursor
+    )
   }
 
-  /// 紧接着的一次 ⌫ 校验文档身份与光标前后缀：匹配则消费并返回整词文本，否则清空并返回 `nil`。
-  mutating func consumeCommittedUndo(beforeCursor: @autoclosure () -> String?, document: UUID?) -> String? {
+  /// 紧接着的一次 ⌫ 校验非空文档身份、递送代次与光标前后缀/前文尾段：匹配则消费并返回整词文本，否则清空并返回 `nil`。
+  mutating func consumeCommittedUndo(
+    beforeCursor: @autoclosure () -> String?,
+    document: UUID?,
+    epoch: UInt64 = 0
+  ) -> String? {
     guard let last = lastCommittedGlide else { return nil }
     lastCommittedGlide = nil
-    guard last.document == document,
+    guard let document,
+          last.document == document,
+          last.epoch == epoch,
           let beforeCursor = beforeCursor(),
           beforeCursor.hasSuffix(last.text) else {
+      return nil
+    }
+    if let exact = last.expectedExactBeforeCursor, beforeCursor != exact {
+      return nil
+    }
+    if let tail = last.expectedContextTail, !beforeCursor.hasSuffix(tail) {
       return nil
     }
     return last.text

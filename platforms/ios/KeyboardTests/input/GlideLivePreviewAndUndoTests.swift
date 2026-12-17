@@ -209,14 +209,31 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
     XCTAssertEqual(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: docA), "你好")
     XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: docA), "一次消费后即清空")
 
-    // 文档切换或光标前后缀不匹配时不误删。
+    // 文档切换、归属不明（nil）、递送代次不一致、外部插入前置或光标跳到同名词后缀时不误删。
     tracker.markGlideDecoded()
-    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA)
-    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: docB))
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA, epoch: 3, beforeCommitContext: "前言")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: docB, epoch: 3))
 
     tracker.markGlideDecoded()
-    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA)
-    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "其他文字", document: docA))
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: nil, epoch: 3, beforeCommitContext: "前言")
+    XCTAssertNil(tracker.lastCommittedGlide, "编辑器归属不明（document == nil）不得记录整词撤回")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: nil, epoch: 3))
+
+    tracker.markGlideDecoded()
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA, epoch: 3, beforeCommitContext: "前言")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "前言你好", document: docA, epoch: 4), "输入递送代次变化后不得误删")
+
+    tracker.markGlideDecoded()
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA, epoch: 3, beforeCommitContext: "前言")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "另一段正文你好", document: docA, epoch: 3), "同文档内跳到另一处同名词后缀不得误删")
+
+    tracker.markGlideDecoded()
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA, epoch: 3, beforeCommitContext: "")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "插入前缀你好", document: docA, epoch: 3), "空框前置被外部插入文字后不得整词误删")
+
+    tracker.markGlideDecoded()
+    tracker.recordCommittedIfFromGlide(text: "你好", stillComposing: false, document: docA, epoch: 3, beforeCommitContext: "前言")
+    XCTAssertNil(tracker.consumeCommittedUndo(beforeCursor: "其他文字", document: docA, epoch: 3))
 
     // 单字不进入整词撤回，部分选词不进入整词撤回。
     tracker.markGlideDecoded()
@@ -734,6 +751,51 @@ final class GlideLivePreviewAndUndoTests: XCTestCase {
     let popped = bridge.segmentBackspace()
     XCTAssertTrue(popped.isHandled, "segmentBackspace 应命中九键原子按笔退格")
     XCTAssertEqual(popped.editingText, firstEditing, "单次 segmentBackspace 应无损还原第一笔数字串")
+  }
+
+  /// S6 上屏后防误删端到端测试：英文整词滑行上屏后，同框紧接着退格一次撤回整词且不重复误删；
+  /// 换框、外部光标移动/文本改动或切入密码框时绝不删除无关正文。
+  func testPostCommitEnglishGlideUndoBlocksEditorSwitchExternalEditAndRepeat() throws {
+    let document = FakeDocument(text: "prefix")
+    let controller = try makeKeyboard(document)
+    if controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    XCTAssertFalse(controller.isChineseMode)
+    let delete = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "删除" } as? UIButton)
+
+    // 1. 同文档紧接着退格：一次删掉 `" hello"`（含自动补入的前置空格），第二次退格只删前文 1 个字符。
+    controller.commitEnglishGlidePreview(MetasequoiaGlidePreview(reading: "hello", candidates: ["hello"]))
+    XCTAssertEqual(document.text, "prefix hello")
+    delete.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.text, "prefix", "同框紧接着退格应一次撤回整词及前置空格")
+    delete.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.text, "prefi", "不可重复触发整词误删，第二次退格只删 1 个字符")
+
+    // 2. 换框且新框同样以 `"hello"` 结尾：切换文档后退格只删 1 个字符，绝不跨框整词误删。
+    document.text = "keep"
+    controller.commitEnglishGlidePreview(MetasequoiaGlidePreview(reading: "hello", candidates: ["hello"]))
+    XCTAssertEqual(document.text, "keep hello")
+    document.documentIdentifier = UUID()
+    document.text = "other hello"
+    delete.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.text, "other hell", "切换输入框后即使后缀相同也绝不可整词误删")
+
+    // 3. 外部光标/文本变化（避开系统自己的 insertText 回声窗口）：清空 `glideUndoTracker`，退格仅删 1 字符。
+    document.text = "base"
+    controller.commitEnglishGlidePreview(MetasequoiaGlidePreview(reading: "hello", candidates: ["hello"]))
+    XCTAssertEqual(document.text, "base hello")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+    controller.selectionWillChange(nil)
+    delete.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.text, "base hell", "外部选区变更后不可整词误删")
+
+    // 4. 密码/凭据框：不读取前置文本也不记录整词撤回，退格仅删 1 个字符。
+    document.isSecureTextEntry = true
+    document.text = "secret"
+    controller.textDidChange(nil)
+    controller.commitEnglishGlidePreview(MetasequoiaGlidePreview(reading: "hello", candidates: ["hello"]))
+    XCTAssertEqual(document.text, "secrethello")
+    delete.sendActions(for: .touchUpInside)
+    XCTAssertEqual(document.text, "secrethell", "密码框退格只能删 1 个字符")
   }
 
   // MARK: - 合成键盘与夹具

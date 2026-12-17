@@ -96,14 +96,15 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         if isEarlyRollover {
           finishTouchRecord("early_rollover")
           onDropped("early_rollover", samples, frames, cumulativePathLength)
-          state = .cancelled
           unfinished = false
+          state = .cancelled
           onCancelled()
         } else {
           for touch in touches { ignore(touch, for: event) }
         }
       } else {
         finishTouchRecord("multi_touch")
+        tracked = nil
         state = .failed
       }
       return
@@ -186,6 +187,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     } else if state == .possible {
       if shouldAbortBeforeStarting(downKey) {
         finishTouchRecord("aborted")
+        tracked = nil
         state = .failed
         return
       }
@@ -237,7 +239,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     super.touchesEnded(touches, with: event)
     guard let touch = tracked, touches.contains(touch) else { return }
     if !isGliding {
-      guard state == .possible, let view, samples.count >= 2, !startedInGap,
+      guard state == .possible, let view, !startedInGap,
             GlideTyping.isNineKeyFrames(frames), isArmed(), !shouldAbortBeforeStarting(downKey),
             keyFrames() == frames else {
         touchRecord?.liftHostReady = false
@@ -251,7 +253,14 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         state = .failed
         return
       }
-      record(touch, in: view)
+      // 读取抬手事件里的合并触摸，防止高刷帧合并导致缺中间采样；若仍不足 3 个采样则按普通点按结束。
+      for sample in event.coalescedTouches(for: touch) ?? [touch] { record(sample, in: view) }
+      guard samples.count >= 3 else {
+        touchRecord?.liftHostReady = false
+        finishTouchRecord("tap", touch: touch, view: view)
+        state = .failed
+        return
+      }
       let end = touch.location(in: view)
       let allowVerticalAtLift = allowsVerticalGlide(downKey, downLocation, end)
       touchRecord?.liftHostReady = true
@@ -274,18 +283,18 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       onBegan()
       guard isGliding else { return }
     } else if let view {
-      record(touch, in: view)
+      for sample in event.coalescedTouches(for: touch) ?? [touch] { record(sample, in: view) }
     }
     if GlideTyping.isAccidentalShortSlip(samples: samples, frames: frames, pathLength: cumulativePathLength) {
       finishTouchRecord("short_slip", touch: touch, view: view)
       onDropped("short_slip", samples, frames, cumulativePathLength)
-      state = .cancelled
       unfinished = false
+      state = .cancelled
       onCancelled()
       return
     }
-    state = .ended
     unfinished = false
+    state = .ended
     lastEndedTouchTimestamp = touch.timestamp
     finishTouchRecord("glide", touch: touch, view: view)
     onEnded(samples, frames)
@@ -301,8 +310,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     }
     finishTouchRecord("cancelled", touch: touch, view: view)
     onDropped("touches_cancelled", samples, frames, cumulativePathLength)
-    state = .cancelled
     unfinished = false
+    state = .cancelled
     onCancelled()
   }
 

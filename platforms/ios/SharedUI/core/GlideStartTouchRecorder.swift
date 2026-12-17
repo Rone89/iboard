@@ -154,6 +154,18 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
     url(in: MetasequoiaInputSessionBridge.sharedStateDirectory)
   }
 
+  /// 按约定清理起滑触摸录制文件及其 `.1` 轮转备份（若路径包含符号链接祖先则拒绝触碰）。
+  static func removeFiles(in directory: String) {
+    guard let main = url(in: directory), !SafePath.hasRefusedSymbolicLink(main) else { return }
+    let manager = FileManager.default
+    for target in [main, main.appendingPathExtension("1")] {
+      var st = stat()
+      if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+        try? manager.removeItem(at: target)
+      }
+    }
+  }
+
   func configure(directory: String?, enabled: Bool) {
     lock.lock()
     defer { lock.unlock() }

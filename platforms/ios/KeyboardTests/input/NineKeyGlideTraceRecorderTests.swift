@@ -172,4 +172,20 @@ final class NineKeyGlideTraceRecorderTests: XCTestCase {
     XCTAssertEqual(json["main_hop_ms"] as? Double, 4.5)
     XCTAssertEqual(json["render_ms"] as? Double, 4.5)
   }
+
+  func testDefaultPreferenceDisabledAndCleanupRemovesPrimaryAndRotatedLogs() throws {
+    let previous = NineKeyGlideTraceRecorder.isPreferenceEnabled
+    NineKeyGlideTraceRecorder.isPreferenceEnabled = false
+    defer { NineKeyGlideTraceRecorder.isPreferenceEnabled = previous }
+    XCTAssertFalse(NineKeyGlideTraceRecorder.isPreferenceEnabled)
+    XCTAssertFalse(GlideStartTouchRecorder().isEnabled)
+    XCTAssertFalse(GlidePerformanceTimelineRecorder().isEnabled)
+
+    let rotated = traceFile.appendingPathExtension("1")
+    try Data("{\"kind\":\"drop\"}\n".utf8).write(to: traceFile)
+    try Data("{\"kind\":\"drop\"}\n".utf8).write(to: rotated)
+    NineKeyGlideTraceRecorder.removeFiles(in: state.path)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: traceFile.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: rotated.path))
+  }
 }

@@ -454,11 +454,26 @@ extension KeyboardViewController {
       usesLetterGrid: usesLetterGrid,
       isInLocalMode: isInLocalMode
     ), GlideBeamEngine.shared.isReady {
+      let expectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      let expectedEpoch = inputDeliveryEpoch
+      let expectedScheme = inputScheme
+      let expectedChinese = isChineseMode
+      let expectedCredential = isCredentialField
       let calibratedFrames = glideBeamCalibratedFrames(from: frames)
       GlideBeamEngine.shared.decodeScoredReadingsAsync(
         samples: samples, letters: GlideTyping.letterCodes, frames: calibratedFrames, limit: 3
       ) { [weak self] scored in
         guard let self, self.glideActive, self.glideLivePreviewCoalescer.generation == generation else { return }
+        let current = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+        guard self.inputDeliveryEpoch == expectedEpoch,
+              self.inputScheme == expectedScheme,
+              self.isChineseMode == expectedChinese,
+              self.isCredentialField == expectedCredential,
+              current == expectedDocument else {
+          self.glideLivePreviewCoalescer.noteStaleDrop()
+          self.stopGlideLivePreview()
+          return
+        }
         let readings = scored.map(\.reading)
         let scores = scored.map(\.score)
         guard let topReading = readings.first, !topReading.isEmpty else {
@@ -477,6 +492,16 @@ extension KeyboardViewController {
           layoutCache: self.glideLivePreviewCoalescer.layoutCache
         ) {
           self.session.previewGlideAsync(request, maxCandidates: self.candidatePageSize) { preview in
+            let currentAfterSession = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+            guard self.inputDeliveryEpoch == expectedEpoch,
+                  self.inputScheme == expectedScheme,
+                  self.isChineseMode == expectedChinese,
+                  self.isCredentialField == expectedCredential,
+                  currentAfterSession == expectedDocument else {
+              self.glideLivePreviewCoalescer.noteStaleDrop()
+              self.stopGlideLivePreview()
+              return
+            }
             if let preview, !preview.isEmpty {
               completePreview(preview)
             } else {
@@ -775,16 +800,17 @@ extension KeyboardViewController {
     }
     let digitsBefore = inputScheme == .nineKey ? currentNineKeyEditingText : ""
     let traceLandscape = isLandscape
-    let traceStrokeId: UInt64? = (inputScheme == .nineKey && NineKeyGlideTraceRecorder.shared.isEnabled)
+    let perfDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let perfSensitive = isCredentialField || !privacyGate.allows(.diagnosticLog) || perfDocument == nil
+    let traceStrokeId: UInt64? = (inputScheme == .nineKey && NineKeyGlideTraceRecorder.shared.isEnabled && !perfSensitive)
       ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
       : nil
     let traceStartedAt = CACurrentMediaTime()
-    let perfStrokeId: UInt64? = GlidePerformanceTimelineRecorder.shared.isEnabled
+    let perfStrokeId: UInt64? = (GlidePerformanceTimelineRecorder.shared.isEnabled && !perfSensitive)
       ? GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
       : nil
     let perfGrid = inputScheme == .nineKey ? 9 : 26
     let perfLiftAt = traceStartedAt
-    let perfSensitive = isCredentialField
     let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt in
       guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
       let entry = GlidePerformanceTimelineRecorder.Entry(
@@ -1029,7 +1055,8 @@ extension KeyboardViewController {
     glideUndoTracker.recordCommittedIfFromGlide(
       text: writtenText,
       stillComposing: false,
-      document: document)
+      document: document,
+      beforeCommitContext: isCredentialField ? nil : before)
     lastEnglishGlideWord = (committedWord, needsLeadingSpace, document)
     englishSuggestionPrefix = committedWord
     englishSuggestionDocument = document
@@ -1062,7 +1089,8 @@ extension KeyboardViewController {
       glideUndoTracker.recordCommittedIfFromGlide(
         text: replacedText,
         stillComposing: false,
-        document: tracked.document)
+        document: tracked.document,
+        beforeCommitContext: String(before.dropLast(tracked.word.count)))
     }
     updateCandidateStrip(preedit: "", candidates: [])
     return true
@@ -1082,12 +1110,31 @@ extension KeyboardViewController {
     }
     glideDecodeGeneration &+= 1
     let generation = glideDecodeGeneration
+    let previewGeneration = glideLivePreviewCoalescer.generation
+    let expectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let expectedEpoch = inputDeliveryEpoch
+    let expectedScheme = inputScheme
+    let expectedChinese = isChineseMode
+    let expectedCredential = isCredentialField
     GlideBeamEngine.shared.decodeScoredReadingsAsync(
       samples: samples, letters: GlideTyping.letterCodes, frames: calibratedFrames, limit: 5
     ) { [weak self] scored in
       guard let self else { return }
       guard self.glideDecodeGeneration == generation, self.glideTypingArmed else {
-        self.stopGlideLivePreview()
+        if self.glideLivePreviewCoalescer.generation == previewGeneration {
+          self.stopGlideLivePreview()
+        }
+        return
+      }
+      let current = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
+      guard self.inputDeliveryEpoch == expectedEpoch,
+            self.inputScheme == expectedScheme,
+            self.isChineseMode == expectedChinese,
+            self.isCredentialField == expectedCredential,
+            current == expectedDocument else {
+        if self.glideLivePreviewCoalescer.generation == previewGeneration {
+          self.stopGlideLivePreview()
+        }
         return
       }
       self.fallbackGlideToSession(

@@ -1,4 +1,5 @@
 import CoreFoundation
+import Darwin
 import Foundation
 
 /// 26 键与九键滑行共用的匿名全链路耗时记录器（默认关闭，仅保存在本机 App Group）。
@@ -38,6 +39,18 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
   static func url(in directory: String) -> URL? {
     guard directory.hasPrefix("/") else { return nil }
     return URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(fileName)
+  }
+
+  /// 按约定清理临时性能计时文件及其 `.1` 轮转备份（若路径包含符号链接祖先则拒绝触碰）。
+  static func removeFiles(in directory: String) {
+    guard let main = url(in: directory), !SafePath.hasRefusedSymbolicLink(main) else { return }
+    let manager = FileManager.default
+    for target in [main, main.appendingPathExtension("1")] {
+      var st = stat()
+      if lstat(target.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+        try? manager.removeItem(at: target)
+      }
+    }
   }
 
   func configure(directory: String?, enabled: Bool) {
@@ -97,6 +110,11 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     defer { lock.unlock() }
     guard let file, !SafePath.hasRefusedSymbolicLink(file) else { return }
     let manager = FileManager.default
+    var existing = stat()
+    if lstat(file.path, &existing) == 0
+        && ((existing.st_mode & S_IFMT) != S_IFREG || existing.st_nlink != 1) {
+      return
+    }
     if let size = (try? manager.attributesOfItem(atPath: file.path))?[.size] as? NSNumber,
        size.intValue > Self.maxBytes {
       let rotated = file.appendingPathExtension("1")
@@ -108,6 +126,10 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     guard let handle = try? FileHandle(forWritingTo: file) else { return }
     defer { try? handle.close() }
+    var opened = stat()
+    guard fstat(handle.fileDescriptor, &opened) == 0,
+          (opened.st_mode & S_IFMT) == S_IFREG,
+          opened.st_nlink == 1 else { return }
     _ = try? handle.seekToEnd()
     try? handle.write(contentsOf: line)
   }
