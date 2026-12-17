@@ -1,0 +1,17 @@
+case_1based,reading,expected,first_top1,first_rank_1based,retry_top1,retry_rank_1based
+1,ni'hao,你好,年,3,念,2
+7,xie'xie,谢谢,这些,2,谢谢,1
+14,di'zhi,地址,第一,2,地址,1
+15,yi'yuan,医院,资源,2,医院,1
+16,lao'shi,老师,老是,4,考试,3
+17,cao'mei,草莓,报废,4,奥迪,3
+18,bao'zi,包子,博弈,6,脖子,5
+19,xiang'jiao,香蕉,张辽,2,香蕉,1
+22,shang'dian,商店,强调,2,商店,1
+23,chao'shi,超市,表示,3,便是,2
+33,yi'qi,一起,只是,2,一起,1
+34,shao'deng,稍等,山东,11,前锋,10
+35,zhuan'zhang,转账,专项,2,转账,1
+38,zhao'shang,招商,线上,4,站上,2
+41,dao'mei,倒霉,到底,2,倒霉,1
+46,ge'ge,哥哥,各个,2,哥哥,1

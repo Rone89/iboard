@@ -1,0 +1,2 @@
+{"id": "pc_0001", "split": "preserved", "mode": "26key", "category": "context_disambig", "source_group": "preserved:1", "writer_id": "clean", "context": "这个工具非常方便", "strokes": ["shi'yong"], "expected": "实用", "profile": {"kind": "clean"}}
+{"id": "pc_0002", "split": "preserved", "mode": "26key", "category": "context_disambig", "source_group": "preserved:2", "writer_id": "clean", "context": "请按照说明书正确", "strokes": ["shi'yong"], "expected": "使用", "profile": {"kind": "clean"}}

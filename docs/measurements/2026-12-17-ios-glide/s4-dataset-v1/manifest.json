@@ -1,0 +1,59 @@
+{
+  "version": "s4-dataset-v1",
+  "source_db": "target/nk-reference/EngineResources/msime-pinyin.db",
+  "zero_leakage_verified": true,
+  "counts": {
+    "dev_26key.jsonl": {
+      "total": 217,
+      "categories": {
+        "daily_common": 65,
+        "low_freq": 39,
+        "person_name": 16,
+        "one_hand_offset": 35,
+        "corner_cut": 40,
+        "context_disambig": 13,
+        "multi_stroke_2_to_6": 9
+      }
+    },
+    "holdout_26key.jsonl": {
+      "total": 617,
+      "categories": {
+        "daily_common": 195,
+        "low_freq": 121,
+        "person_name": 45,
+        "one_hand_offset": 95,
+        "corner_cut": 80,
+        "context_disambig": 27,
+        "multi_stroke_2_to_6": 54
+      }
+    },
+    "dev_ninekey.jsonl": {
+      "total": 153,
+      "categories": {
+        "daily_common": 65,
+        "low_freq": 15,
+        "person_name": 16,
+        "one_hand_offset": 35,
+        "context_disambig": 13,
+        "multi_stroke_2_to_6": 9
+      }
+    },
+    "holdout_ninekey.jsonl": {
+      "total": 461,
+      "categories": {
+        "daily_common": 195,
+        "low_freq": 45,
+        "person_name": 45,
+        "one_hand_offset": 95,
+        "context_disambig": 27,
+        "multi_stroke_2_to_6": 54
+      }
+    },
+    "preserved_contrasts.jsonl": {
+      "total": 2,
+      "categories": {
+        "context_disambig": 2
+      }
+    }
+  }
+}

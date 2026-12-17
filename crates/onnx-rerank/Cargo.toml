@@ -29,7 +29,15 @@ name = "footprint"
 required-features = ["runtime"]
 
 [[example]]
+name = "glide26_onnx_eval"
+required-features = ["runtime"]
+
+[[example]]
 name = "ninekey_glide_onnx_eval"
+required-features = ["runtime"]
+
+[[example]]
+name = "s4_blind_eval"
 required-features = ["runtime"]
 
 [lints]

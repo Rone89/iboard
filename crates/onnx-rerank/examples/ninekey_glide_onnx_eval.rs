@@ -3,6 +3,10 @@
 //! 用法：
 //! `ORT_LIB_LOCATION="$(python3 scripts/fetch_onnxruntime.py --target aarch64-apple-darwin)" cargo run --release -p msime-onnx-rerank --features runtime --example ninekey_glide_onnx_eval -- target/ios/EngineResources target/ios/rerank-model`
 
+//! 追加 `cycle` 可连续拒绝首选，统计四次滑行中出现重复首选的轨迹数。
+//! 末尾追加 `retry` 可在关闭学习时回放首次误选后退回一笔、原轨迹重滑。
+//! 末尾可追加 `confirm` 或 `undo`，用隔离的学习目录对比连续四轮确认或立即撤销后第五轮的首选。
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -190,6 +194,116 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// 压力测试中即使命中目标也继续拒绝首选，重复数不代表误选率。
+fn replay_cycle(
+    session: &mut Session,
+    kb: &GlideKeyboard,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut repeated = 0;
+    for &(reading, _) in DAILY_WORDS {
+        session.command(Command::Cancel)?;
+        session.reset_context();
+        session.set_rescoring_context("");
+        let points = synth_stroke(kb, reading);
+        let mut leaders = Vec::new();
+        for attempt in 0..4 {
+            if attempt > 0 {
+                session.pop_last_glide_stroke()?.ok_or("无法退回上一笔")?;
+            }
+            session.glide(kb, &points)?;
+            let leader = session.snapshot()?.candidates.into_iter().next().ok_or("滑行无候选")?;
+            leaders.push(leader);
+        }
+        if leaders.iter().enumerate().any(|(i, word)| leaders[..i].contains(word)) {
+            repeated += 1;
+        }
+        println!("{reading}: {}", leaders.join(" -> "));
+    }
+    println!("[cycle] repeated={repeated}/{}", DAILY_WORDS.len());
+    Ok(())
+}
+
+/// 仅对首次误选的轨迹重试一次，两笔之间保留拒绝记忆。
+fn replay_retry(
+    session: &mut Session,
+    kb: &GlideKeyboard,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut misses = 0;
+    let mut recovered = 0;
+    let mut top2 = 0;
+    for &(reading, expected) in DAILY_WORDS {
+        session.command(Command::Cancel)?;
+        session.reset_context();
+        session.set_rescoring_context("");
+        let points = synth_stroke(kb, reading);
+        session.glide(kb, &points)?;
+        let first = session.snapshot()?;
+        let leader = first.candidates.first().ok_or("首滑无候选")?;
+        if leader == expected {
+            continue;
+        }
+        misses += 1;
+        session.pop_last_glide_stroke()?.ok_or("无法退回首滑")?;
+        session.glide(kb, &points)?;
+        let retry = session.snapshot()?;
+        let next = retry.candidates.first().ok_or("重滑无候选")?;
+        recovered += usize::from(next == expected);
+        let rank = retry.candidates.iter().position(|w| w == expected).map(|i| i + 1);
+        top2 += usize::from(rank.is_some_and(|r| r <= 2));
+        println!("{reading} ({expected}): {leader} -> {next} rank={rank:?}");
+    }
+    println!(
+        "[retry] first={}/{} recovered={recovered}/{misses} top2={top2}/{misses}",
+        DAILY_WORDS.len() - misses,
+        DAILY_WORDS.len()
+    );
+    Ok(())
+}
+
+/// 每次开始前清空前文，只保留本次回放中产生的个人学习。最后一轮只计分。
+fn replay_learning(
+    session: &mut Session,
+    kb: &GlideKeyboard,
+    undo: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut initial = Vec::new();
+    for round in 0..=4 {
+        let mut correct = 0;
+        let mut changed = 0;
+        let mut restored = 0;
+        for (index, &(reading, expected)) in DAILY_WORDS.iter().enumerate() {
+            session.command(Command::Cancel)?;
+            session.reset_context();
+            session.set_rescoring_context("");
+            session.glide(kb, &synth_stroke(kb, reading))?;
+            let snapshot = session.snapshot()?;
+            let leader = snapshot.candidates.first().ok_or("滑行没有返回候选")?;
+            if round == 0 {
+                initial.push(leader.clone());
+            }
+            changed += usize::from(leader != &initial[index]);
+            correct += usize::from(leader == expected);
+            if round == 4 {
+                continue;
+            }
+            let rank = snapshot.candidates.iter().position(|c| c == expected)
+                .ok_or_else(|| format!("第 {index} 条缺少目标候选，无法确认"))?;
+            let result = session.select(rank)?;
+            if result.commit != expected {
+                return Err(format!("第 {index} 条实际提交与选中候选不同").into());
+            }
+            if undo {
+                if !session.undo_last_learning(expected) {
+                    return Err(format!("第 {index} 条撤销未生效").into());
+                }
+                restored += 1;
+            }
+        }
+        println!("round={round} top1={correct}/{} changed={changed} undone={restored}", DAILY_WORDS.len());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let resources_dir = args
@@ -227,7 +341,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     options.sentence_association.word_lattice = true;
     options.sentence_association.neural_keyboard = true;
-    options.learning = false;
+    let replay = args.get(2).map(String::as_str);
+    options.learning = matches!(replay, Some("confirm" | "undo"));
 
     let mut session = Session::new(&options)?;
     session.set_nine_key_enabled(true)?;
@@ -240,6 +355,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.command(Command::Cancel)?;
 
     println!("=== iOS ONNX 九键滑行实测: model={model_dir} ===");
+    println!("[provenance] {}", session.glide_runtime_provenance());
+
+    if let Some(mode) = replay {
+        let result = match mode {
+            "cycle" => replay_cycle(&mut session, &kb),
+            "retry" => replay_retry(&mut session, &kb),
+            "confirm" | "undo" => replay_learning(&mut session, &kb, mode == "undo"),
+            "diagnose" => {
+                session.set_nine_key_glide_diagnose(true);
+                println!("--- [S4.1 单笔日常 16 误选只读诊断] ---");
+                for &(reading, expected) in DAILY_WORDS {
+                    session.command(Command::Cancel)?;
+                    session.reset_context();
+                    session.set_rescoring_context("");
+                    let pts = synth_stroke(&kb, reading);
+                    let res = session.glide(&kb, &pts)?;
+                    let snap = session.snapshot()?;
+                    let rank = snap.candidates.iter().position(|c| c == expected).map(|i| i + 1);
+                    if rank != Some(1) {
+                        println!(
+                            "[S4.1_CASE] reading={reading} expected={expected} handled={} rank={rank:?} top5={:?}",
+                            res.handled,
+                            snap.candidates.iter().take(5).collect::<Vec<_>>()
+                        );
+                    }
+                }
+                println!("--- [S4.2 多笔非首选样例只读诊断] ---");
+                for &(ctx, strokes, expected) in MULTI_STROKE_CASES {
+                    session.command(Command::Cancel)?;
+                    session.reset_context();
+                    session.set_rescoring_context(ctx);
+                    let mut steps = Vec::new();
+                    for (idx, &reading) in strokes.iter().enumerate() {
+                        let pts = synth_stroke(&kb, reading);
+                        let res = session.glide(&kb, &pts)?;
+                        let snap = session.snapshot()?;
+                        steps.push((idx + 1, reading, res.handled, snap.preedit, snap.candidates.clone()));
+                    }
+                    let final_rank = steps
+                        .last()
+                        .and_then(|(_, _, _, _, cands)| cands.iter().position(|c| c == expected).map(|i| i + 1));
+                    if final_rank != Some(1) || matches!(expected, "招商" | "给我发地址") {
+                        println!("[S4.2_CASE] expected={expected} final_rank={final_rank:?} strokes={strokes:?}");
+                        for (step, reading, handled, preedit, cands) in steps {
+                            println!(
+                                "  step={step} reading={reading} handled={handled} preedit={preedit} top5={:?}",
+                                cands.iter().take(5).collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                }
+                session.set_nine_key_glide_diagnose(false);
+                Ok(())
+            }
+            _ => Err("回放模式仅支持 cycle、retry、confirm 或 undo".into()),
+        };
+        drop(session);
+        let _ = std::fs::remove_dir_all(state_dir);
+        return result;
+    }
 
     // 1. Daily center (空上文)
     let mut top1 = 0usize;
@@ -249,6 +424,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut preview_ms = Vec::new();
     let print_daily_misses = std::env::var_os("PRINT_DAILY_MISSES").is_some();
     let mut daily_misses = Vec::new();
+    let mut daily_errors = 0usize;
+    let mut daily_unhandled = 0usize;
+    let mut daily_empty = 0usize;
     for &(reading, expected) in DAILY_WORDS {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -256,13 +434,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pts = synth_stroke(&kb, reading);
         let mid = (pts.len() * 3) / 4;
         let t0 = Instant::now();
-        let _ = session.preview_glide(&kb, &pts[..mid], &[]);
+        if session.preview_glide(&kb, &pts[..mid], &[]).is_err() {
+            daily_errors += 1;
+        }
         preview_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
         let t1 = Instant::now();
-        let _ = session.glide(&kb, &pts);
+        match session.glide(&kb, &pts) {
+            Ok(res) if !res.handled => daily_unhandled += 1,
+            Err(_) => daily_errors += 1,
+            _ => {}
+        }
         commit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            daily_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             top1 += 1;
@@ -280,7 +467,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     commit_ms.sort_by(f64::total_cmp);
     preview_ms.sort_by(f64::total_cmp);
     println!(
-        "[daily/center]       Top1={top1:2}/{} ({:5.1}%) Top3={top3:2}/{} ({:5.1}%) Top10={top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms",
+        "[daily/center]       Top1={top1:2}/{} ({:5.1}%) Top3={top3:2}/{} ({:5.1}%) Top10={top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms | errors={daily_errors} unhandled={daily_unhandled} empty={daily_empty}",
         DAILY_WORDS.len(), top1 as f64 * 100.0 / DAILY_WORDS.len() as f64,
         DAILY_WORDS.len(), top3 as f64 * 100.0 / DAILY_WORDS.len() as f64,
         DAILY_WORDS.len(), top10 as f64 * 100.0 / DAILY_WORDS.len() as f64,
@@ -298,6 +485,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ctx_commit_ms = Vec::new();
     let mut ctx_preview_ms = Vec::new();
     let mut misses = Vec::new();
+    let mut ctx_errors = 0usize;
+    let mut ctx_unhandled = 0usize;
+    let mut ctx_empty = 0usize;
     for &(ctx, reading, expected) in CONTEXT_PAIRS {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -307,13 +497,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pts = synth_stroke(&kb, reading);
         let mid = (pts.len() * 3) / 4;
         let t0 = Instant::now();
-        let _ = session.preview_glide(&kb, &pts[..mid], &[]);
+        if session.preview_glide(&kb, &pts[..mid], &[]).is_err() {
+            ctx_errors += 1;
+        }
         ctx_preview_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
         let t1 = Instant::now();
-        let _ = session.glide(&kb, &pts);
+        match session.glide(&kb, &pts) {
+            Ok(res) if !res.handled => ctx_unhandled += 1,
+            Err(_) => ctx_errors += 1,
+            _ => {}
+        }
         ctx_commit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            ctx_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             ctx_top1 += 1;
@@ -331,7 +530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ctx_commit_ms.sort_by(f64::total_cmp);
     ctx_preview_ms.sort_by(f64::total_cmp);
     println!(
-        "[context/24 primed]  Top1={ctx_top1:2}/{} ({:5.1}%) Top3={ctx_top3:2}/{} ({:5.1}%) Top10={ctx_top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms",
+        "[context/24 primed]  Top1={ctx_top1:2}/{} ({:5.1}%) Top3={ctx_top3:2}/{} ({:5.1}%) Top10={ctx_top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms | errors={ctx_errors} unhandled={ctx_unhandled} empty={ctx_empty}",
         CONTEXT_PAIRS.len(), ctx_top1 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
         CONTEXT_PAIRS.len(), ctx_top3 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
         CONTEXT_PAIRS.len(), ctx_top10 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
@@ -349,6 +548,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ms_last_ms = Vec::new();
     let mut ms_misses = Vec::new();
     let mut pop_ok = 0usize;
+    let mut ms_errors = 0usize;
+    let mut ms_unhandled = 0usize;
+    let mut ms_empty = 0usize;
     for &(ctx, strokes, expected) in MULTI_STROKE_CASES {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -357,7 +559,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (idx, &reading) in strokes.iter().enumerate() {
             let pts = synth_stroke(&kb, reading);
             let t0 = Instant::now();
-            let _ = session.glide(&kb, &pts);
+            match session.glide(&kb, &pts) {
+                Ok(res) if !res.handled => ms_unhandled += 1,
+                Err(_) => ms_errors += 1,
+                _ => {}
+            }
             if idx + 1 == strokes.len() {
                 ms_last_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             } else if idx + 2 == strokes.len() {
@@ -370,6 +576,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            ms_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             ms_top1 += 1;
@@ -397,7 +606,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ms_last_ms.sort_by(f64::total_cmp);
     println!(
-        "[multi-stroke/16]    Top1={ms_top1:2}/{} ({:5.1}%) Top3={ms_top3:2}/{} ({:5.1}%) Top10={ms_top10:2}/{} ({:5.1}%) | last-stroke p50={:5.2}ms p95={:5.2}ms | pop-undo={pop_ok}/{}",
+        "[multi-stroke/16]    Top1={ms_top1:2}/{} ({:5.1}%) Top3={ms_top3:2}/{} ({:5.1}%) Top10={ms_top10:2}/{} ({:5.1}%) | last-stroke p50={:5.2}ms p95={:5.2}ms | pop-undo={pop_ok}/{} | errors={ms_errors} unhandled={ms_unhandled} empty={ms_empty}",
         MULTI_STROKE_CASES.len(), ms_top1 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,
         MULTI_STROKE_CASES.len(), ms_top3 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,
         MULTI_STROKE_CASES.len(), ms_top10 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,

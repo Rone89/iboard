@@ -210,10 +210,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let resources = args
         .next()
-        .ok_or("usage: glide26_onnx_eval <EngineResources-dir> <onnx-model-dir>")?;
+        .ok_or("usage: glide26_onnx_eval <EngineResources-dir> <onnx-model-dir> [diagnose]")?;
     let model_dir = args
         .next()
-        .ok_or("usage: glide26_onnx_eval <EngineResources-dir> <onnx-model-dir>")?;
+        .ok_or("usage: glide26_onnx_eval <EngineResources-dir> <onnx-model-dir> [diagnose]")?;
+    let mode = args.next();
+    let diagnose = mode.as_deref() == Some("diagnose");
+    msime_engine::set_glide_profile_enabled(diagnose);
     let resources = std::fs::canonicalize(resources)?;
     let state_dir = std::env::temp_dir().join(format!("glide26-onnx-eval-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state_dir);
@@ -254,6 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     session.command(Command::Cancel)?;
 
     println!("=== iOS ONNX 26 键滑行实测: model={model_dir} ===");
+    println!("[provenance] {}", session.glide_runtime_provenance());
 
     // 1. daily/center
     let mut top1 = 0usize;
@@ -261,23 +265,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut top10 = 0usize;
     let mut commit_ms = Vec::new();
     let mut preview_ms = Vec::new();
+    let mut daily_errors = 0usize;
+    let mut daily_unhandled = 0usize;
+    let mut daily_empty = 0usize;
+    let mut profile_rows: Vec<(String, f64, msime_engine::GlideProfileSample)> = Vec::new();
+    let mut preview_profile_rows: Vec<(String, f64, msime_engine::GlideProfileSample)> = Vec::new();
     for &(reading, expected) in DAILY_WORDS {
         session.command(Command::Cancel)?;
         session.reset_context();
         session.set_rescoring_context("");
         let pts = synth_stroke(&kb, reading, false);
         let mid = (pts.len() * 3) / 4;
+        if diagnose {
+            msime_engine::reset_glide_profile();
+        }
         let t0 = Instant::now();
-        let _ = session.preview_glide(&kb, &pts[..mid.max(2)], &[]);
-        preview_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if session.preview_glide(&kb, &pts[..mid.max(2)], &[]).is_err() {
+            daily_errors += 1;
+        }
+        let pv_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        preview_ms.push(pv_ms);
+        if diagnose {
+            let prof = msime_engine::take_glide_profile();
+            preview_profile_rows.push((format!("preview:{reading}({expected})"), pv_ms, prof));
+        }
 
+        if diagnose {
+            msime_engine::reset_glide_profile();
+        }
         let t1 = Instant::now();
-        let _ = session.glide(&kb, &pts);
-        commit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        match session.glide(&kb, &pts) {
+            Ok(res) if !res.handled => daily_unhandled += 1,
+            Err(_) => daily_errors += 1,
+            _ => {}
+        }
+        let total_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        commit_ms.push(total_ms);
+        if diagnose {
+            let prof = msime_engine::take_glide_profile();
+            profile_rows.push((format!("daily:{reading}({expected})"), total_ms, prof));
+        }
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            daily_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             top1 += 1;
+        } else if diagnose {
+            let top5: Vec<&str> = snap.candidates.iter().take(5).map(String::as_str).collect();
+            println!(
+                "  [S4.3 daily miss] {reading} ({expected}): preedit={} got={top5:?} rank={:?}",
+                snap.preedit,
+                rank.map(|r| r + 1)
+            );
         }
         if rank.is_some_and(|r| r < 3) {
             top3 += 1;
@@ -289,7 +330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     commit_ms.sort_by(f64::total_cmp);
     preview_ms.sort_by(f64::total_cmp);
     println!(
-        "[daily/center]       Top1={top1:2}/{} ({:5.1}%) Top3={top3:2}/{} ({:5.1}%) Top10={top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms",
+        "[daily/center]       Top1={top1:2}/{} ({:5.1}%) Top3={top3:2}/{} ({:5.1}%) Top10={top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms | errors={daily_errors} unhandled={daily_unhandled} empty={daily_empty}",
         DAILY_WORDS.len(), top1 as f64 * 100.0 / DAILY_WORDS.len() as f64,
         DAILY_WORDS.len(), top3 as f64 * 100.0 / DAILY_WORDS.len() as f64,
         DAILY_WORDS.len(), top10 as f64 * 100.0 / DAILY_WORDS.len() as f64,
@@ -304,6 +345,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ctx_commit_ms = Vec::new();
     let mut ctx_preview_ms = Vec::new();
     let mut misses = Vec::new();
+    let mut ctx_errors = 0usize;
+    let mut ctx_unhandled = 0usize;
+    let mut ctx_empty = 0usize;
     for &(ctx, reading, expected, cut) in CONTEXT_PAIRS {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -313,13 +357,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pts = synth_stroke(&kb, reading, cut);
         let mid = (pts.len() * 3) / 4;
         let t0 = Instant::now();
-        let _ = session.preview_glide(&kb, &pts[..mid.max(2)], &[]);
+        if session.preview_glide(&kb, &pts[..mid.max(2)], &[]).is_err() {
+            ctx_errors += 1;
+        }
         ctx_preview_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
 
+        if diagnose {
+            msime_engine::reset_glide_profile();
+        }
         let t1 = Instant::now();
-        let _ = session.glide(&kb, &pts);
-        ctx_commit_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        match session.glide(&kb, &pts) {
+            Ok(res) if !res.handled => ctx_unhandled += 1,
+            Err(_) => ctx_errors += 1,
+            _ => {}
+        }
+        let total_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        ctx_commit_ms.push(total_ms);
+        if diagnose {
+            let prof = msime_engine::take_glide_profile();
+            profile_rows.push((format!("ctx:{reading}({expected})"), total_ms, prof));
+        }
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            ctx_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             ctx_top1 += 1;
@@ -337,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ctx_commit_ms.sort_by(f64::total_cmp);
     ctx_preview_ms.sort_by(f64::total_cmp);
     println!(
-        "[context/24 primed]  Top1={ctx_top1:2}/{} ({:5.1}%) Top3={ctx_top3:2}/{} ({:5.1}%) Top10={ctx_top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms",
+        "[context/24 primed]  Top1={ctx_top1:2}/{} ({:5.1}%) Top3={ctx_top3:2}/{} ({:5.1}%) Top10={ctx_top10:2}/{} ({:5.1}%) | commit p50={:5.2}ms p95={:5.2}ms | preview p50={:5.2}ms p95={:5.2}ms | errors={ctx_errors} unhandled={ctx_unhandled} empty={ctx_empty}",
         CONTEXT_PAIRS.len(), ctx_top1 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
         CONTEXT_PAIRS.len(), ctx_top3 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
         CONTEXT_PAIRS.len(), ctx_top10 as f64 * 100.0 / CONTEXT_PAIRS.len() as f64,
@@ -355,6 +416,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ms_last_ms = Vec::new();
     let mut ms_misses = Vec::new();
     let mut pop_ok = 0usize;
+    let mut ms_errors = 0usize;
+    let mut ms_unhandled = 0usize;
+    let mut ms_empty = 0usize;
     for &(ctx, strokes, expected) in MULTI_STROKE_CASES {
         session.command(Command::Cancel)?;
         session.reset_context();
@@ -362,10 +426,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut prev_top = String::new();
         for (idx, &reading) in strokes.iter().enumerate() {
             let pts = synth_stroke(&kb, reading, false);
+            if diagnose && idx + 1 == strokes.len() {
+                msime_engine::reset_glide_profile();
+            }
             let t0 = Instant::now();
-            let _ = session.glide(&kb, &pts);
+            match session.glide(&kb, &pts) {
+                Ok(res) if !res.handled => ms_unhandled += 1,
+                Err(_) => ms_errors += 1,
+                _ => {}
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if idx + 1 == strokes.len() {
-                ms_last_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                ms_last_ms.push(elapsed_ms);
+                if diagnose {
+                    let prof = msime_engine::take_glide_profile();
+                    profile_rows.push((format!("ms:{expected}({reading})"), elapsed_ms, prof));
+                }
             } else if idx + 2 == strokes.len() {
                 prev_top = session
                     .snapshot()?
@@ -376,6 +452,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let snap = session.snapshot()?;
+        if snap.candidates.is_empty() {
+            ms_empty += 1;
+        }
         let rank = snap.candidates.iter().position(|c| c == expected);
         if rank == Some(0) {
             ms_top1 += 1;
@@ -403,7 +482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     ms_last_ms.sort_by(f64::total_cmp);
     println!(
-        "[multi-stroke/16]    Top1={ms_top1:2}/{} ({:5.1}%) Top3={ms_top3:2}/{} ({:5.1}%) Top10={ms_top10:2}/{} ({:5.1}%) | last-stroke p50={:5.2}ms p95={:5.2}ms | pop-undo={pop_ok}/{}",
+        "[multi-stroke/16]    Top1={ms_top1:2}/{} ({:5.1}%) Top3={ms_top3:2}/{} ({:5.1}%) Top10={ms_top10:2}/{} ({:5.1}%) | last-stroke p50={:5.2}ms p95={:5.2}ms | pop-undo={pop_ok}/{} | errors={ms_errors} unhandled={ms_unhandled} empty={ms_empty}",
         MULTI_STROKE_CASES.len(), ms_top1 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,
         MULTI_STROKE_CASES.len(), ms_top3 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,
         MULTI_STROKE_CASES.len(), ms_top10 as f64 * 100.0 / MULTI_STROKE_CASES.len() as f64,
@@ -412,6 +491,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for m in &ms_misses {
         println!("  ms miss: {m}");
+    }
+
+    // 在原有计时和命中率统计结束后单独对照同音词，避免预热缓存改变基准。
+    let contrasts = [
+        ("这款工具非常", "实用"),
+        ("这个软件很", "实用"),
+        ("简单又", "实用"),
+        ("请放心", "使用"),
+        ("我经常", "使用"),
+        ("可以直接", "使用"),
+    ];
+    let points = synth_stroke(&kb, "shi'yong", false);
+    let mut hits = 0;
+    for (ctx, expected) in contrasts {
+        session.command(Command::Cancel)?;
+        session.reset_context();
+        session.set_rescoring_context(ctx);
+        shared_inner.lock().unwrap().prime_context(ctx);
+        session.glide(&kb, &points)?;
+        let snapshot = session.snapshot()?;
+        let first = snapshot.candidates.first().map(String::as_str);
+        if first == Some(expected) {
+            hits += 1;
+        } else {
+            println!("  同音词未命中 {ctx} + {expected}，首选 {first:?}");
+        }
+    }
+    println!("[shi'yong] Top1={hits}/{}", contrasts.len());
+
+    if diagnose {
+        profile_rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!("--- [S3.1 26键最慢笔画分段拆解 Top 12] ---");
+        for (label, total_ms, p) in profile_rows.iter().take(12) {
+            println!(
+                "  {label}: total={total_ms:.2}ms | matcher={:.2}ms beam={:.2}ms(hurry={},hard={}) lex_reg={:.2}ms(buckets={},evals={},to={}) lex_long={:.2}ms(evals={},overlap={},to={}) comp={:.2}ms dict={:.2}ms post={:.2}ms rerank={:.2}ms",
+                p.matcher_ms,
+                p.beam_ms,
+                p.beam_hit_hurry,
+                p.beam_hit_hard,
+                p.lex_regular_ms,
+                p.lex_buckets,
+                p.lex_regular_evals,
+                p.lex_regular_timed_out,
+                p.lex_long_ms,
+                p.lex_long_evals,
+                p.lex_long_overlap_evals,
+                p.lex_long_timed_out,
+                p.compositional_ms,
+                p.dict_rank_ms,
+                p.post_decode_ms,
+                p.rerank_ms
+            );
+        }
+        preview_profile_rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!("--- [S2 日常预览最慢分段拆解 Top 8] ---");
+        for (label, total_ms, p) in preview_profile_rows.iter().take(8) {
+            println!(
+                "  {label}: total={total_ms:.2}ms | matcher={:.2}ms beam={:.2}ms lex_reg={:.2}ms dict={:.2}ms rerank={:.2}ms",
+                p.matcher_ms, p.beam_ms, p.lex_regular_ms, p.dict_rank_ms, p.rerank_ms
+            );
+        }
     }
 
     let _ = std::fs::remove_dir_all(&state_dir);
