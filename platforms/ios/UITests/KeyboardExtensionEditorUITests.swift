@@ -484,7 +484,9 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     // App-prefs deep link does not navigate on this runtime. Try where it is now, then where it
     // used to be, rather than pinning one layout.
     if !tapRow("键盘") {
-      guard tapRow("通用"), tapRow("键盘") else { return false }
+      guard tapRow("通用") else { return false }
+      for _ in 0..<10 where !row("键盘").exists { settings.swipeUp() }
+      guard tapRow("键盘", scrolling: false) else { return false }
     }
     // 有些布局里面板和其中的列表标题相同。iOS 27 上列表行读作「键盘、<数量>」，按标签匹配不到，改用它的标识符 `KEYBOARDS`。
     let ring = settings.cells["KEYBOARDS"].firstMatch
@@ -507,6 +509,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     // Full access is a second, separate confirmation. The keyboard runs without it; only the
     // features that need a network or the shared container do.
     let entry = settings.staticTexts["iBoard"].firstMatch
+    for _ in 0..<8 where !entry.exists { settings.swipeUp() }
     guard entry.waitForExistence(timeout: 5) else { return false }
     entry.tap()
     let fullAccess = settings.switches["允许完全访问"].firstMatch
@@ -1019,6 +1022,59 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
   }
 
   /// 宿主反复切换四种方案后，在系统键盘验证候选展开、收起和上屏。
+  /// 原生九键在系统键盘里展开、收起和下拉候选面板：首排候选词和候选拼音的位置都不变。
+  func testStandaloneNineKeyPanelKeepsTopRowsInPlace() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.terminate()
+    try XCTSkipIf(!addKeyboardInSettingsIfNeeded(fullAccess: false), "模拟器的「设置」里没有启用水杉键盘")
+    let editor = XCUIApplication(bundleIdentifier: "app.msime.ios.keyboard-test-host")
+    editor.launchArguments = ["--system-keyboard-editor"]
+    editor.launch()
+    defer { editor.terminate() }
+    let field = editor.textFields["systemKeyboardEditor"]
+    XCTAssertTrue(field.waitForExistence(timeout: 10))
+    _ = try activeSystemKeyboard(in: editor, field: field)
+    if !editor.buttons["iosNativeNineKey5"].exists {
+      editor.buttons["schemeButton"].tap()
+      let card = editor.buttons["schemeCard-nineKey"]
+      XCTAssertTrue(card.waitForExistence(timeout: 5))
+      card.tap()
+    }
+    for digit in ["5", "6"] {
+      let key = editor.buttons["iosNativeNineKey" + digit]
+      XCTAssertTrue(key.waitForExistence(timeout: 5))
+      key.tap()
+    }
+    let word = editor.buttons["candidate-1"]
+    let syllable = editor.buttons["nativeNineKeySpelling_lo"]
+    let toggle = editor.buttons["expandCandidates"]
+    XCTAssertTrue(syllable.waitForExistence(timeout: 5))
+    XCTAssertTrue(word.waitForExistence(timeout: 5))
+    let original = [word.frame, syllable.frame, toggle.frame]
+    func waitRowsStay(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
+      let settled = XCTNSPredicateExpectation(
+        predicate: NSPredicate { _, _ in [word.frame, syllable.frame, toggle.frame] == original }, object: nil)
+      XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed, label, file: file, line: line)
+    }
+    let filter = editor.buttons["candidatePanelSingleToggle"]
+    keepScreenshot("原生九键-收起", in: editor)
+
+    toggle.tap()
+    XCTAssertTrue(filter.waitForExistence(timeout: 5))
+    waitRowsStay("点箭头展开后首排候选词和候选拼音应该停在原位")
+    keepScreenshot("原生九键-展开", in: editor)
+
+    toggle.tap()
+    XCTAssertTrue(filter.waitForNonExistence(timeout: 5))
+    waitRowsStay("收起后首排候选词和候选拼音应该停在原位")
+
+    word.swipeDown()
+    XCTAssertTrue(filter.waitForExistence(timeout: 5))
+    waitRowsStay("下拉展开后首排候选词和候选拼音应该停在原位")
+    keepScreenshot("原生九键-下拉展开", in: editor)
+  }
+
   func testCandidatePanelAfterHostSchemeChanges() throws {
     let app = XCUIApplication()
     app.launchArguments = ["-hasCompletedOnboarding", "YES"]

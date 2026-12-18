@@ -161,13 +161,17 @@ final class CandidateStripRow {
     stack.addArrangedSubview(container)
   }
 
-  func setHidden(_ hidden: Bool, at index: Int) {
+  /// 原生九键展开时只隐藏按钮，让容器保留宽度，避免横滑后左侧的词块消失导致整行左移。
+  @discardableResult
+  func setHidden(_ hidden: Bool, at index: Int, preservingSpace: Bool = false) -> Bool {
     let container = stack.arrangedSubviews[index]
-    guard container.isHidden != hidden else { return }
-    // 隐藏容器会被栈设为零宽；先断开右边界，按钮自己的固有宽度无需一并归零。
-    trailingConstraints[index].isActive = !hidden
+    let collapse = hidden && !preservingSpace
+    guard container.isHidden != collapse || buttons[index].isHidden != hidden else { return false }
+    // 栈会把隐藏的容器设为零宽，先断开右边界，避免压缩按钮自身。
+    trailingConstraints[index].isActive = !collapse
     buttons[index].isHidden = hidden
-    container.isHidden = hidden
+    container.isHidden = collapse
+    return true
   }
 
   /// 按当前「候选词隔断」设置同步相邻可见候选词之间的竖线或圆点，并自动避让紧邻首选胶囊/描边外框的位置。

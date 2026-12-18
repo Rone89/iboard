@@ -7780,8 +7780,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     )
   }
 
-  /// iOS 原生九键组字态在上方候选拼音行里展示「最左侧已选拼音合并气泡 + 右侧剩余待选候选拼音」；
-  /// 展开候选面板、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容。
+  /// iOS 原生九键组字态在上方候选拼音行里展示「最左侧已选拼音合并气泡 + 右侧剩余待选候选拼音」。
+  /// 展开候选面板时保留该行，切到笔画、滑行实时预览、切到数字/符号层、英文模式、快捷标点或显示诊断提示时隐藏内容。
   var showsNativeNineKeyTopSpellingBar: Bool {
     usesNativeNineKeyTopSpellingRow
       && stripShowsCandidates
@@ -7789,7 +7789,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       && isChineseMode
       && !showsSymbols
       && !isInLocalMode
-      && candidatePanel == nil
+      && (candidatePanel == nil || nativeNineKeyPanelExpanded)
+      && !nineKeyPanelStrokeMode
       && activeGlidePreviewWords.isEmpty
       && visibleDiagnostic == nil
       && nineKeyQuickSymbols.isEmpty
@@ -7834,7 +7835,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return true
   }
 
-  /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲、联想与展开面板时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 `26pt + 6pt` 占位使按键零跳动）。
+  /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲和联想时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 `26pt + 6pt` 占位使按键零跳动）。
   var showsNativeNineKeyTopSpellingRow: Bool {
     showsNativeNineKeyTopSpellingBar || showsTopBarPinyinPreview
   }
@@ -7876,7 +7877,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     effectiveNativeTopSpellingRowHeight(forHostTopPadding: measuredHostTopPadding)
   }
 
-  /// 顶部候选拼音行与下方候选词行之间当前生效的独立行距（仅预留顶部拼音带时生效）。
+  /// 顶部候选拼音行与下方候选词行之间当前生效的独立行距（仅预留顶部拼音带且拼音没有被移到候选词行时生效）。
   var currentNativeTopSpellingRowGap: CGFloat {
     (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
       ? Self.nativeNineKeyTopSpellingRowGap(barScale: candidateBarScale)

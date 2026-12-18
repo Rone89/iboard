@@ -653,7 +653,11 @@ extension KeyboardViewController {
     do {
       view.layoutIfNeeded()
       let columns = opensNineKeyPanel ? makeNineKeyPanelColumns() : nil
-      let movesSpellingsToStrip = columns != nil && inputScheme.isMandarinNineKey
+      // 标准九键把拼音移进候选行，候选词全部进网格；iOS 原生九键的拼音本来就在上方独立拼音行，
+      // 展开时候选条留在原位，只把完整可见的候选从网格里去掉。
+      let movesSpellingsToStrip = columns != nil
+        && inputScheme.isMandarinNineKey
+        && !usesNativeNineKeyTopSpellingRow
       let keptOffsets: Set<Int> = movesSpellingsToStrip ? [] : visibleStripOffsetsForExpandedPanel()
       let allCandidates = try session.allCandidates()
       let fullSnapshot = try CandidatePanelSnapshot.decode(allCandidates)
@@ -850,10 +854,11 @@ extension KeyboardViewController {
       } else {
         visible = true
       }
-      candidateStrip.setHidden(!visible, at: offset)
+      // 原生九键展开时候选条停在原位，页内的词块只隐藏不收起，横滑后左边的词块仍占着位置。
+      candidateStrip.setHidden(!visible, at: offset, preservingSpace: nativeNineKeyPanelExpanded && offset < pageCount)
     }
     candidateScrollView.isScrollEnabled = keptOffsets == nil
-    if keptOffsets != nil, candidateScrollView.contentOffset != .zero {
+    if keptOffsets != nil, !nativeNineKeyPanelExpanded, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
     syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
@@ -907,16 +912,22 @@ extension KeyboardViewController {
     return columns
   }
 
-  /// 全拼九键展开候选面板时，把「选拼音」放到顶部候选栏、把全部候选词放到下方候选面板；14/18 键已在读音行常驻拼音条，保持原面板结构。
+  /// 非原生普通话九键展开候选面板时，把「选拼音」放到顶部候选栏、把全部候选词放到下方候选面板；14/18 键已在读音行常驻拼音条，保持原面板结构。
   var nineKeyPanelUsesTopBarSpellings: Bool {
     candidatePanel != nil && nineKeyPanelColumns != nil && inputScheme.isMandarinNineKey
+      && !usesNativeNineKeyTopSpellingRow
+  }
+
+  /// iOS 原生九键展开候选面板时保留顶部原生拼音行和下方候选词行不动。
+  var nativeNineKeyPanelExpanded: Bool {
+    candidatePanel != nil && nineKeyPanelColumns != nil && usesNativeNineKeyTopSpellingRow
   }
 
   func updateNineKeyPanelColumns() {
-    let usesTopBarSpellings = nineKeyPanelUsesTopBarSpellings
-    candidatePanel?.setLeadingColumnHidden(usesTopBarSpellings && !nineKeyPanelStrokeMode)
+    let hidesDuplicateSpellings = nineKeyPanelUsesTopBarSpellings || nativeNineKeyPanelExpanded
+    candidatePanel?.setLeadingColumnHidden(hidesDuplicateSpellings && !nineKeyPanelStrokeMode)
     nineKeyPanelColumns?.update(
-      spellings: usesTopBarSpellings ? [] : currentNineKeySpellings,
+      spellings: hidesDuplicateSpellings ? [] : currentNineKeySpellings,
       strokeMode: nineKeyPanelStrokeMode, strokes: currentNineKeyStrokes,
       singleCharacter: currentNineKeySingleCharacter,
       // 不知道有没有词库时（测试宿主以外没有 EngineResources 的 bundle）照常提供，Engine 会报词库不可用。

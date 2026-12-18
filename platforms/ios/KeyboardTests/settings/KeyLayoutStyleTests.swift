@@ -2733,21 +2733,31 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(controller.session.currentSnapshot(), collapsedBeforeTap)
     XCTAssertTrue(collapsedSpellings.allSatisfy { !$0.isSelected })
 
-    // 点按候选栏右侧展开箭头 ⌄ 打开完整候选面板：隐藏上方独立拼音行，键盘总高度保持恒定，避免与展开态顶栏选拼音条重复
+    let nativeBarBeforeExpand = frame(nativeTopSpellingBar)
+    let candidateStripBeforeExpand = frame(candidateScroll)
+    // 点按候选栏右侧展开箭头 ⌄ 打开完整候选面板：原生独立拼音条保持原位，候选词留在上排候选条，总高恒定
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     let panel = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
-    XCTAssertFalse(shown(nativeTopSpellingBar), "展开候选面板时隐藏上方独立拼音行，避免双拼音条重复")
+    XCTAssertTrue(shown(nativeTopSpellingBar), "展开候选面板时保留原生独立拼音条原位显示")
     XCTAssertEqual(height(of: controller), idleHeight, accuracy: 0.5, "展开候选面板时键盘总高度保持恒定")
     let spellingBar = try view("nineKeyStripSpellingBar", in: controller)
-    XCTAssertTrue(shown(spellingBar), "选拼音横向条显示在顶部候选栏")
+    XCTAssertFalse(shown(spellingBar), "原生九键展开态不切换到标准拼音条")
+    XCTAssertTrue(shown(candidateScroll))
+    XCTAssertEqual(frame(nativeTopSpellingBar), nativeBarBeforeExpand)
+    XCTAssertEqual(frame(candidateScroll), candidateStripBeforeExpand)
     let leadingColumn = try view("candidatePanelSpellingColumn", in: controller)
     XCTAssertTrue(leadingColumn.isHidden, "拼音模式下隐藏面板左栏，把宽度让给候选网格")
-    let topBarSpellings = descendants(spellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
-    XCTAssertFalse(topBarSpellings.isEmpty, "顶部候选栏展示可选拼音")
-    let panelChips = descendants(panel).compactMap { $0 as? UIButton }
-      .filter { ($0.accessibilityIdentifier ?? "").hasPrefix("panelCandidate-") && !$0.isHidden }
-    XCTAssertFalse(panelChips.isEmpty, "候选面板展示候选词")
+    let topBarSpellings = descendants(nativeTopSpellingBar).compactMap { $0 as? UIButton }
+      .filter { ($0.accessibilityIdentifier ?? "").hasPrefix("nativeNineKeySpelling_") && shown($0) }
+    XCTAssertFalse(topBarSpellings.isEmpty, "原生独立拼音条展示可选拼音")
+    let stripChips = descendants(candidateScroll).compactMap { $0 as? UIButton }.filter { shown($0) }
+    XCTAssertFalse(stripChips.isEmpty, "首排候选词仍留在候选栏")
+    let full = try XCTUnwrap(controller.candidatePanelFullSnapshot)
+    let kept = try XCTUnwrap(controller.expandedStripKeptOffsets)
+    let indices = controller.keptPanelGlobalIndices(for: full, keptOffsets: kept)
+    XCTAssertEqual(controller.candidatePanelSnapshot?.entries.map(\.index),
+                   full.entries.map(\.index).filter { !indices.contains($0) })
 
     // 展开态的单音节轻点也不应把任何拼音误画为已选或改动引擎。
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanelBack" })
@@ -2762,7 +2772,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       !$0.isSelected && !$0.accessibilityTraits.contains(.selected)
     })
 
-    // 点击顶栏收起箭头收起候选面板：仍在组字态，上方候选拼音条恢复展示与展开高度；再点按重输清空组字、隐藏拼音条并折叠回空闲高度
+    // 点击顶栏收起箭头收起候选面板：仍在组字态，原生独立拼音条保持原位与组字高度；再点按重输清空组字、隐藏拼音条并折叠回空闲高度
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
@@ -2815,6 +2825,56 @@ final class KeyLayoutStyleTests: XCTestCase {
     let standardTopBar = try view("iosNativeNineKeyTopSpellingBar", in: standardNineKey)
     XCTAssertFalse(shown(standardTopBar), "标准九键已有左侧拼音栏，不应在候选词上方重复展示拼音条")
     XCTAssertEqual(height(of: standardNineKey), standardIdleHeight, accuracy: 0.5, "标准九键组字态高度不变")
+  }
+
+  /// 原生九键展开候选面板的几种方式都不挪动顶栏：横滑候选条后点箭头展开、收起，下拉到一半，取消下拉，
+  /// 拼音行、候选条的滚动位置和完整可见的候选词都停在原位。
+  func testNativeNineKeyPanelKeepsScrolledCandidatesInPlace() throws {
+    select(.nineKey)
+    XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
+    for width: CGFloat in [320, 440] {
+      let controller = keyboard()
+      defer { controller.viewDidDisappear(false) }
+      controller.view.frame.size.width = width
+      try layoutAtRequestedHeight(controller)
+      try button("iosNativeNineKey6", in: controller).sendActions(for: .primaryActionTriggered)
+      try layoutAtRequestedHeight(controller)
+      let scroll = controller.candidateScrollView
+      let distance = min(80, scroll.contentSize.width - scroll.bounds.width)
+      XCTAssertGreaterThan(distance, 0)
+      scroll.setContentOffset(CGPoint(x: distance, y: 0), animated: false)
+      let offsets = controller.visibleStripOffsetsForExpandedPanel()
+      let chips = offsets.sorted().map { controller.candidateStrip.buttons[$0] }
+      XCTAssertFalse(chips.isEmpty)
+      let spelling = try view("iosNativeNineKeyTopSpellingBar", in: controller)
+      let views: [UIView] = [spelling, scroll] + chips
+      let frames = views.map { $0.convert($0.bounds, to: controller.view) }
+      let toggle = try button("expandCandidates", in: controller)
+      func assertRowsStay(panelOpen: Bool, scrollEnabled: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(controller.candidatePanel != nil, panelOpen, file: file, line: line)
+        XCTAssertEqual(scroll.contentOffset.x, distance, accuracy: 1 / scroll.traitCollection.displayScale, file: file, line: line)
+        XCTAssertEqual(scroll.isScrollEnabled, scrollEnabled, file: file, line: line)
+        XCTAssertTrue(views.allSatisfy { shown($0) }, file: file, line: line)
+        XCTAssertEqual(views.map { $0.convert($0.bounds, to: controller.view) }, frames, file: file, line: line)
+      }
+      for expanded in [true, false] {
+        toggle.sendActions(for: .primaryActionTriggered)
+        try layoutAtRequestedHeight(controller)
+        assertRowsStay(panelOpen: expanded, scrollEnabled: !expanded)
+      }
+
+      controller.showCandidatePanel(interactive: true)
+      let panel = try XCTUnwrap(controller.candidatePanel)
+      panel.applyInteractiveExpandProgress(0.5)
+      controller.setKeyRowsInteractiveExpandProgress(0.5)
+      assertRowsStay(panelOpen: true, scrollEnabled: false)
+      panel.applyInteractiveExpandProgress(0)
+      controller.setKeyRowsExitState(hidden: false)
+      controller.closeCandidatePanel(animated: false)
+      controller.setKeyRowsCovered(false)
+      try layoutAtRequestedHeight(controller)
+      assertRowsStay(panelOpen: false, scrollEnabled: true)
+    }
   }
 
   /// 九键展开面板：横滑只浏览当前音节且两端夹紧，多音节轻点则确认并推进到下一段。
@@ -2879,9 +2939,10 @@ final class KeyLayoutStyleTests: XCTestCase {
     }
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    let spellingBar = try view("nineKeyStripSpellingBar", in: controller)
+    let spellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     let cycleButton = try button("candidatePanelSpellingCycle", in: controller)
     let panel = try view("candidatePanel", in: controller)
+    XCTAssertTrue(shown(spellingBar), "展开态继续使用原生独立拼音条")
 
     func visibleSpellingButtons() -> [UIButton] {
       descendants(spellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
@@ -3005,28 +3066,25 @@ final class KeyLayoutStyleTests: XCTestCase {
     try button("candidatePanelSingleToggle", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
 
-    let spellingBar = try view("nineKeyStripSpellingBar", in: controller)
+    let spellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     let cycleButton = try button("candidatePanelSpellingCycle", in: controller)
     let singleToggle = try button("candidatePanelSingleToggle", in: controller)
+    XCTAssertTrue(shown(spellingBar), "展开态继续使用原生独立拼音条")
     XCTAssertEqual(singleToggle.configuration?.title, "全部")
 
     func visibleSpellingButtons() -> [UIButton] {
       descendants(spellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
     }
-    func firstPanelCandidateTitle() throws -> String {
-      let panel = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
-      let collection = try XCTUnwrap(descendants(panel).compactMap { $0 as? UICollectionView }.first)
-      collection.layoutIfNeeded()
-      XCTAssertGreaterThan(collection.numberOfItems(inSection: 0), 0)
-      let cell = try XCTUnwrap(collection.cellForItem(at: IndexPath(item: 0, section: 0)))
-      let btn = try XCTUnwrap(descendants(cell).compactMap { $0 as? UIButton }.first)
+    func firstVisibleCandidateTitle() throws -> String {
+      let btn = try button("candidate-1", in: controller)
+      XCTAssertTrue(shown(btn))
       return btn.configuration?.attributedTitle.map { String($0.characters) } ?? btn.configuration?.title ?? ""
     }
 
     let initialButtons = visibleSpellingButtons()
     let titles = initialButtons.compactMap { $0.configuration?.title }
     XCTAssertEqual(titles, ["lo"], "56 仅 2 键，顶栏应只展示精确 2 键音节 lo，不含超长补全 kou：\(titles)")
-    XCTAssertTrue(["咯", "囖", "啰"].contains(try firstPanelCandidateTitle()), "iOS 原生九键精确优先下 56 首选应匹配精确 2 键音节 lo，而非未按完的 口")
+    XCTAssertTrue(["咯", "囖", "啰"].contains(try firstVisibleCandidateTitle()), "iOS 原生九键精确优先下 56 首选应匹配精确 2 键音节 lo，而非未按完的 口")
     XCTAssertTrue(
       initialButtons.allSatisfy { !$0.isSelected && $0.configuration?.background.backgroundColor == .clear },
       "未选中 lo 时不得把 lo 画成选中高亮容器")
@@ -3044,7 +3102,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     controller.view.layoutIfNeeded()
     let afterLo = visibleSpellingButtons()
     XCTAssertEqual(afterLo.filter(\.isSelected).compactMap { $0.configuration?.title }, ["lo"])
-    let loFirst = try firstPanelCandidateTitle()
+    let loFirst = try firstVisibleCandidateTitle()
     XCTAssertFalse(["口", "空", "扣"].contains(loFirst), "选中 lo 后首选不得再是 kou/kong 读音：\(loFirst)")
     XCTAssertTrue(["咯", "囖", "啰"].contains(loFirst), "选中 lo 后首选应切为 lo 读音的字：\(loFirst)")
 
@@ -3055,13 +3113,13 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertTrue(afterUndo.allSatisfy { !$0.isSelected }, "退格撤销选拼音后顶栏应恢复未高亮态")
 
     // 直接点选顶栏的 lo：正式锁定 lo 进入最左侧选中气泡，首候选仍为 lo 读音的字而非「口」
-    try button("candidatePanelSpelling_lo", in: controller).sendActions(for: .primaryActionTriggered)
+    try button("nativeNineKeySpelling_lo", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    let panelBubble = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_lockedPrefixBubble" })
-    let panelBubbleLabel = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "nineKeyStripSpellingBar_readingPrefix" } as? UILabel)
+    let panelBubble = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble" })
+    let panelBubbleLabel = try XCTUnwrap(descendants(spellingBar).first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix" } as? UILabel)
     XCTAssertFalse(panelBubble.isHidden)
     XCTAssertEqual(panelBubbleLabel.text, "lo")
-    let directLoFirst = try firstPanelCandidateTitle()
+    let directLoFirst = try firstVisibleCandidateTitle()
     XCTAssertFalse(["口", "空", "扣"].contains(directLoFirst), "直点 lo 后首选不得再是 kou/kong 读音：\(directLoFirst)")
     XCTAssertTrue(["咯", "囖", "啰"].contains(directLoFirst), "直点 lo 后首选应切为 lo 读音的字：\(directLoFirst)")
   }

@@ -4886,7 +4886,9 @@ final class NineKeyKeyboardTests: XCTestCase {
   private func visibleSpellings(in controller: KeyboardViewController) -> [String] {
     descendants(controller.view).compactMap { $0 as? UIButton }
       .filter { button in
-        guard (button.accessibilityIdentifier ?? "").hasPrefix("candidatePanelSpelling_") else { return false }
+        // 标准九键的展开条与原生九键展开态的原生独立拼音条使用不同前缀。
+        let identifier = button.accessibilityIdentifier ?? ""
+        guard identifier.hasPrefix("candidatePanelSpelling_") || identifier.hasPrefix("nativeNineKeySpelling_") else { return false }
         return sequence(first: button as UIView, next: \.superview).allSatisfy { !$0.isHidden }
       }
       .compactMap { $0.configuration?.title }
@@ -5020,7 +5022,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(choices.contains("ning"), "\(choices)")
     XCTAssertFalse(choices.contains("M"), "the native multi-digit row only displays valid syllables")
     XCTAssertFalse(choices.contains("6"), "the native multi-digit row does not offer a raw digit")
-    let ning = try button("candidatePanelSpelling_ning", in: controller)
+    let ning = try button("nativeNineKeySpelling_ning", in: controller)
     XCTAssertEqual(ning.accessibilityLabel, "选择拼音 ning")
     ning.sendActions(for: .primaryActionTriggered)
     XCTAssertTrue(candidatePanel(in: controller) === panel)
@@ -5040,7 +5042,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     let controller = try nineKeyController(typing: "6464")
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    let all = panelCandidates(in: controller)
+    let all = stripAndPanelCandidates(in: controller)
     XCTAssertTrue(all.contains { $0.count > 1 }, "\(all)")
 
     let single = try button("candidatePanelSingleToggle", in: controller)
@@ -5059,7 +5061,7 @@ final class NineKeyKeyboardTests: XCTestCase {
       $0.accessibilityIdentifier == "candidatePanelSpellingColumn"
     })
     let topSpellingBar = try XCTUnwrap(descendants(controller.view).first {
-      $0.accessibilityIdentifier == "nineKeyStripSpellingBar"
+      $0.accessibilityIdentifier == (controller.usesNativeNineKeyTopSpellingRow ? "iosNativeNineKeyTopSpellingBar" : "nineKeyStripSpellingBar")
     })
     XCTAssertTrue(leadingColumn.isHidden)
     XCTAssertFalse(topSpellingBar.isHidden)
@@ -5101,7 +5103,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(try button("candidatePanelSingleToggle", in: controller).configuration?.title, "单字")
-    XCTAssertTrue(panelCandidates(in: controller).contains { $0.count > 1 })
+    XCTAssertTrue(stripAndPanelCandidates(in: controller).contains { $0.count > 1 })
   }
 
   /// 面板里文字为 `text` 的候选按钮。网格按需复用格子，屏幕外的候选没有按钮，所以逐格滚过去找；复用池里藏起来的旧格子不算。
@@ -5131,6 +5133,32 @@ final class NineKeyKeyboardTests: XCTestCase {
       return stripMatch
     }
     return try panelCandidateButton(text, in: controller)
+  }
+
+  /// 原生九键展开后首排候选留在上方候选条：带着当前编辑框的身份从候选条逐字选词，面板同样留到整句上屏。
+  func testNativeNineKeyExpandedStripCommitsWithCurrentEditor() throws {
+    let document = Document()
+    try attach(document)
+    let previousScheme = InputSchemePreference.scheme
+    let previousEnabled = InputSchemePreference.enabledSchemes
+    defer {
+      InputSchemePreference.enabledSchemes = previousEnabled
+      InputSchemePreference.scheme = previousScheme
+    }
+    let controller = try nineKeyController(typing: "64426")
+    defer { controller.viewDidDisappear(false) }
+    try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
+    try button("candidatePanelSingleToggle", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    let panel = try XCTUnwrap(candidatePanel(in: controller))
+    let first = try XCTUnwrap(visibleStripCandidateButtons(in: controller).first { $0.text == "你" })
+    first.button.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(candidatePanel(in: controller) === panel)
+    XCTAssertTrue(try preedit(in: controller).hasPrefix("你"))
+    try candidateActionButton("好", in: controller).sendActions(for: .primaryActionTriggered)
+    XCTAssertNil(candidatePanel(in: controller))
+    XCTAssertEqual(document.insertions.joined(), "你好")
   }
 
   /// 九键面板里逐字选词（#9193）：选掉第一个字后面板留着，换上剩下音节的候选；「单字」留着，笔画清空（它比的是刚选掉的字）。选完最后一个字整句上屏，面板收起。
