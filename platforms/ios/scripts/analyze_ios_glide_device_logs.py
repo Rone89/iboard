@@ -39,6 +39,71 @@ LOG_FILES = [
     "nine-key-glide-traces.jsonl.1",
 ]
 
+RENDER_PHASE_KEYS = [
+    "render_phase_state_update_ms",
+    "render_phase_candidate_merge_ms",
+    "render_phase_candidate_strip_ms",
+    "render_phase_panel_annotations_ms",
+    "render_phase_spelling_strip_ms",
+    "render_phase_glosses_ms",
+    "render_phase_online_candidates_ms",
+    "render_phase_tail_ms",
+    "render_phase_other_ms",
+]
+RENDER_PHASE_LABELS = {
+    "render_phase_state_update_ms": "状态更新",
+    "render_phase_candidate_merge_ms": "候选合并",
+    "render_phase_candidate_strip_ms": "候选条",
+    "render_phase_panel_annotations_ms": "面板注释",
+    "render_phase_spelling_strip_ms": "拼音条",
+    "render_phase_glosses_ms": "释义调度",
+    "render_phase_online_candidates_ms": "在线候选",
+    "render_phase_tail_ms": "收尾",
+    "render_phase_other_ms": "其余",
+}
+STRIP_PHASE_KEYS = [
+    "render_phase_strip_chrome_ms",
+    "render_phase_strip_chips_ms",
+    "render_phase_strip_layout_ms",
+    "render_phase_strip_pill_ms",
+    "render_phase_strip_transition_ms",
+]
+STRIP_PHASE_LABELS = {
+    "render_phase_strip_chrome_ms": "控件",
+    "render_phase_strip_chips_ms": "词块",
+    "render_phase_strip_layout_ms": "布局",
+    "render_phase_strip_pill_ms": "胶囊",
+    "render_phase_strip_transition_ms": "过渡",
+}
+# 距上次 9/26 网格切换的笔数按四档归并，0/1/2 单独保留，其余并入 3+。
+GRID_CHANGE_BUCKET_ORDER = ["0", "1", "2", "3+", "未知"]
+ENGINE_PHASE_KEYS = [
+    "engine_phase_ffi_ms",
+    "engine_phase_decode_ms",
+    "engine_phase_snapshot_ms",
+]
+ENGINE_PHASE_LABELS = {
+    "engine_phase_ffi_ms": "FFI 调用",
+    "engine_phase_decode_ms": "响应解码",
+    "engine_phase_snapshot_ms": "快照映射",
+}
+# 引擎调用期间的缺页增量分档；旧行没有该键时落进「未知」，不按 0 计。
+ENGINE_PAGE_FAULT_BUCKET_ORDER = ["0", "1-50", "51-200", "201-1000", "1000+", "未知"]
+
+
+def engine_page_fault_bucket(raw: Any) -> str:
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        return "未知"
+    if raw <= 0:
+        return "0"
+    if raw <= 50:
+        return "1-50"
+    if raw <= 200:
+        return "51-200"
+    if raw <= 1000:
+        return "201-1000"
+    return "1000+"
+
 DIAG_LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[p(?P<pid>\d+)\] (?P<msg>.+)$"
 )
@@ -314,6 +379,84 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
             vals = [float(it[sk]) for it in complete_items if isinstance(it.get(sk), (int, float))]
             stages[sk] = summarize_ms_list(vals)
 
+        # 只统计带任一阶段键的新版行，旧格式行缺少键不按 0 参与分位数。
+        phase_items = [
+            it
+            for it in complete_items
+            if any(isinstance(it.get(k), (int, float)) for k in RENDER_PHASE_KEYS)
+        ]
+        render_phases = {
+            k: summarize_ms_list(
+                [float(it[k]) for it in phase_items if isinstance(it.get(k), (int, float))]
+            )
+            for k in RENDER_PHASE_KEYS
+        }
+        strip_items = [
+            it for it in complete_items if any(isinstance(it.get(k), (int, float)) for k in STRIP_PHASE_KEYS)
+        ]
+        strip_phases = {
+            k: summarize_ms_list(
+                [float(it[k]) for it in strip_items if isinstance(it.get(k), (int, float))]
+            )
+            for k in STRIP_PHASE_KEYS
+        }
+        strip_sums = [
+            sum(float(it[k]) for k in STRIP_PHASE_KEYS)
+            for it in strip_items
+            if all(isinstance(it.get(k), (int, float)) for k in STRIP_PHASE_KEYS)
+        ]
+        render_strip_sum = summarize_ms_list(strip_sums)
+
+        # 引擎三段只在带任一引擎阶段键的新版行里统计；旧行缺少键不按 0 参与分位数。
+        engine_phase_items = [
+            it
+            for it in complete_items
+            if any(isinstance(it.get(k), (int, float)) for k in ENGINE_PHASE_KEYS)
+        ]
+        engine_phases = {
+            k: summarize_ms_list(
+                [float(it[k]) for it in engine_phase_items if isinstance(it.get(k), (int, float))]
+            )
+            for k in ENGINE_PHASE_KEYS
+        }
+
+        # 轨迹长度档位、距网格切换笔数与引擎缺页档分组；旧行缺少键时落进「未知」。
+        sample_bucket_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        grid_change_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        page_fault_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for it in complete_items:
+            raw_bucket = it.get("sample_count_bucket")
+            bucket = str(raw_bucket) if isinstance(raw_bucket, str) and raw_bucket else "未知"
+            sample_bucket_groups[bucket].append(it)
+            raw_since = it.get("strokes_since_grid_change")
+            if isinstance(raw_since, int) and not isinstance(raw_since, bool):
+                since = "3+" if raw_since >= 3 else str(max(0, raw_since))
+            else:
+                since = "未知"
+            grid_change_groups[since].append(it)
+            page_fault_groups[engine_page_fault_bucket(it.get("engine_page_faults"))].append(it)
+
+        def _extra_group(groups_map: dict[str, list[dict[str, Any]]], order: list[str]) -> list[dict[str, Any]]:
+            keys = [k for k in order if k in groups_map] + sorted(
+                k for k in groups_map if k not in order
+            )
+            out = []
+            for key in keys:
+                rows = groups_map[key]
+                out.append(
+                    {
+                        "bucket": key,
+                        "samples": len(rows),
+                        "metrics": {
+                            mk: summarize_ms_list(
+                                [float(r[mk]) for r in rows if isinstance(r.get(mk), (int, float))]
+                            )
+                            for mk in ("engine_ms", "render_ms", "total_to_render_ms")
+                        },
+                    }
+                )
+            return out
+
         slowest = sorted(
             complete_items,
             key=lambda it: float(it.get("first_frame_proxy_ms") or it.get("total_to_render_ms") or 0.0),
@@ -329,6 +472,16 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
                 "handled": handled_count,
                 "handled_rate": (handled_count / len(items)) if items else 0.0,
                 "stages": stages,
+                "render_phases": render_phases,
+                "render_phase_samples": len(phase_items),
+                "render_strip_phases": strip_phases,
+                "render_strip_samples": len(strip_items),
+                "render_strip_sum": render_strip_sum,
+                "engine_phases": engine_phases,
+                "engine_phase_samples": len(engine_phase_items),
+                "sample_count_buckets": _extra_group(sample_bucket_groups, ["1-8", "9-16", "17-24", "25-32", "33-48", "49-64", "65+"]),
+                "strokes_since_grid_change_groups": _extra_group(grid_change_groups, GRID_CHANGE_BUCKET_ORDER),
+                "engine_page_fault_groups": _extra_group(page_fault_groups, ENGINE_PAGE_FAULT_BUCKET_ORDER),
                 "slowest_top5": [
                     {
                         "stroke_id": it.get("stroke_id"),
@@ -341,6 +494,20 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
                         "total_to_render_ms": it.get("total_to_render_ms"),
                         "first_frame_proxy_ms": it.get("first_frame_proxy_ms"),
                         "phys_footprint_mb": it.get("phys_footprint_mb"),
+                        "sample_count_bucket": it.get("sample_count_bucket"),
+                        "stroke_index": it.get("stroke_index"),
+                        "strokes_since_grid_change": it.get("strokes_since_grid_change"),
+                        "render_phases": {
+                            k: it.get(k)
+                            for k in RENDER_PHASE_KEYS + STRIP_PHASE_KEYS
+                            if isinstance(it.get(k), (int, float))
+                        },
+                        "engine_phases": {
+                            k: it.get(k)
+                            for k in ENGINE_PHASE_KEYS
+                            if isinstance(it.get(k), (int, float))
+                        },
+                        "engine_page_faults": it.get("engine_page_faults"),
                     }
                     for it in slowest
                 ],
@@ -522,6 +689,137 @@ def render_markdown(
             f"| {g['grid']} | {g['delivery_path']} | {g['total']} | {g['valid_rate']*100:.1f}% | {g['handled_rate']*100:.1f}% | {fmt_num(eng['p50'])} / {fmt_num(eng['p95'])} | {fmt_num(tot['p50'])} / {fmt_num(tot['p95'])} | {fmt_num(pxy['p50'])} / {fmt_num(pxy['p95'])} |"
         )
 
+    lines.extend(
+        [
+            "",
+            "### 2.1 `render()` 内部阶段拆解（仅统计带阶段字段的新版记录）",
+            "",
+            "| 键区 | 投递路径 | 阶段样本 | "
+            + " | ".join(f"{RENDER_PHASE_LABELS[k]} P50/P95" for k in RENDER_PHASE_KEYS)
+            + " | render_ms P50/P95 |",
+            "|---:|---|---:|" + "---:|" * (len(RENDER_PHASE_KEYS) + 1),
+        ]
+    )
+    for g in timeline["groups"]:
+        phases = g.get("render_phases") or {}
+        cells = []
+        for key in RENDER_PHASE_KEYS:
+            stat = phases.get(key) or {}
+            cells.append(f"{fmt_num(stat.get('p50'))} / {fmt_num(stat.get('p95'))}")
+        render_stat = g["stages"]["render_ms"]
+        lines.append(
+            f"| {g['grid']} | {g['delivery_path']} | {g.get('render_phase_samples', 0)} | "
+            + " | ".join(cells)
+            + f" | {fmt_num(render_stat['p50'])} / {fmt_num(render_stat['p95'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 2.1.1 候选条内部拆解（`candidateStrip` 的五个子阶段）",
+            "",
+            "| 键区 | 投递路径 | 子阶段样本 | "
+            + " | ".join(f"{STRIP_PHASE_LABELS[k]} P50/P95" for k in STRIP_PHASE_KEYS)
+            + " | 子阶段之和 P50 | 候选条 P50/P95 |",
+            "|---:|---|---:|" + "---:|" * (len(STRIP_PHASE_KEYS) + 2),
+        ]
+    )
+    for g in timeline["groups"]:
+        strip = g.get("render_strip_phases") or {}
+        cells = []
+        for key in STRIP_PHASE_KEYS:
+            stat = strip.get(key) or {}
+            cells.append(f"{fmt_num(stat.get('p50'))} / {fmt_num(stat.get('p95'))}")
+        strip_sum = g.get("render_strip_sum") or {}
+        strip_parent = (g.get("render_phases") or {}).get("render_phase_candidate_strip_ms") or {}
+        lines.append(
+            f"| {g['grid']} | {g['delivery_path']} | {g.get('render_strip_samples', 0)} | "
+            + " | ".join(cells)
+            + f" | {fmt_num(strip_sum.get('p50'))} | "
+            + f"{fmt_num(strip_parent.get('p50'))} / {fmt_num(strip_parent.get('p95'))} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 2.2 按轨迹长度档位分组（engine_ms / render_ms / total_to_render_ms 的 P50、P95、样本数）",
+            "",
+            "| 键区 | 投递路径 | 轨迹采样点档 | 样本数 | engine_ms P50/P95 | render_ms P50/P95 | total_to_render_ms P50/P95 |",
+            "|---:|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for g in timeline["groups"]:
+        for row in g.get("sample_count_buckets", []):
+            m = row["metrics"]
+            lines.append(
+                f"| {g['grid']} | {g['delivery_path']} | {row['bucket']} | {row['samples']} | "
+                f"{fmt_num(m['engine_ms']['p50'])} / {fmt_num(m['engine_ms']['p95'])} | "
+                f"{fmt_num(m['render_ms']['p50'])} / {fmt_num(m['render_ms']['p95'])} | "
+                f"{fmt_num(m['total_to_render_ms']['p50'])} / {fmt_num(m['total_to_render_ms']['p95'])} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "### 2.3 按距切换 9/26 网格的笔数分组（engine_ms / render_ms / total_to_render_ms 的 P50、P95、样本数）",
+            "",
+            "| 键区 | 投递路径 | 距切换网格笔数 | 样本数 | engine_ms P50/P95 | render_ms P50/P95 | total_to_render_ms P50/P95 |",
+            "|---:|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for g in timeline["groups"]:
+        for row in g.get("strokes_since_grid_change_groups", []):
+            m = row["metrics"]
+            lines.append(
+                f"| {g['grid']} | {g['delivery_path']} | {row['bucket']} | {row['samples']} | "
+                f"{fmt_num(m['engine_ms']['p50'])} / {fmt_num(m['engine_ms']['p95'])} | "
+                f"{fmt_num(m['render_ms']['p50'])} / {fmt_num(m['render_ms']['p95'])} | "
+                f"{fmt_num(m['total_to_render_ms']['p50'])} / {fmt_num(m['total_to_render_ms']['p95'])} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "### 2.4 引擎调用三段拆解（FFI / 解码 / 快照，仅统计带引擎阶段字段的新版记录）",
+            "",
+            "| 键区 | 投递路径 | 阶段样本 | "
+            + " | ".join(f"{ENGINE_PHASE_LABELS[k]} P50/P95" for k in ENGINE_PHASE_KEYS)
+            + " | engine_ms P50/P95 |",
+            "|---:|---|---:|" + "---:|" * (len(ENGINE_PHASE_KEYS) + 1),
+        ]
+    )
+    for g in timeline["groups"]:
+        phases = g.get("engine_phases") or {}
+        cells = []
+        for key in ENGINE_PHASE_KEYS:
+            stat = phases.get(key) or {}
+            cells.append(f"{fmt_num(stat.get('p50'))} / {fmt_num(stat.get('p95'))}")
+        eng = g["stages"]["engine_ms"]
+        lines.append(
+            f"| {g['grid']} | {g['delivery_path']} | {g.get('engine_phase_samples', 0)} | "
+            + " | ".join(cells)
+            + f" | {fmt_num(eng['p50'])} / {fmt_num(eng['p95'])} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 2.5 `engine_ms` 按引擎期间缺页数分档（P50、P95、样本数；旧行无该键时归入「未知」）",
+            "",
+            "| 键区 | 投递路径 | 缺页档 | 样本数 | engine_ms P50/P95 | render_ms P50/P95 | total_to_render_ms P50/P95 |",
+            "|---:|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for g in timeline["groups"]:
+        for row in g.get("engine_page_fault_groups", []):
+            m = row["metrics"]
+            lines.append(
+                f"| {g['grid']} | {g['delivery_path']} | {row['bucket']} | {row['samples']} | "
+                f"{fmt_num(m['engine_ms']['p50'])} / {fmt_num(m['engine_ms']['p95'])} | "
+                f"{fmt_num(m['render_ms']['p50'])} / {fmt_num(m['render_ms']['p95'])} | "
+                f"{fmt_num(m['total_to_render_ms']['p50'])} / {fmt_num(m['total_to_render_ms']['p95'])} |"
+            )
+
     mem = timeline["memory"]
     lines.extend(
         [
@@ -578,6 +876,46 @@ def analyze_directory(
             f"render(p50={fmt_num(tot['p50'])}, p95={fmt_num(tot['p95'])}) "
             f"proxy(p50={fmt_num(pxy['p50'])}, p95={fmt_num(pxy['p95'])})"
         )
+        if g.get("render_phase_samples"):
+            phase_parts = []
+            for key in RENDER_PHASE_KEYS:
+                stat = g["render_phases"][key]
+                phase_parts.append(f"{RENDER_PHASE_LABELS[key]}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+            print(f"    render 阶段 [grid={g['grid']}] samples={g['render_phase_samples']} " + " ".join(phase_parts))
+        if g.get("render_strip_samples"):
+            strip_parts = []
+            strip = g.get("render_strip_phases") or {}
+            for key in STRIP_PHASE_KEYS:
+                stat = strip.get(key) or {}
+                strip_parts.append(
+                    f"{STRIP_PHASE_LABELS[key]}(p50={fmt_num(stat.get('p50'))}, p95={fmt_num(stat.get('p95'))})"
+                )
+            strip_sum = g.get("render_strip_sum") or {}
+            strip_parent = (g.get("render_phases") or {}).get("render_phase_candidate_strip_ms") or {}
+            print(
+                f"    render 候选条内部 [grid={g['grid']}] samples={g['render_strip_samples']} "
+                + " ".join(strip_parts)
+                + f" 子阶段之和p50={fmt_num(strip_sum.get('p50'))} 候选条p50={fmt_num(strip_parent.get('p50'))}"
+            )
+        if g.get("engine_phase_samples"):
+            engine_parts = []
+            for key in ENGINE_PHASE_KEYS:
+                stat = (g.get("engine_phases") or {}).get(key) or {}
+                engine_parts.append(
+                    f"{ENGINE_PHASE_LABELS[key]}(p50={fmt_num(stat.get('p50'))}, p95={fmt_num(stat.get('p95'))})"
+                )
+            print(
+                f"    引擎三段 [grid={g['grid']}] samples={g['engine_phase_samples']} "
+                + " ".join(engine_parts)
+            )
+        for row in g.get("engine_page_fault_groups", []):
+            if row["bucket"] == "未知" or row["samples"] == 0:
+                continue
+            m = row["metrics"]
+            print(
+                f"    引擎缺页档 [grid={g['grid']}] bucket={row['bucket']} samples={row['samples']} "
+                f"engine(p50={fmt_num(m['engine_ms']['p50'])}, p95={fmt_num(m['engine_ms']['p95'])})"
+            )
     mem = timeline["memory"]
     print(
         f"内存 footprint(MiB): samples={mem['samples']} start={fmt_num(mem['start_mb'])} end={fmt_num(mem['end_mb'])} "
@@ -717,6 +1055,100 @@ def cmd_self_test(_: argparse.Namespace) -> int:
             + "\n",
             encoding="utf-8",
         )
+        # 追加带阶段字段、轨迹档位与笔序的新格式行（混在同一 grid=26 组里），以及一条无这些键的旧格式行。
+        new_rows = [
+            {
+                "ts": "2026-12-18T04:05:00.000Z",
+                "kind": "glide_timeline",
+                "stroke_id": 11,
+                "grid": 26,
+                "delivery_path": "async",
+                "handled": True,
+                "lift_to_enqueue_ms": 0.2,
+                "queue_wait_ms": 0.4,
+                "engine_ms": 9.0,
+                "main_hop_ms": 0.3,
+                "render_ms": 2.5,
+                "total_to_render_ms": 12.4,
+                "first_frame_proxy_ms": 14.0,
+                "render_phase_state_update_ms": 0.5,
+                "render_phase_candidate_merge_ms": 0.4,
+                "render_phase_candidate_strip_ms": 0.6,
+                "render_phase_panel_annotations_ms": 0.1,
+                "render_phase_spelling_strip_ms": 0.3,
+                "render_phase_glosses_ms": 0.05,
+                "render_phase_online_candidates_ms": 0.1,
+                "render_phase_tail_ms": 0.05,
+                "render_phase_other_ms": 0.4,
+                "render_phase_strip_chrome_ms": 0.1,
+                "render_phase_strip_chips_ms": 0.2,
+                "render_phase_strip_layout_ms": 0.15,
+                "render_phase_strip_pill_ms": 0.1,
+                "render_phase_strip_transition_ms": 0.05,
+                "sample_count_bucket": "9-16",
+                "stroke_index": 0,
+                "strokes_since_grid_change": 0,
+                "engine_phase_ffi_ms": 3.5,
+                "engine_phase_decode_ms": 2.5,
+                "engine_phase_snapshot_ms": 1.5,
+                "engine_page_faults": 0,
+            },
+            {
+                "ts": "2026-12-18T04:05:02.000Z",
+                "kind": "glide_timeline",
+                "stroke_id": 12,
+                "grid": 26,
+                "delivery_path": "async",
+                "handled": True,
+                "lift_to_enqueue_ms": 0.2,
+                "queue_wait_ms": 0.4,
+                "engine_ms": 4.0,
+                "main_hop_ms": 0.3,
+                "render_ms": 1.5,
+                "total_to_render_ms": 6.4,
+                "first_frame_proxy_ms": 7.0,
+                "render_phase_state_update_ms": 0.3,
+                "render_phase_candidate_merge_ms": 0.2,
+                "render_phase_candidate_strip_ms": 0.4,
+                "render_phase_panel_annotations_ms": 0.05,
+                "render_phase_spelling_strip_ms": 0.2,
+                "render_phase_glosses_ms": 0.05,
+                "render_phase_online_candidates_ms": 0.05,
+                "render_phase_tail_ms": 0.1,
+                "render_phase_other_ms": 0.15,
+                "render_phase_strip_chrome_ms": 0.05,
+                "render_phase_strip_chips_ms": 0.1,
+                "render_phase_strip_layout_ms": 0.1,
+                "render_phase_strip_pill_ms": 0.1,
+                "render_phase_strip_transition_ms": 0.05,
+                "sample_count_bucket": "25-32",
+                "stroke_index": 3,
+                "strokes_since_grid_change": 3,
+                "engine_phase_ffi_ms": 1.5,
+                "engine_phase_decode_ms": 1.0,
+                "engine_phase_snapshot_ms": 0.5,
+                "engine_page_faults": 120,
+            },
+            {
+                "ts": "2026-12-18T04:05:04.000Z",
+                "kind": "glide_timeline",
+                "stroke_id": 13,
+                "grid": 9,
+                "delivery_path": "async",
+                "handled": True,
+                "lift_to_enqueue_ms": 0.2,
+                "queue_wait_ms": 0.4,
+                "engine_ms": 5.0,
+                "main_hop_ms": 0.3,
+                "render_ms": 2.0,
+                "total_to_render_ms": 7.9,
+                "first_frame_proxy_ms": 9.0,
+            },
+        ]
+        tl_rows.extend(new_rows)
+        (d / "glide-performance-timeline.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in tl_rows) + "\n", encoding="utf-8"
+        )
         timeline, parsed_tl = analyze_timeline_and_memory(d)
         diag = analyze_diagnostic_log(d, parsed_tl)
         touches = analyze_touches(d, Path(__file__).resolve().parents[3], run_replay=False)
@@ -729,10 +1161,113 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert diag["memory_warnings"] == 1
         assert len(diag["pid_switches"]) == 1
         assert len(diag["recovery_first_strokes"]) == 2
+        groups_by_key = {(g["grid"], g["delivery_path"]): g for g in timeline["groups"]}
+
+        # 旧格式组（原 3 行 + 追加的 1 行旧行）：无阶段字段，分组落「未知」。
+        g9 = groups_by_key[(9, "async")]
+        assert g9["render_phase_samples"] == 0
+        assert all(stat["p50"] is None and stat["p95"] is None for stat in g9["render_phases"].values())
+        bucket9 = {row["bucket"]: row for row in g9["sample_count_buckets"]}
+        assert list(bucket9.keys()) == ["未知"]
+        assert bucket9["未知"]["samples"] == 4
+        since9 = {row["bucket"]: row for row in g9["strokes_since_grid_change_groups"]}
+        assert list(since9.keys()) == ["未知"]
+
+        # 混合组：grid=26 原有 7 条旧行 + 2 条新行 = 9 条；阶段样本只数新行。
+        g26 = groups_by_key[(26, "async")]
+        assert g26["total"] == 9
+        assert g26["complete"] == 9
+        assert g26["render_phase_samples"] == 2
+        expected_merge = sorted([0.4, 0.2])
+        assert g26["render_phases"]["render_phase_candidate_merge_ms"]["p50"] == percentile_nearest_rank(expected_merge, 0.50)
+        assert g26["render_phases"]["render_phase_candidate_merge_ms"]["p95"] == percentile_nearest_rank(expected_merge, 0.95)
+        expected_state = sorted([0.5, 0.3])
+        assert g26["render_phases"]["render_phase_state_update_ms"]["p50"] == percentile_nearest_rank(expected_state, 0.50)
+        buckets26 = {row["bucket"]: row for row in g26["sample_count_buckets"]}
+        assert buckets26["9-16"]["samples"] == 1
+        assert buckets26["25-32"]["samples"] == 1
+        assert buckets26["未知"]["samples"] == 7
+        assert buckets26["9-16"]["metrics"]["engine_ms"]["p50"] == 9.0
+        since26 = {row["bucket"]: row for row in g26["strokes_since_grid_change_groups"]}
+        assert since26["0"]["samples"] == 1
+        assert since26["3+"]["samples"] == 1
+        assert since26["未知"]["samples"] == 7
+
+        # 阶段键与诊断键必须只是数字或档位字符串，不能带文本；旧格式行保持原样。
+        for row in new_rows[:2]:
+            for key in RENDER_PHASE_KEYS:
+                assert isinstance(row[key], (int, float))
+            for key in ENGINE_PHASE_KEYS:
+                assert isinstance(row[key], (int, float))
+            assert isinstance(row["engine_page_faults"], int)
+            assert isinstance(row["stroke_index"], int)
+            assert isinstance(row["strokes_since_grid_change"], int)
+            assert isinstance(row["sample_count_bucket"], str)
+        assert g26["render_strip_samples"] == 2
+        assert g26["render_strip_phases"]["render_phase_strip_chips_ms"]["p50"] == percentile_nearest_rank(
+            sorted([0.2, 0.1]), 0.50
+        )
+        assert g26["render_strip_sum"]["p50"] == 0.4
+        # 引擎三段与缺页档：旧格式 grid=9 组全部落「未知」，grid=26 组只统计带键的新行。
+        assert g9["engine_phase_samples"] == 0
+        assert all(stat["p50"] is None and stat["p95"] is None for stat in g9["engine_phases"].values())
+        faults9 = {row["bucket"]: row for row in g9["engine_page_fault_groups"]}
+        assert list(faults9.keys()) == ["未知"]
+        assert faults9["未知"]["samples"] == 4
+        assert g26["engine_phase_samples"] == 2
+        assert g26["engine_phases"]["engine_phase_ffi_ms"]["p50"] == percentile_nearest_rank(
+            sorted([3.5, 1.5]), 0.50
+        )
+        assert g26["engine_phases"]["engine_phase_ffi_ms"]["p95"] == percentile_nearest_rank(
+            sorted([3.5, 1.5]), 0.95
+        )
+        assert g26["engine_phases"]["engine_phase_decode_ms"]["p50"] == percentile_nearest_rank(
+            sorted([2.5, 1.0]), 0.50
+        )
+        assert g26["engine_phases"]["engine_phase_snapshot_ms"]["p50"] == percentile_nearest_rank(
+            sorted([1.5, 0.5]), 0.50
+        )
+        faults26 = {row["bucket"]: row for row in g26["engine_page_fault_groups"]}
+        assert faults26["0"]["samples"] == 1
+        assert faults26["51-200"]["samples"] == 1
+        assert faults26["未知"]["samples"] == 7
+        assert faults26["0"]["metrics"]["engine_ms"]["p50"] == 9.0
+        assert faults26["51-200"]["metrics"]["engine_ms"]["p50"] == 4.0
+        for key in (
+            *RENDER_PHASE_KEYS,
+            *STRIP_PHASE_KEYS,
+            *ENGINE_PHASE_KEYS,
+            "engine_page_faults",
+            "sample_count_bucket",
+            "stroke_index",
+            "strokes_since_grid_change",
+        ):
+            assert key not in new_rows[2]
+
         md_out = d / "report.md"
         assert analyze_directory(d, markdown_path=md_out, run_replay=False) == 0
         assert md_out.is_file()
-    print("self-test 通过：分位数、内存峰值/漂移、PID 切换与恢复首笔关联全部校验正确。")
+        md_text = md_out.read_text(encoding="utf-8")
+        assert "### 2.1 `render()` 内部阶段拆解" in md_text
+        assert "### 2.1.1 候选条内部拆解" in md_text
+        assert "| 26 | async | 2 | 0.05 / 0.10 |" in md_text
+        assert "### 2.2 按轨迹长度档位分组" in md_text
+        assert "### 2.3 按距切换 9/26 网格的笔数分组" in md_text
+        assert "| 9 | async | 0 | - / - |" in md_text
+        assert "| 26 | async | 9-16 | 1 |" in md_text
+        assert "| 26 | async | 25-32 | 1 |" in md_text
+        assert "| 26 | async | 0 | 1 |" in md_text
+        assert "| 26 | async | 3+ | 1 |" in md_text
+        assert "| 26 | async | 未知 | 7 |" in md_text
+        assert "| 9 | async | 未知 | 4 |" in md_text
+        assert "### 2.4 引擎调用三段拆解" in md_text
+        assert "### 2.5 `engine_ms` 按引擎期间缺页数分档" in md_text
+        assert "| 26 | async | 2 | 1.50 / 3.50 |" in md_text
+        assert "| 26 | async | 0 | 1 | 9.00 / 9.00 |" in md_text
+        assert "| 26 | async | 51-200 | 1 | 4.00 / 4.00 |" in md_text
+        assert "| 26 | async | 未知 | 7 |" in md_text
+        assert "| 9 | async | 未知 | 4 |" in md_text
+    print("self-test 通过：分位数、内存峰值/漂移、PID 切换与恢复首笔关联、阶段拆解与分组表全部校验正确。")
     return 0
 
 

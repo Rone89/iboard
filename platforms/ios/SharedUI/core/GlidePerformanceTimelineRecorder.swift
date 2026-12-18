@@ -22,6 +22,14 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let totalToRenderMs: Double
     let physFootprintMb: Double?
     let availableMemoryMb: Double?
+    let renderPhases: RenderPhaseRecord?
+    let sampleCountBucket: String?
+    let strokeIndex: Int?
+    let strokesSinceGridChange: Int?
+    let enginePhaseFFIMs: Double?
+    let enginePhaseDecodeMs: Double?
+    let enginePhaseSnapshotMs: Double?
+    let enginePageFaults: Int?
 
     init(
       strokeId: UInt64,
@@ -36,7 +44,15 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       firstFrameProxyMs: Double?,
       totalToRenderMs: Double,
       physFootprintMb: Double? = nil,
-      availableMemoryMb: Double? = nil
+      availableMemoryMb: Double? = nil,
+      renderPhases: RenderPhaseRecord? = nil,
+      sampleCountBucket: String? = nil,
+      strokeIndex: Int? = nil,
+      strokesSinceGridChange: Int? = nil,
+      enginePhaseFFIMs: Double? = nil,
+      enginePhaseDecodeMs: Double? = nil,
+      enginePhaseSnapshotMs: Double? = nil,
+      enginePageFaults: Int? = nil
     ) {
       self.strokeId = strokeId
       self.grid = grid
@@ -51,6 +67,47 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.totalToRenderMs = totalToRenderMs
       self.physFootprintMb = physFootprintMb
       self.availableMemoryMb = availableMemoryMb
+      self.renderPhases = renderPhases
+      self.sampleCountBucket = sampleCountBucket
+      self.strokeIndex = strokeIndex
+      self.strokesSinceGridChange = strokesSinceGridChange
+      self.enginePhaseFFIMs = enginePhaseFFIMs
+      self.enginePhaseDecodeMs = enginePhaseDecodeMs
+      self.enginePhaseSnapshotMs = enginePhaseSnapshotMs
+      self.enginePageFaults = enginePageFaults
+    }
+  }
+
+  /// 进程内笔序与距上次 9/26 网格切换的笔数；切换后的第一笔与进程内第一笔都记 0。
+  struct StrokeSequence: Equatable {
+    private(set) var strokeIndex = 0
+    private(set) var strokesSinceGridChange = 0
+    private(set) var lastGrid: Int?
+
+    /// 记入一笔并返回这一笔的两个序号：切换网格后从 0 重新计数。
+    mutating func advance(grid: Int) -> (strokeIndex: Int, strokesSinceGridChange: Int) {
+      let index = strokeIndex
+      if lastGrid != grid {
+        strokesSinceGridChange = 0
+        lastGrid = grid
+      } else {
+        strokesSinceGridChange += 1
+      }
+      strokeIndex += 1
+      return (index, strokesSinceGridChange)
+    }
+  }
+
+  /// 按降采样后真正送进引擎的采样点数分档，只落档位不落点数。
+  static func sampleCountBucket(_ count: Int) -> String {
+    switch count {
+    case 1...8: return "1-8"
+    case 9...16: return "9-16"
+    case 17...24: return "17-24"
+    case 25...32: return "25-32"
+    case 33...48: return "33-48"
+    case 49...64: return "49-64"
+    default: return count > 64 ? "65+" : "0"
     }
   }
 
@@ -62,6 +119,7 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
   private let lock = NSLock()
   private var file: URL?
   private var nextStrokeId: UInt64 = 1
+  private var strokeSequence = StrokeSequence()
 
   static var isPreferenceEnabled: Bool {
     get { InputSchemePreference.appGroupDefaults.bool(forKey: appGroupKey) }
@@ -110,6 +168,20 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     return current
   }
 
+  /// 推进进程内笔序与距切换网格的笔数；只在采样开启且非敏感上下文时调用。
+  func advanceStrokeSequence(grid: Int) -> (strokeIndex: Int, strokesSinceGridChange: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    return strokeSequence.advance(grid: grid)
+  }
+
+  /// 清空进程内笔序，仅供单测隔离使用。
+  func resetStrokeSequence() {
+    lock.lock()
+    defer { lock.unlock() }
+    strokeSequence = StrokeSequence()
+  }
+
   func record(_ entry: Entry, isSensitiveContext: Bool) {
     guard isEnabled, !isSensitiveContext else { return }
     var object: [String: Any] = [
@@ -134,6 +206,43 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     if let availableMb = entry.availableMemoryMb {
       object["available_memory_mb"] = Self.rounded2(max(0, availableMb))
+    }
+    if let phases = entry.renderPhases {
+      object["render_phase_state_update_ms"] = Self.rounded2(max(0, phases.stateUpdateMs))
+      object["render_phase_candidate_merge_ms"] = Self.rounded2(max(0, phases.candidateMergeMs))
+      object["render_phase_candidate_strip_ms"] = Self.rounded2(max(0, phases.candidateStripMs))
+      object["render_phase_panel_annotations_ms"] = Self.rounded2(max(0, phases.panelAnnotationsMs))
+      object["render_phase_spelling_strip_ms"] = Self.rounded2(max(0, phases.spellingStripMs))
+      object["render_phase_glosses_ms"] = Self.rounded2(max(0, phases.glossesMs))
+      object["render_phase_online_candidates_ms"] = Self.rounded2(max(0, phases.onlineCandidatesMs))
+      object["render_phase_tail_ms"] = Self.rounded2(max(0, phases.tailMs))
+      object["render_phase_other_ms"] = Self.rounded2(max(0, phases.otherMs))
+      object["render_phase_strip_chrome_ms"] = Self.rounded2(max(0, phases.stripChromeMs))
+      object["render_phase_strip_chips_ms"] = Self.rounded2(max(0, phases.stripChipsMs))
+      object["render_phase_strip_layout_ms"] = Self.rounded2(max(0, phases.stripLayoutMs))
+      object["render_phase_strip_pill_ms"] = Self.rounded2(max(0, phases.stripPillMs))
+      object["render_phase_strip_transition_ms"] = Self.rounded2(max(0, phases.stripTransitionMs))
+    }
+    if let bucket = entry.sampleCountBucket {
+      object["sample_count_bucket"] = bucket
+    }
+    if let index = entry.strokeIndex {
+      object["stroke_index"] = index
+    }
+    if let since = entry.strokesSinceGridChange {
+      object["strokes_since_grid_change"] = since
+    }
+    if let ffiMs = entry.enginePhaseFFIMs {
+      object["engine_phase_ffi_ms"] = Self.rounded2(max(0, ffiMs))
+    }
+    if let decodeMs = entry.enginePhaseDecodeMs {
+      object["engine_phase_decode_ms"] = Self.rounded2(max(0, decodeMs))
+    }
+    if let snapshotMs = entry.enginePhaseSnapshotMs {
+      object["engine_phase_snapshot_ms"] = Self.rounded2(max(0, snapshotMs))
+    }
+    if let pageFaults = entry.enginePageFaults {
+      object["engine_page_faults"] = pageFaults
     }
     appendJSONLine(object)
   }

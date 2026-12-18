@@ -810,9 +810,15 @@ extension KeyboardViewController {
       ? GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
       : nil
     let perfGrid = inputScheme == .nineKey ? 9 : 26
+    let perfSampleBucket = perfStrokeId != nil ? GlidePerformanceTimelineRecorder.sampleCountBucket(wireSamples.count) : nil
+    let perfSequence = perfStrokeId != nil
+      ? GlidePerformanceTimelineRecorder.shared.advanceStrokeSequence(grid: perfGrid)
+      : nil
     let perfLiftAt = traceStartedAt
+    var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
     let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt in
       guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
+      let renderPhases = RenderPhaseTimeline.takePendingRecord()
       let entry = GlidePerformanceTimelineRecorder.Entry(
         strokeId: perfStrokeId,
         grid: perfGrid,
@@ -824,7 +830,15 @@ extension KeyboardViewController {
         mainHopMs: max(0, (deliveredAt - engineFinishedAt) * 1_000),
         renderMs: max(0, (renderFinishedAt - deliveredAt) * 1_000),
         firstFrameProxyMs: nil,
-        totalToRenderMs: max(0, (renderFinishedAt - perfLiftAt) * 1_000)
+        totalToRenderMs: max(0, (renderFinishedAt - perfLiftAt) * 1_000),
+        renderPhases: renderPhases,
+        sampleCountBucket: perfSampleBucket,
+        strokeIndex: perfSequence?.strokeIndex,
+        strokesSinceGridChange: perfSequence?.strokesSinceGridChange,
+        enginePhaseFFIMs: asyncTiming?.phases?.ffiMs,
+        enginePhaseDecodeMs: asyncTiming?.phases?.decodeMs,
+        enginePhaseSnapshotMs: asyncTiming?.phases?.snapshotMs,
+        enginePageFaults: asyncTiming?.phases?.pageFaults
       )
       CATransaction.begin()
       CATransaction.setCompletionBlock {
@@ -844,7 +858,15 @@ extension KeyboardViewController {
             firstFrameProxyMs: proxyMs,
             totalToRenderMs: entry.totalToRenderMs,
             physFootprintMb: Double(memory.footprint) / 1_048_576.0,
-            availableMemoryMb: memory.available > 0 ? Double(memory.available) / 1_048_576.0 : nil
+            availableMemoryMb: memory.available > 0 ? Double(memory.available) / 1_048_576.0 : nil,
+            renderPhases: entry.renderPhases,
+            sampleCountBucket: entry.sampleCountBucket,
+            strokeIndex: entry.strokeIndex,
+            strokesSinceGridChange: entry.strokesSinceGridChange,
+            enginePhaseFFIMs: entry.enginePhaseFFIMs,
+            enginePhaseDecodeMs: entry.enginePhaseDecodeMs,
+            enginePhaseSnapshotMs: entry.enginePhaseSnapshotMs,
+            enginePageFaults: entry.enginePageFaults
           ),
           isSensitiveContext: perfSensitive
         )
@@ -884,7 +906,6 @@ extension KeyboardViewController {
       let expectedScheme = inputScheme
       let expectedChinese = isChineseMode
       let expectedCredential = isCredentialField
-      var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
       let accepted = session.enqueueGlide(request, onTiming: { timing in
         asyncTiming = timing
       }) { [weak self] snapshot in

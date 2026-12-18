@@ -679,6 +679,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let enqueuedAt: CFTimeInterval
     let engineStartedAt: CFTimeInterval
     let engineFinishedAt: CFTimeInterval
+    let phases: GlideEnginePhaseTiming?
   }
 
   private final class PendingCharacter {
@@ -1692,6 +1693,9 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     MSIMEInputThread.shared.async { [weak self] in
       guard let self else { return }
       let engineStartedAt = CACurrentMediaTime()
+      var engineDiagnostics: GlideEnginePhaseDiagnostics? = GlidePerformanceTimelineRecorder.shared.isEnabled
+        ? GlideEnginePhaseDiagnostics()
+        : nil
       let sessionHandle = capturedHandle != 0
         ? capturedHandle
         : (resumeEpoch.map { resumeState.liveHandle(for: $0) } ?? 0)
@@ -1703,18 +1707,22 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           let rawResponse: UnsafeMutablePointer<CChar>? = request.withUnsafeBytes { bytes in
             msimeClientGlideRaw(sessionHandle, bytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(request.count))
           }
+          engineDiagnostics?.markFFIFinished()
           guard let value = try Self.decode(rawResponse) as? [String: Any]
           else { throw InputBridgeFailure.invalidResponse }
+          engineDiagnostics?.markDecodeFinished()
           snapshot = try Self.snapshot(value)
         } catch {
           snapshot = MetasequoiaInputSnapshot(diagnosticText: error.localizedDescription)
         }
       }
       let engineFinishedAt = CACurrentMediaTime()
+      engineDiagnostics?.finish()
       let timing = GlideExecutionTiming(
         enqueuedAt: enqueuedAt,
         engineStartedAt: engineStartedAt,
-        engineFinishedAt: engineFinishedAt
+        engineFinishedAt: engineFinishedAt,
+        phases: engineDiagnostics?.timing(engineStartedAt: engineStartedAt)
       )
       pendingCharactersLock.lock()
       pending.glideTiming = timing

@@ -91,6 +91,19 @@ extension KeyboardViewController {
               compositionOrigin: GlideCompositionOriginTracker.Origin? = nil,
               glossResponseEpoch: UInt64? = nil,
               whileEditorIsCurrent: (() -> Bool)? = nil) {
+    let previousPhaseTimeline = RenderPhaseTimeline.current
+    RenderPhaseTimeline.current = GlidePerformanceTimelineRecorder.shared.isEnabled
+      ? RenderPhaseTimeline(isRecording: true) : nil
+    RenderPhaseTimeline.current?.begin(.stateUpdate)
+    defer {
+      if let record = RenderPhaseTimeline.current?.finish() {
+        RenderPhaseTimeline.pendingRecord = record
+      } else {
+        // 与旧写法一致：关闭采样时也清掉可能残留的上一笔结果。
+        RenderPhaseTimeline.pendingRecord = nil
+      }
+      RenderPhaseTimeline.current = previousPhaseTimeline
+    }
     guard whileEditorIsCurrent?() ?? true else { return }
     // 若先前抬手保留的实时预览态尚未清掉（例如用户在异步解码落地前抢先敲了键），在此同帧清掉并直接交由本次快照的正式候选接管。
     if !glideActive, activeGlideLivePreview != nil {
@@ -251,6 +264,7 @@ extension KeyboardViewController {
         editingText: snapshot.editingText, japaneseReading: japaneseReading)
       : "")
     visibleInputGeneration = snapshot.generation
+    RenderPhaseTimeline.current?.begin(.candidateMerge)
     var visibleIndices = CandidateMarker.visibleIndices(sources: snapshot.candidateSources)
     visibleCandidateIdentities = visibleIndices.map {
       snapshot.candidateIdentities.indices.contains($0) ? snapshot.candidateIdentities[$0] : nil
@@ -301,6 +315,7 @@ extension KeyboardViewController {
       }
     }
     visibleLexiconOverrides = lexiconOverrides
+    RenderPhaseTimeline.current?.begin(.candidateStrip)
     updateCandidateStrip(
                          preedit: composing,
                          candidates: mergedCandidates,
@@ -319,18 +334,23 @@ extension KeyboardViewController {
     // The Hanja list opens and closes while the syllable keeps composing, and Return chooses a Hanja only while it is open.
     if !inputScheme.isJapanese && koreanHanjaListOpen != wasKoreanHanjaListOpen { updateReturnKey() }
     let panelWasOpen = candidatePanel != nil
+    RenderPhaseTimeline.current?.begin(.panelAnnotations)
     refreshCandidatePanelAnnotations()
     // `updateCandidateStrip -> renderCandidateStrip` 刚刚完成顶栏拼音条同步；仅当面板开闭状态或布局发生变化时才重刷顶栏拼音条。
+    RenderPhaseTimeline.current?.begin(.spellingStrip)
     updateSpellingStrip(skipTopSpellingBarIfLayoutUnchanged: (candidatePanel != nil) == panelWasOpen)
     // Same-generation English metadata must not invalidate its own glosses or a pending
     // offline response for the configured language. Input renders still invalidate as before.
+    RenderPhaseTimeline.current?.begin(.glosses)
     let keepsGlossRequest = glossResponseEpoch.map {
       $0 == candidateGlossEpoch && candidateGlossRequestedGeneration == snapshot.generation
     } ?? false
     if !keepsGlossRequest { scheduleCandidateGlosses(panelAlreadyRefreshed: true) }
+    RenderPhaseTimeline.current?.begin(.onlineCandidates)
     if onlineCandidatesEnabled {
       onlineCandidates.refresh(allowed: hasFullAccess && hasComposition && !isInLocalMode)
     }
+    RenderPhaseTimeline.current?.begin(.tail)
     if !hasComposition {
       releaseDeferredEngineCache()
       if wasComposing { synchronizeShuangpinLayoutPreference() }
@@ -583,6 +603,7 @@ extension KeyboardViewController {
   func renderCandidateStrip() {
     isRenderingCandidateStrip = true
     defer { isRenderingCandidateStrip = false }
+    RenderPhaseTimeline.current?.begin(.stripChrome)
     let previousStripSnapshot = pendingPreviousStripSnapshot
       ?? candidateTransitionAnimator.captureStripSnapshot(
         buttons: candidateStrip.buttons,
@@ -667,6 +688,7 @@ extension KeyboardViewController {
       || preChipChromeChanged
     // 邮箱后缀不分页：二十个全排在候选条上横向滚动，与 Android 一样。
     refreshDecorationWords()
+    RenderPhaseTimeline.current?.begin(.stripChips)
     let page = showsGlidePreview
       ? previewWords
       : (!visibleEmailSuffixes.isEmpty
@@ -774,6 +796,7 @@ extension KeyboardViewController {
         updatedAnyChip = true
       }
     }
+    RenderPhaseTimeline.current?.begin(.stripLayout)
     let selectionChanged = activeCandidateSelectionIndex != selectedOffset
     activeCandidateSelectionIndex = selectedOffset
     let selectionNeedsVisibleMarker = !(candidatePalette?.usesKeyboardStyle ?? true) || candidateSelectionConfig.style.showsMarker
@@ -810,6 +833,7 @@ extension KeyboardViewController {
     if candidateScrollView.bounds.width > 0 {
       appliedCandidateColumnWidth = candidateColumnWidth()
     }
+    RenderPhaseTimeline.current?.begin(.stripPill)
     let selectedConverting = !showsGlidePreview && visibleEmailSuffixes.isEmpty
       && selectedOffset.map { japaneseConversionIndex == $0 } ?? false
     activeCandidateSelectionConverting = selectedConverting
@@ -838,6 +862,7 @@ extension KeyboardViewController {
       candidateSelectionPill.isHidden = true
     }
     syncCandidateDividers(pillFrame: targetPillFrame)
+    RenderPhaseTimeline.current?.begin(.stripTransition)
     candidateTransitionAnimator.animateIfNeeded(
       words: page,
       buttons: candidateStrip.buttons,
