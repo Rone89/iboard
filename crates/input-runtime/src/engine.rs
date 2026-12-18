@@ -23,6 +23,11 @@ pub enum RuntimeError {
 }
 
 pub trait InputEngine {
+    /// 是否按宿主要求优先展示已打完的九键拼音；不支持时保留默认排列。
+    fn nine_key_prefers_exact_readings(&self) -> bool {
+        false
+    }
+
     /// 隐私输入禁止上屏后联想；不提供该能力的引擎没有状态可清。
     fn set_prediction_allowed(&mut self, _allowed: bool) {}
     /// 上屏后联想的词库续写多取一池留给模型排序，runtime 挂上或拿掉逐键打分器、换引擎时下发；没有联想的引擎忽略它。
@@ -352,6 +357,11 @@ pub trait InputEngine {
     fn segment_command(&mut self, command: SegmentCommand) -> Result<EngineResult, RuntimeError> {
         default_segment_command(self, command)
     }
+    /// 返回是否为滑行候选原样恢复；只有这种命中要沿用滑行的排序规则。
+    fn segment_backspace_with_order(&mut self) -> Result<(EngineResult, bool), RuntimeError> {
+        self.segment_command(SegmentCommand::Backspace)
+            .map(|result| (result, false))
+    }
     fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError>;
     /// 整句改字的左移，进入改字时从引擎的第 `index` 个候选开始。没有整句改字的引擎当作普通的改字命令。
     fn conversion_left_from(&mut self, _index: usize) -> Result<EngineResult, RuntimeError> {
@@ -444,6 +454,10 @@ fn default_segment_command<E: InputEngine + ?Sized>(
 }
 
 impl InputEngine for Session {
+    fn nine_key_prefers_exact_readings(&self) -> bool {
+        Session::nine_key_prefers_exact_readings(self)
+    }
+
     fn set_prediction_allowed(&mut self, allowed: bool) {
         Session::set_prediction_allowed(self, allowed);
     }
@@ -769,6 +783,15 @@ impl InputEngine for Session {
             }
         }
         default_segment_command(self, command)
+    }
+    fn segment_backspace_with_order(&mut self) -> Result<(EngineResult, bool), RuntimeError> {
+        if let Some(result) = Session::nine_key_segment_backspace_with_order(self)
+            .map_err(|error| RuntimeError::Engine(error.to_string()))?
+        {
+            return Ok(result);
+        }
+        self.segment_command(SegmentCommand::Backspace)
+            .map(|result| (result, false))
     }
     fn select(&mut self, index: usize) -> Result<EngineResult, RuntimeError> {
         Session::select(self, index).map_err(|error| RuntimeError::Engine(error.to_string()))

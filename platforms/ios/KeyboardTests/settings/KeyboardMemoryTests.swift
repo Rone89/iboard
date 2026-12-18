@@ -429,6 +429,14 @@ final class KeyboardMemoryTests: XCTestCase {
 
   /// 在窗口里弹出、收起三十次，堆上的占用不随次数上涨（#10944）。根视图释放不掉时，每次留下一个布局引擎和它为整套键盘约束长出来的存储表，这里每次多 300 KB 上下；`footprint` 粒度太粗、又混着词库映射，量不出这一点，所以量 `malloc_zone_statistics` 的在用字节。前五次建进程级的缓存（词库、字体、皮肤、重排器），从第六次起比较。
   func testPresentingTheKeyboardInAWindowThirtyTimesKeepsTheHeapFlat() {
+    assertPresentationHeapStaysFlat(intrinsicOnly: false)
+  }
+
+  func testIntrinsicOnlyHeightPresentationThirtyTimesKeepsTheHeapFlat() {
+    assertPresentationHeapStaysFlat(intrinsicOnly: true)
+  }
+
+  private func assertPresentationHeapStaysFlat(intrinsicOnly: Bool) {
     func heapInUse() -> Int {
       var statistics = malloc_statistics_t()
       malloc_zone_statistics(nil, &statistics)
@@ -439,6 +447,11 @@ final class KeyboardMemoryTests: XCTestCase {
     for _ in 0..<30 {
       autoreleasepool {
         let controller = KeyboardViewController()
+        if intrinsicOnly {
+          controller.configureTopBandCoordinator()
+          controller.topBandCoordinator?.useSystemHeightNegotiation = true
+          controller.topBandCoordinator?.useIntrinsicHeightOnly = true
+        }
         controller.loadViewIfNeeded()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: 420))
         window.rootViewController = controller
@@ -477,6 +490,424 @@ final class KeyboardMemoryTests: XCTestCase {
     print("keyboard reload footprint MiB: \(mebibytes)")
     let growth = Int64(samples[9]) - Int64(samples[1])
     XCTAssertLessThan(growth, 8 << 20, "footprint grew \(growth >> 20) MiB over eight reloads: \(mebibytes)")
+  }
+
+  /// Isolates the system shell from all iBoard keys, layers, candidates and constraints.
+  func testMeasureBareNativeInputViewRetention() {
+    func heapBytes() -> Double {
+      var stats = malloc_statistics_t()
+      malloc_zone_statistics(nil, &stats)
+      return Double(stats.size_in_use)
+    }
+    func sample(_ mode: Int) -> (Int, Int) {
+      var views: [WeakView] = []
+      var heaps: [Double] = []
+      for _ in 0..<30 {
+        autoreleasepool {
+          let canvas = CGRect(x: 0, y: 0, width: 390, height: 284)
+          let view: UIView
+          if mode == 0 {
+            view = UIView(frame: canvas)
+          } else {
+            let input = UIInputView(frame: canvas, inputViewStyle: .default)
+            input.allowsSelfSizing = true
+            view = input
+          }
+          views.append(WeakView(view))
+          if mode != 1 {
+            let window = UIWindow(frame: canvas)
+            var detachableContent: UIView?
+            if mode >= 3 {
+              let content = UIView(frame: canvas)
+              content.translatesAutoresizingMaskIntoConstraints = mode == 3
+              let keys = UIStackView()
+              keys.axis = .vertical
+              keys.distribution = .fillEqually
+              keys.translatesAutoresizingMaskIntoConstraints = false
+              content.addSubview(keys)
+              NSLayoutConstraint.activate([
+                keys.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                keys.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                keys.topAnchor.constraint(equalTo: content.topAnchor),
+                keys.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+              ])
+              for _ in 0..<5 {
+                let row = UIStackView()
+                row.distribution = .fillEqually
+                for i in 0..<10 {
+                  let key = UIButton(type: .system)
+                  key.setTitle(String(i), for: .normal)
+                  row.addArrangedSubview(key)
+                }
+                keys.addArrangedSubview(row)
+              }
+              view.addSubview(content)
+              detachableContent = content
+            }
+            if mode >= 2, let input = view as? UIInputView {
+              let controller = UIInputViewController()
+              controller.inputView = input
+              window.rootViewController = controller
+            } else {
+              let controller = UIViewController()
+              controller.view = view
+              window.rootViewController = controller
+            }
+            window.isHidden = false
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            window.isHidden = true
+            detachableContent?.removeFromSuperview()
+            window.rootViewController = nil
+          }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.07))
+        heaps.append(heapBytes())
+      }
+      let settled = Array(heaps.dropFirst(5))
+      let xMean = Double(settled.count - 1) / 2
+      let yMean = settled.reduce(0, +) / Double(settled.count)
+      let a = settled.enumerated().reduce(0.0) { $0 + (Double($1.offset) - xMean) * ($1.element - yMean) }
+      let b = settled.indices.reduce(0.0) { $0 + pow(Double($1) - xMean, 2) }
+      return (Int(a / b / 1024), views.compactMap(\.view).count)
+    }
+    let baseline = sample(0)
+    let unattached = sample(1)
+    let attached = sample(2)
+    let framed = sample(3)
+    let noTranslation = sample(4)
+    print("BARE_INPUT_VIEW probe plain KiB/retained=\(baseline) unattached native=\(unattached) presented native=\(attached) mounted keys with frame translation=\(framed) mounted keys without translation=\(noTranslation)")
+    XCTAssertEqual(baseline.1, 0, "probe must release its plain-view control")
+  }
+
+  /// Diagnosis only: mount the real key tree on a bare native shell without changing the live controller.
+  func testMeasureNativeShellWithRealKeyboardStages() {
+    func heapBytes() -> Double {
+      var stats = malloc_statistics_t()
+      malloc_zone_statistics(nil, &stats)
+      return Double(stats.size_in_use)
+    }
+    func sample(_ mode: Int) -> (Int, Int, Int) {
+      var shells: [WeakView] = []
+      var contents: [WeakView] = []
+      var heaps: [Double] = []
+      for _ in 0..<30 {
+        autoreleasepool {
+          let canvas = CGRect(x: 0, y: 0, width: 390, height: 284)
+          let keyboard = KeyboardViewController()
+          keyboard.loadViewIfNeeded()
+          let content = keyboard.view!
+          contents.append(WeakView(content))
+          let shell = UIInputView(frame: canvas, inputViewStyle: .default)
+          shell.allowsSelfSizing = true
+          shells.append(WeakView(shell))
+          let host: UIInputViewController = mode >= 5 ? keyboard : UIInputViewController()
+          host.inputView = shell
+          let window = UIWindow(frame: canvas)
+          window.rootViewController = host
+          if mode == 4 {
+            // Pre-layout, even though we will subsequently reparent the real content view.
+            content.frame = canvas
+            content.layoutIfNeeded()
+          }
+          if mode > 0 {
+            content.translatesAutoresizingMaskIntoConstraints = true
+            content.frame = canvas
+            shell.addSubview(content)
+          }
+          if mode > 1 {
+            window.isHidden = false
+            if mode >= 3 { keyboard.viewWillAppear(false) }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            if mode >= 3 {
+              keyboard.viewDidAppear(false)
+              keyboard.viewWillDisappear(false)
+              keyboard.viewDidDisappear(false)
+            }
+          }
+          if mode != 6 { content.removeFromSuperview() }
+          window.isHidden = true
+          window.rootViewController = nil
+          if mode == 6 { content.removeFromSuperview() }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+        heaps.append(heapBytes())
+      }
+      let settled = Array(heaps.dropFirst(5))
+      let xMean = Double(settled.count - 1) / 2
+      let yMean = settled.reduce(0, +) / Double(settled.count)
+      let a = settled.enumerated().reduce(0.0) { $0 + (Double($1.offset) - xMean) * ($1.element - yMean) }
+      let b = settled.indices.reduce(0.0) { $0 + pow(Double($1) - xMean, 2) }
+      return (Int(a / b / 1024), shells.compactMap(\.view).count, contents.compactMap(\.view).count)
+    }
+    let stages = [(0, "separate"), (1, "mounted only"), (2, "laid out"), (3, "full lifecycle"), (4, "pre-layout then full lifecycle"), (5, "same controller early detach"), (6, "same controller late detach")]
+    for (mode, name) in stages {
+      let value = sample(mode)
+      print("REAL_NATIVE_SHELL \(name) KiB/retainedShells/retainedContents=\(value)")
+      XCTAssertEqual(value.2, 0, "the real content tree should not outlive its controller")
+    }
+  }
+
+  /// 不挂窗口，手动成对驱动两轮出现和消失，不与系统自动回调叠加。
+  func testNativeSizingReattachesAndAcceptsInputAfterDismissal() throws {
+    let observing = KeyboardTopBand.shared.observesArbiter
+    defer { KeyboardTopBand.shared.observesArbiter = observing }
+    KeyboardTopBand.shared.observesArbiter = false
+    enableAllInputSchemes()
+    InputSchemePreference.scheme = .quanpin
+    let controller = KeyboardViewController()
+    controller.nativeSizingForTesting = true
+    controller.configureTopBandCoordinator()
+    controller.topBandCoordinator?.useSystemHeightNegotiation = true
+    controller.topBandCoordinator?.useIntrinsicHeightOnly = true
+    controller.loadViewIfNeeded()
+    let shell = try XCTUnwrap(controller.view as? ValidationKeyboardSizingShell)
+    let content = try XCTUnwrap(controller.keyboardLayoutSurface as? KeyboardInputView)
+    XCTAssertTrue(controller.inputView === shell)
+    XCTAssertTrue(shell.allowsSelfSizing)
+    XCTAssertTrue(content.translatesAutoresizingMaskIntoConstraints)
+    XCTAssertTrue(controller.keyboardFrameGuide.owningView === content)
+    let root = try XCTUnwrap(controller.keyboardRoot)
+    XCTAssertTrue(root.superview === content)
+    XCTAssertEqual(content.constraints.filter { $0.identifier == "keyboardHeight" }.count, 1)
+    for width: CGFloat in [390, 440] {
+      XCTAssertTrue(content.superview === shell)
+      let lastFrame = content.frame
+      XCTAssertGreaterThan(lastFrame.height, 0)
+      for placeholder: CGFloat in [UIScreen.main.bounds.height, 0] {
+        shell.frame = CGRect(x: 0, y: 0, width: width, height: placeholder)
+        shell.setNeedsLayout()
+        shell.layoutIfNeeded()
+        XCTAssertEqual(content.frame, lastFrame)
+      }
+      // 进场回调到达时外壳仍为零高；之后以真实高度恢复，不再调用任何进场方法。
+      controller.beginAppearanceTransition(true, animated: false)
+      controller.endAppearanceTransition()
+      XCTAssertTrue(content.superview === shell)
+      XCTAssertGreaterThan(content.bounds.height, 0)
+      shell.frame = CGRect(x: 0, y: 0, width: width, height: shell.targetKeyboardHeight)
+      shell.setNeedsLayout()
+      shell.layoutIfNeeded()
+      XCTAssertTrue(controller.isPresented)
+      XCTAssertTrue(controller.keyboardRoot === root)
+      XCTAssertTrue(controller.inputView === shell)
+      XCTAssertTrue(content.superview === shell)
+      let actualKey = try XCTUnwrap(descendants(root).first { $0.accessibilityLabel == "字母 N" } as? UIButton)
+      XCTAssertGreaterThan(root.bounds.height, 0)
+      XCTAssertGreaterThan(actualKey.bounds.width, 0)
+      XCTAssertGreaterThan(actualKey.bounds.height, 0)
+      XCTAssertTrue(content.bounds.intersects(actualKey.convert(actualKey.bounds, to: content)))
+      // 目标高度可能包含半点，按物理像素核对内容外框。
+      XCTAssertEqual(content.frame.origin, shell.bounds.origin)
+      XCTAssertEqual(content.frame.width, shell.bounds.width)
+      XCTAssertEqual(content.frame.height, shell.bounds.height, accuracy: 1 / max(1, shell.traitCollection.displayScale))
+      let height = content.targetKeyboardHeight
+      XCTAssertGreaterThan(height, 0)
+      XCTAssertEqual(shell.intrinsicContentSize.height, height)
+      XCTAssertEqual(shell.systemLayoutSizeFitting(.zero).height, height)
+      XCTAssertEqual(shell.systemLayoutSizeFitting(
+        CGSize(width: width + 8, height: 0), withHorizontalFittingPriority: .required,
+        verticalFittingPriority: .fittingSizeLevel), CGSize(width: width + 8, height: height))
+      XCTAssertEqual(controller.preferredContentSize.height, 0)
+      controller.showSymbolPanel()
+      XCTAssertTrue(controller.symbolPanel?.superview === content)
+      controller.closeKeyboardPicker(animateCandidatePanel: false)
+      let before = try preedit(controller)
+      for letter in ["N", "I"] { try press("字母 \(letter)", in: controller) }
+      shell.layoutIfNeeded()
+      XCTAssertNotEqual(try preedit(controller), before)
+      XCTAssertFalse(shownCandidates(controller).isEmpty)
+      try tapCandidate(1, in: controller)
+      controller.beginAppearanceTransition(false, animated: false)
+      controller.endAppearanceTransition()
+      XCTAssertFalse(controller.isPresented)
+      // 真实宿主可能复用壳而省略下一次进场；这里不能靠 viewWillAppear 补救。
+      XCTAssertTrue(controller.inputView === shell && content.superview === shell)
+      XCTAssertTrue(root.superview === content && actualKey.isDescendant(of: root))
+      XCTAssertEqual(shell.subviews.filter { $0 === content }.count, 1)
+      XCTAssertEqual(shell.intrinsicContentSize.height, content.targetKeyboardHeight)
+    }
+  }
+
+  /// 测试夹具不换根、不拆树。控制器存活时仍挂载，销毁后再验证整棵按键树已释放。
+  func testPresentingTheNativeSizingKeyboardThirtyTimesKeepsTheHeapFlat() throws {
+    try measureMatchedScene([.integrated], enforceGate: true)
+  }
+
+  /// 同一窗口场景、同一控制器、同一棵普通键盘视图。只改变加载后是否补上原生外壳。
+  func testMatchedScenePresentationHeapPlainAndLateNativeShell() throws {
+    try measureMatchedScene([.plain, .lateShell], enforceGate: true)
+  }
+
+  /// 只向系统返回已知高度，不把拟合请求传进按键树。
+  private final class CachedSizingShell: UIInputView {
+    private let cachedHeight: CGFloat = 284
+
+    override var intrinsicContentSize: CGSize {
+      CGSize(width: UIView.noIntrinsicMetric, height: cachedHeight)
+    }
+
+    override func systemLayoutSizeFitting(_ targetSize: CGSize) -> CGSize {
+      CGSize(width: targetSize.width > 0 ? targetSize.width : bounds.width, height: cachedHeight)
+    }
+
+    override func systemLayoutSizeFitting(
+      _ targetSize: CGSize, withHorizontalFittingPriority horizontal: UILayoutPriority,
+      verticalFittingPriority vertical: UILayoutPriority
+    ) -> CGSize {
+      CGSize(width: horizontal == .required ? targetSize.width : bounds.width, height: cachedHeight)
+    }
+  }
+
+  private enum MatchedRoot: String {
+    case plain, lateShell, cachedFitting, flexibleFrame, integrated
+  }
+
+  /// 诊断时分别只加缓存测量或宽高跟随，不把探索组当成普通根的回归门槛。
+  func testMeasureMatchedSceneLateShellFittingAndAutoresizing() throws {
+    try measureMatchedScene([.lateShell, .cachedFitting, .flexibleFrame], enforceGate: false)
+  }
+
+  private func measureMatchedScene(_ modes: [MatchedRoot], enforceGate: Bool) throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let observing = KeyboardTopBand.shared.observesArbiter
+    defer {
+      KeyboardTopBand.shared.observesArbiter = observing
+      previousWindow?.makeKey()
+    }
+    KeyboardTopBand.shared.observesArbiter = false
+    let frame = CGRect(x: 0, y: 0, width: scene.screen.bounds.width, height: 420)
+    func settle(until completed: () -> Bool) {
+      let deadline = Date().addingTimeInterval(0.5)
+      while !completed() && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+    }
+
+    for variant in modes {
+      let lateShell = variant != .plain && variant != .integrated
+      let mode = variant.rawValue
+      var heaps: [Double] = []
+      var shells: [WeakView] = []
+      var retainedControllers = 0, retainedContents = 0, retainedRoots = 0, retainedKeys = 0
+      for cycle in 1...30 {
+        weak var releasedController: KeyboardViewController?
+        weak var releasedContent: KeyboardInputView?
+        weak var releasedRoot: UIView?
+        var keys: [WeakView] = []
+        try autoreleasepool {
+          let controller = KeyboardViewController()
+          controller.nativeSizingForTesting = variant == .integrated
+          controller.configureTopBandCoordinator()
+          controller.topBandCoordinator?.useSystemHeightNegotiation = true
+          controller.topBandCoordinator?.useIntrinsicHeightOnly = true
+          controller.loadViewIfNeeded()
+          let content = try XCTUnwrap(controller.keyboardLayoutSurface as? KeyboardInputView)
+          releasedController = controller
+          releasedContent = content
+          if lateShell {
+            let shell: UIInputView = variant == .cachedFitting
+              ? CachedSizingShell(frame: frame, inputViewStyle: .default)
+              : UIInputView(frame: frame, inputViewStyle: .default)
+            shell.allowsSelfSizing = true
+            controller.inputView = shell
+            XCTAssertTrue(controller.view === shell)
+            shells.append(WeakView(shell))
+          }
+          if variant == .integrated {
+            let shell = try XCTUnwrap(controller.view as? ValidationKeyboardSizingShell)
+            XCTAssertTrue(controller.inputView === shell && shell.allowsSelfSizing)
+            XCTAssertTrue(controller.keyboardFrameGuide.owningView === content)
+            XCTAssertTrue(content.superview === shell)
+            shells.append(WeakView(shell))
+          } else {
+            content.translatesAutoresizingMaskIntoConstraints = true
+            if variant == .flexibleFrame { content.autoresizingMask = [.flexibleWidth, .flexibleHeight] }
+            content.frame = frame
+            if lateShell { controller.view.addSubview(content) }
+          }
+          let window = UIWindow(frame: frame)
+          window.windowScene = scene
+          window.rootViewController = controller
+          window.makeKeyAndVisible()
+          window.layoutIfNeeded()
+          CATransaction.flush()
+          settle { controller.appearedInWindow }
+          XCTAssertTrue(controller.appearedInWindow && controller.isPresented)
+          XCTAssertTrue(content.window === window)
+          XCTAssertTrue(variant == .plain ? content === controller.view : content.superview === controller.view)
+          let root = try XCTUnwrap(controller.keyboardRoot)
+          releasedRoot = root
+          XCTAssertTrue(root.window === window && root.isDescendant(of: content))
+          XCTAssertGreaterThan(root.bounds.height, 0)
+          keys = descendants(root).filter { $0 is KeyboardKeyButton && $0.window === window }.map(WeakView.init)
+          XCTAssertFalse(keys.isEmpty)
+          if variant == .integrated {
+            let shell = try XCTUnwrap(controller.view as? ValidationKeyboardSizingShell)
+            let height = try XCTUnwrap(controller.keyboardHeightConstraint).constant
+            XCTAssertGreaterThan(height, 0)
+            XCTAssertEqual(content.targetKeyboardHeight, height, accuracy: 0.01)
+            XCTAssertEqual(shell.intrinsicContentSize.height, height, accuracy: 0.01)
+            XCTAssertEqual(shell.systemLayoutSizeFitting(.zero).height, height, accuracy: 0.01)
+            XCTAssertTrue(root.window === window)
+          }
+          if variant == .cachedFitting {
+            let shell = try XCTUnwrap(controller.view as? CachedSizingShell)
+            XCTAssertTrue(controller.inputView === shell)
+            XCTAssertGreaterThan(shell.bounds.width, 0)
+            XCTAssertEqual(shell.intrinsicContentSize.height, 284)
+            XCTAssertEqual(shell.systemLayoutSizeFitting(.zero), CGSize(width: shell.bounds.width, height: 284))
+            let requestedWidth = shell.bounds.width + 8
+            XCTAssertEqual(shell.systemLayoutSizeFitting(
+              CGSize(width: requestedWidth, height: 0), withHorizontalFittingPriority: .required,
+              verticalFittingPriority: .fittingSizeLevel), CGSize(width: requestedWidth, height: 284))
+            XCTAssertTrue(root.window === window && content.superview === shell)
+            XCTAssertGreaterThan(root.bounds.height, 0)
+          }
+          if lateShell {
+            content.removeFromSuperview()
+            XCTAssertNil(content.superview)
+          }
+          window.rootViewController = nil
+          settle { !controller.isPresented && controller.view.window == nil }
+          if variant == .integrated {
+            XCTAssertTrue(content.superview === controller.view)
+            XCTAssertTrue(root.isDescendant(of: content))
+            XCTAssertNil(content.window)
+          }
+          XCTAssertFalse(controller.isPresented)
+          XCTAssertNil(controller.view.window)
+          window.isHidden = true
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        if releasedController != nil { retainedControllers += 1 }
+        if releasedContent != nil { retainedContents += 1 }
+        if releasedRoot != nil { retainedRoots += 1 }
+        retainedKeys += keys.filter { $0.view != nil }.count
+        XCTAssertNil(releasedController, "\(mode) \(cycle): controller")
+        XCTAssertNil(releasedContent, "\(mode) \(cycle): content")
+        XCTAssertNil(releasedRoot, "\(mode) \(cycle): keyboard root")
+        XCTAssertTrue(keys.allSatisfy { $0.view == nil }, "\(mode) \(cycle): keys")
+        var stats = malloc_statistics_t()
+        malloc_zone_statistics(nil, &stats)
+        heaps.append(Double(stats.size_in_use))
+      }
+      // 与原门槛相同：前五轮预热，余下 25 轮对在用字节做最小二乘拟合。
+      let settled = Array(heaps.dropFirst(5))
+      let meanX = Double(settled.count - 1) / 2
+      let meanY = settled.reduce(0, +) / Double(settled.count)
+      let a = settled.enumerated().reduce(0.0) { $0 + (Double($1.offset) - meanX) * ($1.element - meanY) }
+      let b = settled.indices.reduce(0.0) { $0 + pow(Double($1) - meanX, 2) }
+      let perCycle = a / b / 1024
+      print("MATCHED_SCENE \(mode) KiB/cycle=\(perCycle) retained controllers=\(retainedControllers) contents=\(retainedContents) roots=\(retainedRoots) keys=\(retainedKeys) shells=\(shells.compactMap(\.view).count)/\(shells.count) heapKiB=\(heaps.map { Int($0) >> 10 })")
+      if enforceGate {
+        XCTAssertLessThan(perCycle, 100, "\(mode): \(perCycle) KiB per presentation")
+      } else {
+        print("MATCHED_SCENE \(mode) diagnostic below100=\(perCycle < 100)")
+      }
+    }
   }
 
   private struct WeakView {

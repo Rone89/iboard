@@ -36,9 +36,17 @@ enum ReconversionPolicy {
     guard CFStringTransform(mutable, nil, kCFStringTransformMandarinLatin, false) else {
       return nil
     }
-    CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
-    let raw = (mutable as String).lowercased().replacingOccurrences(of: "ü", with: "v")
-    let ascii = String(raw.filter { $0 >= "a" && $0 <= "z" })
+    // 把 ǚ、ǜ 等先拆成 u + 分音符 + 声调。直接去掉所有附加符号会把「女」和「努」都变成 nu。
+    let raw = (mutable as String).lowercased().decomposedStringWithCanonicalMapping
+    var ascii = ""
+    for scalar in raw.unicodeScalars {
+      if scalar == "\u{0308}", ascii.last == "u" {
+        ascii.removeLast()
+        ascii.append("v")
+      } else if ("a"..."z").contains(scalar) {
+        ascii.unicodeScalars.append(scalar)
+      }
+    }
     guard !ascii.isEmpty, ascii.count <= 24 else { return nil }
     return ascii
   }

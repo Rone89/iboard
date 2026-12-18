@@ -624,55 +624,79 @@ final class NineKeyKeyboardTests: XCTestCase {
 
   func testLatinFieldsUseFullKeyboardAndRestoreNineKeyHeight() throws {
     let previous = InputSchemePreference.scheme
-    defer { InputSchemePreference.scheme = previous }
-    InputSchemePreference.scheme = .nineKey
-    for width in [320.0, 414.0] {
-      let controller = KeyboardViewController()
-      controller.loadViewIfNeeded()
-      controller.view.frame = CGRect(x: 0, y: 0, width: width, height: KeyboardViewController.defaultKeyboardHeight)
-      controller.viewWillAppear(false)
-      let ordinary = UUID()
-      controller.applyInputContext(keyboardType: .default, documentIdentifier: ordinary)
-      for type in [UIKeyboardType.asciiCapable, .emailAddress, .URL] {
-        // Any preedit left after a missed focus callback must not enter the new field.
-        try button("nineKey6", in: controller).sendActions(for: .primaryActionTriggered)
-        let field = UUID()
-        controller.applyInputContext(keyboardType: type, documentIdentifier: field)
-        try layoutAtRequestedHeight(controller)
-        XCTAssertEqual(try button("bottomLanguageKey", in: controller).accessibilityValue, "英文输入")
-        XCTAssertTrue(try XCTUnwrap(button("nineKey6", in: controller).superview).isHidden)
-        XCTAssertFalse(try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "keyboardShortcutBar" }).isHidden)
-        let q = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 Q" } as? UIButton)
-        XCTAssertFalse(try XCTUnwrap(q.superview).isHidden)
-        XCTAssertEqual(q.bounds.height, try button("returnKey", in: controller).bounds.height, accuracy: 0.5)
-        XCTAssertGreaterThanOrEqual(q.bounds.height, 43.5)
-        if type != .asciiCapable { XCTAssertEqual(q.configuration?.title, "q") }
-        let expectedPunctuation = type == .emailAddress ? "@" : type == .URL ? "/" : ","
-        XCTAssertEqual(try button("quickPunctuationKey", in: controller).configuration?.title, expectedPunctuation)
-        q.sendActions(for: .primaryActionTriggered)
-        XCTAssertEqual(try button("preeditButton", in: controller).configuration?.title, "英文输入")
-        try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
-        try layoutAtRequestedHeight(controller)
-        // 这些英文输入框里 123 打开横向 1…0 符号层：首排是 1…0，第二排已有 / 和 -；#+= 页保留 _ 与 =。
-        XCTAssertTrue(shown(try button("symbolLayerKey0_0", in: controller)))
-        XCTAssertFalse(shown(try button("nineKey5", in: controller)))
-        for symbol in ["/", "-"] {
-          let key = try XCTUnwrap(shownSymbolKey(symbol, in: controller), symbol)
-          XCTAssertGreaterThan(key.bounds.width, 20)
-        }
-        try button("symbolLayerToggle", in: controller).sendActions(for: .primaryActionTriggered)
-        try layoutAtRequestedHeight(controller)
-        for symbol in ["_", "="] {
-          let key = try XCTUnwrap(shownSymbolKey(symbol, in: controller), symbol)
-          XCTAssertGreaterThan(key.bounds.width, 20)
-        }
-        controller.applyInputContext(keyboardType: type, documentIdentifier: field)
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let previousMirror = TouchKeyLayoutStyle.mirrored
+    let documentKeys = [layoutKey, "scheme", "last_chinese_scheme", "touch_keyboard_layout", "touch_keyboard_schemes"]
+    let previousDocument = MetasequoiaInputSessionBridge.loadSharedPreferences()
+    defer {
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { document in
+        for key in documentKeys { document[key] = previousDocument?[key] }
+      }
+      TouchKeyLayoutStyle.mirrored = previousMirror
+      InputSchemePreference.scheme = previous
+    }
+    let selectNine = try XCTUnwrap(MetasequoiaInputSessionBridge.schemeMapping(.nineKey, enabledSchemes: [.quanpin,.nineKey]))
+    for style in [TouchNineKeyStyle.standard,.iosNative] {
+      XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { document in
+        selectNine(&document)
+        document[layoutKey] = style.rawValue
+      })
+      TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
+      InputSchemePreference.scheme = .nineKey
+      for width in [320.0, 414.0] {
+        let controller = KeyboardViewController()
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: width, height: KeyboardViewController.defaultKeyboardHeight)
+        controller.viewWillAppear(false)
+        defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+        let ordinary = UUID()
         controller.applyInputContext(keyboardType: .default, documentIdentifier: ordinary)
         try layoutAtRequestedHeight(controller)
-        XCTAssertEqual(try button("bottomLanguageKey", in: controller).accessibilityValue, "中文输入")
-        XCTAssertFalse(try XCTUnwrap(button("nineKey6", in: controller).superview).isHidden)
-        XCTAssertEqual(try button("schemeButton", in: controller).accessibilityValue, "全拼 9 键")
-        XCTAssertEqual(controller.view.bounds.height, KeyboardViewController.defaultKeyboardHeight)
+        XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey,style)
+        let chineseHeight = controller.view.bounds.height
+        for type in [UIKeyboardType.asciiCapable, .emailAddress, .URL] {
+          // Any preedit left after a missed focus callback must not enter the new field.
+          let digit = try XCTUnwrap(controller.nineKeyTapDigitButton(for:"6"))
+          XCTAssertTrue(shown(digit))
+          digit.sendActions(for: .primaryActionTriggered)
+          let field = UUID()
+          controller.applyInputContext(keyboardType: type, documentIdentifier: field)
+          try layoutAtRequestedHeight(controller)
+          XCTAssertEqual(try button("bottomLanguageKey", in: controller).accessibilityValue, "英文输入")
+          XCTAssertFalse(shown(digit))
+          XCTAssertFalse(try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "keyboardShortcutBar" }).isHidden)
+          let q = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 Q" } as? UIButton)
+          XCTAssertTrue(shown(q))
+          XCTAssertEqual(q.bounds.height, try button("returnKey", in: controller).bounds.height, accuracy: 0.5)
+          XCTAssertGreaterThanOrEqual(q.bounds.height, 43.5)
+          if type != .asciiCapable { XCTAssertEqual(q.configuration?.title, "q") }
+          let expectedPunctuation = type == .emailAddress ? "@" : type == .URL ? "/" : ","
+          XCTAssertEqual(try button("quickPunctuationKey", in: controller).configuration?.title, expectedPunctuation)
+          q.sendActions(for: .primaryActionTriggered)
+          XCTAssertEqual(try button("preeditButton", in: controller).configuration?.title, "英文输入")
+          try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+          try layoutAtRequestedHeight(controller)
+          // 这些英文输入框里 123 打开横向 1…0 符号层；#+= 页保留 _ 与 =。
+          XCTAssertTrue(shown(try button("symbolLayerKey0_0", in: controller)))
+          XCTAssertFalse(shown(digit))
+          for symbol in ["/", "-"] {
+            let key = try XCTUnwrap(shownSymbolKey(symbol, in: controller), symbol)
+            XCTAssertGreaterThan(key.bounds.width, 20)
+          }
+          try button("symbolLayerToggle", in: controller).sendActions(for: .primaryActionTriggered)
+          try layoutAtRequestedHeight(controller)
+          for symbol in ["_", "="] {
+            let key = try XCTUnwrap(shownSymbolKey(symbol, in: controller), symbol)
+            XCTAssertGreaterThan(key.bounds.width, 20)
+          }
+          controller.applyInputContext(keyboardType: type, documentIdentifier: field)
+          controller.applyInputContext(keyboardType: .default, documentIdentifier: ordinary)
+          try layoutAtRequestedHeight(controller)
+          XCTAssertEqual(try button("bottomLanguageKey", in: controller).accessibilityValue, "中文输入")
+          XCTAssertTrue(shown(try XCTUnwrap(controller.nineKeyTapDigitButton(for:"6"))))
+          XCTAssertEqual(try button("schemeButton", in: controller).accessibilityValue, "全拼 9 键")
+          XCTAssertEqual(controller.view.bounds.height, chineseHeight)
+        }
       }
     }
   }
@@ -859,11 +883,17 @@ final class NineKeyKeyboardTests: XCTestCase {
 
   func testKeyboardHeightFollowsTheSetting() throws {
     let previous = KeyboardLayoutPreference.heightAdjustment
-    defer { KeyboardLayoutPreference.heightAdjustment = previous }
+    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer {
+      KeyboardLayoutPreference.heightAdjustment = previous
+      try? FileManager.default.removeItem(at: state)
+    }
 
     func height(for adjustment: Double) -> CGFloat {
-      KeyboardLayoutPreference.heightAdjustment = adjustment
+      // 真正的设置入口先保存共享文档，再更新镜像；不能只改镜像模拟用户调高。
+      XCTAssertTrue(KeyboardLayoutPreference.saveGeometry(heightAdjustment: adjustment, stateRoot: state))
       let controller = KeyboardViewController()
+      controller.session = MetasequoiaInputSessionBridge(stateRoot: state, startsSuspended: true)
       controller.loadViewIfNeeded()
       controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 292)
       controller.view.layoutIfNeeded()
@@ -1601,16 +1631,24 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertFalse(descendants(controller.view).contains { $0 is KeyboardSkinPickerView })
   }
 
-  /// 九键一族切到英文会复用 26 键字母行：切回英文后使用手机 26 键原生 45pt 紧凑高度，字母从同一点起排并与下边距对齐。
-  func testNineKeyAndEnglishKeepTheSameKeyboardHeight() throws {
+  /// 两种九键布局切到英文后检查真实键区几何；只有原生九键继续保留顶部拼音条的占位。
+  func testNineKeyLanguageSwitchKeepsKeyGeometryAndReservedSpellingBand() throws {
     let previous = InputSchemePreference.scheme
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let previousLayout = MetasequoiaInputSessionBridge.loadSharedPreferences()?[layoutKey]
+    let previousMirror = TouchKeyLayoutStyle.mirrored
     let previousEnabled = InputSchemePreference.enabledSchemes
     defer {
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = previousLayout }
+      TouchKeyLayoutStyle.mirrored = previousMirror
       InputSchemePreference.enabledSchemes = previousEnabled
       InputSchemePreference.scheme = previous
     }
     InputSchemePreference.enabledSchemes = ChineseInputScheme.allCases
-    for scheme in [ChineseInputScheme.nineKey, .nineKeyShuangpin] {
+    let scheme = ChineseInputScheme.nineKey
+    for style: TouchNineKeyStyle in [.standard, .iosNative] {
+      XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = style.rawValue })
+      TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
       InputSchemePreference.scheme = scheme
       XCTAssertEqual(InputSchemePreference.scheme, scheme)
       let controller = KeyboardViewController()
@@ -1618,19 +1656,41 @@ final class NineKeyKeyboardTests: XCTestCase {
       controller.view.frame = CGRect(x: 0, y: 0, width: 393, height: KeyboardViewController.defaultKeyboardHeight)
       try layoutAtRequestedHeight(controller)
       let frame = { (view: UIView) in view.convert(view.bounds, to: controller.view) }
-      let gridTop = frame(try button("nineKey1", in: controller)).minY
-      try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
+      XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey, style)
+      let firstKey = try button(style == .iosNative ? "iosNativeNineKey1" : "nineKey1", in: controller)
+      XCTAssertTrue(shown(firstKey))
+      if style == .iosNative {
+        XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "nineKey1" },
+                       "a fresh native keyboard never has the standard 1 button")
+      }
+      let gridTop = frame(firstKey).minY
+      let chineseHeight = controller.view.bounds.height
+      let languageKey = try button(style == .iosNative ? "iosNativeNineKeyABC" : "bottomLanguageKey", in: controller)
+      XCTAssertTrue(shown(languageKey))
+      languageKey.sendActions(for: .primaryActionTriggered)
+      XCTAssertFalse(controller.isChineseMode)
       try layoutAtRequestedHeight(controller)
       let englishHeight = try XCTUnwrap(controller.view.constraints.first { $0.identifier == "keyboardHeight" }).constant
-      XCTAssertEqual(englishHeight, KeyboardViewController.keyboardHeight(letterKeys: true), accuracy: 0.5, "\(scheme)")
+      // The native nine-key spelling band is 26pt plus a 6pt gap, reserved in English too.
+      // The standard layout has the spelling area in its side rail, not in the top band.
+      let topBand: CGFloat = style == .iosNative ? 32 : 0
+      XCTAssertEqual(controller.nativeNineKeyTopSpellingHeightConstraint?.constant ?? 0,
+                     style == .iosNative ? 26 : 0, accuracy: 0.5)
+      XCTAssertEqual(controller.currentNativeTopSpellingRowGap, style == .iosNative ? 6 : 0, accuracy: 0.5)
+      XCTAssertEqual(englishHeight, KeyboardViewController.keyboardHeight(letterKeys: true) + topBand,
+                     accuracy: 0.5, "\(scheme) \(style.rawValue)")
+      let geometry = XCTAttachment(string: "\(style.rawValue), Chinese requested \(chineseHeight)pt, English \(englishHeight)pt")
+      geometry.name = "nine-key-language-height-\(style.rawValue)"
+      geometry.lifetime = .keepAlways
+      add(geometry)
       let letter = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 Q" } as? UIButton)
-      XCTAssertEqual(frame(letter).minY, gridTop, accuracy: 0.5, "\(scheme)")
+      XCTAssertEqual(frame(letter).minY, gridTop, accuracy: 0.5, "\(scheme) \(style.rawValue)")
       XCTAssertEqual(frame(try button("returnKey", in: controller)).maxY,
-                     englishHeight - KeyboardFormFactor.phone.padding.bottom, accuracy: 0.5, "\(scheme)")
+                     englishHeight - KeyboardFormFactor.phone.padding.bottom, accuracy: 0.5, "\(scheme) \(style.rawValue)")
       let expectedLetterKeyHeight = KeyboardFormFactor.phone.keyHeight(
         landscape: false, handwriting: false, letterKeys: true,
         largeScreen: KeyboardFormFactor.isLargeScreen(idiom: .phone, screenSize: UIScreen.main.bounds.size))
-      XCTAssertEqual(letter.bounds.height, expectedLetterKeyHeight, accuracy: 0.5, "\(scheme)")
+      XCTAssertEqual(letter.bounds.height, expectedLetterKeyHeight, accuracy: 0.5, "\(scheme) \(style.rawValue)")
     }
   }
 
@@ -4113,6 +4173,87 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(chips.contains { $0.hasPrefix("hello") }, "nine-key 43556 offered no hello: \(chips)")
   }
 
+  /// 九键点按 `65` 在默认 `minimum_prefix = 5` 下也应通过精确短词匹配给出 `OK` 候选，与 26 键一致。
+  func testNineKeyTap65OffersExactShortEnglishOK() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let enabled = InputSchemePreference.enabledSchemes
+    defer {
+      InputSchemePreference.enabledSchemes = enabled
+      InputSchemePreference.scheme = previousScheme
+    }
+    InputSchemePreference.enabledSchemes = [.quanpin, .nineKey]
+    InputSchemePreference.scheme = .nineKey
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(
+      x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    func tapNineKeyDigit(_ digit: String) throws {
+      let target = descendants(controller.view).compactMap { $0 as? UIButton }.first {
+        !$0.isHidden && ($0.accessibilityIdentifier == "iosNativeNineKey\(digit)" || $0.accessibilityIdentifier == "nineKey\(digit)")
+      }
+      try XCTUnwrap(target, "未找到九键数字键 \(digit)").sendActions(for: .primaryActionTriggered)
+    }
+    try tapNineKeyDigit("6")
+    try tapNineKeyDigit("5")
+    let chips = descendants(controller.view).compactMap { $0 as? UIButton }
+      .filter { ($0.accessibilityIdentifier ?? "").hasPrefix("candidate-") && !$0.isHidden }
+      .compactMap { chip -> String? in
+        chip.configuration?.attributedTitle.map { String($0.characters) } ?? chip.configuration?.title
+      }
+    XCTAssertTrue(chips.contains { $0.lowercased() == "ok" }, "九键逐按 6-5 应包含 OK/ok 候选：\(chips)")
+    controller.viewDidDisappear(false)
+  }
+
+  /// 九键点选候选拼音后按确认，应直接将候选拼音写入输入框；未点选候选拼音时按确认仍选首个候选词。
+  func testNineKeyReturnCommitsSelectedPinyinInsteadOfFirstCandidate() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let enabled = InputSchemePreference.enabledSchemes
+    defer {
+      InputSchemePreference.enabledSchemes = enabled
+      InputSchemePreference.scheme = previousScheme
+    }
+    InputSchemePreference.enabledSchemes = [.quanpin, .nineKey]
+    InputSchemePreference.scheme = .nineKey
+
+    let document = Document()
+    try attach(document)
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(
+      x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.viewWillAppear(false)
+    controller.view.layoutIfNeeded()
+    func tapNineKeyDigit(_ digit: String) throws {
+      let target = descendants(controller.view).compactMap { $0 as? UIButton }.first {
+        !$0.isHidden && ($0.accessibilityIdentifier == "iosNativeNineKey\(digit)" || $0.accessibilityIdentifier == "nineKey\(digit)")
+      }
+      try XCTUnwrap(target, "未找到九键数字键 \(digit)").sendActions(for: .primaryActionTriggered)
+    }
+
+    // 先测未选候选拼音：输入 64 后直接按确认，仍上屏首个中文候选词（非纯拉丁拼音）。
+    try tapNineKeyDigit("6")
+    try tapNineKeyDigit("4")
+    controller.handleReturn()
+    let unselectedCommit = try XCTUnwrap(document.insertions.last)
+    XCTAssertFalse(
+      unselectedCommit.utf8.allSatisfy { (97...122).contains($0) },
+      "未选候选拼音按确认应上屏首个中文候选词，实际得到：\(unselectedCommit)"
+    )
+
+    // 再测选中候选拼音：输入 64，选中候选拼音 ni，按确认后应直接将 "ni" 输入输入框。
+    document.insertions.removeAll()
+    try tapNineKeyDigit("6")
+    try tapNineKeyDigit("4")
+    let niIndex = try XCTUnwrap(controller.currentNineKeySpellings.firstIndex(of: "ni"))
+    controller.chooseVisibleNineKeySpelling(at: UInt(niIndex))
+    controller.handleReturn()
+    XCTAssertEqual(document.insertions, ["ni"], "选中候选拼音 ni 后按确认应直接上屏 ni")
+    XCTAssertFalse(controller.hasComposition)
+    controller.viewDidDisappear(false)
+  }
+
   func testNineKeyInputAndLayoutSwitches() throws {
     let previous = InputSchemePreference.scheme
     InputSchemePreference.scheme = .nineKey
@@ -4656,6 +4797,40 @@ final class NineKeyKeyboardTests: XCTestCase {
     return try button("nineKey\(digit)", in: controller)
   }
 
+  func testValidationCompactNineKeyKeepsDefaultAndFitsKeys() throws {
+    let oldScheme = InputSchemePreference.scheme
+    defer { InputSchemePreference.scheme = oldScheme }
+    let controller = try nineKeyController(typing: "")
+    defer { controller.viewDidDisappear(false) }
+    controller.keyboardPlacement = .standard
+    controller.keyLayoutStyle.nineKey = .iosNative
+    controller.applyKeyboardLayoutBody()
+    XCTAssertTrue(controller.canUseValidationCompactNineKey, "top=\(controller.shownTopRowHeight), lift=\(controller.keyboardFrame.bottomLift)")
+    controller.updatePreferredKeyboardHeight()
+    let normal = try XCTUnwrap(controller.keyboardHeightConstraint).constant
+    XCTAssertGreaterThan(normal, 224)
+    XCTAssertNil(controller.validationCompactNineKeyHeight)
+
+    controller.compactNineKeyForTesting = true
+    controller.applyLayoutPreferences()
+    controller.updatePreferredKeyboardHeight()
+    XCTAssertEqual(controller.keyboardHeightConstraint?.constant, 224)
+    controller.view.frame.size.height = 224
+    controller.view.layoutIfNeeded()
+    let native = try XCTUnwrap(controller.iosNativeNineKeyView)
+    let buttons = [try XCTUnwrap(native.digitButtons[2]), try XCTUnwrap(native.digitButtons[8]),
+                   native.spaceButton, native.returnButton]
+    for key in buttons {
+      XCTAssertGreaterThanOrEqual(key.bounds.height, 32)
+      XCTAssertTrue(controller.view.bounds.insetBy(dx: -0.5, dy: -0.5)
+        .contains(key.convert(key.bounds, to: controller.view)))
+    }
+    controller.compactNineKeyForTesting = false
+    controller.applyLayoutPreferences()
+    controller.updatePreferredKeyboardHeight()
+    XCTAssertEqual(controller.keyboardHeightConstraint?.constant, normal)
+  }
+
   /// 打开一个全拼九键键盘并打出 `digits`。
   private func nineKeyController(typing digits: String) throws -> KeyboardViewController {
     InputSchemePreference.enabledSchemes = [.quanpin, .nineKey]
@@ -4726,11 +4901,20 @@ final class NineKeyKeyboardTests: XCTestCase {
   func testNineKeyExpandedPanelStaysOpenWhileSpellingsAreChosen() throws {
     let previousScheme = InputSchemePreference.scheme
     let previousEnabled = InputSchemePreference.enabledSchemes
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let previousLayout = MetasequoiaInputSessionBridge.loadSharedPreferences()?[layoutKey]
+    let previousMirror = TouchKeyLayoutStyle.mirrored
     defer {
       InputSchemePreference.enabledSchemes = previousEnabled
       InputSchemePreference.scheme = previousScheme
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = previousLayout }
+      TouchKeyLayoutStyle.mirrored = previousMirror
     }
+    // The letter and number fallback rows below belong to the standard layout.
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = TouchNineKeyStyle.standard.rawValue })
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .standard)
     let controller = try nineKeyController(typing: "6464224")
+    XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey, .standard)
     // 读音行显示拼音读音，不是数字。
     let typed = try preedit(in: controller)
     XCTAssertFalse(typed.contains("6464"), typed)
@@ -4811,6 +4995,38 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertFalse(try preedit(in: controller).isEmpty, "收起箭头 only closes the panel")
     XCTAssertFalse(sequence(first: key as UIView, next: \.superview).contains { $0.alpha == 0 })
     XCTAssertEqual(try button("expandCandidates", in: controller).accessibilityLabel, "展开全部候选")
+  }
+
+  func testNativeExpandedNineKeyOnlyShowsValidMultiDigitSyllables() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let previousEnabled = InputSchemePreference.enabledSchemes
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let previousLayout = MetasequoiaInputSessionBridge.loadSharedPreferences()?[layoutKey]
+    let previousMirror = TouchKeyLayoutStyle.mirrored
+    defer {
+      InputSchemePreference.enabledSchemes = previousEnabled
+      InputSchemePreference.scheme = previousScheme
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = previousLayout }
+      TouchKeyLayoutStyle.mirrored = previousMirror
+    }
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = TouchNineKeyStyle.iosNative.rawValue })
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    let controller = try nineKeyController(typing: "6464224")
+    XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey, .iosNative)
+    try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    let panel = try XCTUnwrap(candidatePanel(in: controller))
+    let choices = visibleSpellings(in: controller)
+    XCTAssertTrue(choices.contains("ning"), "\(choices)")
+    XCTAssertFalse(choices.contains("M"), "the native multi-digit row only displays valid syllables")
+    XCTAssertFalse(choices.contains("6"), "the native multi-digit row does not offer a raw digit")
+    let ning = try button("candidatePanelSpelling_ning", in: controller)
+    XCTAssertEqual(ning.accessibilityLabel, "选择拼音 ning")
+    ning.sendActions(for: .primaryActionTriggered)
+    XCTAssertTrue(candidatePanel(in: controller) === panel)
+    let locked = try preedit(in: controller)
+    XCTAssertTrue(locked.hasPrefix("ning'"), locked)
+    XCTAssertTrue(visibleSpellings(in: controller).contains("bai"))
   }
 
   /// 「单字」只留单字，「笔画」按首字笔顺筛；收起面板时两项都清掉。

@@ -17,6 +17,7 @@ struct DeveloperOptionsView: View {
   @State private var logSaveFailed = false
   @State private var nineKeyTraceEnabled = false
   @State private var glideStartTouchEnabled = false
+  @State private var glideTimelineEnabled = false
   @State private var exporting = false
   @State private var exported: DiagnosticBundleFile?
   @State private var confirmsReset = false
@@ -59,6 +60,17 @@ struct DeveloperOptionsView: View {
           }
           .buttonStyle(PressFillButtonStyle())
           .accessibilityIdentifier("glideStartAbLink")
+          DesignDivider()
+          DesignToggleRow(title: "录制滑行性能时间线",
+                          info: "仅在本机记录匿名分段耗时与进程内存占用，不含任何输入内容；默认关闭，隐私模式与密码框中自动暂停",
+                          isOn: glideTimelineBinding)
+            .accessibilityIdentifier("developerGlideTimelineToggle")
+          DesignDivider()
+          NavigationLink(destination: GlidePerformanceTimelineView()) {
+            DesignNavRowLabel(title: "滑行性能时间线")
+          }
+          .buttonStyle(PressFillButtonStyle())
+          .accessibilityIdentifier("glidePerformanceTimelineLink")
         }
 
         DesignGroup(title: "数据") {
@@ -132,10 +144,22 @@ struct DeveloperOptionsView: View {
     )
   }
 
+  /// 与 `GlidePerformanceTimelineRecorder` 读写同一个 App Group 本地键，下次弹出键盘时生效。
+  private var glideTimelineBinding: Binding<Bool> {
+    Binding(
+      get: { glideTimelineEnabled },
+      set: { newValue in
+        glideTimelineEnabled = newValue
+        GlidePerformanceTimelineRecorder.isPreferenceEnabled = newValue
+      }
+    )
+  }
+
   private func reload() {
     logEnabled = DiagnosticLog.isEnabled(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
     nineKeyTraceEnabled = NineKeyGlideTraceRecorder.isPreferenceEnabled
     glideStartTouchEnabled = GlideStartTouchRecorder.isPreferenceEnabled
+    glideTimelineEnabled = GlidePerformanceTimelineRecorder.isPreferenceEnabled
   }
 
   private func export() {
@@ -287,7 +311,8 @@ private enum DeveloperDiagnostics {
          + KeyboardFeedbackPreference.allPressAnimationLocalKeys),
       (KeyboardPrivacyPreference.defaults, [KeyboardPrivacyPreference.incognitoKey]),
       (InputSchemePreference.appGroupDefaults, [NineKeyGlideTraceRecorder.appGroupKey,
-                                                GlideStartTouchRecorder.appGroupKey, GlideStartTouchRecorder.curveKey]),
+                                                GlideStartTouchRecorder.appGroupKey, GlideStartTouchRecorder.curveKey,
+                                                GlidePerformanceTimelineRecorder.appGroupKey]),
       (TouchToolbarLocalPreference.defaults, TouchToolbarLocalPreference.keys),
       (ImeModeMemoryPreference.defaults, [ImeModeMemoryPreference.enabledKey, ImeModeMemoryPreference.lastChineseKey]),
       (EnglishSuggestionsPreference.defaults, [EnglishSuggestionsPreference.enabledKey]),
@@ -395,5 +420,64 @@ private enum DeveloperDiagnostics {
     guard let reply = try? JSONSerialization.jsonObject(with: Data(String(cString: raw).utf8)) as? [String: Any],
           reply["ok"] as? Bool == true else { return nil }
     return reply["value"]
+  }
+}
+
+/// 滑行性能时间线详情页（设置 → 开发者选项）：查看条数并导出或清空 `.jsonl`。
+private struct GlidePerformanceTimelineView: View {
+  @State private var size = 0
+  @State private var lineCount = 0
+  @State private var confirmsClear = false
+
+  private var file: URL? { GlidePerformanceTimelineRecorder.sharedFileURL() }
+
+  var body: some View {
+    Form {
+      Section {
+        LabeledContent("记录条数", value: "\(lineCount)")
+        LabeledContent("大小", value: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))
+        if let file, size > 0 {
+          ShareLink(item: file) {
+            Label("导出时间线 (.jsonl)", systemImage: "square.and.arrow.up")
+          }
+          .accessibilityIdentifier("glidePerformanceTimelineShare")
+          SettingsActionRow(title: "清空时间线记录", symbol: "trash.fill", destructive: true) {
+            confirmsClear = true
+          }
+          .accessibilityIdentifier("glidePerformanceTimelineClear")
+        }
+      } header: {
+        DesignSectionHeader(
+          subject: "性能时间线",
+          info: "仅记录匿名分段耗时与进程内存占用，不含任何输入内容；可通过 Mac 端分析脚本无线拉取或在此导出。"
+        ) {
+          SettingsGroupHeader(title: "性能时间线")
+        }
+      }
+      .designRow()
+    }
+    .designPage()
+    .navigationTitle("滑行性能时间线")
+    .navigationBarTitleDisplayMode(.inline)
+    .confirmationDialog("清空滑行性能时间线记录？", isPresented: $confirmsClear, titleVisibility: .visible) {
+      Button("清空", role: .destructive, action: clear)
+    }
+    .reloadOnAppearAndActive(reload)
+  }
+
+  private func clear() {
+    GlidePerformanceTimelineRecorder.removeFiles(in: MetasequoiaInputSessionBridge.sharedStateDirectory)
+    reload()
+  }
+
+  private func reload() {
+    guard let file,
+          let result = try? NineKeyGlideTraceRecorder.readTail(from: file, maximumBytes: 1024) else {
+      size = 0
+      lineCount = 0
+      return
+    }
+    size = result.size
+    lineCount = result.lineCount
   }
 }

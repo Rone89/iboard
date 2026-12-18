@@ -15688,3 +15688,34 @@ mod raw_commit;
 mod super_jianpin_slash;
 
 mod cantonese_output;
+
+
+#[test]
+fn resetting_lookup_cache_after_nine_key_commit_releases_only_idle_rows() {
+    let fixture = Fixture::new(QUANPIN_FIXTURE);
+    let mut session = fixture.session_with(|options| options.learning = false);
+    session.set_nine_key_enabled(true);
+    session.set_nine_key_prefer_exact(true);
+    type_text(&mut session, "64426");
+    let before = session.nine_key.snapshot();
+    assert!(!before.candidates.is_empty());
+    let cached = session.nine_key.cached_lookup_series_len();
+    assert!(cached > 0);
+
+    session.reset_cache();
+    assert_eq!(session.nine_key.snapshot(), before);
+    assert_eq!(session.nine_key.cached_lookup_series_len(), cached);
+
+    let chosen = before.candidates[0].word.to_string();
+    assert_eq!(session.select(0).commit, Some(chosen));
+    assert!(!session.nine_key.active());
+    assert!(session.nine_key.cached_lookup_series_len() > 0);
+    session.reset_cache();
+    assert_eq!(
+        session.nine_key.cached_lookup_series_len(),
+        0,
+        "an idle reset should release the separate nine-key lookup rows"
+    );
+    type_text(&mut session, "64426");
+    assert_eq!(session.nine_key.snapshot(), before);
+}

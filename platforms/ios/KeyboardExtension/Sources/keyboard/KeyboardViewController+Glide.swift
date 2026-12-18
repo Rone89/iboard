@@ -829,6 +829,7 @@ extension KeyboardViewController {
       CATransaction.begin()
       CATransaction.setCompletionBlock {
         let proxyMs = max(0, (CACurrentMediaTime() - perfLiftAt) * 1_000)
+        let memory = DiagnosticLog.MemorySample.current()
         GlidePerformanceTimelineRecorder.shared.record(
           GlidePerformanceTimelineRecorder.Entry(
             strokeId: entry.strokeId,
@@ -841,7 +842,9 @@ extension KeyboardViewController {
             mainHopMs: entry.mainHopMs,
             renderMs: entry.renderMs,
             firstFrameProxyMs: proxyMs,
-            totalToRenderMs: entry.totalToRenderMs
+            totalToRenderMs: entry.totalToRenderMs,
+            physFootprintMb: Double(memory.footprint) / 1_048_576.0,
+            availableMemoryMb: memory.available > 0 ? Double(memory.available) / 1_048_576.0 : nil
           ),
           isSensitiveContext: perfSensitive
         )

@@ -20,6 +20,12 @@ Status: implemented
 - **iOS**：`selectPanelCandidate` 先选再决定收不收（先收起再清筛选会换一代，这次选择就过期了）。画这次快照时 `candidatePanelFollowsSelection` 让 `refreshCandidatePanelAnnotations` 对普通网格也按新的一代原地 `reload`，与九键面板换代的处理相同；画完按策略决定是否 `closeKeyboardPicker()`。
 - **HarmonyOS**：`chooseAny` 返回引擎是否接受。选词的回报经 `onChanged` 同步走到 `refreshExpanded`，面板留着就已经是新的一代；不留时 `show(SURFACE_NONE)`，`leaveNineKeyPanel` 照旧清筛选。
 
+### iOS 网格按下后换代的处理
+
+网格按钮按位置复用。候选在按下和松手之间换代时，只在松手读当前下标会把旧手势交给同位置的新词（模拟器用「原词」换成「新词」可复现）。按钮按下时记住面板代次和位置，激活时要求仍是同一绑定；控制器另外核对仍是打开的面板、同一输入框和输入代次。过期直接取消，不选词、不清组字。只更新释义不换代，正常点选与读屏直接激活照旧。真实提交仍用引擎的候选身份和部分选词策略，不按文字反查或直接改宿主正文。
+
+单独禁用整个切换过程会让没换词的点击失效；冻结面板直至松手又会阻挡拼音筛选和异步结果。这次只拒绝失效手势。模拟器验证换词、同词换代、取消、读屏、上下文失效和释义刷新，并验证展开后收起能继续补键；未做真机验收。
+
 ## Alternatives considered
 
 - **只改 Android**：issue 只报了 Android，改动最小。但移动键盘的交互三端保持一致是产品规则，iOS 与鸿蒙用同一条「选中即收起」的规则，只改一端会让同一个用户在两台设备上得到相反的手感。

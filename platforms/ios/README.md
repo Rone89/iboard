@@ -202,9 +202,11 @@ resource_dir="$(cargo run --quiet -p msime-client-core --example install_resourc
 platforms/ios/stage-resources.sh "$resource_dir"
 ```
 
-第二个可选参数是非英语离线释义目录（默认 `target/offline-glosses`，由 `scripts/build_offline_glosses.py` 生成，见 [docs/third-party.md](../../docs/third-party.md#非英语离线释义resourcesoffline-glosseslockjson)）。其中的 `zh-<语言>.db` 与 NOTICE 暂存到 `target/ios/offline-glosses`，键盘扩展把它作为 EngineResources 的同级目录打包；候选释义语言选了已安装的语言时，该行不需要完全访问或网络即可显示。目录总会创建，没有词典时为空，只有英语走离线释义。
+第二至四个可选参数依次为离线释义、附加语言词库和词书目录，供相应测试宿主使用。当前拼音键盘扩展只使用紧凑版重排模型。第五个参数可指定包含 `zh-hans-t-essay-bgw-compact.gram` 的目录，文件须符合 `resources/grammar-models.lock.json`。未指定时先校验本地缓存，缺少匹配文件时按锁下载。第六个参数可指定滑行索引目录，用于对比 `msime-glide.bin` 与本次中英文词库重建的结果，摘要不同会中止暂存。
 
-第三个可选参数是粤语、注音与笔画的语言词库目录（默认 `target/language-dictionaries`）。开发构建默认完整暂存数据库和许可证；设置 `MSIME_IOS_OMIT_ON_DEMAND=1` 的 full/拼音构建省略日语和这三份附加词库，发布工作流使用此模式。日文独立版本继续随包提供主词库。瘦包的「输入 → 添加语言」仍列出可添加语言，用户添加或点下载后由主应用安装，显示大小、进度、取消与重试；计费或受限网络需要确认。下载复用 Android 的共享资源锁、校验和原子发布，保存到 App Group 的 `MSIME/resource-packs`，不进入备份；键盘下次取得焦点时刷新方案，只使用已发布资源。语音动态运行库继续内嵌。真机 Release `.app` 解压体积由约 340 MB 降至 254 MB，非 IPA 下载大小。
+开启 `MSIME_IOS_OMIT_ON_DEMAND=1` 时，full 和拼音构建用 `verify_resources --omit-on-demand --platform ios` 选择核心文件。该模式省略日语组、五笔、旧句子模型和成对的静态二元与三元表。默认开发构建保留完整核心词库。两种构建都保留八股文紧凑语法模型、小型 ONNX 重排模型和由已校验词典生成的滑行索引。
+
+构建与 TestFlight 归档共用 `platforms/ios/scripts/keyboard_resources.py verify <键盘扩展路径>`，校验实物与当前暂存目录是否一致。验证瘦包时也要设置上述环境变量。运行 `python3 scripts/test-ios-keyboard-resources.py` 可离线检查缺失、损坏与缓存残留场景。
 
 只构建 Rust 宿主库时运行：
 

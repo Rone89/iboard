@@ -57,3 +57,21 @@ Status: implemented
 - `fork/iboard` 的 iOS 词库与滑行索引体积一次净减 **37.22 MB**，同时修好历史单字权重畸变、繁体重复首屏、粗俗碎片曝光与 `must-outrank` 全量通过。
 - 日后上游 `gaboolic/rime-frost` 更新时，只需拉取最新提交并执行 `msime-dict-build frost-pinyin` 即可一键复现重编；原有 `msime-dict-build` 主发布流程与桌面锁契约不受影响。
 - 本改动同时同步更新 `resources/desktop-dictionary.lock.json`、各组件/版本锁（`scripts/editions.py gen-locks`）及 `crates/engine/src/nine_key/syllable_frequency.tsv`（并将白霜里 20 条 `lue`/`nue` 如 `策略`/`疟疾`/`助纣为虐` 统一规整为引擎规范 `lve`/`nve`），确保 iOS `MSIMEHostAPI.framework` 编译期嵌入的资源锁与包内 `msime-pinyin.db`、`msime-dictionary-manifest.json` 逐字节一致。
+
+### 2026-12-15 隔离的九键回放参考库
+
+现有发布锁记录了本地重编的拼音库和清单，下载地址实际返回的是历史提交 `d69df0afe2` 的发行物。重编时使用过的 87687168 字节基线当前不可用。用锁定的白霜 `bfe0b3f918ab` 和可校验的 73891840 字节公开旧基线生成独立评测库。两次建库的数据库、清单、滑行索引逐字节相同。拼音库包含 694188 行，摘要以 38490363 开头，与发布锁的 4a1a06ed 不同，不能用作正式安装资源。保留现有锁和打包校验，避免把评测样本当作生产数据。
+
+在仓库根目录执行以下命令。未命中缓存时按锁下载；已有源码压缩包和历史词库目录可向重建脚本传入 `--archive` 与 `--base`。
+
+```sh
+python3 scripts/rebuild_frost_reference.py
+python3 scripts/fetch_rerank_model.py --small-only --out target/ios
+export ORT_LIB_LOCATION="$(python3 scripts/fetch_onnxruntime.py --target aarch64-apple-darwin)"
+cargo build --locked --release -p msime-onnx-rerank --features runtime --example ninekey_glide_onnx_eval
+for mode in confirm undo; do
+  target/release/examples/ninekey_glide_onnx_eval target/frost-reference/reference/EngineResources target/ios/rerank-model-small "$mode"
+done
+```
+
+省略最后一个参数可复跑默认无学习评测。日常首选 38/48、前文 23/24、连续多笔 15/16，与旧报告的三组计数一致，但资源身份不同。

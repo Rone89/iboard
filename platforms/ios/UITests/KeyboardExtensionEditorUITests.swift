@@ -23,6 +23,254 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     continueAfterFailure = false
   }
 
+  /// 仅在专用模拟器采集。先用旧版本连续复现三次，再把输出的数值基准交给候选版本。
+  /// 默认不读取输入内容、建议或截图。仅在清空的专用模拟器显式开启截图诊断，结果绝不计为通过。
+  func testSystemKeyboardHeightAcrossSpotlight() throws {
+    #if targetEnvironment(simulator)
+    let mode = ProcessInfo.processInfo.environment["IBOARD_HEIGHT_PROBE"] ?? ""
+    guard !mode.isEmpty else { throw XCTSkip("需要显式指定高度采集模式或对应基准") }
+    let recovery = mode == "synthetic-recovery"
+    let diagnostics = mode == "synthetic-screenshots" || recovery
+    let editor = XCUIApplication(bundleIdentifier: "app.msime.ios.keyboard-test-host")
+    editor.launchArguments = ["--system-keyboard-editor", "--height-probe"]
+    if recovery { editor.launchArguments.append("--height-recovery") }
+    editor.launch()
+    defer { editor.terminate() }
+    let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    let spotlight = XCUIApplication(bundleIdentifier: "com.apple.Spotlight")
+    let field = editor.textFields["systemKeyboardEditor"]
+    let recorder = editor.staticTexts["keyboardHeightRecorder"]
+    // 专用模拟器首次会把滑行说明盖在系统键盘上。只在空白测试框中通过官方入口切换，不写系统偏好。
+    guard field.waitForExistence(timeout: 5) else { throw XCTSkip("独立测试编辑器未就绪") }
+    let brand = editor.buttons["moreShortcut"].firstMatch
+    if !brand.waitForExistence(timeout: 2) {
+      let welcome = NSPredicate(format: "label IN %@", ["Continue", "继续"])
+      for host in [editor, springboard] {
+        let button = host.buttons.matching(welcome).firstMatch
+        if button.exists && button.isHittable { button.tap(); break }
+      }
+      let globe = editor.buttons.matching(
+        NSPredicate(format: "label IN %@", ["Next keyboard", "下一个键盘", "下一键盘"])).firstMatch
+      guard globe.waitForExistence(timeout: 3) && globe.isHittable else { throw XCTSkip("系统键盘没有可点的地球键") }
+      globe.press(forDuration: 1)
+      var chosen = false
+      for host in [editor, springboard] {
+        let item = host.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "iBoard")).firstMatch
+        if item.waitForExistence(timeout: 2) && item.isHittable {
+          item.tap()
+          chosen = true
+          break
+        }
+      }
+      guard chosen && brand.waitForExistence(timeout: 5) else { throw XCTSkip("已请求系统键盘列表，未确认 iBoard 已激活") }
+      // 切换前的系统键盘帧不参与测量。重启空白宿主，让它从本次默认键盘重新采样。
+      editor.terminate()
+      editor.launch()
+    }
+    let anchors = ["iosNativeNineKey6", "nineKey6", "letterDeleteKey"]
+    var epoch = 0.0
+    var screenWidth = 0.0, screenHeight = 0.0, scale = 0.0
+    var selected = -1
+    var outer: [Double] = [], keyHeights: [Double] = [], keyPositions: [Double] = []
+    var postShowRanges: [Double] = []
+    var roundGaps: [Double] = []
+
+    func pause(_ milliseconds: Int) {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: Double(milliseconds) / 1000))
+    }
+
+    // 第三方扩展可透出按键但不提供键盘容器。保留原图与可见锚点，绝不用按键边界冒充外框。
+    func snapshot(_ phase: String, hosts: [XCUIApplication]) {
+      let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+      shot.name = "IBOARD_\(phase)"
+      shot.lifetime = .keepAlways
+      add(shot)
+      for (index, app) in hosts.enumerated() where app.state == .runningForeground || app == springboard {
+        let search = app.searchFields.firstMatch
+        let toolbar = app.buttons["moreShortcut"].firstMatch
+        print("IBOARD_SCREEN phase=\(phase) host=\(index) state=\(app.state.rawValue) search=\(search.exists) toolbar=\(toolbar.exists)")
+        if search.exists {
+          let focus = NSPredicate(format: "hasKeyboardFocus == true").evaluate(with: search)
+          print("IBOARD_SEARCH phase=\(phase) focused=\(focus) frame=\(search.frame)")
+        }
+        guard toolbar.exists else { continue }
+        for name in anchors {
+          let key = app.buttons[name].firstMatch
+          if key.exists {
+            print("IBOARD_ANCHOR phase=\(phase) host=\(index) toolbar=\(toolbar.frame) key=\(name) frame=\(key.frame)")
+            break
+          }
+        }
+      }
+    }
+
+    func geometry(_ app: XCUIApplication, phase: Int) throws -> Double {
+      guard app.buttons["moreShortcut"].firstMatch.waitForExistence(timeout: 4),
+            let index = anchors.firstIndex(where: { app.buttons[$0].firstMatch.exists && app.buttons[$0].firstMatch.isHittable }) else {
+        throw XCTSkip("未确认 iBoard 的工具栏和固定按键，检查键盘是否已在专用模拟器启用")
+      }
+      if selected < 0 { selected = index }
+      guard index == selected else { throw XCTSkip("两个界面使用的键盘布局不同") }
+      let keyboard = app.keyboards.firstMatch
+      guard keyboard.waitForExistence(timeout: 3) else { throw XCTSkip("没有可校准的系统键盘外框") }
+      let frame = keyboard.frame
+      let key = app.buttons[anchors[index]].firstMatch.frame
+      print("IBOARD_AX phase=\(phase) outer=\(frame) anchor=\(index) key=\(key)")
+      guard abs(Double(frame.minX)) <= 1, abs(Double(frame.width) - screenWidth) <= 1,
+            abs(Double(frame.maxY) - screenHeight) <= 1, frame.height > 0, Double(frame.height) < screenHeight,
+            key.height > 0, frame.contains(CGPoint(x: key.midX, y: key.midY)) else {
+        throw XCTSkip("测量对象不是同一竖屏的全宽贴底键盘")
+      }
+      outer.append(Double(frame.height))
+      keyHeights.append(Double(key.height))
+      keyPositions.append(Double(key.midY))
+      return Double(frame.height)
+    }
+
+    func read() -> [String: Double]? {
+      guard let raw = recorder.value as? String else { return nil }
+      return try? JSONDecoder().decode([String: Double].self, from: Data(raw.utf8))
+    }
+
+    func measureEditor(phase: Int) throws -> Double {
+      guard editor.wait(for: .runningForeground, timeout: 6), field.waitForExistence(timeout: 5),
+            recorder.waitForExistence(timeout: 3) else { throw XCTSkip("未进入启用记录器的独立编辑器") }
+      let focused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: field)
+      if XCTWaiter.wait(for: [focused], timeout: 2) != .completed {
+        guard !recovery, field.isHittable else { throw XCTSkip("编辑器未获得焦点，不能把补点当成原轨迹") }
+        field.tap()
+      }
+      let deadline = Date(timeIntervalSinceNow: 7)
+      var sample: [String: Double] = [:]
+      repeat {
+        sample = read() ?? [:]
+        if sample["ready"] == 1 && (sample["epoch"] ?? 0) > epoch { break }
+        pause(100)
+      } while Date() < deadline
+      print("IBOARD_HOST phase=\(phase) \(sample)")
+      if diagnostics { snapshot("editor_\(phase)", hosts: [editor]) }
+      guard sample["ready"] == 1, let next = sample["epoch"], next > epoch,
+            let w = sample["width"], let h = sample["height"], let s = sample["scale"],
+            let last = sample["last"], let low = sample["min"], let high = sample["max"],
+            let a = sample["guide350"], let b = sample["guide1000"],
+            let start = sample["lastTime"], let finish = sample["sample1000"], finish - start >= 0.95,
+            abs(a - last) <= 1, abs(b - last) <= 1 else {
+        throw XCTSkip("缺少本轮前台 didShow、稳定读数或布局导引不能独立验证外框")
+      }
+      if epoch == 0 { screenWidth = w; screenHeight = h; scale = s }
+      guard w == screenWidth, h == screenHeight, s == scale else { throw XCTSkip("测量中屏幕参数改变") }
+      epoch = next
+      if diagnostics { return last }
+      let ax = try geometry(editor, phase: phase)
+      guard abs(ax - last) <= 1, let check = read(), check["epoch"] == next,
+            check["ready"] == 1, check["lastTime"] == start else {
+        throw XCTSkip("系统键盘辅助功能边界与编辑器通知不一致，不能外推到 Spotlight")
+      }
+      postShowRanges.append(high - low)
+      return last
+    }
+
+    // 先留存原始往返帧，再单独验证一次真正结束输入之后能否恢复；绝不把后者当作连续路线通过。
+    func recoverEditor() throws {
+      let before = epoch
+      let resign = editor.buttons["heightProbeResign"].firstMatch
+      let delete = editor.buttons["letterDeleteKey"].firstMatch
+      print("IBOARD_RECOVERY before epoch=\(before) toolbar=\(brand.exists) key=\(delete.exists)")
+      guard resign.exists, resign.isHittable else { throw XCTSkip("测试宿主未提供失焦按钮") }
+      resign.tap()
+      let noFocus = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hasKeyboardFocus == false"), object: field)
+      let blurred = XCTWaiter.wait(for: [noFocus], timeout: 3) == .completed
+      let hidden = read() ?? [:]
+      snapshot("blurred", hosts: [editor])
+      print("IBOARD_RECOVERY hidden noFocus=\(blurred) sample=\(hidden)")
+      guard blurred, hidden["didHideNoFocus"] == 1, let hiddenEpoch = hidden["epoch"], hiddenEpoch > before,
+            hidden["ready"] == 0, field.isHittable else { throw XCTSkip("未确认真实 didHide 和失焦") }
+      field.tap()
+      let height = try measureEditor(phase: 13)
+      let space = editor.buttons["spaceKey"].firstMatch
+      guard epoch >= hiddenEpoch, brand.exists, brand.isHittable, delete.exists, delete.isHittable,
+            space.exists, space.isHittable else { throw XCTSkip("重新聚焦后键面未恢复或不可操作") }
+      space.tap()
+      let deadline = Date(timeIntervalSinceNow: 3)
+      var outcome: [String: Double] = [:]
+      repeat {
+        outcome = read() ?? [:]
+        if outcome["syntheticSpace"] == 1 { break }
+        pause(100)
+      } while Date() < deadline
+      snapshot("after_space", hosts: [editor])
+      let inserted = outcome["syntheticSpace"] == 1 && outcome["epoch"] == epoch
+      print("IBOARD_RECOVERY reopened epoch=\(epoch) height=\(height) oneSpace=\(inserted)")
+      guard inserted else { throw XCTSkip("没有收到 iBoard 单次按键的实际提交") }
+      throw XCTSkip("已记录主动失焦后重建输入的结果；不能替代原始往返验证")
+    }
+
+    var prior = try measureEditor(phase: 0)
+    let repetitions = diagnostics && ProcessInfo.processInfo.environment["IBOARD_HEIGHT_REPEAT"] != "3" ? 1 : 3
+    for round in 1...repetitions {
+      XCUIDevice.shared.press(.home)
+      guard springboard.wait(for: .runningForeground, timeout: 6) else { throw XCTSkip("没有回到主屏幕") }
+      let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.32))
+      from.press(forDuration: 0.05, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.73)))
+      pause(1200)
+      if diagnostics {
+        snapshot("search_\(round)_early", hosts: [spotlight, springboard])
+        pause(1200)
+        if spotlight.state != .runningForeground && !springboard.searchFields.firstMatch.exists {
+          let homeSearch = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["搜索", "Search"])).firstMatch
+          if homeSearch.exists && homeSearch.isHittable { homeSearch.tap(); pause(1500) }
+        }
+        snapshot("search_\(round)_late", hosts: [spotlight, springboard])
+        editor.activate()
+        _ = try measureEditor(phase: round * 10 + 2)
+        if recovery { try recoverEditor() }
+        continue
+      }
+      guard let search = [spotlight, springboard].first(where: {
+        $0.state == .runningForeground && $0.searchFields.firstMatch.exists && $0.buttons["moreShortcut"].firstMatch.exists
+      }) else { throw XCTSkip("没有同时确认系统搜索框和 iBoard，不能判定 Spotlight 的高度") }
+      let focused = XCTNSPredicateExpectation(
+        predicate: NSPredicate(format: "hasKeyboardFocus == true"), object: search.searchFields.firstMatch)
+      guard XCTWaiter.wait(for: [focused], timeout: 2) == .completed else { throw XCTSkip("系统搜索框未获得焦点") }
+      let space = try geometry(search, phase: round * 10)
+      pause(400)
+      let settled = try geometry(search, phase: round * 10 + 1)
+      guard abs(space - settled) <= 1 else { throw XCTSkip("Spotlight 外框仍在变化，无法建立稳定对照") }
+      editor.activate()
+      let returned = try measureEditor(phase: round * 10 + 2)
+      roundGaps.append(max(prior, settled, returned) - min(prior, settled, returned))
+      prior = returned
+    }
+
+    if diagnostics { throw XCTSkip("截图仅作人工对照，未以独立系统外框标定，不算验证通过") }
+    let os = ProcessInfo.processInfo.operatingSystemVersion
+    let tag = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)-\(Int(screenWidth))-\(Int(screenHeight))-\(Int(scale))-\(selected)"
+    let low = outer.min()!, high = outer.max()!
+    print("IBOARD_SUMMARY tag=\(tag) outer=\(outer) postShow=\(postShowRanges) gaps=\(roundGaps)")
+    if mode == "record" {
+      guard roundGaps.allSatisfy({ abs($0 - 17) <= 1 }), abs(high - low - 17) <= 1 else {
+        throw XCTSkip("基线未在三次往返重现约 17 pt 外框差，不能验证候选")
+      }
+      let key = Int((keyHeights[0] * 100).rounded())
+      print("IBOARD_HEIGHT_BASELINE=\(tag):\(Int((low * 100).rounded())):\(Int((high * 100).rounded())):\(key)")
+      throw XCTSkip("只采集基准，不视为修复通过")
+    }
+    let ref = mode.split(separator: ":")
+    guard ref.count == 4, String(ref[0]) == tag,
+          let lo = Int(ref[1]), let hi = Int(ref[2]), let key = Int(ref[3]),
+          lo > 0, key > 0, abs((Double(hi) - Double(lo)) / 100 - 17) <= 1 else {
+      throw XCTSkip("需要相同系统、屏幕和键面下已复现的基准")
+    }
+    XCTAssertLessThanOrEqual(high - low, 1, "跨宿主外框高度不一致")
+    XCTAssertLessThanOrEqual(postShowRanges.max()!, 1, "编辑器显示完成后再次跳高")
+    XCTAssertLessThanOrEqual(min(abs(low - Double(lo) / 100), abs(low - Double(hi) / 100)), 1, "外框偏离基线两档")
+    XCTAssertTrue(keyHeights.allSatisfy { abs($0 - Double(key) / 100) <= 1 }, "按键高度发生变化")
+    XCTAssertLessThanOrEqual(keyPositions.max()! - keyPositions.min()!, 1, "固定键纵向位置不一致")
+    #else
+    throw XCTSkip("该轨迹仅用于没有个人内容的专用模拟器")
+    #endif
+  }
+
   /// 在系统扩展与独立编辑器之间核对粤语逐段选词，不能只检查引擎返回的提交字段。
   func testCantoneseShuangpinPartialSelectionKeepsCommittedPrefixInSystemEditor() throws {
     let app = XCUIApplication()
@@ -507,6 +755,93 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
       predicate: NSPredicate(format: "value == %@", "title:\"x🌲e\u{301}\""), object: field)
     XCTAssertEqual(XCTWaiter.wait(for: [positioned], timeout: 5), .completed)
     keepScreenshot("快捷短语-系统编辑器光标定位", in: editor)
+  }
+
+  /// 保存的数字滑动方向不变，提示只在滑行优先时显示。
+  func testNineKeyDigitSwipeIndicatesGlidePriority() {
+    let app = XCUIApplication()
+    app.launchArguments = ["-hasSeenOnboarding", "YES"]
+    let swipe = app.buttons["appNineKeySwipeDigits"]
+    let glide = app.switches["appGlideTypingSwitch"]
+    func openGestures() {
+      app.launch()
+      XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 10))
+      let layout = app.buttons["keyboardLayoutLink"]
+      for _ in 0..<8 where !layout.isHittable { app.swipeUp() }
+      XCTAssertTrue(layout.isHittable)
+      layout.tap()
+
+      for _ in 0..<12 where !swipe.isHittable {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.84))
+          .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.59)))
+      }
+      XCTAssertTrue(swipe.isHittable)
+      XCTAssertTrue(glide.isHittable)
+    }
+    openGestures()
+    let originalSwipe = swipe.value as? String
+    let originalGlide = glide.value as? String
+    let glideSwitch = glide.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+    func choose(_ option: String) {
+      swipe.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.5)).tap()
+      let choice = app.descendants(matching: .any).matching(identifier: "appNineKeySwipeDigits" + option).firstMatch
+      XCTAssertTrue(choice.waitForExistence(timeout: 5))
+      choice.tap()
+    }
+    defer {
+      if glide.value as? String != originalGlide { glideSwitch.tap() }
+      if swipe.value as? String != originalSwipe {
+        choose(originalSwipe == "上滑" ? "Up" : originalSwipe == "下滑" ? "Down" : "Off")
+      }
+    }
+
+    if glide.value as? String == "0" { glideSwitch.tap() }
+    choose("Off")
+    let hint = app.descendants(matching: .any).matching(NSPredicate(
+      format: "label CONTAINS %@", "滑行优先，长按输数字")).firstMatch
+    XCTAssertFalse(hint.exists)
+    choose("Down")
+    XCTAssertEqual(swipe.value as? String, "下滑")
+    keepScreenshot("九键数字下滑-开启滑行", in: app)
+    // 失败时仍完成其余状态检查并恢复专用模拟器的设置。
+    continueAfterFailure = true
+    XCTAssertTrue(hint.waitForExistence(timeout: 3))
+    glideSwitch.tap()
+    XCTAssertFalse(hint.exists)
+    XCTAssertEqual(swipe.value as? String, "下滑")
+    keepScreenshot("九键数字下滑-关闭滑行", in: app)
+    glideSwitch.tap()
+    XCTAssertTrue(hint.waitForExistence(timeout: 3))
+    XCTAssertEqual(swipe.value as? String, "下滑")
+
+    // 重启后从设置首页重新进入，避免把控件的临时状态误当作已保存。
+    for (option, direction) in [("Down", "下滑"), ("Up", "上滑")] {
+      if option == "Up" { choose(option) }
+      app.terminate()
+      openGestures()
+      XCTAssertEqual(swipe.value as? String, direction)
+      XCTAssertEqual(glide.value as? String, "1")
+      XCTAssertTrue(hint.waitForExistence(timeout: 3))
+    }
+    for (title, keywords) in [
+      ("按音节回删", ["拼音九键", "26 键和九键", "撤销最后一笔滑行", "先取消选择"]),
+      ("仅滑行输入生效", ["逐键删", "按音节删", "整笔撤销", "一笔滑出 nihao"]),
+    ] {
+      let help = app.buttons.matching(NSPredicate(
+        format: "identifier == %@ AND label BEGINSWITH %@", "designInfoTip", title + "的说明：")).firstMatch
+      let label = help.label
+      for keyword in keywords { XCTAssertTrue(label.contains(keyword), "\(title)的说明缺少：\(keyword)") }
+      if title == "仅滑行输入生效" {
+        for _ in 0..<4 where !help.isHittable { app.swipeUp() }
+        XCTAssertTrue(help.isHittable)
+        help.tap()
+        let example = app.staticTexts.matching(NSPredicate(
+          format: "label CONTAINS %@", "一笔滑出 nihao")).firstMatch
+        XCTAssertTrue(example.waitForExistence(timeout: 5))
+        keepScreenshot("回删说明-单笔滑行撤回", in: app)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+      }
+    }
   }
 
   /// 关闭语音长按后，经系统空格手势检查独立编辑器里的光标与松手行为。

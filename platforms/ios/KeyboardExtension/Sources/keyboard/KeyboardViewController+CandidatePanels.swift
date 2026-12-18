@@ -258,7 +258,7 @@ extension KeyboardViewController {
     servicePanel = panel
     addChild(panel)
     panel.view.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(panel.view)
+    keyboardLayoutSurface.addSubview(panel.view)
     NSLayoutConstraint.activate([
       panel.view.leadingAnchor.constraint(equalTo: keyboardFrameGuide.leadingAnchor),
       panel.view.trailingAnchor.constraint(equalTo: keyboardFrameGuide.trailingAnchor),
@@ -414,13 +414,7 @@ extension KeyboardViewController {
     GlobalThemePreference.mirror(preferences)
     let previousTheme = KeyboardTheme.current
     let skinChanged = KeyboardTheme.reload(preferences, dark: drawsDark) != previousTheme
-    // 高度也抄进 App Group：原先只抄键距、行距和语音入口，高度只进了这个控制器，于是布局面板打开时显示、提交时写回的都是 App Group 里可能过时的高度。
-    KeyboardLayoutPreference.mirrorGeometry(preferences)
-    // 键盘调整开着时保留正在预览的高度：重读多半是键盘出现时发出、晚到的那一次，不是用户要的改动；离开调整时预览会存下，覆盖文档里的值。
-    if adjustOverlay == nil,
-       let adjustment = KeyboardLayoutPreference.sharedHeightAdjustment(preferences["touch_keyboard_height_adjustment"]) {
-      sharedKeyboardHeightAdjustment = CGFloat(adjustment)
-    }
+    mirrorSharedKeyboardGeometry(preferences)
     KeyboardLayoutPreference.shuangpinKeyHints = KeyboardLayoutPreference.sharedShuangpinKeyHints(in: preferences)
     if shuangpinKeyHintsEnabled != KeyboardLayoutPreference.shuangpinKeyHints {
       shuangpinKeyHintsEnabled = KeyboardLayoutPreference.shuangpinKeyHints
@@ -461,6 +455,15 @@ extension KeyboardViewController {
     scheduleCandidateGlosses()
     renderCandidateStrip()
     return translationSettingsChanged
+  }
+
+  func mirrorSharedKeyboardGeometry(_ preferences: [String: Any]) {
+    KeyboardLayoutPreference.mirrorGeometry(preferences)
+    // 重读偏好不能覆盖用户正在拖动预览的高度，提交时仍以预览值为准。
+    if adjustOverlay == nil,
+       let adjustment = KeyboardLayoutPreference.sharedHeightAdjustment(preferences["touch_keyboard_height_adjustment"]) {
+      sharedKeyboardHeightAdjustment = CGFloat(adjustment)
+    }
   }
 
   /// 组字结束后再切布局，与 Host API 延迟应用设置的时机一致；相同方案的 26/14 切换也要重画。双拼和五笔的布局各自保存，只有当前方案的网格变了才重新切会话。
@@ -629,7 +632,19 @@ extension KeyboardViewController {
     expandCandidatesButton.transform = transform
   }
 
+  private func dropStaleLetterCandidatePanel() {
+    discardPinyinCompositionFromAnotherEditor(
+      document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+    if candidatePanel != nil { closeKeyboardPicker(animateCandidatePanel: false) }
+  }
+
   func showCandidatePanel(interactive: Bool = false) {
+    if discardStaleNineKeyCompositionAtControlBoundary() { return }
+    let letterEditorIsCurrent = letterCandidateEditorGuard {}
+    if letterEditorIsCurrent?() == false {
+      dropStaleLetterCandidatePanel()
+      return
+    }
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     closeKeyboardService()
@@ -642,6 +657,10 @@ extension KeyboardViewController {
       let keptOffsets: Set<Int> = movesSpellingsToStrip ? [] : visibleStripOffsetsForExpandedPanel()
       let allCandidates = try session.allCandidates()
       let fullSnapshot = try CandidatePanelSnapshot.decode(allCandidates)
+      if letterEditorIsCurrent?() == false {
+        dropStaleLetterCandidatePanel()
+        return
+      }
       guard !fullSnapshot.entries.isEmpty else { return }
       let snapshot = filteredPanelSnapshot(from: fullSnapshot, keptOffsets: keptOffsets)
       let panel = KeyboardCandidatePanelView(
@@ -661,6 +680,15 @@ extension KeyboardViewController {
         },
         onClose: { [weak self] in self?.closeKeyboardPicker() },
         columns: columns.map { ($0.leading, $0.trailing) })
+      let epoch = inputDeliveryEpoch
+      let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      panel.selectionIsCurrent = { [weak self, weak panel] in
+        guard let self, let panel, self.candidatePanel === panel, self.inputDeliveryEpoch == epoch else { return false }
+        if self.inputScheme == .nineKey, self.isChineseMode, (document == nil || self.isCredentialField) {
+          return false
+        }
+        return KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy) == document
+      }
       candidatePanel = panel
       refreshDecorationWords()
       candidatePanelFullSnapshot = fullSnapshot
@@ -690,8 +718,8 @@ extension KeyboardViewController {
           self.setKeyRowsExitState(hidden: true)
           self.updateExpandRotation()
           panel.commitExpandTransition()
-        }, completion: { _ in
-          panel.finishExpandTransition()
+        }, completion: { [weak panel] _ in
+          panel?.finishExpandTransition()
         })
       } else {
         view.layoutIfNeeded()
@@ -715,20 +743,35 @@ extension KeyboardViewController {
   ///
   /// 先选再决定收不收：先收起面板再清筛选会换一代候选，这次选择就成了过期的。画这次快照时 `candidatePanelFollowsSelection` 让普通网格也按新的一代原地重建，不在换代时先收起。
   func selectPanelCandidate(generation: UInt64, globalIndex: UInt64) {
+    var lostLetterEditor = false
+    let editorIsCurrent = nineKeyCandidateEditorGuard() ?? letterCandidateEditorGuard { lostLetterEditor = true }
+    if editorIsCurrent?() == false {
+      if lostLetterEditor {
+        dropStaleLetterCandidatePanel()
+      } else {
+        discardNineKeyCompositionFromAnotherEditor(
+          document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      }
+      return
+    }
+    defer {
+      if lostLetterEditor { dropStaleLetterCandidatePanel() }
+    }
     playInputClick()
-    applyPanelAwareSelection {
+    applyPanelAwareSelection(whileEditorIsCurrent: editorIsCurrent) {
       session.selectAnyCandidate(generation: generation, globalIndex: globalIndex)
     }
   }
 
-  func applyPanelAwareSelection(_ select: () -> MetasequoiaInputSnapshot) {
+  func applyPanelAwareSelection(whileEditorIsCurrent: (() -> Bool)? = nil,
+                                _ select: () -> MetasequoiaInputSnapshot) {
     let wasPanelOpen = candidatePanel != nil
     let nineKeyPanel = nineKeyPanelColumns != nil
     let snapshot = select()
     candidatePanelFollowsSelection = wasPanelOpen
-    render(snapshot)
+    render(snapshot, whileEditorIsCurrent: whileEditorIsCurrent)
     candidatePanelFollowsSelection = false
-    guard wasPanelOpen else { return }
+    guard wasPanelOpen, whileEditorIsCurrent?() ?? true else { return }
     guard candidatePanel != nil,
           CandidatePanelSelectionPolicy.keepsOpen(handled: snapshot.isHandled, editingText: snapshot.editingText) else {
       closeKeyboardPicker()
@@ -1107,6 +1150,7 @@ extension KeyboardViewController {
   }
 
   func setNineKeyFilter(singleCharacter: Bool, strokes: String) {
+    if discardStaleNineKeyCompositionAtControlBoundary() { return }
     let snapshot = session.setNineKeyFilter(singleCharacter: singleCharacter, strokes: strokes)
     render(snapshot)
     // Engine 用诊断码报笔画词库不可用，换成用户看得懂的话。

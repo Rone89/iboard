@@ -211,7 +211,7 @@ final class InputBridgeResponseTests: XCTestCase {
     XCTAssertTrue(committed.editingText.isEmpty)
   }
 
-  /// 26 键双拼带按下点的字母异步投递时与同步触点入口组出同样的拼写和候选；九键网格不收字母、不带按下点，26 键不收大写、分词符和数字。
+  /// 26 键双拼带按下点的字母异步投递时与同步触点入口组出同样的拼写和候选；九键网格不收字母，26 键不收大写、分词符和数字。
   @MainActor
   func testAsyncShuangpinTouchLettersMatchTheSynchronousTouchEntry() throws {
     func shuangpin() -> MetasequoiaInputSessionBridge {
@@ -255,21 +255,70 @@ final class InputBridgeResponseTests: XCTestCase {
     _ = asynchronous.cancel()
     XCTAssertNil(asynchronous.switchToNineKey().diagnosticText)
     XCTAssertFalse(asynchronous.enqueueCharacter("n") { _ in XCTFail("九键网格不收字母") })
-    XCTAssertFalse(asynchronous.enqueueCharacter("6", touch: .init(geometryID: 1, x: 0, y: 0)) { _ in XCTFail("九键不带按下点") })
     XCTAssertFalse(asynchronous.hasPendingCharacters)
     _ = synchronous.cancel()
+  }
+
+  @MainActor
+  func testAsyncNineKeyTouchMatchesSynchronousAcrossGeometryAndDelete() throws {
+    func makeBridge() -> MetasequoiaInputSessionBridge {
+      let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      addTeardownBlock { try? FileManager.default.removeItem(at: state) }
+      let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+      XCTAssertNil(bridge.switchToNineKey().diagnosticText)
+      _ = bridge.setLearningEnabled(false)
+      _ = bridge.setPrivateSession(true)
+      return bridge
+    }
+    let sync = makeBridge()
+    let queued = makeBridge()
+    var expected: [MetasequoiaInputSnapshot] = []
+    var delivered: [MetasequoiaInputSnapshot] = []
+    for (id, digits) in [(UInt32(1), "64"), (UInt32(2), "426")] {
+      let frames = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+        let slot = digit - 2
+        return (digit, CGRect(x: (slot % 3) * 52 + Int(id) * 3, y: (slot / 3) * 50, width: 48, height: 46))
+      })
+      let layout = try XCTUnwrap(TouchPointPolicy.nineKeyLayout(digitFrames: frames))
+      let request = try XCTUnwrap(TouchPointPolicy.request(id: id, layout: layout))
+      XCTAssertTrue(sync.setKeyGeometry(request, id: id))
+      XCTAssertTrue(queued.setKeyGeometry(request, id: id))
+      XCTAssertEqual(delivered.count, expected.count, "几何换代前必须交付旧按键")
+      for digit in digits {
+        let frame = try XCTUnwrap(frames[try XCTUnwrap(digit.wholeNumberValue)])
+        let touch = MetasequoiaInputSessionBridge.TouchPoint(
+          geometryID: id, x: Float(frame.midX + frame.width * 0.25), y: Float(frame.midY))
+        expected.append(sync.handleTouchCharacter(String(digit), geometryID: id, x: touch.x, y: touch.y))
+        XCTAssertTrue(queued.enqueueCharacter(String(digit), touch: touch) { snapshot in
+          XCTAssertTrue(Thread.isMainThread)
+          delivered.append(snapshot)
+        })
+      }
+    }
+    XCTAssertTrue(queued.hasPendingCharacters)
+    let expectedDelete = sync.handleBackspace()
+    let actualDelete = queued.handleBackspace()
+    XCTAssertEqual(delivered.count, expected.count, "退格前必须交付全部按键")
+    for (actual, expected) in zip(delivered, expected) {
+      XCTAssertNil(actual.diagnosticText)
+      XCTAssertNil(expected.diagnosticText)
+      XCTAssertEqual(actual.preedit, expected.preedit)
+      XCTAssertEqual(actual.nineKeySpellings, expected.nineKeySpellings)
+      XCTAssertEqual(actual.candidates, expected.candidates)
+    }
+    XCTAssertFalse(delivered.last?.candidates.isEmpty ?? true)
+    XCTAssertEqual(actualDelete.preedit, expectedDelete.preedit)
+    XCTAssertEqual(actualDelete.candidates, expectedDelete.candidates)
   }
 
   func testOnlyNineKeyDigitsAndTwentySixKeyLettersAreAsynchronous() {
     typealias Bridge = MetasequoiaInputSessionBridge
     for byte in UInt8(0)...UInt8(127) {
       let letter = (97...122).contains(byte)
-      XCTAssertEqual(Bridge.acceptsAsynchronousCharacter(byte, grid: .none, touched: false), letter || byte == 59, "\(byte)")
-      XCTAssertEqual(Bridge.acceptsAsynchronousCharacter(byte, grid: .none, touched: true), letter || byte == 59, "\(byte)")
-      XCTAssertEqual(Bridge.acceptsAsynchronousCharacter(byte, grid: .nineKey, touched: false), (50...57).contains(byte), "\(byte)")
-      XCTAssertFalse(Bridge.acceptsAsynchronousCharacter(byte, grid: .nineKey, touched: true), "\(byte)")
+      XCTAssertEqual(Bridge.acceptsAsynchronousCharacter(byte, grid: .none), letter || byte == 59, "\(byte)")
+      XCTAssertEqual(Bridge.acceptsAsynchronousCharacter(byte, grid: .nineKey), (50...57).contains(byte), "\(byte)")
       for grid in [Bridge.KeyGrid.fourteenKey, .nineKeyShuangpin, .eighteenKey, .eighteenKeyShuangpin] {
-        XCTAssertFalse(Bridge.acceptsAsynchronousCharacter(byte, grid: grid, touched: false), "\(grid) \(byte)")
+        XCTAssertFalse(Bridge.acceptsAsynchronousCharacter(byte, grid: grid), "\(grid) \(byte)")
       }
     }
   }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum ChineseInputScheme: String, CaseIterable {
   // 「高情商回复」已改为工具栏入口，不再是方案。旧版存下的 `thoughtfulReply`（App Group）或 `thoughtful_reply`（共享文档）在这里认不出来，与其他未知值一样走 `InputSchemePreference` 的回退：已选的落到全拼 26 键或第一个可用方案，启用列表里直接忽略。
@@ -437,9 +438,13 @@ enum InputSchemePreference {
   }
 
   /// 缺失词库的已启用方案暂不显示，启用列表保留；主应用没有 Engine 时 installed 为 nil。
-  static func offeredSchemes(enabled: [ChineseInputScheme], installed: Set<ChineseInputScheme>?, japaneseAvailable: Bool = true) -> [ChineseInputScheme] {
-    guard let installed else { return enabled }
-    let offered = enabled.filter { (!$0.needsLanguageDictionary || installed.contains($0)) && (!$0.isJapanese || japaneseAvailable) }
+  static func offeredSchemes(enabled: [ChineseInputScheme], installed: @autoclosure () -> Set<ChineseInputScheme>?,
+                             japaneseAvailable: @autoclosure () -> Bool = true) -> [ChineseInputScheme] {
+    // 普通全拼入口无需检查可选词库，更不应为此在首帧同步查盘。
+    if !enabled.isEmpty && !enabled.contains(where: { $0.needsLanguageDictionary || $0.isJapanese }) { return enabled }
+    guard let installed = installed() else { return enabled }
+    let offersJapanese = !enabled.contains(where: \.isJapanese) || japaneseAvailable()
+    let offered = enabled.filter { (!$0.needsLanguageDictionary || installed.contains($0)) && (!$0.isJapanese || offersJapanese) }
     return offered.isEmpty ? [.editionFallback] : offered
   }
 
@@ -476,14 +481,26 @@ enum InputSchemePreference {
   private static var allOptionalPacksBundled: Bool {
     !hasBundledEngine || (bundledJapanese && (bundledLanguageSchemes?.count ?? 0) >= 4)
   }
-  private static var downloadedPackIDs: Set<String> = allOptionalPacksBundled
-    ? []
-    : Set((try? IOSResourcePacks.list())?.filter(\.installed).map(\.id) ?? [])
+  private static let downloadedPackCache = OSAllocatedUnfairLock(initialState: Optional<Set<String>>.none)
+
+  private static func loadDownloadedPackIDs() -> Set<String> {
+    Set((try? IOSResourcePacks.list())?.filter(\.installed).map(\.id) ?? [])
+  }
+
+  private static var downloadedPackIDs: Set<String> {
+    downloadedPackCache.withLock { cached in
+      if let cached { return cached }
+      let loaded = allOptionalPacksBundled ? [] : loadDownloadedPackIDs()
+      cached = loaded
+      return loaded
+    }
+  }
 
   /// 取得键盘焦点或宿主下载完成后同步刷新，按键处理只读缓存。
   static func refreshResourceAvailability() {
     guard !allOptionalPacksBundled else { return }
-    downloadedPackIDs = Set((try? IOSResourcePacks.list())?.filter(\.installed).map(\.id) ?? [])
+    let updated = loadDownloadedPackIDs()
+    downloadedPackCache.withLock { $0 = updated }
   }
 
   /// 键盘唤醒时在后台线程检查按需下载资源包，避免在 `viewWillAppear` 主线程跨 FFI 扫描磁盘。
@@ -493,10 +510,14 @@ enum InputSchemePreference {
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
-      let updated = Set((try? IOSResourcePacks.list())?.filter(\.installed).map(\.id) ?? [])
+      let updated = loadDownloadedPackIDs()
       DispatchQueue.main.async {
-        let changed = updated != downloadedPackIDs
-        downloadedPackIDs = updated
+        let changed = downloadedPackCache.withLock { cached in
+          // 首次在后台读完时，若尚无人用过旧值，只需公布结果，不能为比较又在主线程扫盘。
+          let changed = cached.map { $0 != updated } ?? false
+          cached = updated
+          return changed
+        }
         completion?(changed)
       }
     }

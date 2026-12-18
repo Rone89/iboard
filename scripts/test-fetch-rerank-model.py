@@ -75,6 +75,11 @@ def check_install(failures):
         out = root / "out"
         fetch_rerank_model.LOCK, fetch_rerank_model.download = lock_path, download
         try:
+            compact = root / "ios"
+            fetch_rerank_model.install(compact, small_only=True)
+            if len(downloads) != 3 or (compact / "rerank-model").exists():
+                failures.append(f"精简版应只下载小模型的三个文件，实际下载 {downloads}")
+            downloads.clear()
             fetch_rerank_model.install(out)
             if len(downloads) != 6:
                 failures.append(f"a first install should download six files, downloaded {downloads}")

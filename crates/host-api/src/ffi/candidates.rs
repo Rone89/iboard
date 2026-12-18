@@ -218,7 +218,7 @@ pub extern "C" fn msime_client_clear_online_candidates(handle: u64, source: u8) 
     })
 }
 
-/// Select one Han edge through Engine using the displayed candidate identity.
+/// Select one Han edge through Engine using the displayed page identity.
 #[no_mangle]
 pub extern "C" fn msime_client_select_edge(
     handle: u64,
@@ -226,20 +226,43 @@ pub extern "C" fn msime_client_select_edge(
     index: usize,
     edge: u8,
 ) -> *mut c_char {
+    select_candidate_edge(handle, generation, index, edge, false)
+}
+
+/// Select one Han edge using an identity of the explicitly opened complete candidate list.
+#[no_mangle]
+pub extern "C" fn msime_client_select_any_edge(
+    handle: u64,
+    generation: u64,
+    index: usize,
+    edge: u8,
+) -> *mut c_char {
+    select_candidate_edge(handle, generation, index, edge, true)
+}
+
+fn select_candidate_edge(
+    handle: u64,
+    generation: u64,
+    index: usize,
+    edge: u8,
+    whole_list: bool,
+) -> *mut c_char {
     let edge = match edge {
         0 => CandidateEdge::FirstHan,
         1 => CandidateEdge::LastHan,
         _ => return response(|| Err("Invalid candidate edge".into())),
     };
+    let id = CandidateId {
+        session: handle,
+        generation,
+        index,
+    };
     dispatch(
         handle,
-        Action::SelectEdge(
-            CandidateId {
-                session: handle,
-                generation,
-                index,
-            },
-            edge,
-        ),
+        if whole_list {
+            Action::SelectAnyEdge(id, edge)
+        } else {
+            Action::SelectEdge(id, edge)
+        },
     )
 }

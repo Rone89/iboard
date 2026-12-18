@@ -1,6 +1,30 @@
 import XCTest
 
 final class PanguSpacingPolicyTests: XCTestCase {
+  func testReadsContextAndFieldOnlyWhenSpacingCanApply() {
+    var contextReads = 0
+    var fieldReads = 0
+    func readContext() -> String? { contextReads += 1; return "甲" }
+    func protectedField(_ secure: Bool) -> Bool { fieldReads += 1; return secure }
+
+    XCTAssertEqual(PanguSpacingPolicy.apply(inserting: "App", beforeCursor: readContext(),
+                                            enabled: false, isSensitiveOrStructuredField: protectedField(false)), "App")
+    XCTAssertEqual(PanguSpacingPolicy.apply(inserting: "。", beforeCursor: readContext(),
+                                            enabled: true, isSensitiveOrStructuredField: protectedField(false)), "。")
+    XCTAssertEqual(contextReads, 0)
+    XCTAssertEqual(fieldReads, 0)
+
+    XCTAssertEqual(PanguSpacingPolicy.apply(inserting: "App", beforeCursor: readContext(),
+                                            enabled: true, isSensitiveOrStructuredField: protectedField(true)), "App")
+    XCTAssertEqual(contextReads, 0)
+    XCTAssertEqual(fieldReads, 1)
+
+    XCTAssertEqual(PanguSpacingPolicy.apply(inserting: "App", beforeCursor: readContext(),
+                                            enabled: true, isSensitiveOrStructuredField: protectedField(false)), " App")
+    XCTAssertEqual(contextReads, 1)
+    XCTAssertEqual(fieldReads, 2)
+  }
+
   func testDisabledByDefaultDoesNotModifyText() {
     XCTAssertEqual(
       PanguSpacingPolicy.apply(inserting: "MacBook", beforeCursor: "我用", enabled: false),

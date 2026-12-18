@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreFoundation
 import UIKit
+import os
 
 @MainActor
 final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDelegate, KeyboardViewServiceHostReadyObserver {
@@ -85,7 +86,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     label: "app.msime.ios.candidate-gloss", qos: .utility)
   let statisticsQueue = DispatchQueue(
     label: "app.msime.ios.typing-statistics", qos: .utility)
-  var candidateGlossEpoch: UInt64 = 0
+  // Background gloss lookups read the same epoch the main thread uses to publish.
+  let candidateGlossEpochState = OSAllocatedUnfairLock(initialState: UInt64(0))
+  var candidateGlossEpoch: UInt64 {
+    get { candidateGlossEpochState.withLock { $0 } }
+    set { candidateGlossEpochState.withLock { $0 = newValue } }
+  }
   var candidateGlossRequestedGeneration: UInt64?
   /// Whether the request for `candidateGlossRequestedGeneration` covered the whole candidate list. When false it covered only the strip's page, and opening the candidate grid still asks once more for the whole list of the same generation.
   var candidateGlossRequestedFullList = false
@@ -253,7 +259,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var textEditPanel: KeyboardTextEditPanelView?
   var cursorVerticalStepper = SpaceCursorVerticalStepper()
   /// 当前正在候选栏展示的中文选区同音重选目标；用户点选候选项后直接替换选区并清空。
-  var reconversionTarget: (original: String, document: UUID?)?
+  var reconversionTarget: (original: String, document: UUID)?
   var reconversionGeneration: UInt64 = 0
   var skinPicker: KeyboardSkinPickerView?
   var schemePicker: KeyboardSchemePickerView?
@@ -276,7 +282,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 键盘调整：盖住整块键盘的遮罩和它的预览，只在打开期间存在。
   var adjustOverlay: KeyboardAdjustOverlay?
   var adjustSession: KeyboardAdjustSession?
-  /// 打开键盘调整时所在输入框的 `documentIdentifier`。`textDidChange` 拿它判断换了输入框，不依赖之前打过字（`asynchronousInputDocument` 只在异步投递字母时才记下）。
+  /// 打开键盘调整时所在输入框的 `documentIdentifier`。`textDidChange` 拿它判断换了输入框，不依赖之前打过字（`asynchronousInputDocument` 仅在异步输入或普通九键的同步备用路径記下）。
   var adjustDocument: UUID?
   /// 整块键盘的底部抬高、宽度和水平位置（`KeyboardPlacement`），本机设置，键盘出现时从 App Group 读；遮罩打开期间是预览值。
   var keyboardPlacement = KeyboardLayoutPreference.placement
@@ -443,6 +449,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     maximumStepDistance: 36
   )
   weak var spaceCandidateSwipeButton: UIButton?
+  var ordinaryNineKeySpaceSwipeStart: (index: Int?, identity: MetasequoiaCandidateIdentity?)?
   /// 用户通过左右滑动空格主动高亮的候选下标（松手保持高亮，轻点空格上屏；候选列表刷新时清零）。
   var spaceHighlightedCandidateIndex: Int?
   var nineKeySpellingSwipe = SpaceCandidateSwipeStepper(
@@ -566,6 +573,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var nineKeyQuickSymbolIndex: Int = 0
   /// 候选条上正显示的邮箱后缀（`EmailSuffixPolicy`）；为空时候选条画别的内容。每次 `updateCandidateStrip` 都按光标前的文字重新决定，不另外保存读到的上文。
   var visibleEmailSuffixes: [String] = []
+  var visibleEmailSuffixDocument: UUID?
   /// 自己改了文档之后，下一轮主线程上已排好一次邮箱后缀的重新匹配。
   var emailSuffixRefreshScheduled = false
   /// The four Dachen rows, shown instead of the letter rows while the Zhuyin scheme is active.
@@ -610,6 +618,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var backspaceRepeatTimer: Timer?
   var didRepeatBackspace = false
   var backspaceRepeatSteps = 0
+  var backspacePressOrigin: (document: UUID?, credential: Bool)?
   var backspaceSwipeSession = BackspaceSwipeDeleteSession()
   var shiftChordSession = ShiftChordSession()
   var symbolSlideSession = SymbolSlideSession()
@@ -1020,26 +1029,26 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 离线词典可直接填充释义；仅在启用了在线服务且确实需要网络时读取系统完全访问权限。
   /// `offline` 是已安装离线释义词典的语言代码，`onlineRoute` 表示已选择翻译服务。
   static func canFillGloss(_ language: CandidateTranslationLanguage, fullAccess: @autoclosure () -> Bool, onlineRoute: Bool,
-                           offline: Set<String> = []) -> Bool {
-    !CandidateTranslationPreference.needsNetwork(language, offline: offline)
+                           offline: @autoclosure () -> Set<String> = []) -> Bool {
+    !CandidateTranslationPreference.needsNetwork(language, offline: offline())
       || (CandidateTranslationPreference.onlineEnabled && onlineRoute && fullAccess())
   }
 
-  static func configuredGlossLines(fullAccess: Bool, onlineRoute: Bool, offline: Set<String> = []) -> Int {
+  static func configuredGlossLines(fullAccess: @autoclosure () -> Bool, onlineRoute: Bool, offline: @autoclosure () -> Set<String> = []) -> Int {
     guard CandidateGlossPreference.enabled else { return 0 }
-    var lines = canFillGloss(CandidateTranslationPreference.primary, fullAccess: fullAccess, onlineRoute: onlineRoute,
-                             offline: offline) ? 1 : 0
+    var lines = canFillGloss(CandidateTranslationPreference.primary, fullAccess: fullAccess(), onlineRoute: onlineRoute,
+                             offline: offline()) ? 1 : 0
     if let secondary = CandidateTranslationPreference.secondary,
-       canFillGloss(secondary, fullAccess: fullAccess, onlineRoute: onlineRoute, offline: offline) {
+       canFillGloss(secondary, fullAccess: fullAccess(), onlineRoute: onlineRoute, offline: offline()) {
       lines += 1
     }
     return lines
   }
 
   /// The lines reserved under each candidate for a scheme: the configured gloss lines, and in the Korean scheme one more for the Hanja's 훈음, which is drawn there whatever the gloss setting.
-  static func stripGlossLines(scheme: ChineseInputScheme, fullAccess: Bool, onlineRoute: Bool,
-                              offline: Set<String> = []) -> Int {
-    configuredGlossLines(fullAccess: fullAccess, onlineRoute: onlineRoute, offline: offline)
+  static func stripGlossLines(scheme: ChineseInputScheme, fullAccess: @autoclosure () -> Bool, onlineRoute: Bool,
+                              offline: @autoclosure () -> Set<String> = []) -> Int {
+    configuredGlossLines(fullAccess: fullAccess(), onlineRoute: onlineRoute, offline: offline())
       + (scheme.isKorean ? 1 : 0)
   }
   var glossLineCount = 0
@@ -1213,10 +1222,44 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     view = KeyboardInputView()
   }
 
-  /// UIKit 总在主线程上释放视图控制器，所以这里可以按主线程执行。根视图和整棵键盘视图随控制器一起释放，不用在这里摘。
+  var nativeSizingForTesting = false
+  var compactNineKeyForTesting: Bool?
+  private var validationContent: KeyboardInputView?
+  var keyboardLayoutSurface: UIView { validationContent ?? view }
+
+  /// 不能在 loadView 里建壳。先由原来的普通根安装全部约束，再给同一控制器换测量入口。
+  private func installValidationSizingShellIfNeeded() {
+    guard nativeSizingForTesting || Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationNativeSizing") as? Bool == true,
+          topBandCoordinator?.useSystemHeightNegotiation == true,
+          topBandCoordinator?.useIntrinsicHeightOnly == true, !KeyboardTopBand.shared.observesArbiter,
+          validationContent == nil, let content = viewIfLoaded as? KeyboardInputView,
+          content.superview == nil, content.window == nil, keyboardRoot?.superview === content,
+          keyboardFrameGuide.owningView === content, content.targetKeyboardHeight > 0,
+          content.targetKeyboardHeight.isFinite else { return }
+    let width = content.bounds.width > 0 ? content.bounds.width : UIScreen.main.bounds.width
+    let frame = CGRect(x: 0, y: 0, width: width, height: content.targetKeyboardHeight)
+    let shell = ValidationKeyboardSizingShell(frame: frame, inputViewStyle: .default)
+    shell.allowsSelfSizing = true
+    shell.backgroundColor = .clear
+    shell.isOpaque = false
+    shell.updateHeight(content.targetKeyboardHeight)
+    // 先给普通根一个可信的初始尺寸，系统接管外壳时可能先交付全屏或零高占位。
+    content.frame = frame
+    validationContent = content
+    inputView = shell
+    mountValidationContent()
+  }
+
+  private func mountValidationContent() {
+    guard let content = validationContent, let shell = viewIfLoaded as? ValidationKeyboardSizingShell else { return }
+    shell.mount(content)
+  }
+
+  /// 切换宿主不一定有下一次 viewWillAppear。复用期间不拆键盘，控制器销毁时才从可能滞留的壳里摘掉按键树。
   deinit {
     MainActor.assumeIsolated {
       topBandCoordinator?.handleViewWillDisappear()
+      validationContent?.removeFromSuperview()
       // 会话随桥一起销毁；释放时还持着会话，说明它跳过了 `viewWillDisappear`，在那之前锁一直在手上（#10634）。
       if sessionPrepared, session.holdsSession { DiagnosticLog.shared.write("controller_released session_held=1") }
     }
@@ -1224,6 +1267,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   override func viewDidLoad() {
     super.viewDidLoad()
+    // 更换 inputView 可能触发重复通知，不能重复注册、装键或建会话。
+    guard validationContent == nil else { return }
     registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitHorizontalSizeClass.self]) {
       (controller: KeyboardViewController, previous: UITraitCollection) in controller.refreshTraits(previous)
     }
@@ -1236,6 +1281,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     TouchShuangpinLayoutPreference.mirror(session.sharedPreferences)
     TouchWubiLayoutPreference.mirror(session.sharedPreferences)
     TouchKeyLayoutStyle.mirror(session.sharedPreferences)
+    // 首帧用已读的共享文档，不先用旧镜像画一帧、等后台重载回来再改高度。
+    if let preferences = session.sharedPreferences {
+      mirrorSharedKeyboardGeometry(preferences)
+    }
     TouchBackspaceSyllablePreference.mirror(session.sharedPreferences)
     keyLayoutStyle = TouchKeyLayoutStyle.mirrored
     NineKeySwipeDigits.mirror(session.sharedPreferences)
@@ -1294,13 +1343,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       skinBackdrop.bottomAnchor.constraint(equalTo: skinBackdropClipContainer.bottomAnchor),
     ])
     installKeyboard()
-    let height = view.heightAnchor.constraint(equalToConstant:
-      preferredKeyboardHeight + CGFloat(KeyboardLayoutPreference.heightAdjustment))
+    let height = view.heightAnchor.constraint(equalToConstant: 0)
     height.priority = .init(999)
     height.identifier = "keyboardHeight"
-    height.isActive = true
     keyboardHeightConstraint = height
+    // 先用同一个目标更新约束、自尺寸与 preferredContentSize，再把约束交给 UIKit。
     updatePreferredKeyboardHeight()
+    height.isActive = true
     updateReturnKey()
     updateSpaceKeyTitle()
     // installKeyboard builds the candidate strip before the letter rows exist, so the hints the
@@ -1324,6 +1373,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       self, selector: #selector(noteSessionInBackground), name: .NSExtensionHostDidEnterBackground, object: nil)
     NotificationCenter.default.addObserver(
       self, selector: #selector(handlePasteboardChanged), name: UIPasteboard.changedNotification, object: nil)
+    installValidationSizingShellIfNeeded()
     DiagnosticLog.shared.write("keyboard_built \(DiagnosticLog.MemorySample.current().fields)")
   }
 
@@ -1409,6 +1459,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
+    mountValidationContent()
     candidateCanvasActive = true
     isPresented = true
     // 不清候选皮肤的请求键：键里已有皮肤 id、明暗、主题和清单的修改时间与大小，皮肤真的换了照样重新加载。以前这里每次出现都清掉它，跟随桌面候选皮肤的用户每次出现都要丢掉快照、在后台把整包图片重新读一遍解一遍，候选条先退回配色再换回皮肤。
@@ -1669,6 +1720,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 起滑 A/B 的触摸记录走同一道隐私闸；键盘每次出现时重读开发者选的起滑曲线。
     GlideStartTouchRecorder.shared.configure(
       directory: directory, enabled: GlideStartTouchRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
+    GlidePerformanceTimelineRecorder.shared.configure(
+      directory: directory, enabled: GlidePerformanceTimelineRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
     glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
     keyGeometryExportDirectory = enabled && directory.hasPrefix("/")
@@ -1757,6 +1810,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     clearNineKeyQuickSymbols(refreshStrip: true)
     // 会话在键盘出现前或收起后没有组字可结束；异步恢复尚在进行且没有抢跑按键时也不去问尚未就绪的句柄。
     guard !session.dictionarySessionSuspended || session.hasPendingCharacters else { return }
+    let editorIsCurrent = nineKeyCandidateEditorGuard(includeUnpaintedComposition: true)
+    if discardStaleNineKeyCompositionAtControlBoundary() { return }
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     inputDeliveryEpoch &+= 1
@@ -1778,7 +1833,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // A genuine host-initiated change — the caret moved, the field was cleared, the document was
     // swapped. Commit what is composed rather than discarding it, the way macOS commits on every
     // automatic boundary.
-    render(session.finishComposition())
+    let snapshot = session.finishComposition()
+    render(snapshot, whileEditorIsCurrent: snapshot.commitText == nil ? nil : editorIsCurrent)
   }
 
   /// 键盘放弃组字时发 MSIME_CANCEL。就地组字的方案第一次取消可能只退一步（msime_client.h）：关闭韩语汉字列表或注音列表，或把越南语单词、藏文音节退回原始按键（藏文是威利原文）。第二次取消再丢掉剩下的内容，否则 Engine 里会一直留着组字，而宿主已经把它当作输入的文字。
@@ -1791,6 +1847,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   override func textDidChange(_ textInput: UITextInput?) {
     super.textDidChange(textInput)
     let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    if reconversionTarget != nil { discardReconversionAfterEditorChange(document: document) }
     if let previous = asynchronousInputDocument, previous != document {
       inputDeliveryEpoch &+= 1
       session.flushPendingCharacters()
@@ -1810,13 +1867,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if let commitUndo = chineseCommitUndo, commitUndo.document != document { chineseCommitUndo = nil }
     commitLearningUndo.clearIfDocumentChanged(document)
     synchronizeInputContext()
-    syncSurroundingContext()
+    if nineKeyGlideStartEditor != nil { discardNineKeyLivePreviewAfterEditorChange(document: document) }
+    // 同一次回调内懒读一次，空值也复用；凭据输入框和组字期间不用就不读取。
+    lazy var before = textDocumentProxy.documentContextBeforeInput
+    syncSurroundingContext(readBeforeCursor: { before })
     // 宿主可能把焦点换到了凭据输入框，诊断日志跟着当前输入框开关；只在闸门的判断变了时重新配置，不必每次按键都去读偏好。
     if privacyGate.allows(.diagnosticLog) == diagnosticLogSuppressed { configureDiagnosticLog() }
     updateReturnKey()
     updateAutomaticCapitalization()
     synchronizeReplyKeyboard()
-    refreshEmailSuffixes()
+    refreshEmailSuffixes(readBeforeCursor: { before })
   }
 
   override func selectionDidChange(_ textInput: UITextInput?) {
@@ -1826,18 +1886,18 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 光标移到了 `xxx@` 后面，或者从那里移开。
     refreshEmailSuffixes()
     // 空闲态光标回点英文单词末尾或框选 1–4 字汉字时，触发对应同音/纠错重选。
-    refreshReconversionCandidates()
+    refreshReconversionCandidates(preview: session.previewGlideAsync)
   }
 
   /// 在空闲态把光标前文档文本同步到引擎重排上下文，密码框或隐私场景下清零。
-  func syncSurroundingContext(explicitBeforeCursor: String? = nil) {
+  func syncSurroundingContext(explicitBeforeCursor: String? = nil, readBeforeCursor: (() -> String?)? = nil) {
     guard !hasComposition, !session.dictionarySessionSuspended else { return }
     if textDocumentProxy.isSecureTextEntry == true || !privacyGate.allows(.typing) {
       session.setSurroundingContext("")
       return
     }
     let before = explicitBeforeCursor ?? InlineCompositionPolicy.contextBefore(
-      textDocumentProxy.documentContextBeforeInput,
+      readBeforeCursor.map { $0() } ?? textDocumentProxy.documentContextBeforeInput,
       marked: inlineMarkedText
     ) ?? ""
     session.setSurroundingContext(before)
@@ -1852,8 +1912,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     isPresented = false
     compositionContainer?.canvasVisible = false
     candidatePanel?.canvasVisible = false
-    session.flushPendingCharacters()
-    flushDeferredInputSnapshot()
+    let editorIsCurrent = nineKeyCandidateEditorGuard(includeUnpaintedComposition: true)
+    let discardedOldEditor = discardStaleNineKeyCompositionAtControlBoundary()
+    if !discardedOldEditor {
+      session.flushPendingCharacters()
+      flushDeferredInputSnapshot()
+    }
     inputDeliveryEpoch &+= 1
     englishCorrectionRejectedPrefix = ""
     resetLetterCaseState()
@@ -1891,7 +1955,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // Putting the keyboard away used to drop whatever was composed. macOS commits in
     // prepareForDeactivation: for the same reason: the user typed those letters and never asked to
     // throw them away.
-    render(session.finishComposition())
+    // Finish only while this composition still belongs to the currently reachable editor.
+    if !discardedOldEditor {
+      let snapshot = session.finishComposition()
+      render(snapshot, whileEditorIsCurrent: snapshot.commitText == nil ? nil : editorIsCurrent)
+    }
     releaseDictionarySession()
     endLockActivityIfReleased()
     ownEditEcho.reset()
@@ -3443,22 +3511,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       }
     }
 
-    view.addSubview(backdrop)
+    keyboardLayoutSurface.addSubview(backdrop)
     backdrop.addSubview(options)
     let bottom = options.bottomAnchor.constraint(equalTo: key.topAnchor, constant: -6)
     bottom.priority = .defaultHigh
     let centred = options.centerXAnchor.constraint(equalTo: key.centerXAnchor)
     centred.priority = .defaultHigh
     NSLayoutConstraint.activate([
-      backdrop.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      backdrop.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      backdrop.topAnchor.constraint(equalTo: view.topAnchor),
-      backdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      backdrop.leadingAnchor.constraint(equalTo: keyboardLayoutSurface.leadingAnchor),
+      backdrop.trailingAnchor.constraint(equalTo: keyboardLayoutSurface.trailingAnchor),
+      backdrop.topAnchor.constraint(equalTo: keyboardLayoutSurface.topAnchor),
+      backdrop.bottomAnchor.constraint(equalTo: keyboardLayoutSurface.bottomAnchor),
       bottom,
-      options.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor, constant: 2),
+      options.topAnchor.constraint(greaterThanOrEqualTo: keyboardLayoutSurface.topAnchor, constant: 2),
       centred,
-      options.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 6),
-      options.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -6),
+      options.leadingAnchor.constraint(greaterThanOrEqualTo: keyboardLayoutSurface.leadingAnchor, constant: 6),
+      options.trailingAnchor.constraint(lessThanOrEqualTo: keyboardLayoutSurface.trailingAnchor, constant: -6),
     ])
     nineKeyHoldPopup = backdrop
     nineKeyHoldCallout = options
@@ -3611,6 +3679,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     compositionRow.addSubview(preeditButton)
     let spellingStripEdges = installReadingSpellingStrip(in: compositionRow)
 
+    let spellingSelectionContext: () -> NineKeyStripSpellingBar.SelectionContext? = { [weak self] in
+      guard let self else { return nil }
+      return .init(
+        document: KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy),
+        epoch: self.inputDeliveryEpoch,
+        generation: self.visibleInputGeneration)
+    }
+    nativeNineKeyTopSpellingBar.selectionContext = spellingSelectionContext
+    nineKeyStripSpellingBar.selectionContext = spellingSelectionContext
     nativeNineKeyTopSpellingBar.isHidden = true
     nativeNineKeyTopSpellingBar.translatesAutoresizingMaskIntoConstraints = false
     nativeNineKeyTopSpellingBar.onSelect = { [weak self] index in
@@ -4324,6 +4401,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         self?.closeKeyboardPicker(); self?.resetCandidateCache()
       },
     ]
+    if let compactTool = validationCompactNineKeyTool { tools.insert(compactTool, at: 0) }
     return tools
   }
 
@@ -5110,7 +5188,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// - 测试注入值优先按 `[0, 17]` 夹紧；
   /// - 真实键盘扩展在 iOS 26/27 竖屏手机上优先采信 `KeyboardTopBand` 对当前宿主 PID 的精确探测结果（`0 pt` 或 `17 pt`，若宿主同时上报非零 `safeAreaInsets.top` 取较大值）；
   /// - 尚未判定该宿主或非扩展进程时，回退到 `LokeyLayoutMetrics.resolvedHostTopPadding`。
-  var measuredHostTopPadding: CGFloat {
+  var measuredHostTopPadding: CGFloat { hostTopPaddingSample.value }
+
+  // 来源：1=测试注入，2=展示锁定，3=仲裁带判定，4=安全区，5=布局默认。
+  var hostTopPaddingSample: (value: CGFloat, source: Int) {
     let isLiquidGlassOS = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
       && SystemKeyboardTokens.drawsLiquidGlassKeyboard
     let phonePortrait = formFactor == .phone && !isLandscape
@@ -5119,7 +5200,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
        let coordinator = topBandCoordinator,
        coordinator.isPresentationHeightLocked,
        let lockedPadding = coordinator.lockedHostTopPadding {
-      return lockedPadding
+      return (lockedPadding, 2)
     }
     if overrideHostTopPaddingForTesting == nil,
        Self.isRunningInKeyboardExtension,
@@ -5129,15 +5210,19 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       let safeAreaClamped = view.safeAreaInsets.top > 0.5
         ? LokeyLayoutMetrics.clampedHostTopPadding(view.safeAreaInsets.top)
         : 0
-      return max(detectedStrip, safeAreaClamped)
+      return (max(detectedStrip, safeAreaClamped), safeAreaClamped > detectedStrip ? 4 : 3)
     }
-    return LokeyLayoutMetrics.resolvedHostTopPadding(
+    let padding = LokeyLayoutMetrics.resolvedHostTopPadding(
       safeAreaTop: view.safeAreaInsets.top,
       isPhonePortrait: phonePortrait,
       isLiquidGlassKeyboard: isLiquidGlassOS,
       isKeyboardExtensionProcess: Self.isRunningInKeyboardExtension,
       overrideForTesting: overrideHostTopPaddingForTesting
     )
+    let baseline = isLiquidGlassOS && Self.isRunningInKeyboardExtension
+      ? LokeyLayoutMetrics.defaultLiquidGlassHostTopPadding : 0
+    let source = phonePortrait && overrideHostTopPaddingForTesting != nil ? 1 : (padding > baseline ? 4 : 5)
+    return (padding, source)
   }
 
   /// 当前候选词块有效最小高度：跟随顶栏压缩夹紧至扣除顶部拼音行与行距预留高度后的候选区可用高度，避免 31pt 候选行下与底边约束冲突。
@@ -5253,18 +5338,35 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 自定义左侧符号栏的一项（`touch_nine_key_sidebar_symbols` / `touch_nine_key_digit_sidebar_symbols`）：先结束组字，组字的处理与点同一层出厂项时相同（字母层按当前首选上屏，与 `handleSymbol` 遇到 Engine 没有路由的符号时一样；数字层与 `insertNumberPadLiteral` 一样原样结束），再把这一项按字面上屏，不做全半角转换。表项正好是一对成对符号（`NineKeySidebar.literalPairClosing`，如 `（）`、`()`）时光标退到两者中间，与 Android `commitLiteralText` 相同。
   func insertSidebarLiteral(_ text: String, digits: Bool) {
+    let protectsNineKeySpelling = !digits && inputScheme == .nineKey && isChineseMode && !isInLocalMode
+    if protectsNineKeySpelling { discardStaleNineKeyCompositionAtControlBoundary() }
+    let closing = NineKeySidebar.literalPairClosing(text)
+    let compositionEditorIsCurrent = protectsNineKeySpelling && hasComposition ? nineKeyCandidateEditorGuard() : nil
+    let pairOrigin = protectsNineKeySpelling && closing != nil
+      ? nineKeyPunctuationEditorContext(for: KeyboardHostContext.documentIdentifier(for: textDocumentProxy)) : nil
+    let editorIsCurrent = compositionEditorIsCurrent ?? (pairOrigin?.isCurrent() == true ? pairOrigin?.isCurrent : nil)
+    func discardIfEditorChanged() -> Bool {
+      guard editorIsCurrent?() == false else { return false }
+      if hasComposition {
+        discardNineKeyCompositionFromAnotherEditor(document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      }
+      return true
+    }
+
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     playInputClick()
+    if discardIfEditorChanged() { return }
     if digits {
       render(session.commitRaw())
     } else if isChineseMode {
-      render(session.finishComposition())
+      render(session.finishComposition(), whileEditorIsCurrent: editorIsCurrent)
     }
-    insertOwnText(text)
-    if let closing = NineKeySidebar.literalPairClosing(text) {
+    if discardIfEditorChanged() { return }
+    insertOwnText(text, whileEditorIsCurrent: editorIsCurrent)
+    if let closing, !discardIfEditorChanged() {
       textDocumentProxy.adjustTextPosition(byCharacterOffset: -closing.count)
-      noteOwnEdit()
+      if editorIsCurrent?() != false { noteOwnEdit() }
     }
     if !isChineseMode { refreshEnglishSuggestions() }
   }
@@ -5992,16 +6094,24 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
         }
       }
       // 普通全拼九键数字、26 键全拼和 26 键双拼的字母交给会话线程查询，主线程只投递（#10031）；结果按投递顺序回到主线程，空格、删除、Shift、符号和焦点边界先排空此前的按键。
-      if asynchronousInputEnabled, !isInLocalMode, typesAsynchronously(character) {
+      if (asynchronousInputEnabled || inputScheme == .nineKey), !isInLocalMode, typesAsynchronously(character) {
         let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+        if inputScheme == .nineKey,
+           let previous = asynchronousInputDocument ?? inputContext.documentIdentifier, previous != document {
+          discardNineKeyCompositionFromAnotherEditor(document: document)
+        } else if let previous = asynchronousInputDocument, previous != document {
+          discardStaleLetterCompositionFromAnotherEditor(document: document)
+        }
         asynchronousInputDocument = document
-        let epoch = inputDeliveryEpoch
-        let scheme = inputScheme
-        if session.enqueueCharacter(character, touch: touch, completion: { [weak self] snapshot in
-          self?.deliverAsynchronousSnapshot(snapshot, epoch: epoch, scheme: scheme, document: document)
-        }) {
-          if touch != nil { touchCharacterCount += 1 }
-          return
+        if asynchronousInputEnabled {
+          let epoch = inputDeliveryEpoch
+          let scheme = inputScheme
+          if session.enqueueCharacter(character, touch: touch, completion: { [weak self] snapshot in
+            self?.deliverAsynchronousSnapshot(snapshot, epoch: epoch, scheme: scheme, document: document)
+          }) {
+            if touch != nil { touchCharacterCount += 1 }
+            return
+          }
         }
       }
       if let touch {
@@ -6057,25 +6167,32 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   func refreshEnglishSuggestions() {
+    guard englishCorrectionsEnabled, textDocumentProxy.selectedText?.isEmpty != false,
+          let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
+      englishCorrectionRejectedPrefix = ""
+      englishCorrectionRejectedDocument = nil
+      englishTouchBuffer.clear()
+      englishSuggestionCorrected = false
+      updateCandidateStrip(preedit: "", candidates: [])
+      return
+    }
     let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
-    let prefix = englishWordBeforeCursor
+    let prefix = EnglishSuggestionPolicy.currentWord(before: beforeCursor)
     let contextWords = EnglishSuggestionPolicy.precedingWords(before: beforeCursor)
     if prefix != englishCorrectionRejectedPrefix {
       englishCorrectionRejectedPrefix = ""
       englishCorrectionRejectedDocument = nil
     }
-    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     guard !prefix.isEmpty else {
       englishTouchBuffer.clear()
       englishSuggestionCorrected = false
-      if englishCorrectionsEnabled,
-         !isCredentialField,
-         EnglishSuggestionPolicy.isAtNextWordBoundary(before: beforeCursor),
+      if EnglishSuggestionPolicy.isAtNextWordBoundary(before: beforeCursor),
          let prevWord = contextWords.prev {
         englishSuggestionStripGeneration &+= 1
         let generation = englishSuggestionStripGeneration
         session.englishNextWords(prevWord: prevWord, prev2Word: contextWords.prev2, limit: 5) { [weak self] items in
           guard let self, generation == englishSuggestionStripGeneration,
+                englishCorrectionsEnabled, textDocumentProxy.selectedText?.isEmpty != false,
                 document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
                 englishWordBeforeCursor.isEmpty else { return }
           updateCandidateStrip(preedit: "", candidates: items, prediction: true)
@@ -6142,11 +6259,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   @discardableResult
   func commitEnglishBoundary(_ boundary: String) -> Bool {
-    guard englishCorrectionsEnabled, " ,.!?:;".contains(boundary), boundary.count == 1 else { return false }
+    guard englishCorrectionsEnabled, " ,.!?:;".contains(boundary), boundary.count == 1,
+          textDocumentProxy.selectedText?.isEmpty != false,
+          let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return false }
     let beforeCursor = textDocumentProxy.documentContextBeforeInput ?? ""
-    let typed = englishWordBeforeCursor
+    let typed = EnglishSuggestionPolicy.currentWord(before: beforeCursor)
     guard !typed.isEmpty else { return false }
-    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     let contextWords = EnglishSuggestionPolicy.precedingWords(before: beforeCursor)
     let touches = englishTouchBuffer.touchesMatching(word: typed)
     let rejected = (typed == englishCorrectionRejectedPrefix
@@ -6159,7 +6277,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let contractionCandidate = (!rejected && engineCandidate == nil)
       ? EnglishTypingAssistPolicy.contractionFallback(for: typed) : nil
     let candidate = lexiconMatch ?? engineCandidate ?? contractionCandidate ?? typed
-    guard typed == englishWordBeforeCursor else { return false }
+    // The input field can change while the engine is deciding. Re-read the word, then verify the live editor.
+    guard typed == englishWordBeforeCursor,
+          englishCorrectionsEnabled, textDocumentProxy.selectedText?.isEmpty != false,
+          document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return false }
     let replacement = EnglishSuggestionPolicy.replacement(
       typed: typed, candidate: candidate, startedCapitalized: typed.first?.isUppercase ?? false)
     if let replacement {
@@ -6190,9 +6311,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   func useEnglishSuggestion(at index: Int) {
     guard visibleCandidates.indices.contains(index) else { return }
-    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    // 为空也可能是凭据、禁用或选区，不代表「下一词」可以写入。
+    guard englishCorrectionsEnabled, textDocumentProxy.selectedText?.isEmpty != false,
+          let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+          englishSuggestionDocument == document else {
+      updateCandidateStrip(preedit: "", candidates: [])
+      return
+    }
     if englishSuggestionIsNextWord {
-      guard englishWordBeforeCursor.isEmpty, englishSuggestionDocument == document else {
+      guard englishWordBeforeCursor.isEmpty else {
         updateCandidateStrip(preedit: "", candidates: [])
         return
       }
@@ -6208,8 +6335,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return
     }
     let typed = englishWordBeforeCursor
-    guard !typed.isEmpty, typed == englishSuggestionPrefix,
-          englishSuggestionDocument == document else {
+    guard !typed.isEmpty, typed == englishSuggestionPrefix else {
       updateCandidateStrip(preedit: "", candidates: [])
       return
     }
@@ -6234,17 +6360,26 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// 候选条这时该给的邮箱后缀：没在组字、不在本地模式、候选条没被九键 1 键的常用标点或手写结果占着、不是密码或验证码输入框时，按光标前的文字匹配（`EmailSuffixPolicy`）。上文只在这里读一次、在内存里匹配，不记录、不保存。组字时候选条归 Engine 的候选。
-  func emailSuffixesForStrip(preedit: String) -> [String] {
+  func emailSuffixesForStrip(
+    preedit: String, readBeforeCursor: (() -> String?)? = nil
+  ) -> (suffixes: [String], document: UUID?) {
     guard preedit.isEmpty, !hasComposition, !isInLocalMode, nineKeyQuickSymbols.isEmpty,
-          inputScheme != .handwriting || handwritingResults.isEmpty, !isCredentialField else { return [] }
-    return EmailSuffixPolicy.match(textBeforeCursor: textDocumentProxy.documentContextBeforeInput)?.suffixes ?? []
+          inputScheme != .handwriting || handwritingResults.isEmpty, !isCredentialField,
+          let match = EmailSuffixPolicy.match(textBeforeCursor:
+            readBeforeCursor.map { $0() } ?? textDocumentProxy.documentContextBeforeInput),
+          let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return ([], nil) }
+    return (match.suffixes, document)
   }
 
   /// 按这时光标前的文字重新决定候选条给不给邮箱后缀；结果变了才重画。后缀不再匹配时，英文模式换回英文建议，中文模式回到空闲。
-  func refreshEmailSuffixes() {
-    let next = emailSuffixesForStrip(preedit: visiblePreedit)
-    guard next != visibleEmailSuffixes else { return }
-    if next.isEmpty && !isChineseMode {
+  func refreshEmailSuffixes(readBeforeCursor: (() -> String?)? = nil) {
+    let next = emailSuffixesForStrip(preedit: visiblePreedit, readBeforeCursor: readBeforeCursor)
+    guard next.suffixes != visibleEmailSuffixes else {
+      // 换框后可能仍是同一组字面建议；只有宿主这次确认的输入框才能接收它们。
+      visibleEmailSuffixDocument = next.document
+      return
+    }
+    if next.suffixes.isEmpty && !isChineseMode {
       refreshEnglishSuggestions()
     } else {
       updateCandidateStrip(preedit: "", candidates: [])
@@ -6264,9 +6399,16 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 补全邮箱后缀：按点下这一刻的上文重新匹配，删掉已经打的域名，上屏完整后缀（不带 `@`，ASCII，不随全角开关变）。上文已经变了、对不上这个后缀时只收起。补全后上文以完整后缀结尾，不再匹配，候选条回到空闲。
   func useEmailSuffix(at index: Int) {
+    guard visibleEmailSuffixes.indices.contains(index) else { return }
+    guard !isCredentialField, let document = visibleEmailSuffixDocument,
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document else {
+      updateCandidateStrip(preedit: "", candidates: [])
+      return
+    }
     let suffix = visibleEmailSuffixes[index]
     let match = EmailSuffixPolicy.match(textBeforeCursor: textDocumentProxy.documentContextBeforeInput)
-    if let replacement = EmailSuffixPolicy.replacement(match, suffix: suffix) {
+    if let replacement = EmailSuffixPolicy.replacement(match, suffix: suffix),
+       !isCredentialField, KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document {
       for _ in 0..<replacement.deleteCount { deleteOwnBackward() }
       insertOwnText(replacement.insert)
     }
@@ -6285,9 +6427,20 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   func handleSymbol(_ symbol: String, playClick: Bool = true) {
-    // 符号的去向看组字、候选条和本地模式，先画完此前异步投递的按键，不按旧画面判断。
+    discardStaleNineKeyCompositionAtControlBoundary()
+    // 符号照旧等引擎收完按键；只省略已有普通数字串之后那一位的候选帧，绝不跳过首键或多键积压。
+    let displayedDigits = currentNineKeyEditingText
     session.flushPendingCharacters()
-    flushDeferredInputSnapshot()
+    let maySkipShortFrame = (symbol == "," || symbol == ".")
+      && armedPunctuationRepeat == nil && !displayedDigits.isEmpty && canCoalescePlainNineKeyFrame
+      && (deferredInputSnapshot.map {
+        $0.editingText.utf8.count <= 6
+          && $0.editingText.utf8.count == displayedDigits.utf8.count + 1
+          && $0.editingText.hasPrefix(displayedDigits)
+      } ?? false)
+    if !maySkipShortFrame { flushDeferredInputSnapshot() }
+    // A successful render consumes the pending frame; a fallback still delivers it.
+    defer { if maySkipShortFrame { flushDeferredInputSnapshot() } }
     if playClick { playInputClick() }
     if !isChineseMode {
       if session.sharedPreferences?["punctuation_lock"] as? String != "chinese",
@@ -6336,6 +6489,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 组字中或本地模式里 Engine 列为拼写的符号是输入，要在数字选候选和标点路由之前作为字符交给会话：U 模式的十六进制数字、网址模式的数字和网址符号、`www` 之后的 `.`。注音在上面单独处理，面板上的键对它不是注音键。
     // 会话不收时（例如粤拼紧跟在 `'` 之后的第二个 `'`）以未处理返回、不带上屏，继续走下面的标点路由，与藏文和 `'` 分支一致。
     if session.engineSpellsWhileComposing(symbol) {
+      if maySkipShortFrame { flushDeferredInputSnapshot() }
       let spellingSnapshot = session.handleCharacter(symbol)
       if spellingSnapshot.isHandled || spellingSnapshot.commitText?.isEmpty == false {
         render(spellingSnapshot)
@@ -6406,36 +6560,96 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       insertDirectText(symbol)
       return
     }
-    let editor = smartPunctuationEditor
+    let punctuationEditorIsCurrent = (punctuation == "," || punctuation == ".") && hasComposition
+      ? nineKeyCandidateEditorGuard() : nil
+    func discardIfPunctuationEditorChanged() -> Bool {
+      guard punctuationEditorIsCurrent?() == false else { return false }
+      discardNineKeyCompositionFromAnotherEditor(document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      clearSmartPunctuationArming()
+      return true
+    }
+    let punctuationDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let editor = Self.smartPunctuationEditor(for: punctuationDocument)
     // Pressing the same mark again right after it landed as ASCII means the user wanted the
     // Chinese one after all. The shared layer decides; it declines unless the document still
     // holds exactly what the first press committed.
-    let decision = session.smartPunctuationDecision(
-      character: punctuation, preceding: precedingCharacter,
-      timestampMilliseconds: smartPunctuationNow, editorGeneration: editor,
-      repeatSnapshot: armedPunctuationRepeat, spaceSnapshot: nil)
-    if let chinese = decision["replace_with"] as? String {
-      clearSmartPunctuationArming()
-      replacePrecedingCharacter(with: chinese)
-      return
+    if let armedPunctuationRepeat {
+      let origin = nineKeyPunctuationEditorContext(for: punctuationDocument)
+      if origin?.isCurrent() != false {
+        let preceding = precedingCharacter
+        if origin?.isCurrent() == false {
+          if discardIfPunctuationEditorChanged() { return }
+          clearSmartPunctuationArming()
+          return
+        }
+        let decision = session.smartPunctuationDecision(
+          character: punctuation, preceding: preceding,
+          timestampMilliseconds: smartPunctuationNow, editorGeneration: editor,
+          repeatSnapshot: armedPunctuationRepeat, spaceSnapshot: nil)
+        if let chinese = decision["replace_with"] as? String {
+          if discardIfPunctuationEditorChanged() { return }
+          clearSmartPunctuationArming()
+          replacePrecedingCharacter(with: chinese, whileEditorIsCurrent: origin?.isCurrent)
+          return
+        }
+      } else {
+        clearSmartPunctuationArming()
+      }
     }
 
     let paired = session.sharedPreferences?["paired_punctuation"] as? Bool ?? true
-    // The closing half of a pair the keyboard closed is already to the right of the caret, so its key moves past it rather than writing a second one. Only between compositions: a key pressed mid-spelling commits the spelling with its mark.
-    if paired && !hasComposition
-      && pairedPunctuation.stepOver(ascii: punctuation, editor: editor, following: textDocumentProxy.documentContextAfterInput) {
+    let pairOrigin = paired && PairedPunctuationPolicy.canCompleteOpeningKey(punctuation)
+      ? nineKeyPunctuationEditorContext(for: punctuationDocument) : nil
+    let pairEditorIsCurrent = pairOrigin?.isCurrent() == true
+      ? (hasComposition ? nineKeyCandidateEditorGuard() ?? pairOrigin?.isCurrent : pairOrigin?.isCurrent) : nil
+    let actionEditorIsCurrent = punctuationEditorIsCurrent ?? pairEditorIsCurrent
+    func discardIfPairEditorChanged() -> Bool {
+      guard pairEditorIsCurrent?() == false else { return false }
+      if hasComposition {
+        discardNineKeyCompositionFromAnotherEditor(document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      }
+      pairedPunctuation.clear()
       clearSmartPunctuationArming()
-      textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
-      noteOwnEdit()
-      return
+      return true
+    }
+    // The closing half of a pair the keyboard closed is already to the right of the caret, so its key moves past it rather than writing a second one. Only between compositions: a key pressed mid-spelling commits the spelling with its mark.
+    if paired && !hasComposition {
+      let needsFollowing = pairedPunctuation.needsFollowingText(ascii: punctuation, editor: editor)
+      let origin = needsFollowing ? nineKeyPunctuationEditorContext(for: punctuationDocument) : nil
+      if origin?.isCurrent() == false {
+        pairedPunctuation.clear()
+      } else {
+        // Fetch from the editor before mutating the pair stack: the host call can change focus.
+        let following = needsFollowing ? textDocumentProxy.documentContextAfterInput : nil
+        if origin?.isCurrent() == false {
+          pairedPunctuation.clear()
+          clearSmartPunctuationArming()
+          return
+        }
+        if pairedPunctuation.stepOver(ascii: punctuation, editor: editor, following: following) {
+          clearSmartPunctuationArming()
+          textDocumentProxy.adjustTextPosition(byCharacterOffset: 1)
+          if origin?.isCurrent() != false { noteOwnEdit() }
+          return
+        }
+      }
     }
 
     let preceding = KeyboardPunctuationContext.precedingScalar(documentContextBeforeComposition)
+    if discardIfPunctuationEditorChanged() || discardIfPairEditorChanged() { return }
     let snapshot = session.handlePunctuationWithContext(punctuation, preceding: preceding)
+    if maySkipShortFrame && (!snapshot.isHandled || snapshot.commitText?.isEmpty != false
+                             || !snapshot.preedit.isEmpty || snapshot.diagnosticText != nil) {
+      flushDeferredInputSnapshot()
+    }
     if snapshot.isHandled {
       let (landed, completion) = PairedPunctuationPolicy.punctuationCommit(snapshot, ascii: punctuation, enabled: paired)
-      render(landed)
-      if let completion { closePair(completion, editor: editor) }
+      render(landed, whileEditorIsCurrent: actionEditorIsCurrent)
+      if discardIfPunctuationEditorChanged() || discardIfPairEditorChanged() { return }
+      if let completion {
+        closePair(completion, editor: editor, whileEditorIsCurrent: pairEditorIsCurrent)
+        if discardIfPairEditorChanged() { return }
+      }
       armSmartPunctuation(punctuation, commit: landed.commitText, editor: editor, autoClosedPair: completion != nil)
       return
     }
@@ -6443,8 +6657,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // A symbol the session declines is an automatic commit, and macOS resolves those with
     // finish_composition — the leading candidate. commitRaw committed the raw pinyin letters
     // instead, so typing "nihao" then "@" produced "nihao@" rather than "你好@".
-    render(session.finishComposition())
-    insertDirectText(punctuation)
+    render(session.finishComposition(), whileEditorIsCurrent: actionEditorIsCurrent)
+    if discardIfPunctuationEditorChanged() || discardIfPairEditorChanged() { return }
+    insertDirectText(punctuation, whileEditorIsCurrent: actionEditorIsCurrent)
+    if discardIfPunctuationEditorChanged() || discardIfPairEditorChanged() { return }
     // The mark reached the document by this route too, so the follow-up gestures are about it
     // just the same. What insertDirectText actually wrote is what arms them: full-width input
     // rewrites the mark on the way out, and arming the ASCII the key carries would then describe
@@ -6456,10 +6672,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   /// 成对标点自动补全: write the closing mark and put the caret back between the two. The Engine has just committed the opening mark, so nothing is composed and the caret move ends nothing.
-  func closePair(_ completion: PairedPunctuationCompletion, editor: UInt64) {
-    insertOwnText(completion.closing)
+  func closePair(_ completion: PairedPunctuationCompletion, editor: UInt64,
+                 whileEditorIsCurrent: (() -> Bool)? = nil) {
+    insertOwnText(completion.closing, whileEditorIsCurrent: whileEditorIsCurrent)
+    // The opening, closing and caret move each go to the host independently.
+    guard whileEditorIsCurrent?() ?? true else { return }
     if completion.opening == "<" { session.balancePairedPunctuationAfterAutoClose(opening: completion.opening) }
+    guard whileEditorIsCurrent?() ?? true else { return }
     textDocumentProxy.adjustTextPosition(byCharacterOffset: -1)
+    guard whileEditorIsCurrent?() ?? true else { return }
     noteOwnEdit()
     pairedPunctuation.push(closing: completion.closing, editor: editor)
   }
@@ -6472,9 +6693,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// The editor the gestures belong to. No document identifier means no editor to be sure about,
   /// and 0 never matches a real one, so every armed gesture declines.
   var smartPunctuationEditor: UInt64 {
-    guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
-      return 0
-    }
+    Self.smartPunctuationEditor(for: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+  }
+
+  static func smartPunctuationEditor(for document: UUID?) -> UInt64 {
+    guard let document else { return 0 }
     // The first eight UUID bytes, read directly rather than through hashValue: Swift's hashing is
     // seeded per process, and a value that changes between runs would be a poor thing to compare
     // an armed gesture against. Reserve 0 for "no document".
@@ -6515,10 +6738,22 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     armedSpaceConversion = nil
   }
 
+  /// Nine-key punctuation rewrites and paired-caret moves stay in the field where the action began.
+  func nineKeyPunctuationEditorContext(for document: @autoclosure () -> UUID?)
+    -> (generation: UInt64, isCurrent: () -> Bool)? {
+    guard inputScheme == .nineKey, isChineseMode, !isInLocalMode else { return nil }
+    let origin = document()
+    return (Self.smartPunctuationEditor(for: origin), { [weak self] in
+      guard let self, let origin else { return false }
+      return KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == origin && !isCredentialField
+    })
+  }
+
   /// Rewrite the character before the caret, keeping the host's own edit accounting straight.
-  func replacePrecedingCharacter(with text: String) {
+  func replacePrecedingCharacter(with text: String, whileEditorIsCurrent: (() -> Bool)? = nil) {
+    guard whileEditorIsCurrent?() ?? true else { return }
     deleteOwnBackward()
-    insertOwnText(text)
+    insertOwnText(text, whileEditorIsCurrent: whileEditorIsCurrent)
   }
 
   func synchronizeInputContext() {
@@ -6571,7 +6806,12 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   }
 
   func toggleInputMode(rememberChoice: Bool = true) {
+    // 即使回调返回前从英文切过去又切回来，旧滑行也不能写入。
+    glideDecodeGeneration &+= 1
     let previousRequestedHeight = keyboardHeightConstraint?.constant ?? 0
+    clearNineKeyQuickSymbols(refreshStrip: false)
+    let exitedSymbols = showsSymbols
+    if showsSymbols { showsSymbols = false }
     englishCorrectionRejectedPrefix = ""
     lastEnglishGlideWord = nil
     chineseCommitUndo = nil
@@ -6581,8 +6821,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     activeEngineNextKeyWeights = nil
     reconversionTarget = nil
     if rememberChoice { playInputClick() }
-    let snapshot = isChineseMode ? endComposition(at: .modeSwitch) : session.cancel()
-    render(snapshot)
+    if isChineseMode {
+      finishCompositionAtModeSwitch()
+    } else {
+      render(session.cancel())
+    }
     isChineseMode.toggle()
     if rememberChoice && !inputContext.isInLatinField {
       ImeModeMemoryPreference.record(chinese: isChineseMode)
@@ -6596,6 +6839,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateLanguageModeButton()
     updateReturnKey()
     updateAutomaticCapitalization()
+    if exitedSymbols { updateLetterCaseControls() }
     topBandCoordinator?.handleRequestedHeightChanged(
       from: previousRequestedHeight,
       to: keyboardHeightConstraint?.constant ?? 0
@@ -7632,7 +7876,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     effectiveNativeTopSpellingRowHeight(forHostTopPadding: measuredHostTopPadding)
   }
 
-  /// 顶部候选拼音行与下方候选词行之间当前生效的独立行距（仅预留顶部拼音带且未展开九键顶栏面板时生效）。
+  /// 顶部候选拼音行与下方候选词行之间当前生效的独立行距（仅预留顶部拼音带时生效）。
   var currentNativeTopSpellingRowGap: CGFloat {
     (reservesTopPinyinRow && !nineKeyPanelUsesTopBarSpellings)
       ? Self.nativeNineKeyTopSpellingRowGap(barScale: candidateBarScale)
@@ -7922,7 +8166,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     // 不是模态的：上方的工具栏仍可操作，它的品牌键会关掉面板。
     panel.view.accessibilityViewIsModal = false
     panel.view.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(panel.view)
+    keyboardLayoutSurface.addSubview(panel.view)
     NSLayoutConstraint.activate([
       panel.view.leadingAnchor.constraint(equalTo: keyboardFrameGuide.leadingAnchor),
       panel.view.trailingAnchor.constraint(equalTo: keyboardFrameGuide.trailingAnchor),
@@ -8059,8 +8303,15 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   ///
   /// The hints come from the engine's own profile for the scheme the session is running, so they are refreshed wherever the scheme is, and cannot drift from what the keys actually produce. 粤语双拼与普通粤拼是同一个引擎方案，只有键盘知道选的是哪一个；普通粤拼完整拼写，不画提示。
   func refreshShuangpinKeyHints() {
-    let hints = inputScheme == .cantoneseShuangpin
-      ? session.cantoneseShuangpinKeyHints() : session.shuangpinKeyHints()
+    let hints: [String: String]
+    if inputScheme == .cantoneseShuangpin {
+      hints = session.cantoneseShuangpinKeyHints()
+    } else if inputScheme.shuangpinProfile != nil {
+      hints = session.shuangpinKeyHints()
+    } else {
+      // 全拼和九键不显示双拼键面；读取引擎视图会同步排空正在后台恢复的会话。
+      hints = [:]
+    }
     guard hints != shuangpinKeyHints else { return }
     shuangpinKeyHints = hints
     appliedLetterCaseInputs = nil
@@ -9376,7 +9627,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let preferences = session.sharedPreferences
     wantedKeySoundPack = KeySoundPackPolicy.wantedPack(
       soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: preferences)
-    keySounds.want(wantedKeySoundPack)
+    keySounds.want(
+      wantedKeySoundPack,
+      pianoSource: KeyboardFeedbackPreference.soundPianoSource,
+      pianoTone: KeyboardFeedbackPreference.soundPianoTone
+    )
   }
 
   @objc func prepareKeyFeedback() {
@@ -9388,22 +9643,30 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   @objc func keyPressFeedback(_ sender: UIButton) {
     if shouldSuppressPostGlideTouchDownFeedback(for: sender) { return }
     guard let key = sender as? KeyboardKeyButton, key.beginPressFeedback() else { return }
-    emitKeyFeedback(key.pressSoundClass)
+    let keyText = key.pressSoundKeyText ?? key.configuration?.title ?? key.title(for: .normal) ?? key.accessibilityLabel
+    emitKeyFeedback(key.pressSoundClass, keyText: keyText)
   }
 
   /// 动作里的按键反馈。这一下所属的按下已经反馈过（`KeyboardKeyButton.releasing`）时不出声，没有经过按下的激活（候选、面板、`sendActions`、读屏）照常出声。
-  func playInputClick(_ keyClass: KeySoundClass = .standard) {
+  func playInputClick(_ keyClass: KeySoundClass = .standard, keyText: String? = nil) {
     guard !KeyboardKeyButton.releasingPressThatFedBack else { return }
-    emitKeyFeedback(keyClass)
+    emitKeyFeedback(keyClass, keyText: keyText)
   }
 
-  /// 按键音按 `KeySoundPackPolicy.playback` 出声：有完全访问、选中的包已经加载好时播包里这一类按键的样本（旋律包按音序逐音变调），密码框里一律统一普通键且不推进旋律；否则退回系统按键声。开着振动时同时振一下。
-  func emitKeyFeedback(_ keyClass: KeySoundClass) {
-    if let wantedKeySoundPack, keySounds.loaded == nil {
-      keySounds.want(wantedKeySoundPack)
+  /// 按键音按 `KeySoundPackPolicy.playback` 出声：有完全访问、选中的包已经加载好时播包里这一类按键的样本（旋律包/ZKS1 按槽位或音序演奏），密码框里一律统一普通键且锁定 0 号槽不推进音序；否则退回系统按键声。开着振动时同时振一下。
+  func emitKeyFeedback(_ keyClass: KeySoundClass, keyText: String? = nil) {
+    if let wantedKeySoundPack,
+       wantedKeySoundPack != YKeySoundCatalog.systemPackID,
+       keySounds.loaded == nil {
+      keySounds.want(
+        wantedKeySoundPack,
+        pianoSource: KeyboardFeedbackPreference.soundPianoSource,
+        pianoTone: KeyboardFeedbackPreference.soundPianoTone
+      )
     }
-    // 普通键在非旋律包时密码框里外播同一个样本；空格/回车/退格与旋律包需检查密码框防泄密。
-    let secure = (keyClass != .standard || keySounds.loaded?.isMelody == true) && isCredentialField
+    // 空格/回车/退格/功能键，以及旋律包与钢琴音色，在密码框中必须锁死以防听音泄密。
+    let sensitiveBank = keySounds.loaded?.isMelody == true || keySounds.loaded?.zks1?.isPiano == true
+    let secure = (keyClass != .standard || sensitiveBank) && isCredentialField
     let playback = KeySoundPackPolicy.playback(
       soundEnabled: soundEnabled, wanted: wantedKeySoundPack, loaded: keySounds.loaded,
       keyClass: keyClass, secure: secure)
@@ -9411,7 +9674,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     case .silent: break
     case .system: UIDevice.current.playInputClick()
     case .sample:
-      if !keySounds.play(keyClass: keyClass, secure: secure, tuning: keySoundTuning) {
+      if !keySounds.play(keyClass: keyClass, keyText: keyText, secure: secure, tuning: keySoundTuning) {
         UIDevice.current.playInputClick()
       }
     }

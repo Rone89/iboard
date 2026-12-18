@@ -580,9 +580,12 @@ final class KeyboardTopBand {
     return resolved
   }
 
+  // Acceptance-only control: leave the system arbiter alone, including its enabled method and connection.
+  var observesArbiter: Bool = Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationLeaveArbiterAlone") as? Bool != true
+
   /// 启动 `_UIKeyboardArbiterClient` 开关覆写与 `currentClientState` KVO 监听（幂等，进程生命周期只安装一次）。
   func startIfNeeded() {
-    guard isSupportedEnvironment, Self.isRunningInKeyboardExtension else { return }
+    guard observesArbiter, isSupportedEnvironment, Self.isRunningInKeyboardExtension else { return }
     installArbiterEnableHookIfNeeded()
     guard arbiterEnabledSwizzled, !observationStarted else { return }
     observationStarted = true
@@ -628,7 +631,7 @@ final class KeyboardTopBand {
   /// 主动从 `_UIKeyboardArbiterClient.currentClientState` 拉取最新快照；若状态有变化则同步更新 `latestReading` 并广播。
   @discardableResult
   func refreshLatestReading() -> KeyboardTopBandArbiterReading? {
-    guard isSupportedEnvironment, Self.isRunningInKeyboardExtension, let client = arbiterClient else {
+    guard observesArbiter, isSupportedEnvironment, Self.isRunningInKeyboardExtension, let client = arbiterClient else {
       return latestReading
     }
     guard let snapshot = Self.extractClientState(from: client) else { return latestReading }
@@ -653,7 +656,7 @@ final class KeyboardTopBand {
 
   /// 检查仲裁器 XPC 连接是否存活；断连时依次尝试 `checkConnection` 与 `startConnection` 保活。
   func ensureArbiterConnectionAlive() {
-    guard isSupportedEnvironment, Self.isRunningInKeyboardExtension, let client = arbiterClient else { return }
+    guard observesArbiter, isSupportedEnvironment, Self.isRunningInKeyboardExtension, let client = arbiterClient else { return }
     if !isArbiterConnected(client) {
       invokeVoidMethod(on: client, selectorName: "checkConnection")
       if !isArbiterConnected(client) {

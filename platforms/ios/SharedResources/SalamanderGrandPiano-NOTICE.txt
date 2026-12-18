@@ -1,0 +1,30 @@
+Salamander Grand Piano V3
+钢琴按键音 / Piano key sound
+
+Y 键盘的「钢琴」按键音取自 Salamander Grand Piano V3。
+The "Piano" key sound in Y keyboard is made from Salamander Grand Piano V3.
+
+Author / 作者: Alexander Holm (V3 retuned by Markus Fiedler / V3 由 Markus Fiedler 重新调律)
+Source / 来源: https://archive.org/details/SalamanderGrandPianoV3
+  (SalamanderGrandPianoV3_44.1khz16bit.tar.bz2, SHA-256 fe595c7722b70860e6377f82948d1c0cfcf27ecebf500dc79534408a78a62892)
+Instrument / 乐器: Yamaha C5 grand piano
+License / 许可证: Creative Commons Attribution 3.0 Unported (CC BY 3.0)
+  https://creativecommons.org/licenses/by/3.0/
+
+Changes made by Y keyboard / Y 键盘做过的改动:
+- Only a few dozen notes, velocity layers and release recordings are used. Each note starts at the hammer strike;
+  it is either cut to a short key sound with a damper-like fade, or kept up to 3 s with a fade for keys that are held
+  (the keyboard then fades it out like a damper when the key is let go; long-press soft notes: 1.3 s with a fade).
+  只用了其中几十个音、几层力度和松键录音；每个音从琴槌碰弦起取，或者剪成一小段、加像制音器那样的短收尾，
+  或者留到 3 秒、最后淡出（按住时一直响，松手时键盘照制音器的样子收掉；长按的柔音 1.3 秒，最后淡出）。
+- The release recordings (the strings' resonance after the damper lands, and the key noise) are pitch-shifted,
+  mixed together and played softly when a key is let go. 松键录音（制音器压上去以后弦上的余响、琴键回弹的声音）变调、混在一起，松手时轻轻叠上。
+- Stereo is mixed down to mono. 立体声并成单声道。
+- Notes between the sampled ones are pitch-shifted by one semitone. 录音之间的琴键变调了一个半音。
+- For the soft tone, frequencies above 2.5 kHz are lowered by 3 dB. 柔音那一版 2.5 kHz 以上压低了 3 dB。
+- Loudness is adjusted to match the other key sounds. 响度调到和别的按键音一致。
+- The enter key plays a chord made of four of these notes. 回车是用其中四个音叠成的和弦。
+The processing is done by scripts/make-key-sounds.swift (--salamander).
+处理用的是 scripts/make-key-sounds.swift（--salamander）。
+
+This notice does not imply endorsement by the author.

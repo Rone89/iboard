@@ -11,6 +11,14 @@ extension KeyboardViewController {
   func showGlossCard(at index: Int) -> Bool {
     guard isChineseMode, inputScheme.writesChinese, !isInLocalMode, visibleEmailSuffixes.isEmpty,
           visibleCandidates.indices.contains(index), index < candidatePageSize else { return false }
+    if inputScheme == .nineKey, hasComposition || enginePrediction {
+      let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      let origin = asynchronousInputDocument ?? inputContext.documentIdentifier
+      guard let document, document == origin, !isCredentialField else {
+        discardNineKeyCompositionFromAnotherEditor(document: document)
+        return false
+      }
+    }
     openGlossCard(CandidateGlossCardTarget(
       origin: .strip(index: index),
       word: visibleCandidates[index],
@@ -50,7 +58,7 @@ extension KeyboardViewController {
     glossCardDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     if let panel {
       card.translatesAutoresizingMaskIntoConstraints = false
-      view.addSubview(card)
+      keyboardLayoutSurface.addSubview(card)
       NSLayoutConstraint.activate([
         card.topAnchor.constraint(equalTo: panel.topAnchor),
         card.bottomAnchor.constraint(equalTo: panel.bottomAnchor),
@@ -69,7 +77,7 @@ extension KeyboardViewController {
     dismissArea.accessibilityIdentifier = "glossCardDismissArea"
     dismissArea.addAction(UIAction { [weak self] _ in self?.closeGlossCard() }, for: .primaryActionTriggered)
     dismissArea.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(dismissArea)
+    keyboardLayoutSurface.addSubview(dismissArea)
     NSLayoutConstraint.activate([
       dismissArea.topAnchor.constraint(equalTo: topRow.topAnchor),
       dismissArea.bottomAnchor.constraint(equalTo: topRow.bottomAnchor),
@@ -101,7 +109,10 @@ extension KeyboardViewController {
   /// 释义或译文到了，或者候选换了一代：换上新内容。组字变了（上屏、退格、换了输入框）才关卡片；同一个组字里换代（云候选、AI 候选晚到）按文字重新找到这个候选。`panelSnapshot` 是网格刚读到的完整列表。
   func refreshGlossCard(panelSnapshot: CandidatePanelSnapshot? = nil) {
     guard let card = glossCard, var target = glossCardTarget else { return }
-    guard visiblePreedit == target.composition else {
+    guard let document = glossCardDocument,
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document,
+          !isCredentialField,
+          visiblePreedit == target.composition else {
       closeGlossCard()
       return
     }
@@ -205,16 +216,19 @@ extension KeyboardViewController {
   /// 「上屏译文」：结束组字，上屏第一目标语言的译文，不是候选原文。与长按菜单里上屏释义的做法相同。
   func commitGlossCardTranslation() {
     guard let target = glossCardTarget, let text = glossCard?.content.primaryTranslation else { return }
-    session.flushPendingCharacters()
-    guard glossCardTargetIsCurrent(target) else {
-      closeGlossCard()
-      return
+    guard let document = glossCardDocument else { closeGlossCard(); return }
+    func editorIsCurrent() -> Bool {
+      KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && !isCredentialField
     }
+    guard editorIsCurrent() else { closeGlossCard(); return }
+    session.flushPendingCharacters()
+    guard editorIsCurrent(), glossCardTargetIsCurrent(target) else { closeGlossCard(); return }
     playInputClick()
     closeKeyboardPicker()
-    insertOwnText(text, source: .local)
+    insertOwnText(text, source: .local, whileEditorIsCurrent: editorIsCurrent)
+    guard editorIsCurrent() else { return }
     render(session.cancel())
-    UIAccessibility.post(notification: .announcement, argument: "已输入 \(text)")
+    if editorIsCurrent() { UIAccessibility.post(notification: .announcement, argument: "已输入 \(text)") }
   }
 
   /// 「复制译文」：写进系统剪贴板。键盘扩展没有完全访问时 iOS 不让它写剪贴板，卡片上说明原因，不静默失败。
@@ -236,20 +250,24 @@ extension KeyboardViewController {
   func glossMenuElements(
     _ glosses: [String], isCurrent: @escaping () -> Bool
   ) -> [UIMenuElement] {
-    glosses
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-      .map { gloss in
-        UIAction(title: gloss, image: UIImage(systemName: "character.bubble")) { [weak self] _ in
-          guard let self else { return }
-          session.flushPendingCharacters()
-          guard isCurrent() else { return }
-          playInputClick()
-          insertOwnText(gloss, source: .local)
-          render(session.cancel())
-          UIAccessibility.post(notification: .announcement, argument: "已输入 \(gloss)")
+    let saved = glosses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !saved.isEmpty, let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return [] }
+    return saved.map { gloss in
+      UIAction(title: gloss, image: UIImage(systemName: "character.bubble")) { [weak self] _ in
+        guard let self else { return }
+        @MainActor func editorIsCurrent() -> Bool {
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && !isCredentialField
         }
+        guard editorIsCurrent() else { return }
+        session.flushPendingCharacters()
+        guard editorIsCurrent(), isCurrent() else { return }
+        playInputClick()
+        insertOwnText(gloss, source: .local, whileEditorIsCurrent: editorIsCurrent)
+        guard editorIsCurrent() else { return }
+        render(session.cancel())
+        if editorIsCurrent() { UIAccessibility.post(notification: .announcement, argument: "已输入 \(gloss)") }
       }
+    }
   }
 
   func glossMenuElements(at index: Int) -> [UIMenuElement] {
@@ -324,27 +342,37 @@ extension KeyboardViewController {
     let glosses = glossMenuElements(glosses(word: candidate, offline: offlineGloss, source: source,
                                             highlighted: highlighted)) { [weak self] in
       guard let self else { return false }
-      guard let snapshot = try? session.allCandidates(),
-            let current = try? CandidatePanelSnapshot.decode(snapshot),
-            current.generation == generation,
-            current.entries.contains(where: { $0.index == globalIndex && $0.text == candidate }) else {
-        return false
-      }
-      return true
+      return expandedGlossMenuCandidateIsCurrent(generation: generation, globalIndex: globalIndex, candidate: candidate)
     }
     let personal = personalWordbookElements(
       candidate: candidate,
       glosses: self.glosses(word: candidate, offline: offlineGloss, source: source, highlighted: highlighted))
-    guard !enginePrediction, session.isOnCurrentPage(generation: generation, globalIndex: globalIndex) else { return glosses + personal }
-    let management = candidateMenuElements(candidate: candidate, fixedPosition: fixedPosition) { [weak self] operation in
+    guard !enginePrediction else { return glosses + personal }
+    let onCurrentPage = session.isOnCurrentPage(generation: generation, globalIndex: globalIndex)
+    // 后页只开放两种普通话九键的词库词取首/末字，词库操作和线上请求仍限原来位置。
+    let maySelectExpandedWord = inputScheme == .nineKey && (source == 0 || source == 1)
+    guard onCurrentPage || maySelectExpandedWord else { return glosses + personal }
+    let management = onCurrentPage ? candidateMenuElements(candidate: candidate, fixedPosition: fixedPosition) { [weak self] operation in
       self?.session.editCandidate(generation: generation, globalIndex: globalIndex, action: operation)
-    }
+    } : []
     let edges = wordCharacterMenuElements(candidate: candidate, source: source) { [weak self] last in
       guard let self else { return nil }
       closeKeyboardPicker()
-      return session.selectCandidateEdge(generation: generation, globalIndex: globalIndex, last: last)
+      return onCurrentPage
+        ? session.selectCandidateEdge(generation: generation, globalIndex: globalIndex, last: last)
+        : session.selectExpandedCandidateEdge(generation: generation, globalIndex: globalIndex, last: last)
     }
     return edges + glosses + management + personal
+  }
+
+  /// 面板已保存经校验的完整快照；只复核缓存的身份与文字及实时引擎代次。
+  func expandedGlossMenuCandidateIsCurrent(generation: UInt64, globalIndex: UInt64, candidate: String) -> Bool {
+    guard candidatePanel != nil,
+          let full = candidatePanelFullSnapshot, full.generation == generation,
+          full.entries.contains(where: { $0.index == globalIndex && $0.text == candidate }) else {
+      return false
+    }
+    return session.currentCandidateGeneration() == generation
   }
 
   /// 长按菜单最后一组：「朗读」和「加入生词本」，和 Android、鸿蒙的长按菜单、桌面的候选右键菜单同一个位置。「朗读」在有能读的英文（显示着的英文释义，或候选本身是英文）、又开了完全访问时排在前面：没有完全访问时 iOS 不让键盘扩展播放自己的声音，这一项也就不出。「加入生词本」把候选和它显示着的释义（几种语言各一行）收进背单词的生词本，没有释义时没有这一项。两项都不经过 Engine，组字不变。
@@ -364,13 +392,18 @@ extension KeyboardViewController {
   ) -> [UIMenuElement] {
     let stored = session.sharedPreferences?["word_character"] as? [String: Any] ?? [:]
     let han = candidate.filter { $0.unicodeScalars.first?.properties.isUnifiedIdeograph == true }
-    guard stored["enabled"] as? Bool ?? true, han.count > 1, let first = han.first, let last = han.last else { return [] }
+    guard stored["enabled"] as? Bool ?? true, han.count > 1, let first = han.first, let last = han.last,
+          let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return [] }
     func action(_ title: String, _ character: Character, last: Bool) -> UIAction {
       UIAction(title: "\(title)「\(chineseOutput(String(character), source: source))」", image: UIImage(systemName: last ? "text.insert" : "text.append")) { [weak self] _ in
-        guard let self, let result = select(last) else { return }
+        guard let self else { return }
+        @MainActor func editorIsCurrent() -> Bool {
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && !isCredentialField
+        }
+        guard editorIsCurrent(), let result = select(last), editorIsCurrent() else { return }
         playInputClick()
-        render(result)
-        if !result.isHandled { showDiagnostic("当前候选不支持以词定字") }
+        render(result, whileEditorIsCurrent: editorIsCurrent)
+        if editorIsCurrent(), !result.isHandled { showDiagnostic("当前候选不支持以词定字") }
       }
     }
     return [UIMenu(title: "以词定字", options: .displayInline, children: [
@@ -448,6 +481,7 @@ extension KeyboardViewController {
     configuration.background.cornerRadius = currentKeyCornerRadius
     let button = KeyboardKeyButton(configuration: configuration)
     button.isFunctionKey = true
+    button.pressSoundClass = .function
     if let action {
       button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
     }
@@ -494,6 +528,9 @@ extension KeyboardViewController {
     configuration.titleTextAttributesTransformer = Self.keyLabelTransformer
     let button = KeyboardKeyButton(configuration: configuration, primaryAction: primaryAction)
     button.isFunctionKey = function
+    if function {
+      button.pressSoundClass = .function
+    }
     button.accessibilityLabel = accessibilityLabel
     decorateKey(button)
     // 只挂在造按键的这两处，不放进 `decorateKey`：换皮肤时 `applyKeyboardSkin` 会对所有带底色的按钮再调一次 `decorateKey`，候选词块、面板按钮也在其中，它们不该按下就振。
@@ -690,6 +727,7 @@ extension KeyboardViewController {
 
   /// 九键「iOS 原生」视图在皮肤指定行距时优先跟随皮肤，否则在手机竖屏且用户未改排距默认值时采用实测原生 7 pt 行距。
   var effectiveIOSNativeNineKeyRowSpacing: CGFloat {
+    if validationCompactNineKeyHeight != nil { return 3 }
     if let override = activeSkin.design?.rowSpacing {
       return CGFloat(override)
     }
@@ -823,10 +861,36 @@ extension KeyboardViewController {
     return sharedKeyboardHeightAdjustment
   }
 
+  // Only the native portrait nine-key layout (including its 123 layer) has
+  // been budgeted for this experimental height.
+  var canUseValidationCompactNineKey: Bool {
+    iosNativeNineKeyHeightActive && keyboardFrame.bottomLift <= 0.5 && shownTopRowHeight <= 82
+  }
+
+  var validationCompactNineKeyHeight: CGFloat? {
+    let enabled = compactNineKeyForTesting
+      ?? (ValidationCompactNineKey.available && ValidationCompactNineKey.enabled)
+    return enabled && canUseValidationCompactNineKey ? ValidationCompactNineKey.height : nil
+  }
+
+  var validationCompactNineKeyTool: KeyboardTool? {
+    guard ValidationCompactNineKey.available else { return nil }
+    return KeyboardTool(id: "validationCompactNineKey", title: "紧凑九键", face: .icon(.keyboardHeight),
+                        isToggle: true, selected: ValidationCompactNineKey.enabled,
+                        enabled: canUseValidationCompactNineKey || ValidationCompactNineKey.enabled) { [weak self] in
+      guard let self else { return }
+      ValidationCompactNineKey.enabled.toggle()
+      closeKeyboardPicker(animateCandidatePanel: false)
+      applyLayoutPreferences()
+      updatePreferredKeyboardHeight()
+    }
+  }
+
   /// 计算键盘根视图的目标高度（扣除当前设备形态的上下内边距），确保多余宿主高度不会把按钮撑大。
   func expectedKeyboardRootHeight(for visiblePreferred: CGFloat) -> CGFloat {
     let padding = currentKeyboardPadding
-    return max(120, visiblePreferred + effectiveKeyboardHeightAdjustment - padding.top - padding.bottom)
+    let effective = validationCompactNineKeyHeight ?? (visiblePreferred + effectiveKeyboardHeightAdjustment)
+    return max(120, effective - padding.top - padding.bottom)
   }
 
   /// 键盘视图的高度：键盘本身（默认高度加用户的高度调整），再加键盘调整的底部抬高与兜底 `heightNudge`，
@@ -835,18 +899,24 @@ extension KeyboardViewController {
     let visiblePreferred = preferredKeyboardHeight
     let expectedRootHeight = expectedKeyboardRootHeight(for: visiblePreferred)
     let nudge = topBandCoordinator?.heightGuard.heightNudge ?? 0
-    let adjustedHeight = visiblePreferred + effectiveKeyboardHeightAdjustment + keyboardFrame.bottomLift + nudge
+    let adjustedHeight = validationCompactNineKeyHeight
+      ?? (visiblePreferred + effectiveKeyboardHeightAdjustment + keyboardFrame.bottomLift + nudge)
     if keyboardHeightConstraint?.constant != adjustedHeight { keyboardHeightConstraint?.constant = adjustedHeight }
     if let maxRootHeight = keyboardRootMaxHeightConstraint, abs(maxRootHeight.constant - expectedRootHeight) > 0.01 {
       maxRootHeight.constant = expectedRootHeight
     }
-    if let rootInputView = viewIfLoaded as? KeyboardInputView {
+    if let shell = viewIfLoaded as? ValidationKeyboardSizingShell {
+      (keyboardLayoutSurface as? KeyboardInputView)?.targetKeyboardHeight = adjustedHeight
+      shell.updateHeight(adjustedHeight)
+    } else if let rootInputView = viewIfLoaded as? KeyboardInputView {
       rootInputView.targetKeyboardHeight = adjustedHeight
     }
-    let targetPreferredSize = CGSize(width: 0, height: adjustedHeight)
-    if abs(preferredContentSize.height - targetPreferredSize.height) > 0.01
-      || abs(preferredContentSize.width - targetPreferredSize.width) > 0.01 {
-      preferredContentSize = targetPreferredSize
+    if topBandCoordinator?.useIntrinsicHeightOnly != true {
+      let targetPreferredSize = CGSize(width: 0, height: adjustedHeight)
+      if abs(preferredContentSize.height - targetPreferredSize.height) > 0.01
+        || abs(preferredContentSize.width - targetPreferredSize.width) > 0.01 {
+        preferredContentSize = targetPreferredSize
+      }
     }
     let uncompensatedHeight = preferredKeyboardHeight(forHostTopPadding: 0)
     let topCut = max(0, uncompensatedHeight - visiblePreferred)
@@ -883,6 +953,14 @@ extension KeyboardViewController {
     }
     coordinator.currentHostTopPadding = { [weak self] in
       self?.measuredHostTopPadding ?? 0
+    }
+    coordinator.validationPaddingSample = { [weak self] in
+      guard let self else { return nil }
+      let padding = self.hostTopPaddingSample
+      return (padding.value, padding.source, self.skinBackdropTopConstraint.map { -$0.constant })
+    }
+    coordinator.allowsValidationHeightTrace = { [weak self] in
+      self?.privacyGate.allows(.diagnosticLog) == true
     }
     coordinator.currentRequestedHeight = { [weak self] in
       self?.keyboardHeightConstraint?.constant ?? 0
@@ -1117,11 +1195,41 @@ extension KeyboardViewController {
     installPanel(panel)
   }
 
+  private var canOfferReconversion: Bool {
+    !hasComposition && !isInLocalMode && !isCredentialField && visibleEmailSuffixes.isEmpty
+      && nineKeyQuickSymbols.isEmpty && activeGlideLivePreview == nil
+  }
+
+  private func clearReconversionCandidates() {
+    guard reconversionTarget != nil else { return }
+    reconversionTarget = nil
+    updateCandidateStrip(preedit: "", candidates: [])
+  }
+
+  func reconversionSelectionIsCurrent(_ original: String, document: UUID) -> Bool {
+    let proxy = textDocumentProxy
+    guard !isCredentialField,
+          KeyboardHostContext.documentIdentifier(for: proxy) == document,
+          proxy.selectedText == original else { return false }
+    // The proxy can change editors while UIKit is answering the selected-text read.
+    return KeyboardHostContext.documentIdentifier(for: proxy) == document && !isCredentialField
+  }
+
+  func discardReconversionAfterEditorChange(document: UUID?) {
+    guard let target = reconversionTarget,
+          document != target.document || isCredentialField else { return }
+    clearReconversionCandidates()
+  }
+
   /// 空闲态回点重选：英文模式光标回到单词末尾时自动刷新纠错/补全；中文模式框选 1–4 字汉字时通过只读同音预览提供就地替换候选。
-  func refreshReconversionCandidates() {
-    guard !hasComposition, !isInLocalMode, !isCredentialField,
-          visibleEmailSuffixes.isEmpty, nineKeyQuickSymbols.isEmpty else {
-      reconversionTarget = nil
+  func refreshReconversionCandidates(
+    preview: (Data, Int, @escaping @MainActor (MetasequoiaGlidePreview?) -> Void) -> Void
+  ) {
+    // 选区撤销时第一份结果可能还没回来，不能等已有可见候选才让旧查询失效。
+    reconversionGeneration &+= 1
+    let generation = reconversionGeneration
+    guard canOfferReconversion else {
+      clearReconversionCandidates()
       return
     }
     if !isChineseMode {
@@ -1135,8 +1243,19 @@ extension KeyboardViewController {
       reconversionTarget = nil
       return
     }
-    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
-    guard let selected = ReconversionPolicy.selectedHanziToReconvert(textDocumentProxy.selectedText),
+    guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else {
+      clearReconversionCandidates()
+      return
+    }
+    let selection = ReconversionPolicy.selectedHanziToReconvert(textDocumentProxy.selectedText)
+    guard document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy), !isCredentialField else {
+      clearReconversionCandidates()
+      return
+    }
+    if let target = reconversionTarget, target.original != selection || target.document != document {
+      clearReconversionCandidates()
+    }
+    guard let selected = selection,
           let pinyin = ReconversionPolicy.mandarinPinyin(for: selected),
           let request = GlideTyping.request(
             frames: ReconversionPolicy.synthetic26Frames,
@@ -1147,28 +1266,24 @@ extension KeyboardViewController {
             landscape: isLandscape,
             posture: currentTouchPosture
           ) else {
-      if reconversionTarget != nil {
-        reconversionTarget = nil
-        reconversionGeneration &+= 1
-        updateCandidateStrip(preedit: "", candidates: [])
-      }
+      clearReconversionCandidates()
       return
     }
-    reconversionGeneration &+= 1
-    let generation = reconversionGeneration
-    session.previewGlideAsync(request, maxCandidates: 9) { [weak self] preview in
+    let revision = candidateRevision
+    let scheme = inputScheme
+    preview(request, 9) { [weak self] preview in
       guard let self,
             generation == self.reconversionGeneration,
-            !self.hasComposition,
-            self.isChineseMode,
-            document == KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy),
-            self.textDocumentProxy.selectedText == selected else { return }
+            revision == self.candidateRevision,
+            self.isPresented, self.isChineseMode, self.inputScheme == scheme,
+            self.canOfferReconversion,
+            self.reconversionSelectionIsCurrent(selected, document: document) else { return }
       let alternatives = ReconversionPolicy.filterHomophones(
         candidates: preview?.candidates ?? [],
         original: selected
       )
       guard !alternatives.isEmpty else {
-        self.reconversionTarget = nil
+        self.clearReconversionCandidates()
         return
       }
       self.reconversionTarget = (original: selected, document: document)
@@ -1177,20 +1292,24 @@ extension KeyboardViewController {
   }
 
   /// 打开原生文本编辑面板（方向键、行首/行尾、粘贴、退格与撤销删除）。
-  func showTextEditPanel() {
+  func showTextEditPanel(readPasteboardText: @escaping () -> String? = { UIPasteboard.general.string }) {
     closeKeyboardService()
     closeKeyboardPicker()
     let panel = KeyboardTextEditPanelView(
       skin: KeyboardTheme.current,
-      canUndoDelete: undoDeleteRecord != nil
+      canUndoDelete: undoDeleteRecord != nil,
+      repeatDocumentIdentifier: { [weak self] in
+        guard let self, !isCredentialField else { return nil }
+        return KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      }
     ) { [weak self] action in
-      self?.handleTextEditAction(action)
+      self?.handleTextEditAction(action, readPasteboardText: readPasteboardText)
     }
     textEditPanel = panel
     installPanel(panel)
   }
 
-  func handleTextEditAction(_ action: KeyboardTextEditPanelView.Action) {
+  private func handleTextEditAction(_ action: KeyboardTextEditPanelView.Action, readPasteboardText: () -> String?) {
     playInputClick()
     switch action {
     case .moveLeft:
@@ -1202,20 +1321,20 @@ extension KeyboardViewController {
     case .moveDown:
       moveCursorVertically(byLines: 1)
     case .lineStart:
-      let offset = TextCursorEditingPolicy.lineStartOffset(
-        beforeCursor: textDocumentProxy.documentContextBeforeInput ?? "")
-      moveCursor(by: offset)
+      moveCursorAlongLine(.start)
     case .lineEnd:
-      let offset = TextCursorEditingPolicy.lineEndOffset(
-        afterCursor: textDocumentProxy.documentContextAfterInput ?? "")
-      moveCursor(by: offset)
+      moveCursorAlongLine(.end)
     case .backspace:
       handleBackspace()
       textEditPanel?.updateUndoAvailable(undoDeleteRecord != nil)
     case .paste:
-      if let text = UIPasteboard.general.string, !text.isEmpty {
-        insertDirectText(text)
+      guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return }
+      let credential = isCredentialField
+      func editorIsCurrent() -> Bool {
+        KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && isCredentialField == credential
       }
+      guard let text = readPasteboardText(), !text.isEmpty, editorIsCurrent() else { return }
+      insertDirectText(text, whileEditorIsCurrent: editorIsCurrent)
     case .undoDelete:
       performUndoDelete()
       textEditPanel?.updateUndoAvailable(undoDeleteRecord != nil)
@@ -1224,17 +1343,32 @@ extension KeyboardViewController {
     }
   }
 
+  private func localPickerEditorGuard() -> (@MainActor @Sendable () -> Bool)? {
+    let requiresDocument = inputScheme == .nineKey && isChineseMode && !isInLocalMode
+    // The symbol layer hides letter rows without changing the underlying input mode.
+    let bindsLetterEditor = formFactor == .phone && usesPhoneLetterBaseLayout
+    guard requiresDocument || bindsLetterEditor else { return nil }
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let credential = isCredentialField
+    return { [weak self] in
+      guard let self, !requiresDocument || document != nil else { return false }
+      return KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && isCredentialField == credential
+    }
+  }
+
   /// 常用语：已存储的短语，每次打开面板时在主线程之外读取，再显示在键区。点一条会在已组的内容之后发出它；「添加常用语」打开 app 的常用语页面，因为键盘只列出已存储的内容。
-  func showPhrasesPanel() {
+  func showPhrasesPanel(readPhrases: @escaping @Sendable () throws -> [CommonPhrasesBridge.Phrase] = { try CommonPhrasesBridge.load() }) {
     closeKeyboardService()
     closeKeyboardPicker()
     let request = UUID()
     phrasesRequest = request
+    let editorIsCurrent = localPickerEditorGuard()
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let loaded = Result { try CommonPhrasesBridge.load() }
+      let loaded = Result { try readPhrases() }
       DispatchQueue.main.async { [weak self] in
         guard let self, phrasesRequest == request else { return }
         phrasesRequest = nil
+        guard editorIsCurrent?() != false else { return }
         presentPhrases(loaded)
       }
     }
@@ -1247,14 +1381,36 @@ extension KeyboardViewController {
       failed = true
       DiagnosticLog.shared.write("common_phrases_failed \(error)")
     }
+    let editorIsCurrent = localPickerEditorGuard()
+    weak var openedPanel: KeyboardPhrasesView?
+    func panelIsCurrent(_ keyboard: KeyboardViewController) -> Bool {
+      guard let openedPanel else { return false }
+      return keyboard.phrasesPanel === openedPanel
+    }
+    func mayEdit(_ keyboard: KeyboardViewController) -> Bool {
+      panelIsCurrent(keyboard) && editorIsCurrent?() != false
+    }
     let panel = KeyboardPhrasesView(phrases: phrases, skin: KeyboardTheme.current, loadFailed: failed,
       onInsert: { [weak self] text in
         guard let self else { return }
-        render(session.finishComposition())
-        insertOwnText(text)
-        closeKeyboardPicker()
+        @MainActor func stopIfStale() -> Bool {
+          guard !mayEdit(self) else { return false }
+          if panelIsCurrent(self) {
+            discardStaleNineKeyCompositionAtControlBoundary()
+            closeKeyboardPicker()
+          }
+          return true
+        }
+        if stopIfStale() { return }
+        discardStaleNineKeyCompositionAtControlBoundary()
+        if stopIfStale() { return }
+        render(session.finishComposition(), whileEditorIsCurrent: { mayEdit(self) })
+        if stopIfStale() { return }
+        insertOwnText(text, whileEditorIsCurrent: { mayEdit(self) })
+        if panelIsCurrent(self) { closeKeyboardPicker() }
       },
       onAddPhrase: { [weak self] in self?.openApp(KeyboardAppLauncher.phrasesURL) })
+    openedPanel = panel
     phrasesPanel = panel
     installPanel(panel)
   }
@@ -1271,7 +1427,7 @@ extension KeyboardViewController {
     keyboardRootMaxHeightConstraint?.isActive = false
     panel.accessibilityViewIsModal = false
     panel.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(panel)
+    keyboardLayoutSurface.addSubview(panel)
     NSLayoutConstraint.activate([
       panel.topAnchor.constraint(equalTo: topRow.bottomAnchor),
       panel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -phoneLetterVerticalInset),
@@ -1419,12 +1575,12 @@ extension KeyboardViewController {
     guard adjustOverlay == nil else { return }
     let overlay = KeyboardAdjustOverlay()
     overlay.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(overlay)
+    keyboardLayoutSurface.addSubview(overlay)
     NSLayoutConstraint.activate([
-      overlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      overlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      overlay.topAnchor.constraint(equalTo: view.topAnchor),
-      overlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      overlay.leadingAnchor.constraint(equalTo: keyboardLayoutSurface.leadingAnchor),
+      overlay.trailingAnchor.constraint(equalTo: keyboardLayoutSurface.trailingAnchor),
+      overlay.topAnchor.constraint(equalTo: keyboardLayoutSurface.topAnchor),
+      overlay.bottomAnchor.constraint(equalTo: keyboardLayoutSurface.bottomAnchor),
     ])
     overlay.onDrag = { [weak self] part, phase, dx, rise in self?.dragKeyboardAdjust(part, phase: phase, dx: dx, rise: rise) }
     overlay.onStep = { [weak self] part, increment in self?.changeKeyboardAdjust { $0.step(part, increment: increment) } }
@@ -1549,28 +1705,60 @@ extension KeyboardViewController {
   }
 
   func showEmojiPicker() {
+    discardStaleNineKeyCompositionAtControlBoundary()
+    let editorIsCurrent = hasComposition ? nineKeyCandidateEditorGuard() : nil
+    func discardIfEditorChanged() -> Bool {
+      guard editorIsCurrent?() == false else { return false }
+      discardNineKeyCompositionFromAnotherEditor(document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      return true
+    }
     closeKeyboardService()
     closeKeyboardPicker()
     guard let resources = session.candidateGlossResources(), !resources.isEmpty else {
       showDiagnostic("表情目录尚未就绪")
       return
     }
-    // Browsing is a separate input surface. Finish any pinyin first so selecting an Emoji cannot
-    // reorder it ahead of text that was already composed.
-    render(session.finishComposition())
+    // Keep pending pinyin ahead of Emoji only while it still belongs to this editor.
+    if discardIfEditorChanged() { return }
+    render(session.finishComposition(), whileEditorIsCurrent: editorIsCurrent)
+    if discardIfEditorChanged() { return }
+    let protectsPanelEditor = inputScheme == .nineKey && isChineseMode && !isInLocalMode
+    let pickerEditorIsCurrent = localPickerEditorGuard()
+    weak var openedPicker: KeyboardEmojiPickerView?
+    func isCurrent(_ keyboard: KeyboardViewController) -> Bool {
+      guard let openedPicker else { return false }
+      return keyboard.emojiPicker === openedPicker
+    }
+    func mayEdit(_ keyboard: KeyboardViewController) -> Bool {
+      isCurrent(keyboard) && pickerEditorIsCurrent?() != false
+    }
+    func closeIfCurrent(_ keyboard: KeyboardViewController) {
+      if isCurrent(keyboard) { keyboard.closeKeyboardPicker() }
+    }
     let picker = KeyboardEmojiPickerView(
       resources: resources,
       showsHeader: false,
-      onInsert: { [weak self] emoji in self?.insertOwnText(emoji, source: .local) },
-      onDelete: { [weak self] in
-        self?.countKeyPress(TypingKeyID.backspace)
-        self?.deleteOwnBackward()
+      onInsert: { [weak self] emoji in
+        guard let self else { return }
+        guard mayEdit(self) else { closeIfCurrent(self); return }
+        insertOwnText(emoji, source: .local, whileEditorIsCurrent: { mayEdit(self) })
+        if !mayEdit(self) { closeIfCurrent(self) }
       },
-      onClose: { [weak self] in self?.closeKeyboardPicker() },
-      onABC: { [weak self] in self?.closeKeyboardPicker() },
+      onDelete: { [weak self] in
+        guard let self else { return }
+        guard mayEdit(self) else { closeIfCurrent(self); return }
+        countKeyPress(TypingKeyID.backspace)
+        deleteOwnBackward()
+      },
+      onClose: { [weak self] in if let self { closeIfCurrent(self) } },
+      mayRecordRecent: { [weak self] in
+        guard let self, mayEdit(self) else { return false }
+        return !protectsPanelEditor || !isCredentialField
+      },
       // iBoard 不挂载水杉娘贴纸包，打开表情面板直接展示原生 Emoji 与颜文字分类。
       onSticker: nil,
       pluginKaomoji: [])
+    openedPicker = picker
     applyEmojiPickerAppearance(picker)
     emojiPicker = picker
     installPanel(picker)
@@ -1638,27 +1826,56 @@ extension KeyboardViewController {
   /// Replace the keyboard with the categorized symbol surface, finishing any active composition
   /// before direct local insertion can occur.
   func showSymbolPanel() {
+    discardStaleNineKeyCompositionAtControlBoundary()
+    let panelEditorIsCurrent = localPickerEditorGuard()
+    let editorIsCurrent = hasComposition ? nineKeyCandidateEditorGuard() : nil
+    func discardIfEditorChanged() -> Bool {
+      guard editorIsCurrent?() == false else { return false }
+      discardNineKeyCompositionFromAnotherEditor(document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      return true
+    }
     closeKeyboardService()
     closeKeyboardPicker()
     playInputClick()
-    render(session.finishComposition())
+    if discardIfEditorChanged() { return }
+    render(session.finishComposition(), whileEditorIsCurrent: editorIsCurrent)
+    if discardIfEditorChanged() { return }
     // Without staged resources the phone categories still work; only the Engine catalog's categories are missing.
     let plugins = pluginsDirectory
     let catalog = session.candidateGlossResources().flatMap {
       $0.isEmpty ? nil : KeyboardSymbolPanelView.Catalog.engine(resources: $0, plugins: plugins)
     }
+    weak var openedPanel: KeyboardSymbolPanelView?
+    func panelIsCurrent(_ keyboard: KeyboardViewController) -> Bool {
+      guard let openedPanel else { return false }
+      return keyboard.symbolPanel === openedPanel
+    }
+    func mayEdit(_ keyboard: KeyboardViewController) -> Bool {
+      panelIsCurrent(keyboard) && panelEditorIsCurrent?() != false
+    }
+    func closeIfCurrent(_ keyboard: KeyboardViewController) {
+      if panelIsCurrent(keyboard) { keyboard.closeKeyboardPicker() }
+    }
     let panel = KeyboardSymbolPanelView(catalog: catalog, recents: KeyboardSymbolRecents.stored, onInsert: { [weak self] symbol in
-      self?.countKeyPress(TypingKeyID.character(symbol))
-      self?.playInputClick()
-      self?.insertOwnText(symbol, source: .local)
-      KeyboardSymbolRecents.record(symbol)
+      guard let self else { return }
+      guard mayEdit(self) else { closeIfCurrent(self); return }
+      countKeyPress(TypingKeyID.character(symbol))
+      playInputClick()
+      insertOwnText(symbol, source: .local, whileEditorIsCurrent: { mayEdit(self) })
+      guard mayEdit(self) else { closeIfCurrent(self); return }
+      if !isCredentialField { KeyboardSymbolRecents.record(symbol) }
     }, onDelete: { [weak self] in
-      self?.countKeyPress(TypingKeyID.backspace)
-      self?.deleteOwnBackward()
-    }, onClose: { [weak self] in self?.closeKeyboardPicker() })
+      guard let self else { return }
+      guard mayEdit(self) else { closeIfCurrent(self); return }
+      countKeyPress(TypingKeyID.backspace)
+      deleteOwnBackward()
+    }, onClose: { [weak self] in
+      if let self { closeIfCurrent(self) }
+    })
+    openedPanel = panel
     panel.accessibilityViewIsModal = true
     panel.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(panel)
+    keyboardLayoutSurface.addSubview(panel)
     NSLayoutConstraint.activate([
       panel.leadingAnchor.constraint(equalTo: keyboardFrameGuide.leadingAnchor),
       panel.trailingAnchor.constraint(equalTo: keyboardFrameGuide.trailingAnchor),
@@ -1867,7 +2084,7 @@ extension KeyboardViewController {
       hint.textColor = skin.accent
       corner.textColor = skin.secondary
     }
-    view.tintColor = skin.accent
+    keyboardLayoutSurface.tintColor = skin.accent
     applyCandidateAppearance()
   }
 
@@ -1875,7 +2092,7 @@ extension KeyboardViewController {
   func recolorKeys(_ skin: KeyboardTheme, recolorTree: Bool = true) {
     let lokeyVisual = usesLokeyKeycapStyle
     // 把背景交给系统底板时不是完全透明，而是铺一层几乎看不出的 `nativeBackgroundFill`，按键之间的空白也带内容（#10173）。只铺这一层不够：#7682 里背后不透明的根视图没让透明按钮收到触摸，所以面板、网格、格子和候选栏各自也铺一层，见 `nativeBackgroundFill`。
-    view.backgroundColor = skin.drawsNativeBackground ? .clear : skin.background
+    keyboardLayoutSurface.backgroundColor = skin.drawsNativeBackground ? .clear : skin.background
     skinBackdrop.skin = skin
     // 只在这里改，不改 KeyboardSkinBackgroundView：App 里的皮肤预览背后没有系统底板。底板关了交互，它这一层对系统命中是否有用不确定，铺上只是多一层保险，也是键盘自己的底色。
     if skin.drawsNativeBackground { skinBackdrop.backgroundColor = skin.nativeBackgroundFill }
@@ -1912,7 +2129,7 @@ extension KeyboardViewController {
         if let label = node as? UILabel, label.accessibilityIdentifier == "keyNumberHint" { label.textColor = skin.secondary }
         node.subviews.forEach { recolor($0) }
       }
-      recolor(view)
+      recolor(keyboardLayoutSurface)
     } else {
       compositionContainer?.backgroundColor = currentStripBackground(skin)
       nineKeySidebarView?.backgroundColor = skin.opaqueKeyBackground.withAlphaComponent(0.6)

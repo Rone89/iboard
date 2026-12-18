@@ -89,10 +89,12 @@ def check_lock(lock: dict) -> None:
                 raise SystemExit(f"{artifact['name']}: refusing a non-HTTPS source")
 
 
-def install(out: Path) -> Path:
+def install(out: Path, *, small_only: bool = False) -> Path:
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
     check_lock(lock)
     for model in lock["models"]:
+        if small_only and model["directory"] != "rerank-model-small":
+            continue
         directory = out / model["directory"]
         directory.mkdir(parents=True, exist_ok=True)
         for stray in directory.iterdir():
@@ -111,8 +113,9 @@ def install(out: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--small-only", action="store_true", help="仅准备紧凑版模型，其他目录保持原样")
     arguments = parser.parse_args()
-    print(install(arguments.out.resolve()))
+    print(install(arguments.out.resolve(), small_only=arguments.small_only))
 
 
 if __name__ == "__main__":

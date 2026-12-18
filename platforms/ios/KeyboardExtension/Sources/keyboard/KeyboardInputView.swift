@@ -45,3 +45,72 @@ final class KeyboardInputView: UIView, UIInputViewAudioFeedback {
     return fitted
   }
 }
+
+/// 验收包只把测量值交给 UIKit，不让它向按键树做约束拟合（#10944）。
+final class ValidationKeyboardSizingShell: UIInputView, UIInputViewAudioFeedback {
+  var enableInputClicksWhenVisible: Bool { KeyboardFeedbackPreference.soundEnabled }
+  private(set) var fittingRequests = 0
+  private(set) var targetKeyboardHeight: CGFloat = 0
+  private weak var mountedContent: KeyboardInputView?
+
+  func mount(_ content: KeyboardInputView) {
+    mountedContent = content
+    if content.superview !== self {
+      content.translatesAutoresizingMaskIntoConstraints = true
+      // 不用 flexibleHeight：过渡期间系统可先给占位尺寸，交给下面的有效布局再更新。
+      content.autoresizingMask = []
+      addSubview(content)
+    }
+    syncContentFrame()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    syncContentFrame()
+  }
+
+  private func syncContentFrame() {
+    guard let content = mountedContent, content.superview === self else { return }
+    let screenHeight = (window?.windowScene?.screen ?? UIScreen.main).bounds.height
+    let size = bounds.size
+    // 全屏和零高都不是键盘的有效布局。保留上次的矩形，下一次正常布局再跟随宽高变化。
+    guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+          size.height < screenHeight - 1 else { return }
+    if content.frame != bounds { content.frame = bounds }
+  }
+
+  func updateHeight(_ height: CGFloat) {
+    guard height.isFinite, height > 0, abs(height - targetKeyboardHeight) > 0.01 else { return }
+    targetKeyboardHeight = height
+    invalidateIntrinsicContentSize()
+  }
+
+  override var intrinsicContentSize: CGSize {
+    CGSize(width: UIView.noIntrinsicMetric, height: targetKeyboardHeight)
+  }
+
+  override func systemLayoutSizeFitting(_ targetSize: CGSize) -> CGSize {
+    fittingRequests &+= 1
+    return CGSize(width: targetSize.width > 0 ? targetSize.width : bounds.width, height: targetKeyboardHeight)
+  }
+
+  override func systemLayoutSizeFitting(
+    _ targetSize: CGSize, withHorizontalFittingPriority horizontal: UILayoutPriority,
+    verticalFittingPriority vertical: UILayoutPriority
+  ) -> CGSize {
+    fittingRequests &+= 1
+    return CGSize(width: horizontal == .required ? targetSize.width : bounds.width, height: targetKeyboardHeight)
+  }
+}
+
+/// Local to the validation keyboard. The extension owns the switch so it does
+/// not depend on app-group access or Full Access.
+enum ValidationCompactNineKey {
+  static let available = Bundle.main.bundleIdentifier == "com.rayc.corvid.validation.keyboard"
+  static let preferenceKey = "validation.compactNineKey"
+  static var enabled: Bool {
+    get { UserDefaults.standard.bool(forKey: preferenceKey) }
+    set { UserDefaults.standard.set(newValue, forKey: preferenceKey) }
+  }
+  static let height: CGFloat = 224
+}

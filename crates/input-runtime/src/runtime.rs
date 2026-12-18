@@ -40,6 +40,8 @@ pub enum Action {
     /// for hosts that explicitly requested [`Runtime::all_candidates`].
     SelectAnyCandidate(CandidateId),
     SelectEdge(CandidateId, CandidateEdge),
+    /// Select one Han from an entry of the explicitly opened complete candidate list.
+    SelectAnyEdge(CandidateId, CandidateEdge),
     PinCandidate(CandidateId),
     RemoveCandidate(CandidateId),
     FixCandidatePosition(CandidateId, u8),
@@ -3397,11 +3399,33 @@ impl<E: InputEngine> Runtime<E> {
             {
                 return false;
             }
+            // 在原生九键单字筛选里，句首可以让位给已打完的另一字（如「吗」→「妈」），
+            // 但不能让「口」这样需要再按一键的补全越过已完整输入的 lo。锁定、分词与其他键面照旧。
+            let typed = snapshot.preedit.len();
+            let canonical = &snapshot.nine_key_candidate_canonical_pinyins;
+            let fully_typed = |index: usize| {
+                canonical[index]
+                    .bytes()
+                    .filter(u8::is_ascii_lowercase)
+                    .count()
+                    == typed
+            };
+            let require_exact = snapshot.nine_key_single_character
+                && snapshot.key_grid == Some(KeyGrid::NineKey)
+                && typed >= 2
+                && snapshot
+                    .preedit
+                    .bytes()
+                    .all(|digit| matches!(digit, b'2'..=b'9'))
+                && canonical.len() == count
+                && self.engine.nine_key_prefers_exact_readings()
+                && fully_typed(0);
             opening_particle_pick(
                 self.reranker.as_deref_mut(),
                 &self.ai_context,
                 snapshot.scheme,
                 &order_rows(snapshot),
+                |index| !require_exact || fully_typed(index),
             )
         };
         promote.is_some_and(|promote| self.promote_row(promote))
@@ -4013,7 +4037,7 @@ impl<E: InputEngine> Runtime<E> {
         // 横排候选里，首选上左右键编辑输入串（→ 到末尾为止），其余候选上左右键移动候选（偏好 `navigation.left_right`）；竖排时左右键只编辑。
         let action = self.caret_edge_candidate_shortcut(action);
         let action = self.home_key_action(action);
-        if let Action::SelectAnyCandidate(id) = &action {
+        if let Action::SelectAnyCandidate(id) | Action::SelectAnyEdge(id, _) = &action {
             if id.session != self.session
                 || id.generation != self.generation
                 || id.index >= self.visible_len()
@@ -4112,6 +4136,7 @@ impl<E: InputEngine> Runtime<E> {
                 | Action::Select(_)
                 | Action::SelectAnyCandidate(_)
                 | Action::SelectEdge(..)
+                | Action::SelectAnyEdge(..)
                 | Action::SelectHighlighted
                 | Action::Command(Command::CommitCandidate)
         );
@@ -4186,6 +4211,7 @@ impl<E: InputEngine> Runtime<E> {
         let slash_from = self.jianpin_slash_from(&action);
         let slash_undo =
             matches!(action, Action::Command(Command::Backspace)) && self.jianpin_slash_escapes();
+        let mut restored_glide_page = false;
         let result = match action {
             Action::ResetCache => {
                 self.engine.reset_cache()?;
@@ -4390,7 +4416,14 @@ impl<E: InputEngine> Runtime<E> {
                 );
                 self.engine.command(command)
             }
-            Action::SegmentBackspace => self.engine.segment_command(SegmentCommand::Backspace),
+            Action::SegmentBackspace => {
+                self.engine
+                    .segment_backspace_with_order()
+                    .map(|(result, restored)| {
+                        restored_glide_page = restored;
+                        result
+                    })
+            }
             Action::SegmentMoveLeft => self.engine.segment_command(SegmentCommand::MoveLeft),
             Action::SegmentMoveRight => self.engine.segment_command(SegmentCommand::MoveRight),
             Action::Select(id) => {
@@ -4403,6 +4436,7 @@ impl<E: InputEngine> Runtime<E> {
             }
             // 插件插入的行不是词库里的词：以词定字、置顶、删除、固定位置对它什么都不做。
             Action::SelectEdge(id, _)
+            | Action::SelectAnyEdge(id, _)
             | Action::PinCandidate(id)
             | Action::RemoveCandidate(id)
             | Action::FixCandidatePosition(id, _)
@@ -4411,7 +4445,7 @@ impl<E: InputEngine> Runtime<E> {
             {
                 Ok(empty_result(true))
             }
-            Action::SelectEdge(id, edge) => {
+            Action::SelectEdge(id, edge) | Action::SelectAnyEdge(id, edge) => {
                 pick = Some((SelectionHow::Edge, id.index));
                 self.engine.select_edge(self.engine_index(id.index), edge)
             }
@@ -4481,7 +4515,7 @@ impl<E: InputEngine> Runtime<E> {
                     seat,
                     result,
                     match action {
-                        Action::SelectEdge(_, edge) => Some(edge),
+                        Action::SelectEdge(_, edge) | Action::SelectAnyEdge(_, edge) => Some(edge),
                         _ => None,
                     },
                 );
@@ -4511,7 +4545,8 @@ impl<E: InputEngine> Runtime<E> {
         let commit_context = needs_commit_context.then(|| self.output_context());
         // 滑行引擎内部已携带几何护栏调用共享 `SentenceScorer` 完成终审，刷新视图时不再跑无几何信息的二次 `rerank(true)`，
         // 既避免多笔/复合滑行重复推理，也防止无几何盲排翻掉几何匹配的滑行首位。
-        let allow_rerank = !matches!(action, Action::Glide { .. });
+        // 精确恢复原页与滑行使用同样的展示顺序，兜底重算与普通退格保持原来的做法。
+        let allow_rerank = !matches!(action, Action::Glide { .. }) && !restored_glide_page;
         let refresh = self.refresh_with_rerank(allow_rerank);
         self.settle_jianpin_slash(slash_from, slash_undo);
         let mut result = result?;

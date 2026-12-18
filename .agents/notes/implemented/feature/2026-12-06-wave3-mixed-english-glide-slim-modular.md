@@ -99,3 +99,11 @@ Status: implemented
 - **iOS 模拟器与真机实测**：
   - 模拟器（`iPhone 18 Pro Max`）：`MSIMEKeyboardTests` 5 组核心测试套件 44/44 全绿通过（`DynamicKeyHitboxAndEnglishUndoTests`、`SmartPasteCursorReconversionTests`、`PanguSpacingPolicyTests`、`EnglishTypingAssistTests`、`EnglishSuggestionPolicyTests`）。
   - 真机（`iPhone 18 Pro Max`，`com.rayc.corvid.18pm`）：`bash target/ios/signed-18pm/install-18pm.sh --build-rust` 完整构建、签名、Wi-Fi 安装并启动成功；核验解压包体 205 MB、IPA 112 MB、`MSIMEKeyboardExtension` 4.2 MB（`otool -L` 仅原生框架）、`MSIMEHostAPI` 30 MB、9 套 `sound-packs/` 完整保留。
+
+### 2026-12-14 精简包的实际资源与重建验证
+
+扩展只嵌入小模型，旧构建脚本却在构建后要求两档。暂存时默认只排除了日文组，还可能沿用另一次构建留下的滑行词库和语法模型。现在 iOS 走小模型下载选项，保留其他平台的两档默认值。只在已有瘦包开关开启时应用 iOS 的整组省略规则。紧凑语法模型与小模型都按锁校验，滑行索引由通过校验的中英文词库重建。暂存内容在替换前完成检查，普通构建和归档都比较扩展内的资源清单与摘要。
+
+复用旧索引可省下编译时间，但不同词库会静默混入同一包。即便输入数据库一致，词树按照哈希表遍历顺序分配节点编号也会导致产物摘要不同。按键排序后两次重建的 467676 个全拼条目、74067 个英文条目和 228002 个词树节点逐字节一致。只改离线构建顺序，沿用现有文件格式。
+
+用隔离目录验证完整暂存、瘦包暂存、旧文件覆盖、显式来源缺失后保留原暂存内容。现有验证包也通过了完整资源比对。小模型合成滑行的九键和 26 键日常、前文、多笔六组首选与前三计数不变。未发布或上传新包。可运行 `python3 scripts/test-ios-keyboard-resources.py`、`python3 scripts/test-fetch-rerank-model.py` 和 `cargo test -p msime-client-core --lib resources` 复查。

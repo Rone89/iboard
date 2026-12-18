@@ -427,7 +427,9 @@ fn index_reverse_lookup(generation: &Path, dictionaries: GenerationDictionaries)
     }
 }
 
-/// Copy through the SQLite backup API, which includes committed WAL content that a plain file copy of a live database would lose (RP:38-55).
+/// 通过 SQLite backup API 复制数据库，保留活库 WAL 里已提交的内容，避免普通文件复制丢失增量（RP:38-55）。
+/// 在 Apple 平台（macOS / iOS）上，若源库是静态只读的非 WAL 文件且不存在 `-wal` / `-shm` / `-journal` 伴生文件，
+/// 优先使用 `fclonefileat` 做 APFS 写时复制克隆以消除数十 MB 物理写盘，克隆后立即用 SQLite 校验表目录；任意条件不满足或克隆不可用时无缝回退 backup API。
 fn copy_database(source: &Path, target: &Path) -> Result<()> {
     if !is_real_file(source) {
         return Err(EngineError::failed(format!(
@@ -441,6 +443,10 @@ fn copy_database(source: &Path, target: &Path) -> Result<()> {
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let target = crate::paths::sqlite_path_no_follow(target)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        #[cfg(target_vendor = "apple")]
+        if try_clone_database_on_apple(&source, &target) {
+            return Ok(StepResult::Done);
+        }
         let input = Connection::open_with_flags(
             &source,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -470,8 +476,130 @@ fn copy_database(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 在 Apple 平台对已验证的打开文件句柄执行 APFS `fclonefileat` 零拷贝克隆。
+/// 句柄来自 `open_file_no_follow`，已关闭符号链接、FIFO 与不可信硬链接的竞态窗口；
+/// 目标已存在（含悬空符号链接）时原样返回 `AlreadyExists`，跨卷或非 APFS 文件系统时返回 `Ok(false)` 交由调用方回退字节复制。
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+fn try_clone_file_from_fd(source: &fs::File, target: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    extern "C" {
+        fn fclonefileat(
+            srcfd: libc::c_int,
+            dst_dirfd: libc::c_int,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+    }
+
+    let target_cstr = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "target path contains interior NUL"))?;
+    // SAFETY: `source` 为有效打开文件描述符，`target_cstr` 为以 NUL 结尾的有效 C 字符串指针，调用期间两者均存活。
+    let rc = unsafe { fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, target_cstr.as_ptr(), 0) };
+    if rc == 0 {
+        // `fclonefileat` 会保留源文件权限（例如只读包内资源 `0o444`），按句柄补齐属主写权限，确保后续可写且不放宽组/其他位。
+        let cloned = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(target)?;
+        let metadata = cloned.metadata()?;
+        if !metadata.is_file() {
+            let _ = fs::remove_file(target);
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cloned target is not a regular file",
+            ));
+        }
+        let mode = metadata.permissions().mode();
+        if (mode & 0o200) == 0 {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(mode | 0o200);
+            cloned.set_permissions(permissions)?;
+        }
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == ErrorKind::AlreadyExists {
+        return Err(error);
+    }
+    match error.raw_os_error() {
+        Some(
+            libc::EXDEV
+            | libc::ENOTSUP
+            | libc::EOPNOTSUPP
+            | libc::ENOSYS
+            | libc::EINVAL
+            | libc::EACCES
+            | libc::EPERM
+            | libc::ENOTTY,
+        ) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// 构造 SQLite 伴生文件路径（`-wal`、`-shm`、`-journal`）。
+#[cfg(target_vendor = "apple")]
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+/// 在 Apple 平台尝试以 APFS `fclonefileat` 零拷贝克隆静态非 WAL 数据库；任意前置校验不满足或校验失败时清理目标并返回 `false` 回退 `sqlite3_backup`。
+#[cfg(target_vendor = "apple")]
+fn try_clone_database_on_apple(source_resolved: &Path, target_resolved: &Path) -> bool {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match fs::symlink_metadata(sqlite_sidecar_path(source_resolved, suffix)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    let Ok(mut source_file) = crate::paths::open_file_no_follow(source_resolved) else {
+        return false;
+    };
+    let mut header = [0u8; 100];
+    if io::Read::read_exact(&mut source_file, &mut header).is_err() {
+        return false;
+    }
+    // 静态非 WAL SQLite 库的魔数为 `SQLite format 3\0`，且第 18/19 字节读写格式版本均不为 2（WAL）。
+    if &header[0..16] != b"SQLite format 3\0" || header[18] == 2 || header[19] == 2 {
+        return false;
+    }
+    match try_clone_file_from_fd(&source_file, target_resolved) {
+        Ok(true) => {}
+        // 目标已存在或文件系统不支持克隆时回退 `sqlite3_backup`，保持原有行为一致。
+        Ok(false) | Err(_) => return false,
+    }
+    let verified = Connection::open_with_flags(
+        target_resolved,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        })
+    });
+    if verified.is_ok() {
+        true
+    } else {
+        let _ = fs::remove_file(target_resolved);
+        false
+    }
+}
+
 pub(super) fn copy_private_file(source: &Path, target: &Path) -> io::Result<u64> {
     let mut input = crate::paths::open_file_no_follow(source)?;
+    #[cfg(target_vendor = "apple")]
+    if try_clone_file_from_fd(&input, target)? {
+        return Ok(input.metadata()?.len());
+    }
     let mut output = create_private_file(target)?;
     let copied = io::copy(&mut input, &mut output)?;
     output.sync_all()?;
@@ -757,14 +885,22 @@ pub(super) fn stage_generation_copies(
         }
         let mut input = crate::paths::open_file_no_follow(&source)?;
         // 出错时丢弃 `TempPath` 会删掉这次自己的临时文件。写入句柄在块结束时关闭，Windows 不能改名打开着的文件。
+        // Apple 平台优先通过 `fclonefileat` 零拷贝克隆只读 n-gram 表，避免每次准备代次重复 `io::copy + sync_all` 写盘。
         let incoming = {
-            let (mut output, incoming) = tempfile::Builder::new()
+            let (_, incoming) = tempfile::Builder::new()
                 .prefix(&format!("{name}."))
                 .suffix(STAGE_SUFFIX)
-                .make_in(generation, create_private_file)?
+                .make_in(generation, |path| {
+                    #[cfg(target_vendor = "apple")]
+                    if try_clone_file_from_fd(&input, path)? {
+                        return Ok(());
+                    }
+                    let mut output = create_private_file(path)?;
+                    io::copy(&mut input, &mut output)?;
+                    output.sync_all()?;
+                    Ok(())
+                })?
                 .into_parts();
-            io::copy(&mut input, &mut output)?;
-            output.sync_all()?;
             incoming
         };
         match fs::rename(&incoming, &target) {
@@ -2459,5 +2595,54 @@ mod tests {
             ..paths
         };
         check_read_only_layout(&generation).unwrap();
+    }
+
+    /// Apple 平台对只读（`0o444`）源词库与二进制资产走 `fclonefileat` 零拷贝后，目标副本必须自动具备属主写权限、
+    /// 修改副本绝不影响源文件，且 `copy_private_file` 在目标已存在时仍返回 `AlreadyExists`。
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_clone_preserves_writable_copy_and_isolation_from_read_only_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let resources = resources(root.path());
+        let main_source = resources.join(assets::MAIN_DICTIONARY);
+        let bigram_source = resources.join(assets::BIGRAM_TABLE);
+        fs::write(&bigram_source, b"bigram-payload").unwrap();
+
+        let original_db = fs::read(&main_source).unwrap();
+        fs::set_permissions(&main_source, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&bigram_source, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let prepared = prepare_runtime_paths(
+            &resources,
+            &root.path().join("user"),
+            &root.path().join("cache"),
+            "v-clone",
+        )
+        .unwrap();
+
+        // 目标副本可写，且写入后不污染只读源文件。
+        let main_copy = prepared.dictionary(assets::MAIN_DICTIONARY);
+        assert_ne!(fs::metadata(&main_copy).unwrap().permissions().mode() & 0o200, 0);
+        sql(&main_copy, "INSERT INTO tbl_1_n VALUES('ni','n','克隆测试',99);");
+        assert_eq!(
+            weight(&main_copy, "SELECT weight FROM tbl_1_n WHERE value='克隆测试'"),
+            Some(99)
+        );
+        assert_eq!(fs::read(&main_source).unwrap(), original_db);
+
+        // n-gram 副本完整且可写。
+        let bigram_copy = prepared.dictionary(assets::BIGRAM_TABLE);
+        assert_eq!(fs::read(&bigram_copy).unwrap(), b"bigram-payload");
+        assert_ne!(fs::metadata(&bigram_copy).unwrap().permissions().mode() & 0o200, 0);
+
+        // `copy_private_file` 在目标已存在时仍保持 `AlreadyExists` 语义。
+        let dup_error = copy_private_file(&bigram_source, &bigram_copy).unwrap_err();
+        assert_eq!(dup_error.kind(), ErrorKind::AlreadyExists);
+
+        // 恢复源文件写权限便于 tempdir 清理。
+        let _ = fs::set_permissions(&main_source, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(&bigram_source, fs::Permissions::from_mode(0o644));
     }
 }

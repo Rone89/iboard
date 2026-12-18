@@ -41,3 +41,7 @@ Status: implemented
 - **收益**：在 `iPhone 18 Pro Max`（`440pt` 宽）上，第 1 个短音节候选拼音的有效触控区由 `38.0 × 22.0pt`（`x = 17.7..55.7, y = 2..24`）提升至无死区的 `63.8 × 26.0pt`（`x = 0.0..63.8, y = 0..26`），左侧与上下死区归零，相邻项间分界留白清晰，前缀回缩瞬间零错位。
 - **代价**：单屏不滚动可见的短音节数在 `440pt` 宽下由约 10 项微调为约 8.5 项，仍完整覆盖常规九键高频候选拼音且保留流畅横滑。
 - **验证**：由 `MSIMEKeyboardTests` 中的 `CandidateSelectionEffectTests`（含新增 `testNativeNineKeyTopSpellingBarHitTargetCoversLeadingEdgeFullHeightAndSeparatorGap`）、`CandidateTransitionTests`、`GlideLivePreviewAndUndoTests`、`KeyLayoutStyleTests`、`SpaceCandidateSwipeTests`、`pnpm run verify-notes` 以及改前/改后对比图覆盖验证。
+
+## 异步换候选时的按压一致性（后续）
+
+九键输入 `6` 后按住顶栏首项、在抬手前输入 `4` 刷新列表，旧版会把同一个复用按钮的新拼音 `ni` 锁定。原有的抬手排空检查只能处理刷新尚未发生的情况。两条横向拼音栏现在都按同一规则：按下记录输入框、输入代次和按钮对应项；抬手只在仍匹配时选拼音，不匹配则保留当前数字。滑出或取消后清理按压状态；读屏可直接激活当前可见项。未改触控热区、布局或字词排序。

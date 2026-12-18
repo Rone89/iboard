@@ -5,8 +5,11 @@ mod correction;
 mod priority_slot;
 
 pub(crate) use correction::EnglishCorrectionContext;
+#[cfg(test)]
+pub(crate) use priority_slot::COMMON_ENGLISH_MIN_WEIGHT;
 pub(crate) use priority_slot::{
-    seat_nine_key_english, takes_priority_slot, takes_priority_slot_or_own,
+    seat_nine_key_english, seat_nine_key_english_at, takes_priority_slot,
+    takes_priority_slot_or_own,
 };
 
 use std::borrow::Cow;
@@ -38,6 +41,8 @@ const PREFIX_SQL: &str = "SELECT word,display,weight FROM english_words WHERE wo
 const KEYPAD_PREFIX_SQL: &str = "SELECT word,display,weight FROM english_words WHERE word >= ?1 AND word < ?2 AND word GLOB CAST(?3 AS TEXT) AND word NOT GLOB '*[^a-zA-Z]*' AND instr(word,char(0))=0 AND display IS NOT NULL ORDER BY CASE WHEN length(CAST(display AS BLOB))=?4 AND weight>0 THEN 0 ELSE 1 END,weight DESC,length(CAST(display AS BLOB)),CASE WHEN word=?1 THEN 0 ELSE 1 END,length(word),word,display LIMIT ";
 // 同一组筛选取出前缀下的全部行，按 KEYPAD_PREFIX_SQL 去掉首项后的排序键排好；首项只看展示字节长度和权重，由 `append_keypad_ranked` 在内存里按每次的输入长度分出来。
 const KEYPAD_PREFIX_ROWS_SQL: &str = "SELECT word,display,weight,length(CAST(display AS BLOB)),weight>0 FROM english_words WHERE word >= ?1 AND word < ?2 AND word GLOB CAST(?3 AS TEXT) AND word NOT GLOB '*[^a-zA-Z]*' AND instr(word,char(0))=0 AND display IS NOT NULL ORDER BY weight DESC,length(CAST(display AS BLOB)),CASE WHEN word=?1 THEN 0 ELSE 1 END,length(word),word,display LIMIT ";
+// 分组键盘短英文精确查询：仅匹配与键入位数等长的完整英文词，不返回更长的前缀补全。
+const KEYPAD_EXACT_SQL: &str = "SELECT word,display,weight FROM english_words WHERE word >= ?1 AND word < ?2 AND length(word) = ?4 AND word GLOB CAST(?3 AS TEXT) AND word NOT GLOB '*[^a-zA-Z]*' AND instr(word,char(0))=0 AND display IS NOT NULL ORDER BY weight DESC,length(CAST(display AS BLOB)),word,display LIMIT ";
 const EN_ZH_SQL: &str = "SELECT chinese_gloss FROM en_zh_glosses WHERE english=?1";
 const ZH_EN_SQL: &str = "SELECT english_gloss FROM zh_en_glosses WHERE chinese=?1";
 const ENGLISH_WORDS_DDL: &str = "CREATE TABLE english_words(word TEXT COLLATE BINARY NOT NULL,display TEXT NOT NULL,weight INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(word,display)) WITHOUT ROWID;";
@@ -379,6 +384,38 @@ impl EnglishDictionary {
             upper_bound,
             pattern,
             sql_limit(typed)
+        ]) else {
+            return;
+        };
+        append_prefix_rows(&mut rows, limit, candidates, capacity);
+    }
+
+    /// 按索引前缀与精确长度分组键码筛选完整英文词（不补全更长词），供九键在达到 `minimum_prefix` 之前匹配短英文词（如 `65` → `OK`、`4663` → `good`）。
+    pub(crate) fn append_keypad_exact(
+        &self,
+        prefix: &str,
+        pattern: &str,
+        exact_len: usize,
+        limit: usize,
+        candidates: &mut Vec<WordItem>,
+        capacity: usize,
+    ) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        if !is_lower_ascii_word(prefix) || pattern.is_empty() || exact_len == 0 || limit == 0 {
+            return;
+        }
+        let upper_bound = prefix_upper_bound(prefix);
+        let sql = format!("{KEYPAD_EXACT_SQL}{}", sql_limit(limit));
+        let Ok(mut statement) = connection.prepare_cached(&sql) else {
+            return;
+        };
+        let Ok(mut rows) = statement.query(rusqlite::params![
+            prefix,
+            upper_bound,
+            pattern,
+            sql_limit(exact_len)
         ]) else {
             return;
         };

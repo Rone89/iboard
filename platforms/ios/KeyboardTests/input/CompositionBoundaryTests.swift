@@ -152,4 +152,36 @@ final class CompositionBoundaryTests: XCTestCase {
     bridge.setChinesePunctuation(false)
     XCTAssertEqual(bridge.handlePunctuationWithContext(",", preceding: 0).commitText, "，")
   }
+
+  /// 九键仅在用户已选中或浏览候选拼音时，按「确认」直接将对应拼音上屏；未选候选拼音时返回 nil，沿用选首个候选词。
+  func testNineKeyReturnCommitPinyinPolicy() {
+    XCTAssertNil(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "64", reading: "ni"))
+    XCTAssertNil(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "64426", reading: "ni'hao"))
+
+    // 全部锁定（单音节 / 多音节 / 带前段已选词）直接上屏去分词符后的所选拼音。
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "ni", reading: "ni"), "ni")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "ni'hao", reading: "ni'hao"), "nihao")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "你", preedit: "hao", reading: "hao"), "你hao")
+
+    // 单键选中首字母时，即使读音含预测补全（ma），仍精确上屏所选字母 m。
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "m", reading: "ma", lastChosen: ("M", false)), "m")
+
+    // 部分锁定或首字母筛选仍有未锁数字时，上屏当前完整读音（去分词符）。
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "ni'426", reading: "ni'hao"), "nihao")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "m4", reading: "mi", lastChosen: ("M", false)), "mi")
+
+    // 读音含未锁数字时退回已选字母段；原地浏览数字项时上屏该数字。
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "w'9", reading: "w'9"), "w")
+    XCTAssertEqual(NineKeySpellingCyclePolicy.returnCommitPinyin(
+      phrasePrefix: "", preedit: "6", reading: "", lastChosen: ("6", true)), "6")
+  }
 }

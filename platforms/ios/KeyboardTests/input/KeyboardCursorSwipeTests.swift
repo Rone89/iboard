@@ -92,7 +92,8 @@ final class KeyboardCursorSwipeTests: XCTestCase {
     XCTAssertFalse(controller.gestureRecognizerShouldBegin(pan))
   }
 
-  func testJapaneseNineKeyFlickKeepsItsHorizontalGestures() {
+  func testJapaneseNineKeyFlickKeepsItsHorizontalGestures() throws {
+    try XCTSkipUnless(ChineseInputScheme.japaneseNineKey.isOfferedByEdition, "Japanese is not offered by this iOS edition")
     KeyboardLayoutPreference.defaults.set(true, forKey: preferenceKey)
     InputSchemePreference.scheme = .japaneseNineKey
     let controller = keyboard()
@@ -103,6 +104,7 @@ final class KeyboardCursorSwipeTests: XCTestCase {
 
   /// 假名九键的 123 与别的键面一样打开数字九宫格，假名网格自己的数字层不再出现：网格藏起来，横滑光标与其他键面的数字九宫格一样可用；回到假名层后假名键仍不接横滑光标。
   func testJapaneseNumberEntryOpensTheNumberPadAndTheKanaGridKeepsItsGestures() throws {
+    try XCTSkipUnless(ChineseInputScheme.japaneseNineKey.isOfferedByEdition, "Japanese is not offered by this iOS edition")
     KeyboardLayoutPreference.defaults.set(true, forKey: preferenceKey)
     InputSchemePreference.scheme = .japaneseNineKey
     let controller = keyboard()
@@ -139,6 +141,15 @@ final class KeyboardCursorSwipeTests: XCTestCase {
   }
 
   func testNineKeySymbolShortcutIsExcludedButTheDigitLayerCanSwipe() throws {
+    let layoutKey = TouchKeyLayoutStyle.nineKeyDocumentKey
+    let savedLayout = MetasequoiaInputSessionBridge.loadSharedPreferences()?[layoutKey]
+    let savedMirror = TouchKeyLayoutStyle.mirrored
+    defer {
+      _ = MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = savedLayout }
+      TouchKeyLayoutStyle.mirrored = savedMirror
+    }
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { $0[layoutKey] = TouchNineKeyStyle.standard.rawValue })
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .standard)
     KeyboardLayoutPreference.defaults.set(true, forKey: preferenceKey)
     InputSchemePreference.scheme = .nineKey
     let controller = keyboard()

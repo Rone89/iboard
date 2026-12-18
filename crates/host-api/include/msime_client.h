@@ -1027,6 +1027,9 @@ enum MsimeCandidateEdge { MSIME_FIRST_HAN = 0, MSIME_LAST_HAN = 1 };
  * identity checks as select. Invalid edge values fail before state changes.
  */
 char *msime_client_select_edge(uint64_t session, uint64_t generation, size_t index, uint8_t edge);
+/* Same one-Han result, but accepts a displayed row from msime_client_all_candidates
+ * anywhere in the current generation. Does not change paging or word management. */
+char *msime_client_select_any_edge(uint64_t session, uint64_t generation, size_t index, uint8_t edge);
 /* On-demand {session,generation,preedit,candidates:[Candidate...]}. Unlike View,
  * candidates contains the complete cached Engine generation with global IDs. */
 char *msime_client_all_candidates(uint64_t session);

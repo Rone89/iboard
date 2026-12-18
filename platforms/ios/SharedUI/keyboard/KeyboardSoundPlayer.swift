@@ -25,8 +25,11 @@ final class KeyboardSoundPlayer {
   private(set) var loaded: KeySoundPackPolicy.Samples?
   private var availableFiles: Set<URL> = []
   private var melodyCursor = KeySoundPackPolicy.MelodyCursor()
+  private var zks1Cursor = ZKS1SoundBank.SlotCursor()
   /// 正在加载或已经加载的包；nil 表示什么也不要。
   private var target: String?
+  /// 区分同一 `pack` 下的子变体（例如钢琴的真琴/合成、柔音/正常）。
+  private var targetVariantKey: String?
   /// 每次换目标都前进，被新的选择赶超的那次加载回来后直接丢弃。
   private var generation: UInt64 = 0
   private let loadQueue = DispatchQueue(label: "app.msime.ios.key-sound-load", qos: .userInitiated)
@@ -98,41 +101,91 @@ final class KeyboardSoundPlayer {
     worker.shutdown()
   }
 
-  /// 要 `pack` 的样本，nil 时放掉已加载的。同一个包已经加载或正在加载时什么也不做，所以键盘每次出现、每次重读偏好后都可以调用。`completion` 只给测试或设置页等加载结束，在主线程调用。
+  /// 要 `pack` 的样本，nil 时放掉已加载的。同一个包（含相同钢琴音源/音色）已经加载或正在加载时什么也不做。`completion` 只给测试或设置页等加载结束，在主线程调用。
   func want(_ pack: String?, completion: (@MainActor () -> Void)? = nil) {
-    guard pack != target else { completion?(); return }
+    want(
+      pack,
+      pianoSource: KeyboardFeedbackPreference.soundPianoSource,
+      pianoTone: KeyboardFeedbackPreference.soundPianoTone,
+      completion: completion
+    )
+  }
+
+  /// 带钢琴子选项的加载入口：切换真琴/合成或柔音/正常时触发重加载。
+  func want(
+    _ pack: String?,
+    pianoSource: YKeySoundPianoSource,
+    pianoTone: YKeySoundPianoTone,
+    completion: (@MainActor () -> Void)? = nil
+  ) {
     guard let pack else {
       release()
       completion?()
       return
     }
+    if pack == YKeySoundCatalog.systemPackID {
+      if target == pack {
+        completion?()
+        return
+      }
+      release()
+      target = pack
+      targetVariantKey = pack
+      completion?()
+      return
+    }
+    let variantKey = Self.variantKey(for: pack, pianoSource: pianoSource, pianoTone: pianoTone)
+    guard variantKey != targetVariantKey else { completion?(); return }
     target = pack
+    targetVariantKey = variantKey
     generation &+= 1
-    guard loaded?.pack != pack else { completion?(); return }
     let generation = generation
     let resolve = resolve
     loadQueue.async { [weak self] in
-      let prepared = Prepared.load(pack, resolve: resolve)
+      let prepared = Prepared.load(
+        pack,
+        pianoSource: pianoSource,
+        pianoTone: pianoTone,
+        resolve: resolve
+      )
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
           defer { completion?() }
           guard let self, self.generation == generation else { return }
-          self.install(prepared, pack: pack)
+          self.install(prepared, pack: pack, variantKey: variantKey)
         }
       }
     }
   }
 
-  /// 按键类别播放当前已加载的音效包（支持 `keys` 分键音与 `sequence` 旋律包，应用音量增益、整体移调与随机微扰）。
+  private static func variantKey(
+    for pack: String,
+    pianoSource: YKeySoundPianoSource,
+    pianoTone: YKeySoundPianoTone
+  ) -> String {
+    guard let builtIn = YKeySoundCatalog.builtIn(forPackID: pack), builtIn.isPiano else {
+      return pack
+    }
+    return "\(pack)|\(pianoSource.rawValue)|\(pianoTone.rawValue)"
+  }
+
+  /// 按键类别播放当前已加载的音效包（支持插件包、`sequence` 旋律包与 Y 键盘 `ZKS1` 音效包）。
   @discardableResult
   func play(
     keyClass: KeySoundClass,
+    keyText: String? = nil,
     secure: Bool,
     tuning: KeyboardSoundTuning = .default,
     now: TimeInterval = ProcessInfo.processInfo.systemUptime
   ) -> Bool {
     guard let loaded else { return false }
-    let file = loaded.sample(for: keyClass, secure: secure)
+    let file: URL
+    if let zks1 = loaded.zks1 {
+      let slot = zks1Cursor.nextSlot(spec: zks1, keyClass: keyClass, keyText: keyText, now: now, secure: secure)
+      file = ZKS1SoundBank.clipURL(packID: loaded.pack, slot: slot)
+    } else {
+      file = loaded.sample(for: keyClass, secure: secure)
+    }
     guard let resolvedFile = availableFiles.contains(file)
       ? file
       : (availableFiles.contains(loaded.standard) ? loaded.standard : nil) else {
@@ -145,8 +198,9 @@ final class KeyboardSoundPlayer {
       noteSemitones = 0
     }
     guard tuning.volumePercent > 0 else { return true }
-    let randomUnit = loaded.isMelody ? 0.0 : Double.random(in: -1.0...1.0)
-    let rate = tuning.varispeedRate(noteSemitones: noteSemitones, randomUnit: randomUnit, isMelody: loaded.isMelody)
+    let fixedPitch = loaded.isFixedPitch
+    let randomUnit = fixedPitch ? 0.0 : Double.random(in: -1.0...1.0)
+    let rate = tuning.varispeedRate(noteSemitones: noteSemitones, randomUnit: randomUnit, isMelody: fixedPitch)
     let gain = tuning.gainComponents
     worker.play(file: resolvedFile, playerVolume: gain.playerVolume, boostDecibels: gain.boostDecibels, rate: rate)
     return true
@@ -167,9 +221,10 @@ final class KeyboardSoundPlayer {
     return true
   }
 
-  /// 重置旋律游标（例如手动切换包或键盘重置时回到第一个音）。
+  /// 重置旋律与槽位游标（例如手动切换包或键盘重置时回到第一个音）。
   func resetMelodyCursor() {
     melodyCursor.reset()
+    zks1Cursor.reset()
   }
 
   /// 键盘收起或页面离开时立即暂停引擎并释放硬件占用（保留已解码的轻量 PCM 缓冲，下次按键瞬间恢复）。
@@ -190,27 +245,33 @@ final class KeyboardSoundPlayer {
   /// 放掉缓冲与引擎，还在路上的加载回来后也丢掉；下一次 `want` 重新加载。
   func release() {
     target = nil
+    targetVariantKey = nil
     generation &+= 1
     loaded = nil
     availableFiles = []
     melodyCursor.reset()
+    zks1Cursor.reset()
     worker.clearBuffersAndPause()
   }
 
-  private func install(_ prepared: Prepared, pack: String) {
+  private func install(_ prepared: Prepared, pack: String, variantKey: String) {
     switch prepared {
     case .ready(let samples, let buffers):
       loaded = samples
       availableFiles = Set(buffers.storage.keys)
       melodyCursor.reset()
+      zks1Cursor.reset()
       worker.install(buffers: buffers.storage)
-      DiagnosticLog.shared.write("key_sound_loaded pack=\(pack) mode=\(samples.isMelody ? "sequence" : "keys") samples=\(buffers.storage.count)")
+      let modeDesc = samples.zks1 != nil ? "zks1(\(buffers.storage.count))" : (samples.isMelody ? "sequence" : "keys")
+      DiagnosticLog.shared.write("key_sound_loaded pack=\(pack) mode=\(modeDesc) samples=\(buffers.storage.count)")
     case .failed(let reason):
       // 留着上一个包的样本也播不出来（`playback` 只认选中的包），一起放掉；清掉目标，下一次 `want` 再试。
       loaded = nil
       availableFiles = []
       melodyCursor.reset()
+      zks1Cursor.reset()
       target = nil
+      targetVariantKey = nil
       worker.clearBuffersAndPause()
       DiagnosticLog.shared.write("key_sound_unavailable pack=\(pack) reason=\(reason)")
     }
@@ -229,11 +290,16 @@ final class KeyboardSoundPlayer {
 
     static let canonicalFormat = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2)!
 
-    /// 读包并把每个 WAV 解码/重采样为统一 44.1kHz Float32 立体声 `AVAudioPCMBuffer`，只在后台加载队列执行。
+    /// 读包并把每个样本解码/重采样为统一 44.1kHz Float32 立体声 `AVAudioPCMBuffer`，只在后台加载队列执行。
     static func load(
       _ pack: String,
+      pianoSource: YKeySoundPianoSource,
+      pianoTone: YKeySoundPianoTone,
       resolve: (String) -> Result<Any, MetasequoiaInputSessionBridge.PluginFailure>
     ) -> Prepared {
+      if let builtIn = YKeySoundCatalog.builtIn(forPackID: pack) {
+        return loadZKS1(pack: pack, builtIn: builtIn, pianoSource: pianoSource, pianoTone: pianoTone)
+      }
       let value: Any
       switch resolve(pack) {
       case .success(let resolved): value = resolved
@@ -250,6 +316,30 @@ final class KeyboardSoundPlayer {
       }
       guard decoded[samples.standard] != nil else { return .failed("sample") }
       return .ready(samples, DecodedBuffers(decoded))
+    }
+
+    private static func loadZKS1(
+      pack: String,
+      builtIn: YKeySoundBuiltIn,
+      pianoSource: YKeySoundPianoSource,
+      pianoTone: YKeySoundPianoTone
+    ) -> Prepared {
+      guard let dir = YKeySoundCatalog.bundledDirectory() else {
+        return .failed("missing_key_sounds_dir")
+      }
+      let fileName = YKeySoundCatalog.binaryFileName(for: builtIn, pianoSource: pianoSource, pianoTone: pianoTone)
+      let fileURL = dir.appendingPathComponent(fileName)
+      guard let decoded = ZKS1SoundBank.decode(from: fileURL, packID: pack, targetFormat: canonicalFormat) else {
+        return .failed("zks1_decode")
+      }
+      let spec = ZKS1SoundBank.SlotSpec(
+        clipCount: decoded.clipCount,
+        fixedPitch: builtIn.fixedPitch,
+        isPiano: builtIn.isPiano
+      )
+      let standardURL = ZKS1SoundBank.clipURL(packID: pack, slot: 0)
+      let samples = KeySoundPackPolicy.Samples(pack: pack, standard: standardURL, zks1: spec)
+      return .ready(samples, DecodedBuffers(decoded.buffers))
     }
 
     private static func decodePCMBuffer(from url: URL, targetFormat: AVAudioFormat) -> AVAudioPCMBuffer? {

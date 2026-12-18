@@ -1,6 +1,68 @@
 import SwiftUI
 import CoreFoundation
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+/// 候选条的槽位会换词。实体长按记下按下的一代，读屏操作按需绑定到展示的一代，
+/// 注释或配色刷新并不改这一绑定。手势自己记录按下，避免 UIControl 的取消回调先清掉它。
+final class CandidateStripGlossHold: UILongPressGestureRecognizer {
+  struct Binding: Equatable {
+    let epoch: UInt64
+    let generation: UInt64?
+    let identity: MetasequoiaCandidateIdentity?
+    let word: String
+    let spelling: String
+    let source: Int
+  }
+
+  var currentBinding: (() -> Binding?)?
+  var open: (() -> Bool)?
+  private var pressedBinding: Binding?
+  private var didCaptureTouch = false
+  private var issuedBinding: Binding?
+  private var issuedAction: UIAccessibilityCustomAction?
+
+  // Drawn candidates don't read their identity or allocate actions unless a user interacts.
+  func accessibilityActions() -> [UIAccessibilityCustomAction]? {
+    guard let binding = currentBinding?() else {
+      issuedBinding = nil
+      issuedAction = nil
+      return nil
+    }
+    if issuedBinding == binding, let issuedAction { return [issuedAction] }
+    let action = UIAccessibilityCustomAction(name: "查看释义") { [weak self] _ in
+      guard let self, currentBinding?() == binding else { return false }
+      return open?() ?? false
+    }
+    issuedBinding = binding
+    issuedAction = action
+    return [action]
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    captureCandidateOnTouchBegin()
+    super.touchesBegan(touches, with: event)
+  }
+
+  func captureCandidateOnTouchBegin() {
+    guard !didCaptureTouch else { return }
+    didCaptureTouch = true
+    pressedBinding = currentBinding?()
+  }
+
+  override func reset() {
+    super.reset()
+    didCaptureTouch = false
+    pressedBinding = nil
+  }
+
+  func acceptHeldCandidate() -> Bool {
+    let pressed = pressedBinding
+    pressedBinding = nil
+    guard let pressed else { return false }
+    return currentBinding?() == pressed
+  }
+}
 
 /// 顶部候选条渲染、内联预编辑、读音栏与候选注释构建模块。
 extension KeyboardViewController {
@@ -26,7 +88,10 @@ extension KeyboardViewController {
 
   func render(_ snapshot: MetasequoiaInputSnapshot, source originalSource: TypingSource? = nil,
               appendingLiteral: String? = nil,
-              compositionOrigin: GlideCompositionOriginTracker.Origin? = nil) {
+              compositionOrigin: GlideCompositionOriginTracker.Origin? = nil,
+              glossResponseEpoch: UInt64? = nil,
+              whileEditorIsCurrent: (() -> Bool)? = nil) {
+    guard whileEditorIsCurrent?() ?? true else { return }
     // 若先前抬手保留的实时预览态尚未清掉（例如用户在异步解码落地前抢先敲了键），在此同帧清掉并直接交由本次快照的正式候选接管。
     if !glideActive, activeGlideLivePreview != nil {
       clearGlideLivePreviewState()
@@ -77,7 +142,9 @@ extension KeyboardViewController {
       // 原组字和数字作为同一次文档替换提交；先撤标记再插数字会读到尚未更新的选区，数字可能跑到拼音前面。
       insertOwnText(writtenText, source: source,
                     replacingComposition: snapshot.commitText != nil, cursorSuffix: suffix,
-                    continuesComposition: !snapshot.preedit.isEmpty)
+                    continuesComposition: !snapshot.preedit.isEmpty,
+                    whileEditorIsCurrent: whileEditorIsCurrent)
+      guard whileEditorIsCurrent?() ?? true else { return }
       if snapshot.commitText != nil, let strokeId = activeNineKeyTraceStrokeId {
         activeNineKeyTraceStrokeId = nil
         NineKeyGlideTraceRecorder.shared.recordOutcome(strokeId: strokeId, action: "committed", word: writtenText)
@@ -255,7 +322,12 @@ extension KeyboardViewController {
     refreshCandidatePanelAnnotations()
     // `updateCandidateStrip -> renderCandidateStrip` 刚刚完成顶栏拼音条同步；仅当面板开闭状态或布局发生变化时才重刷顶栏拼音条。
     updateSpellingStrip(skipTopSpellingBarIfLayoutUnchanged: (candidatePanel != nil) == panelWasOpen)
-    scheduleCandidateGlosses()
+    // Same-generation English metadata must not invalidate its own glosses or a pending
+    // offline response for the configured language. Input renders still invalidate as before.
+    let keepsGlossRequest = glossResponseEpoch.map {
+      $0 == candidateGlossEpoch && candidateGlossRequestedGeneration == snapshot.generation
+    } ?? false
+    if !keepsGlossRequest { scheduleCandidateGlosses(panelAlreadyRefreshed: true) }
     if onlineCandidatesEnabled {
       onlineCandidates.refresh(allowed: hasFullAccess && hasComposition && !isInLocalMode)
     }
@@ -287,19 +359,25 @@ extension KeyboardViewController {
   }
 
   func chooseVisibleNineKeySpelling(at index: UInt) {
+    if discardStaleNineKeyCompositionAtControlBoundary() { return }
+    guard let idx = Int(exactly: index), currentNineKeySpellings.indices.contains(idx) else { return }
+    let generation = visibleInputGeneration
+    let preedit = currentNineKeyPreedit
+    let previousSpellings = currentNineKeySpellings
+    let chosen = previousSpellings[idx]
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
+    // 点的是旧画面里的拼音，不能用刷新后的代次执行旧下标。
+    guard generation == visibleInputGeneration, preedit == currentNineKeyPreedit,
+          previousSpellings == currentNineKeySpellings else { return }
     nineKeyLastGlideUndo = nil
-    let idx = Int(index)
-    let chosen = currentNineKeySpellings.indices.contains(idx) ? currentNineKeySpellings[idx] : nil
-    let previousSpellings = currentNineKeySpellings
     let wasSingleDigit = NineKeySpellingCyclePolicy.isSingleUnlockedDigit(
       preedit: currentNineKeyPreedit,
       editingText: currentNineKeyEditingText,
       isBrowsing: lastChosenNineKeySpelling?.isBrowsing == true,
       browsingSingleDigit: lastChosenNineKeySpelling?.isSingleDigit)
     let snapshot: MetasequoiaInputSnapshot
-    if let generation = visibleInputGeneration {
+    if let generation {
       snapshot = session.chooseNineKeySpelling(generation: generation, at: index)
     } else {
       snapshot = session.chooseNineKeySpelling(at: index)
@@ -311,7 +389,6 @@ extension KeyboardViewController {
       }
       let hasUnlockedDigits = snapshot.preedit.utf8.contains { (48...57).contains($0) }
       let firstDigitPartStartsWithChosen: Bool = {
-        guard let chosen else { return false }
         let lowered = chosen.lowercased()
         if snapshot.editingText.count == 1 && snapshot.preedit == lowered { return true }
         let firstDigitPart = snapshot.preedit
@@ -319,8 +396,7 @@ extension KeyboardViewController {
           .first { $0.utf8.contains { (48...57).contains($0) } }
         return firstDigitPart?.hasPrefix(lowered) == true
       }()
-      if let chosen,
-         snapshot.nineKeySpellings == previousSpellings
+      if snapshot.nineKeySpellings == previousSpellings
            || (NineKeySpellingCyclePolicy.isLetter(chosen)
              && snapshot.nineKeySpellings.contains(chosen)
              && (!hasUnlockedDigits || firstDigitPartStartsWithChosen)) {
@@ -332,10 +408,9 @@ extension KeyboardViewController {
     render(snapshot)
   }
 
-  /// 九键展开栏「选拼音」循环切换：走引擎原地浏览接口，多音节或短音节下不提前锁定跳段。
-  func browseVisibleNineKeySpelling(at index: UInt) {
-    session.flushPendingCharacters()
-    flushDeferredInputSnapshot()
+  /// 九键展开栏「选拼音」循环切换：调用方先排空待输入，再从当前列表计算下标。
+  func browseVisibleNineKeySpelling(at index: UInt) -> Bool {
+    if discardStaleNineKeyCompositionAtControlBoundary() { return false }
     let idx = Int(index)
     let chosen = currentNineKeySpellings.indices.contains(idx) ? currentNineKeySpellings[idx] : nil
     let previousSpellings = currentNineKeySpellings
@@ -362,6 +437,7 @@ extension KeyboardViewController {
       }
     }
     render(snapshot)
+    return snapshot.isHandled
   }
 
   func updateCandidateStrip(preedit: String, candidates: [String],
@@ -379,10 +455,11 @@ extension KeyboardViewController {
     englishSuggestionPrefix = ""
     englishSuggestionDocument = nil
     englishSuggestionIsNextWord = false
-    let emailSuffixes = emailSuffixesForStrip(preedit: preedit)
-    visibleEmailSuffixes = emailSuffixes
-    let showsEmailSuffixes = !emailSuffixes.isEmpty
-    let candidates = showsEmailSuffixes ? emailSuffixes : candidates
+    let email = emailSuffixesForStrip(preedit: preedit)
+    visibleEmailSuffixes = email.suffixes
+    visibleEmailSuffixDocument = email.document
+    let showsEmailSuffixes = !email.suffixes.isEmpty
+    let candidates = showsEmailSuffixes ? email.suffixes : candidates
     if visibleCandidates != candidates {
       candidateGlossRequestedGeneration = nil
     }
@@ -1096,7 +1173,7 @@ extension KeyboardViewController {
   /// Candidate gloss lookup is session-free disk work. Copy the complete candidate generation on
   /// the keyboard thread, then resolve it off-thread and apply only if the same composition is
   /// still visible. A failed or missing dictionary is intentionally silent.
-  func scheduleCandidateGlosses() {
+  func scheduleCandidateGlosses(panelAlreadyRefreshed: Bool = false) {
     let hadVisibleGlosses = visibleCandidateGlosses.contains(where: { !$0.isEmpty }) || !candidateTargetGlosses.isEmpty
     if candidateGlossRequestedGeneration != nil || hadVisibleGlosses {
       candidateGlossEpoch &+= 1
@@ -1105,9 +1182,20 @@ extension KeyboardViewController {
       candidateTargetGlosses = [:]
       if hadVisibleGlosses { renderCandidateStrip() }
     }
-    refreshCandidatePanelAnnotations()
+    // render 已同步这一代候选；只在清掉可见释义时才补刷面板。
+    if !panelAlreadyRefreshed || hadVisibleGlosses { refreshCandidatePanelAnnotations() }
     candidateGlossTimer?.invalidate()
     candidateGlossTimer = nil
+  }
+
+  /// A queued lookup may outlive the input that asked for it. Check before
+  /// touching the local dictionary as well as before publishing the result.
+  func enqueueCandidateGlossLookup(forEpoch epoch: UInt64, _ lookup: @escaping @Sendable () -> Void) {
+    let currentEpoch = candidateGlossEpochState
+    candidateGlossQueue.async { [weak self] in
+      guard self != nil, currentEpoch.withLock({ $0 == epoch }) else { return }
+      lookup()
+    }
   }
 
   /// `allCandidates` is the whole list the candidate grid just read, so opening the grid does not read it a second time.
@@ -1143,8 +1231,7 @@ extension KeyboardViewController {
       candidateGlossRequestedFullList = fullList
       let targetEpoch = candidateGlossEpoch
       let targetResources = resources
-      let queue = candidateGlossQueue
-      let applyOnMain: (UInt64, Data) -> Void = { [weak self] responseGeneration, translations in
+      let applyOnMain: @Sendable (UInt64, Data) -> Void = { [weak self] responseGeneration, translations in
         guard translations != Data("[]".utf8) else { return }
         DispatchQueue.main.async { [weak self] in
           guard let self, self.candidateGlossEpoch == targetEpoch,
@@ -1155,13 +1242,13 @@ extension KeyboardViewController {
               generation: responseGeneration, translations: translations)
             guard applied["applied"] as? Bool == true else { return }
             let snapshot = try self.session.snapshot(from: applied)
-            self.render(snapshot)
+            self.render(snapshot, glossResponseEpoch: targetEpoch)
           } catch {
             // Optional display metadata must never interrupt input.
           }
         }
       }
-      queue.async {
+      enqueueCandidateGlossLookup(forEpoch: targetEpoch) {
         do {
           let response = try MetasequoiaInputSessionBridge.candidateGlosses(
             request: request, resources: targetResources)
@@ -1187,18 +1274,11 @@ extension KeyboardViewController {
     for code in languages.map(\.code) where installed.contains(code) {
       guard let request = try? CandidateGlossModel.request(generation: generation, candidates: candidates,
                                                           targetLanguage: code) else { continue }
-      candidateGlossQueue.async { [weak self] in
+      enqueueCandidateGlossLookup(forEpoch: targetEpoch) { [weak self] in
         guard let response = try? MetasequoiaInputSessionBridge.candidateGlosses(request: request, resources: resources),
-              let decoded = try? CandidateGlossModel.decode(response), decoded.generation == generation,
-              let entries = try? JSONSerialization.jsonObject(with: decoded.translations) as? [[String: Any]]
-        else { return }
-        // 每条还带着 `gloss: true`（交给会话时用），这里只取文字和释义。
-        var glosses: [String: String] = [:]
-        for entry in entries {
-          if let text = entry["text"] as? String, let translation = entry["translation"] as? String {
-            glosses[text] = translation
-          }
-        }
+              let decoded = try? CandidateGlossModel.decodeTarget(response),
+              decoded.generation == generation else { return }
+        let glosses = decoded.glosses
         DispatchQueue.main.async { [weak self] in
           guard let self, self.candidateGlossEpoch == targetEpoch, CandidateGlossPreference.enabled,
                 self.candidateGlossRequestedGeneration == generation else { return }
@@ -1253,13 +1333,40 @@ extension KeyboardViewController {
     configuration.background.strokeWidth = 0
     configuration.background.cornerRadius = Self.candidateChipRadius
 
+    // 词块按位置复用，按住期间异步换页或切换输入框时，不能把旧手势交给同一位置的新候选。
+    struct PressedCandidate: Equatable {
+      let document: UUID?
+      let epoch: UInt64
+      let generation: UInt64?
+      let identity: MetasequoiaCandidateIdentity?
+      let word: String?
+    }
+    func current(_ controller: KeyboardViewController) -> PressedCandidate {
+      let identities = controller.visibleCandidateIdentities
+      let words = controller.visibleCandidates
+      return PressedCandidate(
+        document: KeyboardHostContext.documentIdentifier(for: controller.textDocumentProxy),
+        epoch: controller.inputDeliveryEpoch, generation: controller.visibleInputGeneration,
+        identity: identities.indices.contains(index) ? identities[index] : nil,
+        word: words.indices.contains(index) ? words[index] : nil)
+    }
+    var pressed: PressedCandidate?
     let button = KeyboardKeyButton(
       configuration: configuration,
       primaryAction: UIAction { [weak self] _ in
         guard let self else { return }
+        let began = pressed
+        pressed = nil
+        // 读屏和直接激活没有按下事件，仍按当前候选处理。
+        if let began, began != current(self) { return }
         self.playInputClick()
         self.selectCandidate(at: index)
       })
+    button.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      pressed = current(self)
+    }, for: .touchDown)
+    button.addAction(UIAction { _ in pressed = nil }, for: [.touchCancel, .touchUpOutside])
     // 词块按住时立即变淡，松手立即恢复。
     button.animatesPressFeedback = false
     button.pressFeedback = .opacity(0.6)
@@ -1275,24 +1382,90 @@ extension KeyboardViewController {
     NSLayoutConstraint.activate([minimumWidth, minimumHeight])
     button.accessibilityIdentifier = "candidate-\(index + 1)"
     // 长按打开释义卡片（#10915）；原来长按菜单里的操作收进卡片的「更多操作」。
-    let hold = UILongPressGestureRecognizer(target: self, action: #selector(handleCandidateHold(_:)))
+    let hold = CandidateStripGlossHold(target: self, action: #selector(handleCandidateHold(_:)))
     hold.minimumPressDuration = 0.5
+    hold.currentBinding = { [weak self, weak button] in
+      guard let self, let button, !button.isHidden, isChineseMode, inputScheme.writesChinese, !isInLocalMode,
+            activeGlideLivePreview == nil, visibleEmailSuffixes.isEmpty, nineKeyQuickSymbols.isEmpty,
+            index < candidatePageSize, visibleCandidates.indices.contains(index) else { return nil }
+      return .init(
+        epoch: inputDeliveryEpoch, generation: visibleInputGeneration,
+        identity: visibleCandidateIdentities.indices.contains(index) ? visibleCandidateIdentities[index] : nil,
+        word: visibleCandidates[index], spelling: visiblePreedit,
+        source: visibleCandidateSources.indices.contains(index) ? visibleCandidateSources[index] : -1)
+    }
+    hold.open = { [weak self] in self?.showGlossCard(at: index) ?? false }
+    button.candidateGlossHold = hold
     button.addGestureRecognizer(hold)
-    button.accessibilityCustomActions = [
-      UIAccessibilityCustomAction(name: "查看释义") { [weak self] _ in
-        self?.showGlossCard(at: index) ?? false
-      },
-    ]
     // Key feedback without a key surface: a candidate is text, not a key.
     button.addTarget(self, action: #selector(prepareKeyFeedback), for: .touchDown)
     return button
   }
 
   @objc func handleCandidateHold(_ hold: UILongPressGestureRecognizer) {
-    guard activeGlideLivePreview == nil else { return }
-    guard hold.state == .began, let chip = hold.view,
-          let index = candidateStrip.buttons.firstIndex(where: { $0 === chip }) else { return }
-    showGlossCard(at: index)
+    guard activeGlideLivePreview == nil, hold.state == .began,
+          let hold = hold as? CandidateStripGlossHold, hold.acceptHeldCandidate() else { return }
+    _ = hold.open?()
+  }
+
+  func discardNineKeyCompositionFromAnotherEditor(document: UUID?) {
+    discardPinyinCompositionFromAnotherEditor(document: document)
+  }
+
+  func discardStaleLetterCompositionFromAnotherEditor(document: @autoclosure () -> UUID?) {
+    guard let owner = asynchronousInputDocument,
+          typesQuanpinLetters || typesShuangpinLetters, formFactor == .phone else { return }
+    let current = document()
+    guard current != owner else { return }
+    discardPinyinCompositionFromAnotherEditor(document: current)
+  }
+
+  func discardPinyinCompositionFromAnotherEditor(document: UUID?) {
+    // Drop queued frames before the next editor can inherit the old spelling.
+    inputDeliveryEpoch &+= 1
+    session.flushPendingCharacters()
+    deferredInputSnapshot = nil
+    deferredInputRenderScheduled = false
+    inlineMarkedText = ""
+    commitLearningUndo.clear()
+    render(discardComposition())
+    asynchronousInputDocument = document
+    syncSurroundingContext()
+  }
+
+  @discardableResult
+  func discardStaleNineKeyCompositionAtControlBoundary() -> Bool {
+    guard inputScheme == .nineKey, isChineseMode, !isInLocalMode, hasComposition || enginePrediction,
+          let owner = asynchronousInputDocument ?? inputContext.documentIdentifier else { return false }
+    let current = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    guard current != owner || isCredentialField else { return false }
+    discardNineKeyCompositionFromAnotherEditor(document: current)
+    return true
+  }
+
+  /// 普通九键的候选从当前编辑框产生；除了选词前，也要把同一身份传给最终写入。
+  /// 收起或换键盘时引擎也可能交出尚未画到屏幕的首键；那时同样使用原输入框。
+  func nineKeyCandidateEditorGuard(includeUnpaintedComposition: Bool = false) -> (() -> Bool)? {
+    guard inputScheme == .nineKey, isChineseMode, !isInLocalMode,
+          includeUnpaintedComposition || hasComposition || enginePrediction else { return nil }
+    let origin = asynchronousInputDocument ?? inputContext.documentIdentifier
+    return { [weak self] in
+      guard let self, let origin else { return false }
+      return KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == origin && !isCredentialField
+    }
+  }
+
+  func letterCandidateEditorGuard(onLoss: @escaping () -> Void) -> (() -> Bool)? {
+    guard let owner = asynchronousInputDocument, hasComposition,
+          typesQuanpinLetters || typesShuangpinLetters, formFactor == .phone else { return nil }
+    return { [weak self] in
+      guard let self else { return false }
+      guard KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == owner, !isCredentialField else {
+        onLoss()
+        return false
+      }
+      return true
+    }
   }
 
   func selectCandidate(at index: Int) {
@@ -1313,10 +1486,9 @@ extension KeyboardViewController {
     }
     if let target = reconversionTarget {
       let replacement = visibleCandidates[index]
-      let doc = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
       reconversionTarget = nil
       reconversionGeneration &+= 1
-      if doc == target.document, textDocumentProxy.selectedText == target.original {
+      if reconversionSelectionIsCurrent(target.original, document: target.document) {
         insertDirectText(replacement)
       }
       updateCandidateStrip(preedit: "", candidates: [])
@@ -1327,9 +1499,23 @@ extension KeyboardViewController {
       useEnglishSuggestion(at: index)
       return
     }
+    var lostLetterEditor = false
+    let editorIsCurrent = nineKeyCandidateEditorGuard() ?? letterCandidateEditorGuard { lostLetterEditor = true }
+    if editorIsCurrent?() == false {
+      discardPinyinCompositionFromAnotherEditor(
+        document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      return
+    }
+    defer {
+      // The host can change while spacing reads the preceding text, after selection began.
+      if lostLetterEditor {
+        discardPinyinCompositionFromAnotherEditor(
+          document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      }
+    }
     if let lexiconText = visibleLexiconOverrides[index] {
-      render(session.cancel())
-      insertDirectText(lexiconText)
+      render(session.cancel(), whileEditorIsCurrent: editorIsCurrent)
+      insertDirectText(lexiconText, whileEditorIsCurrent: editorIsCurrent)
       return
     }
     guard visibleCandidateEngineIndices.indices.contains(index) else { return }
@@ -1338,7 +1524,7 @@ extension KeyboardViewController {
       NineKeyGlideTraceRecorder.shared.recordOutcome(
         strokeId: strokeId, action: "selected", index: index, word: visibleCandidates[index])
     }
-    applyPanelAwareSelection {
+    applyPanelAwareSelection(whileEditorIsCurrent: editorIsCurrent) {
       if visibleCandidateIdentities.indices.contains(index), let identity = visibleCandidateIdentities[index] {
         return session.selectCandidate(generation: identity.generation, globalIndex: identity.index)
       }
@@ -1559,6 +1745,9 @@ extension KeyboardViewController {
         return attributes
       }
       configuration.title = display
+      // 槽位复用时 UIKit 可能仍按上一个短标题分配宽度，把新首选截成一个省略号。
+      // 留 1 pt 给布局像素取整，避免恰好贴边时末字再被 UIKit 截掉。
+      contentWidth = (display as NSString).size(withAttributes: [.font: candidateFont]).width + 1
     } else {
       configuration.titleLineBreakMode = .byWordWrapping
       // The runs below carry their own fonts; a transformer would flatten the gloss lines to the candidate size.
@@ -1592,6 +1781,8 @@ extension KeyboardViewController {
             .foregroundColor: captionColor,
           ]))
         }
+      } else {
+        contentWidth = NSAttributedString(title).size().width + 1
       }
       configuration.attributedTitle = title
     }

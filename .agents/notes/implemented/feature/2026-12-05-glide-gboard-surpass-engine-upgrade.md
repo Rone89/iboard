@@ -119,3 +119,9 @@ Status: implemented
   - 跨 crate Rust 单测与 ONNX 运行时测试全量通过：`cargo test -p msime-engine --lib glide`（140 通过 / 0 失败 / 3 忽略）、`cargo test -p msime-input-runtime --lib`（481 通过 / 0 失败）、`cargo test -p msime-host-api --lib glide`（9 通过 / 0 失败）、`ORT_LIB_LOCATION="$PWD/target/onnxruntime/aarch64-apple-darwin" cargo test -p msime-onnx-rerank --features runtime`（5 项单测 + 12 项 golden 全通）；Release 离线与 ONNX 基准、`platforms/ios/build-native.sh simulator`、iOS 模拟器 `xcodebuild`（`GlideTypingTests` 35/35 + `GlideLivePreviewAndUndoTests` 4 项预览/退格用例全通，合计 39/39）与 `pnpm run verify-notes`（2457 篇笔记与 7 篇归档校验通过）全部通过。
   - 注：`fork/iboard` 分支基线上存在两处与本轮滑行改动无关的既有失败：① `GlideLivePreviewAndUndoTests::testSingleBackspaceAfterGlideDeletesCharacterByCharacter`（因既有 `suppressesInlineComposition` 策略使 `document.markedText` 故意为空）；② `nine_key::tests::spellings_lock_and_partial_selection_advances`（`gang`/`hang` 点按拼音顺序差异，本轮未触及九键点击拼音排序逻辑）。遵守不改弱既有回归前置条件的约定均保持原样。
   - 26 键 `.smoothDecay` 曲线已在单测与模拟器通过验证；如需微调余弦时间窗（350 ms）或防抖按住时长（22 ms），可在真机连续高速中英混打后直接调整 `StartThresholdSpec` 常量并原地同步笔记。
+
+### 2026-12-14 全拼滑行位置评分
+
+每个字母的可达采样点已按序排列。位置评分只扫描上一层可达点，复用两行固定缓冲，逐个覆盖当前层的全部可达点，无有限前驱时结束。未改候选数、长词召回、权重或超时阈值。延后模板方向计算的对照收益不稳定，未采用。直接关闭滑行词库虽降低过提交耗时，却增加预览和九键等待，也未采用。
+
+独立穷举前驱对照覆盖 14 条合成路径、两档扰动和 14 个待评词，共 392 组分数与不可达结果一致。Mac Release 小模型 48 词日常集三轮交替对照，提交 P95 从 34.88、36.01、36.18 ms 降至 32.69、30.28、30.83 ms。三轮中位数 36.01 → 30.83 ms。日常、前文、多笔首选分别保持 47/48、23/24、16/16。另跑普通引擎评测，长词中心与切角首选保持 20/20 和 19/20。计时不含 UIKit、系统键盘与屏幕呈现。

@@ -36,3 +36,11 @@ Status: implemented
 - `cargo test -p msime-engine --lib nine_key`：`digits_spell_words_by_their_initials`（不打切分、每位切分、末尾切分、锁定拼音之后）、`initials_rows_survive_more_syllable_rows_than_the_limit`（`68` 有两百个单字时 每天、明天 仍按权重排在列表里）、`learned_phrases_come_back_by_their_initials`（分两段选出「我滴个天呐」后按 `9'3'4'8'6` 首选就是它）、`only_chosen_pieces_become_words`、`finishing_stores_the_chosen_pieces_with_the_rest`，以及 `initials_codes`、`initials_apply` 的纯函数用例。
 - `cargo test -p msime-engine --lib pinyin`：`jianpin_codes_merge_their_tables_by_weight`。
 - `cargo test -p msime-engine`（含 golden）、`cargo test -p msime-input-runtime -p msime-host-api`、`cargo clippy -p msime-engine --all-targets -- -D warnings`。
+
+### 2026-12-15：点按简拼只分配最终查询码
+
+`syllable_edit::constrained_initials_codes` 完成预算预检后复用一条前缀，按原键内顺序深度优先写入最终页，不再为每个数字创建完整中间页。锁定段、首字母限定、切分与 1024 码预算不变。刷新入口最多 48 键，递归有界；无剩余数字时直接交还锁定前缀。没有改动单独的双拼查词辅助函数 `initials_codes`，它还有超长单选串的契约。此前[迭代进位原型](../../rejected/testing/2026-10-16-nine-key-initials-final-codes.md)在部分有效键形上变慢；这里不用逐行扫描后缀进位。
+
+原实现输入 `68` 时 3 个码分配 10 次，先触发 5 次预算断言；现为 5 次。未锁定对照的 `64426` 从 184 次变为 110 次，完整热刷新与冻结实现的差额从 846 增至 920，保留原用例并收紧断言。单测覆盖九、十四、十八键及内置九键双拼三键有序比较，另含锁定、首字母约束、48 位单选串、非法和超限。九键、滑行、简拼去重 559 项通过，18 项忽略。
+
+使用同一份离线词库、固定本地时钟、关闭学习，新旧 Release 宿主 32 组九键和 10 组全拼的 263 个按键快照、42 次上屏相同；7 对交替运行，每轮 540 键，九键按键到快照 P95 中位数 2.4594 → 2.4502 ms，谈不上体感改善。脚本 golden 的 300 场景中，新旧各有 54 项与历史参考不同，输出差异报告除运行标识与耗时外相同，未修改金样。未测试 iOS 真机。

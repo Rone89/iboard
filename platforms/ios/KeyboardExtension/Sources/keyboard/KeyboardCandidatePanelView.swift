@@ -4,6 +4,14 @@ struct KeyboardCandidateAnnotation: Equatable {
   let text: String
   let accessibilityDescription: String
 
+  /// 与按换行分隔且保留空行的结果同数，不为只计行数临时拆分字符串。
+  var lineCount: Int {
+    guard !text.isEmpty else { return 0 }
+    return text.reduce(into: 1) { count, character in
+      if character == "\n" { count += 1 }
+    }
+  }
+
   static let none = KeyboardCandidateAnnotation(text: "", accessibilityDescription: "")
 
   /// 坐了首选的双拼纠错（`confident_correction`）在候选条和展开网格里的读屏标签都以它结尾，Android 与鸿蒙念同一句。
@@ -62,6 +70,9 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   private static let cellInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8)
 
   private var candidates: [String]
+  // 仅候选换代时递增，外观、释义和布局更新不影响同一候选的点击。
+  private var candidateRevision: UInt64 = 0
+  var selectionIsCurrent: () -> Bool = { true }
   private let candidateScale: CGFloat
   private let candidateFamilies: [String]
   private var annotations: [KeyboardCandidateAnnotation]
@@ -294,21 +305,25 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   func updateAnnotations(_ annotations: [KeyboardCandidateAnnotation]) {
     guard self.annotations != annotations else { return }
     let layoutChanged = annotations.count != self.annotations.count || zip(self.annotations, annotations).contains { old, new in
-      let oldLines = old.text.isEmpty ? 0 : old.text.split(separator: "\n", omittingEmptySubsequences: false).count
-      let newLines = new.text.isEmpty ? 0 : new.text.split(separator: "\n", omittingEmptySubsequences: false).count
-      return oldLines != newLines
+      guard old.text != new.text else { return false }
+      return old.lineCount != new.lineCount
     }
-    self.annotations = annotations
     if layoutChanged {
+      self.annotations = annotations
       rebuildChips()
       // 候选块刚被替换，重新出现的那些还没有 frame。主动请求一次布局，而不是等下一次碰巧让面板变脏的操作。
       setNeedsLayout()
       return
     }
-    for indexPath in scrollView.indexPathsForVisibleItems where candidates.indices.contains(indexPath.item) {
-      if let cell = scrollView.cellForItem(at: indexPath) as? CandidateGridCell {
-        _ = makeChip(candidate: candidates[indexPath.item], index: indexPath.item, reusing: cell.chip)
-      }
+    let previous = self.annotations
+    self.annotations = annotations
+    // 屏外行留到再次进屏时配置；屏内只更新文字或读屏内容真的变动的格子。
+    for indexPath in scrollView.indexPathsForVisibleItems {
+      let index = indexPath.item
+      guard candidates.indices.contains(index), annotations.indices.contains(index),
+            previous[index] != annotations[index],
+            let cell = scrollView.cellForItem(at: indexPath) as? CandidateGridCell else { continue }
+      _ = makeChip(candidate: candidates[index], index: index, reusing: cell.chip)
     }
   }
 
@@ -316,6 +331,7 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
   func reload(candidates: [String], annotations: [KeyboardCandidateAnnotation], markers: [[CandidateMarker]],
               aiPlaceholders: Set<Int> = [], confidentCorrections: Set<Int> = [],
               selectedIndex: Int? = nil, keepingScrollPosition: Bool = false) {
+    candidateRevision &+= 1
     self.candidates = candidates
     self.annotations = annotations
     self.markers = markers
@@ -556,22 +572,38 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     if confidentCorrection { chip.accessibilityLabel? += KeyboardCandidateAnnotation.confidentCorrectionSpoken }
     if aiPlaceholder { chip.accessibilityLabel = "候选词 \(number)：\(CandidateMarker.pendingSpoken(candidate, markers: marks))" }
     chip.accessibilityTraits = selected ? [.button, .selected] : [.button]
-    // 测量复用同一个按钮，不创建交互闭包；复用可见格子时先移除上一条候选的选择动作。
+    // 每格只安装一次动作。复用时不能覆盖按下的身份，否则旧手势会选中新一代同位置的词。
     if interactive {
-      chip.candidateIndex = index
-      if !chip.hasSelectAction {
+      let binding = CandidateGridButton.Binding(revision: candidateRevision, index: index)
+      let installsActions = !chip.hasSelectAction
+      let rebindsGlossAction = installsActions || chip.binding != binding
+      chip.binding = binding
+      if installsActions {
         chip.hasSelectAction = true
+        chip.addAction(UIAction { [weak chip] _ in
+          chip?.pressedBinding = chip?.binding
+        }, for: .touchDown)
+        chip.addAction(UIAction { [weak chip] _ in
+          chip?.pressedBinding = nil
+        }, for: [.touchCancel, .touchUpOutside])
         chip.addAction(UIAction(identifier: UIAction.Identifier("candidateSelect")) { [weak self, weak chip] _ in
           guard let self, let chip else { return }
+          // 读屏直接激活没有 touchDown，也要核对格子绑定的是眼下这一代。
+          let began = chip.pressedBinding
+          chip.pressedBinding = nil
+          guard self.acceptsCandidateInteraction(chip, began: began) else { return }
           self.onSelect(chip.candidateIndex)
         }, for: .primaryActionTriggered)
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdCandidate(_:)))
         hold.minimumPressDuration = 0.5
         chip.addGestureRecognizer(hold)
+      }
+      if rebindsGlossAction {
         chip.accessibilityCustomActions = [
           UIAccessibilityCustomAction(name: "查看释义") { [weak self, weak chip] _ in
-            guard let self, let chip else { return false }
-            onLongPress(chip.candidateIndex)
+            guard let self, let chip,
+                  self.acceptsCandidateInteraction(chip, began: binding) else { return false }
+            self.onLongPress(chip.candidateIndex)
             return true
           },
         ]
@@ -580,8 +612,16 @@ final class KeyboardCandidatePanelView: CandidateCanvasHostView, UICollectionVie
     return chip
   }
 
+  private func acceptsCandidateInteraction(_ chip: CandidateGridButton,
+                                           began: CandidateGridButton.Binding?) -> Bool {
+    chip.binding.revision == candidateRevision
+      && (began == nil || began == chip.binding)
+      && selectionIsCurrent()
+  }
+
   @objc private func holdCandidate(_ hold: UILongPressGestureRecognizer) {
-    guard hold.state == .began, let chip = hold.view as? CandidateGridButton else { return }
+    guard hold.state == .began, let chip = hold.view as? CandidateGridButton,
+          acceptsCandidateInteraction(chip, began: chip.pressedBinding) else { return }
     onLongPress(chip.candidateIndex)
   }
 }
@@ -645,7 +685,13 @@ private final class CandidateGridLayout: UICollectionViewLayout {
 /// 网格中的一个格子：类似按键的按钮，标题保持行数，阴影跟随键盘的按键阴影。
 private final class CandidateGridButton: UIButton {
   /// 格子随单元格复用，长按时按它找到当前显示的是哪个候选。
-  var candidateIndex = 0
+  struct Binding: Equatable {
+    let revision: UInt64
+    let index: Int
+  }
+  var binding = Binding(revision: 0, index: 0)
+  var pressedBinding: Binding?
+  var candidateIndex: Int { binding.index }
   var hasSelectAction = false
   var titleLineHeight: CGFloat = 0
   var glossLines = 0

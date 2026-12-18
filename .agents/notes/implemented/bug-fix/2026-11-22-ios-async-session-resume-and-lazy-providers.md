@@ -20,6 +20,12 @@ iOS 键盘在每次收起时为防止 App Group 词库租约锁随进程挂起�
    - `KeyboardViewController.viewWillAppear` 先把本机上下文、方案和学习偏好记入挂起桥（零 FFI），再发起异步恢复；通过 `resumesSessionAsynchronously` 控制（真实 `.appex` 扩展默认开启，单测宿主默认同步以保住既有紧邻 `viewWillAppear` 的锁断言，异步行为由专门用例显式开启验证）。
 3. **资源包可用性检查移出主线程**：`InputSchemePreference` 在全部可选语言包已随包内置时跳过 `IOSResourcePacks.list()`；否则由 `refreshResourceAvailabilityAsync` 在后台队列扫描并仅在变化时回到主线程同步方案。
 
+### 首帧不为全拼读取双拼键面
+
+九键模拟器回归捕获到皮肤刷新调用 `updateSchemeButton`，继而无条件读取普通话双拼提示，执行桥接的 `view()` 和 `flushPendingResumeIfNeeded()`。即使最终的提示字典为空，查询也先让主线程等完整的会话恢复，抵消异步恢复。键面提示只在 `shuangpinProfile` 非空的普通话 26 键双拼和粤语双拼入口读取；九键双拼的键面继续由自己的布局处理。其他方案直接清空提示，不跨桥接读会话。没有暂存租约或跳过输入顺序屏障。
+
+新增九键测试从会话尚未交付时立即敲入合成数字，有／无键心落点都检查五键完整和「你好」候选，并对比同会话热输入与带旧回调换输入框。首帧相关测量是应用内回调和显式布局，不包括真机触摸、扩展进程创建、系统动画和实际显示。
+
 ## Alternatives considered
 
 - **收起时保留引擎会话、仅释放文件锁**：能彻底免去重建开销，但词库连接分散在各 provider 与 store 中，改造跨多个 crate 且一旦漏放即导致 `0xdead10cc`（同 [低端机功耗](2026-10-27-ios-keyboard-low-end-power.md) 中的评估），风险远高于按需懒建加异步恢复。

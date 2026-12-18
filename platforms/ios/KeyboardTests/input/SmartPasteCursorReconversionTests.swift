@@ -91,6 +91,16 @@ final class SmartPasteCursorReconversionTests: XCTestCase {
 
   // MARK: - 已上屏词回点同音重选
 
+  func testReconversionDistinguishesUmlautFromPlainU() {
+    for (hanzi, reading) in [
+      ("女", "nv"), ("努", "nu"), ("吕", "lv"), ("路", "lu"), ("绿", "lv"),
+      ("旅行", "lvxing"), ("效率", "xiaolv"), ("略", "lve"), ("虐", "nve"),
+      ("居", "ju"), ("区", "qu"), ("需", "xu"), ("鱼", "yu"),
+    ] {
+      XCTAssertEqual(ReconversionPolicy.mandarinPinyin(for: hanzi), reading, hanzi)
+    }
+  }
+
   func testReconversionPolicyValidatesSelectionAndConvertsMandarinPinyin() {
     XCTAssertEqual(ReconversionPolicy.selectedHanziToReconvert("以经"), "以经")
     XCTAssertNil(ReconversionPolicy.selectedHanziToReconvert(""))

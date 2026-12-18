@@ -796,6 +796,7 @@ pub fn opening_particle_pick<'a, R: OrderRowSource<'a> + ?Sized>(
     context: &str,
     scheme: u8,
     rows: &'a R,
+    preserves_typed_reading: impl Fn(usize) -> bool,
 ) -> Option<usize> {
     if !reorders_candidates(scheme) || scheme_type(scheme) == Some(SchemeType::Wubi) {
         return None;
@@ -824,6 +825,7 @@ pub fn opening_particle_pick<'a, R: OrderRowSource<'a> + ?Sized>(
             && DICTIONARY_SOURCES.contains(&row.source)
             && row_answers_key(scheme, row)
             && single(row.text).is_some_and(|c| !particle(c))
+            && preserves_typed_reading(index)
         {
             considered[count] = index;
             texts[count] = row.text;

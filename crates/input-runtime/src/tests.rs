@@ -4090,6 +4090,53 @@ fn the_last_candidate_is_the_last_one_the_engine_has() {
 }
 
 #[test]
+fn expanded_word_edge_requires_current_global_candidate_identity() {
+    for edge in [CandidateEdge::FirstHan, CandidateEdge::LastHan] {
+        let mut active = runtime();
+        active.focus(true).unwrap();
+        let page = type_key(&mut active).view;
+        let whole = active.all_candidates();
+        let id = whole.candidates[10].id;
+        assert!(!page.candidates.iter().any(|row| row.id == id));
+        let before = active.view();
+        assert!(matches!(
+            active.dispatch(Action::SelectEdge(id, edge)),
+            Err(RuntimeError::StaleCandidate)
+        ));
+        for invalid in [
+            CandidateId {
+                session: id.session + 1,
+                ..id
+            },
+            CandidateId {
+                generation: id.generation - 1,
+                ..id
+            },
+            CandidateId {
+                index: whole.candidates.len(),
+                ..id
+            },
+        ] {
+            assert!(matches!(
+                active.dispatch(Action::SelectAnyEdge(invalid, edge)),
+                Err(RuntimeError::StaleCandidate)
+            ));
+            assert_eq!(active.view().generation, before.generation);
+            assert_eq!(active.view().editing_text, before.editing_text);
+        }
+        let selected = active.dispatch(Action::SelectAnyEdge(id, edge)).unwrap();
+        assert_eq!(
+            selected.commit.as_deref(),
+            Some(match edge {
+                CandidateEdge::FirstHan => "candidate-10-first",
+                CandidateEdge::LastHan => "candidate-10-last",
+            })
+        );
+        assert!(selected.view.editing_text.is_empty());
+    }
+}
+
+#[test]
 fn edge_selection_checks_identity_and_routes_global_index() {
     for edge in [CandidateEdge::FirstHan, CandidateEdge::LastHan] {
         let mut active = runtime();

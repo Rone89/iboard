@@ -236,6 +236,10 @@ struct BackspaceSwipeDeleteSession {
     anchorLeftward = 0
   }
 
+  func isCurrent(document: UUID?) -> Bool {
+    isActive && self.document == document
+  }
+
   /// 根据当前手指位置计算本次回调新跨越的分块步数（兼容既有调用方）。
   mutating func advance(to x: CGFloat) -> Int {
     advanceBlocks(to: x).count

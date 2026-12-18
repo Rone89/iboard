@@ -407,6 +407,11 @@ enum KeyboardFeedbackPreference {
   static let soundVolumePercentKey = "keyboardSoundVolumePercent"
   static let soundPitchKey = "keyboardSoundPitchSemitones"
   static let soundPitchSpreadKey = "keyboardSoundPitchSpreadSemitones"
+  /// 钢琴音效的音源与音色偏好。
+  static let soundPianoSourceKey = "keyboardSoundPianoSource"
+  static let soundPianoToneKey = "keyboardSoundPianoTone"
+  /// 音效选择页展示样式（胶囊网格 / 详细列表）。
+  static let soundPickerLayoutKey = "keyboardSoundPickerLayout"
   static let hapticsKey = "keyboardHapticsEnabled"
   static let strengthKey = "keyboardHapticStrength"
   static let customHapticsKey = "keyboardCustomHapticsEnabled"
@@ -428,6 +433,7 @@ enum KeyboardFeedbackPreference {
 
   static let allSoundTuningLocalKeys: [String] = [
     soundVolumePercentKey, soundPitchKey, soundPitchSpreadKey,
+    soundPianoSourceKey, soundPianoToneKey,
   ]
 
   static let allPressAnimationLocalKeys: [String] = [
@@ -485,6 +491,21 @@ enum KeyboardFeedbackPreference {
       pitchSemitones: soundPitchSemitones(in: defaults),
       pitchSpreadSemitones: soundPitchSpreadSemitones(in: defaults)
     )
+  }
+
+  static var soundPianoSource: YKeySoundPianoSource { soundPianoSource(in: defaults) }
+  static func soundPianoSource(in defaults: UserDefaults) -> YKeySoundPianoSource {
+    YKeySoundPianoSource(rawValue: defaults.string(forKey: soundPianoSourceKey) ?? "") ?? .recorded
+  }
+
+  static var soundPianoTone: YKeySoundPianoTone { soundPianoTone(in: defaults) }
+  static func soundPianoTone(in defaults: UserDefaults) -> YKeySoundPianoTone {
+    YKeySoundPianoTone(rawValue: defaults.string(forKey: soundPianoToneKey) ?? "") ?? .mellow
+  }
+
+  static var soundPickerLayout: YKeySoundPickerLayout { soundPickerLayout(in: defaults) }
+  static func soundPickerLayout(in defaults: UserDefaults) -> YKeySoundPickerLayout {
+    YKeySoundPickerLayout(rawValue: defaults.string(forKey: soundPickerLayoutKey) ?? "") ?? .pills
   }
 
   static var keyPreviewEnabled: Bool { keyPreviewEnabled(in: defaults) }

@@ -64,9 +64,9 @@ enum EnglishTypingAssistPolicy {
   }
 
   /// 输入的标点是否应回贴并吃掉紧邻的自动尾随空格。
-  static func pullsAcrossTrailingSpace(symbol: String, beforeCursor: String?) -> Bool {
+  static func pullsAcrossTrailingSpace(symbol: String, beforeCursor: @autoclosure () -> String?) -> Bool {
     guard symbol.count == 1, let mark = symbol.first, pullbackPunctuation.contains(mark) else { return false }
-    guard let beforeCursor, beforeCursor.count >= 2, beforeCursor.hasSuffix(" ") else { return false }
+    guard let beforeCursor = beforeCursor(), beforeCursor.count >= 2, beforeCursor.hasSuffix(" ") else { return false }
     let previous = beforeCursor[beforeCursor.index(beforeCursor.endIndex, offsetBy: -2)]
     return previous.isASCII && (previous.isLetter || previous.isNumber || previous == ")" || previous == "]" || previous == "\"" || previous == "'")
   }
@@ -95,14 +95,14 @@ struct EnglishTypingAssistTracker: Equatable {
   /// 当前这一次英文空格是否命中双击空格变句号窗口。
   mutating func shouldTriggerDoubleSpacePeriod(
     now: TimeInterval,
-    beforeCursor: String?,
+    beforeCursor: @autoclosure () -> String?,
     document: UUID?
   ) -> Bool {
     guard let lastTime = lastSpaceTime,
           lastSpaceDocument == document,
           now - lastTime >= 0,
           now - lastTime <= EnglishTypingAssistPolicy.doubleSpaceThreshold,
-          EnglishTypingAssistPolicy.canConvertDoubleSpaceToPeriod(beforeCursor: beforeCursor) else {
+          EnglishTypingAssistPolicy.canConvertDoubleSpaceToPeriod(beforeCursor: beforeCursor()) else {
       return false
     }
     lastSpaceTime = nil
@@ -140,14 +140,14 @@ struct EnglishTypingAssistTracker: Equatable {
 
   /// 紧接着的一次 ⌫ 是否应撤销刚发生的英文自动纠错：若命中则返回需删除字数、待还原原文与原纠错备选，并把原文加入抑制集。
   mutating func consumeAutocorrectUndo(
-    beforeCursor: String?,
+    beforeCursor: @autoclosure () -> String?,
     document: UUID?
   ) -> (deleteCount: Int, restoreText: String, alternativeCandidate: String)? {
     guard let record = lastAutocorrectUndo else { return nil }
     lastAutocorrectUndo = nil
     let written = record.committedWord + record.suffix
     guard record.document == document,
-          beforeCursor?.hasSuffix(written) == true else {
+          beforeCursor()?.hasSuffix(written) == true else {
       return nil
     }
     markAutocorrectSuppressed(record.typedRaw)
@@ -192,23 +192,23 @@ struct EnglishTypingAssistTracker: Equatable {
   }
 
   /// 紧接着的一次 ⌫ 是否应把双击空格生成的 `". "` 还原为 `" "`。
-  mutating func consumeDoubleSpacePeriodUndo(beforeCursor: String?, document: UUID?) -> Bool {
+  mutating func consumeDoubleSpacePeriodUndo(beforeCursor: @autoclosure () -> String?, document: UUID?) -> Bool {
     guard let undoDoc = doubleSpaceUndoDocument else { return false }
     doubleSpaceUndoDocument = nil
-    guard undoDoc == document, beforeCursor?.hasSuffix(". ") == true else { return false }
+    guard undoDoc == document, beforeCursor()?.hasSuffix(". ") == true else { return false }
     return true
   }
 
   /// 紧跟在自动尾空格后的标点是否应吃掉多余的尾空格再上屏。
   mutating func consumeAutoSpacePullback(
     for symbol: String,
-    beforeCursor: String?,
+    beforeCursor: @autoclosure () -> String?,
     document: UUID?
   ) -> Bool {
     guard let spaceDoc = autoTrailingSpaceDocument else { return false }
     autoTrailingSpaceDocument = nil
     guard spaceDoc == document,
-          EnglishTypingAssistPolicy.pullsAcrossTrailingSpace(symbol: symbol, beforeCursor: beforeCursor) else {
+          EnglishTypingAssistPolicy.pullsAcrossTrailingSpace(symbol: symbol, beforeCursor: beforeCursor()) else {
       return false
     }
     return true

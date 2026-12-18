@@ -1186,11 +1186,26 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
 /// Copy every cached Engine candidate only when a host opens an expanded panel.
 #[no_mangle]
 pub extern "C" fn msime_client_all_candidates(handle: u64) -> *mut c_char {
-    response(|| {
-        with_session(handle, |session| {
-            serde_json::to_value(session.runtime.all_candidates()).map_err(|e| e.to_string())
-        })
-    })
+    #[derive(serde::Serialize)]
+    struct FullPageReply {
+        ok: bool,
+        value: msime_input_runtime::CandidateSnapshot,
+    }
+
+    // The page can contain hundreds of rows. Serialize it directly rather than
+    // allocating a second candidate tree just to wrap it in the reply.
+    let reply = catch_unwind(AssertUnwindSafe(|| -> Result<CString, String> {
+        let value = with_session(handle, |session| Ok(session.runtime.all_candidates()))?;
+        let bytes = serde_json::to_vec(&FullPageReply { ok: true, value })
+            .map_err(|error| error.to_string())?;
+        // JSON escapes embedded NUL bytes.
+        Ok(CString::new(bytes).expect("JSON contains no NUL"))
+    }));
+    match reply {
+        Ok(Ok(reply)) => reply.into_raw(),
+        Ok(Err(error)) => response(|| Err(error)),
+        Err(_) => response(|| Err("internal runtime failure".into())),
+    }
 }
 
 /// 座位 `start` 起最多 `count` 行候选，身份与 `msime_client_all_candidates` 同一座位的那一行相同；每键重画的横向候选条只取它建得出来的这一批。

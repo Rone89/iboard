@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// 展开面板使用的完整候选快照：逐行校验文字与代次，不套用释义请求的条数上限。
 struct CandidatePanelSnapshot: Equatable, Sendable {
@@ -38,7 +39,7 @@ struct CandidatePanelSnapshot: Equatable, Sendable {
 
   static func decode(_ value: [String: Any]) throws -> CandidatePanelSnapshot {
     guard let generationValue = value["generation"] as? NSNumber,
-          let generation = CandidateGlossModel.integerValue(generationValue, maximum: UInt64.max),
+          let generation = integerValue(generationValue, maximum: UInt64.max),
           let preedit = value["preedit"] as? String,
           CandidateGlossModel.isBounded(preedit, allowingEmpty: true),
           let candidates = value["candidates"] as? [[String: Any]] else { throw Failure.invalidResponse }
@@ -48,9 +49,9 @@ struct CandidatePanelSnapshot: Equatable, Sendable {
             CandidateGlossModel.isBounded(text),
             let identity = candidate["id"] as? [String: Any],
             let identityGeneration = identity["generation"] as? NSNumber,
-            CandidateGlossModel.integerValue(identityGeneration, maximum: UInt64.max) == generation,
+            integerValue(identityGeneration, maximum: UInt64.max) == generation,
             let indexValue = identity["index"] as? NSNumber,
-            let index = CandidateGlossModel.integerValue(indexValue, maximum: UInt64.max) else {
+            let index = integerValue(indexValue, maximum: UInt64.max) else {
         throw Failure.invalidResponse
       }
       guard index < UInt64(candidates.count), seen.insert(index).inserted else {
@@ -78,9 +79,29 @@ struct CandidatePanelSnapshot: Equatable, Sendable {
   private static func optionalInteger(_ value: Any?) throws -> Int {
     guard let value else { return 0 }
     guard let number = value as? NSNumber,
-          let integer = CandidateGlossModel.integerValue(number, maximum: UInt64(Int.max)) else {
+          let integer = integerValue(number, maximum: UInt64(Int.max)) else {
       throw Failure.invalidResponse
     }
     return Int(integer)
+  }
+
+  /// Native integer JSON values do not need a string round trip. Keep the existing
+  /// strict decoder for Foundation's other numeric representations.
+  private static func integerValue(_ value: NSNumber, maximum: UInt64) -> UInt64? {
+    guard let parsed = strictUInt64(value), parsed <= maximum else { return nil }
+    return parsed
+  }
+
+  private static func strictUInt64(_ number: NSNumber) -> UInt64? {
+    // A numeric Obj-C type is not enough to exclude bridged true/false.
+    guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    switch number.objCType.pointee {
+    case 67, 83, 73, 76, 81: // C S I L Q: unsigned integral encodings
+      return number.uint64Value
+    case 99, 115, 105, 108, 113: // c s i l q: signed integral encodings
+      return UInt64(exactly: number.int64Value)
+    default:
+      return SharedNumber.strictUInt64(number)
+    }
   }
 }

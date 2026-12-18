@@ -101,3 +101,9 @@ Status: implemented
 - `TestRealSessionComposition` 验证普通中文标点开关时，会先提交原文 `U4e2d`；智能标点默认开启后，末尾字母使逗号正确走 ASCII，原来期待中文逗号的断言因夹具缺少显式偏好而失败。该用例在会话与控制器中都显式关闭智能标点，保留中文标点开关的两条断言；默认开启、数字与字母后的 ASCII 路线继续由独立的智能标点用例覆盖。
 - 整合夹具修正后，macOS 本机 `ctest --test-dir target/macos-isolated -R '^(shortcut|smart-punctuation-space|smart-punctuation-shadow)$' --output-on-failure` 三项全部通过，`bash scripts/verify-local.sh --quick` 通过；未安装替换系统输入法。
 - WinUI 设置页和 Windows Server 的改动本机无法编译，由 CI 编译；没有在真实输入法里装机验证。
+
+### iOS 普通空格快路径
+
+普通空格只在宿主有已武装的空格转换快照时才读取光标前文字，向 Rust 请示是否改写。无快照时共享策略必定返回不转换，故直接进入正常上屏/空格逻辑；保留在快照存在时的前文、生效设置、编辑器身份和组字校验，也保留先交付待处理按键的顺序。默认值、已组字上屏和退格规则不动。
+
+同理，首次按普通标点、尚无重复标点快照时，iOS 跳过重复改写查询。数字后直出、小数/版本号、中文标点、成对标点仍按原规则；已落地的 ASCII 标点支持原有重复转换，宿主文字变动时仍由运行时校验拒绝旧动作。快打之后点标点，先交付组字，再按原有流程上屏。

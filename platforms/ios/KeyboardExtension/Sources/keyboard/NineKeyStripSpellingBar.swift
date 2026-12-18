@@ -346,6 +346,46 @@ enum NineKeySpellingCyclePolicy {
     return phrasePrefix + locked.joined(separator: "'")
   }
 
+  /// 九键组字态下用户已点选/浏览候选拼音时，按「确认」直接上屏的拼音文本；未选候选拼音时返回 `nil`（沿用默认选首个候选词）。
+  /// - 全部锁定（如 `ni`、`ni'hao`）或单键选中首字母（如 `m`）：直接上屏去掉分词符 `'` 后的所选拼音；
+  /// - 部分锁定或带剩余未锁数字（如 `ni'426`、读音 `ni'hao`；或 `m4`、读音 `mi`）：上屏当前完整读音（去 `'`）；若读音为空或仍含数字，退回已选字母段；
+  /// - 仅原地浏览数字项（如 `6`）：上屏该数字；
+  /// - 若已有已选前段汉字（`phrasePrefix`），拼接在前面（与 26 键原文上屏一致）。
+  static func returnCommitPinyin(
+    phrasePrefix: String,
+    preedit: String,
+    reading: String,
+    lastChosen: (spelling: String, isBrowsing: Bool)? = nil
+  ) -> String? {
+    let hasSelectedLetters = preedit.utf8.contains { (97...122).contains($0) }
+    let hasBrowsedChoice = lastChosen?.isBrowsing == true
+    guard hasSelectedLetters || hasBrowsedChoice else { return nil }
+
+    let hasUnlockedDigits = preedit.utf8.contains { (48...57).contains($0) }
+    if hasSelectedLetters && !hasUnlockedDigits {
+      let letters = preedit.filter { $0 != "'" }
+      guard !letters.isEmpty else { return nil }
+      return phrasePrefix + letters
+    }
+
+    if !hasSelectedLetters, let chosen = lastChosen, chosen.isBrowsing, !chosen.spelling.isEmpty {
+      return phrasePrefix + chosen.spelling.lowercased()
+    }
+
+    let cleanReading = reading.filter { $0 != "'" }
+    let readingHasDigits = cleanReading.utf8.contains { (48...57).contains($0) }
+    if !cleanReading.isEmpty && !readingHasDigits {
+      return phrasePrefix + cleanReading
+    }
+
+    let selectedLetters = preedit.filter { ch in
+      guard let byte = ch.asciiValue else { return false }
+      return (97...122).contains(byte)
+    }
+    guard !selectedLetters.isEmpty else { return nil }
+    return phrasePrefix + selectedLetters
+  }
+
   /// 兼容旧调用点：返回带 `'` 分隔符的已选前段串。
   static func lockedInlineMarkedText(
     phrasePrefix: String,
@@ -371,6 +411,14 @@ enum NineKeySpellingCyclePolicy {
 final class NineKeyStripSpellingBar: UIView {
   let scrollView = CandidateScrollView()
   var onSelect: ((Int) -> Void)?
+
+  struct SelectionContext: Equatable {
+    let document: UUID?
+    let epoch: UInt64
+    let generation: UInt64?
+  }
+
+  var selectionContext: (() -> SelectionContext?)?
 
   private struct SelectedVisualStyle: Equatable {
     let fill: UIColor
@@ -1419,12 +1467,31 @@ final class NineKeyStripSpellingBar: UIView {
   }
 
   private func makeSpellingButton() -> KeyboardKeyButton {
+    struct PressedSpelling: Equatable {
+      let context: SelectionContext?
+      let index: Int
+      let item: String?
+    }
+    func current(_ bar: NineKeyStripSpellingBar, _ button: UIButton) -> PressedSpelling {
+      PressedSpelling(context: bar.selectionContext?(), index: button.tag, item: button.accessibilityIdentifier)
+    }
+    var pressed: PressedSpelling?
     let button = KeyboardKeyButton(
       configuration: .plain(),
       primaryAction: UIAction { [weak self] action in
         guard let self, let sender = action.sender as? UIButton else { return }
+        let began = pressed
+        pressed = nil
+        guard !self.isHidden, !self.scrollView.isHidden, !sender.isHidden, sender.isEnabled,
+              began == nil || began == current(self, sender) else { return }
         self.onSelect?(sender.tag)
       })
+    // 按钮按位置复用；候选在按住期间刷新时，不能把旧手势交给新拼音。
+    button.addAction(UIAction { [weak self] action in
+      guard let self, let sender = action.sender as? UIButton else { return }
+      pressed = current(self, sender)
+    }, for: .touchDown)
+    button.addAction(UIAction { _ in pressed = nil }, for: [.touchCancel, .touchUpOutside])
     button.animatesPressFeedback = false
     button.pressFeedback = .opacity(0.6)
     button.releaseOutsideTolerance = 12

@@ -2612,7 +2612,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(handwriting.left.map(\.slot).filter { $0 != .globe }, [.layer, .language, .comma, .space, .period, .returnKey])
   }
 
-  /// 九键「iOS 原生」样式：作为 iOS 默认九键样式，拼音九键字母层展示 5 等宽列 × 4 等高行对称网格，左下 ABC 与右下回车各占两行、空格占两列；空态 1 键显示 `,。?!`、空格显示 `空格`、选拼音保持全不透明实体键帽；组字中 1 键切「分词」、右中键切「重输」、点按「选拼音」直接打开候选面板（选拼音展示在顶部候选栏、候选词展示在下方候选面板）。
+  /// 九键「iOS 原生」样式：作为 iOS 默认九键样式，拼音九键字母层展示 5 等宽列 × 4 等高行对称网格，左下 ABC 与右下回车各占两行、空格占两列；空态 1 键显示 `,。?!`、空格显示 `空格`、选拼音保持全不透明实体键帽；组字中 1 键切「分词」、右中键切「重输」、单音节时轻点「选拼音」不误锁；只有横滑才浏览。
   func testIOSNativeNineKeyFrame() throws {
     XCTAssertEqual(TouchKeyLayoutStyle().nineKey, .iosNative)
     select(.nineKey)
@@ -2685,7 +2685,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
 
     // 空闲态隐藏上方候选拼音条内容但常驻预留 26pt 拼音行 + 6pt 独立行距（总裸高保持 293pt，组字前后高度和按键完全不跳动）；
-    // 按下 6（MNO）进入组字态：1 键切分词、右中切重输、候选词上方展示横向候选拼音条（下方九宫格键高保持 49pt 不变），点按底部「选拼音」原地循环切换拼音，不展开面板
+    // 按下 6（MNO）进入组字态：1 键切分词、右中切重输、候选词上方展示横向候选拼音条（下方九宫格键高保持 49pt 不变），单音节轻点「选拼音」不锁定、不展开面板
     let idleHeight = height(of: controller)
     let nativeTopSpellingBar = try view("iosNativeNineKeyTopSpellingBar", in: controller)
     XCTAssertFalse(shown(nativeTopSpellingBar), "空闲态不应展示上方候选拼音条内容")
@@ -2725,20 +2725,13 @@ final class KeyLayoutStyleTests: XCTestCase {
       "原生九键单按 6(MNO) 上方应只展示单字母 m | n | o，不应混入多字母补全音节")
     XCTAssertTrue(collapsedSpellings.allSatisfy { !$0.isSelected }, "未选拼音前上方候选拼音条不应提前高亮")
 
-    // 点按底部「选拼音」：原地高亮第 0 项并在上方拼音条中循环切换，不打开候选面板
-    spelling.sendActions(for: .primaryActionTriggered)
+    // 单音节时轻点不应锁定或循环拼音，旧组字和候选代次都要保留。
+    let collapsedBeforeTap = controller.session.currentSnapshot()
+    for _ in 0..<2 { spelling.sendActions(for: .primaryActionTriggered) }
     controller.view.layoutIfNeeded()
-    XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" }, "点底部选拼音应原地切拼音而非打开候选面板")
-    let collapsedFirstSelected = descendants(nativeTopSpellingBar).compactMap { $0 as? UIButton }
-      .filter { !$0.isHidden && $0.isSelected }
-    XCTAssertEqual(collapsedFirstSelected.count, 1)
-    let collapsedFirstTitle = collapsedFirstSelected.first?.configuration?.title
-    XCTAssertEqual(collapsedFirstTitle, collapsedSpellings.first?.configuration?.title)
-    spelling.sendActions(for: .primaryActionTriggered)
-    controller.view.layoutIfNeeded()
-    let collapsedSecondTitle = descendants(nativeTopSpellingBar).compactMap { $0 as? UIButton }
-      .first { !$0.isHidden && $0.isSelected }?.configuration?.title
-    XCTAssertNotEqual(collapsedSecondTitle, collapsedFirstTitle, "再点底部选拼音应切换到下一项候选拼音")
+    XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
+    XCTAssertEqual(controller.session.currentSnapshot(), collapsedBeforeTap)
+    XCTAssertTrue(collapsedSpellings.allSatisfy { !$0.isSelected })
 
     // 点按候选栏右侧展开箭头 ⌄ 打开完整候选面板：隐藏上方独立拼音行，键盘总高度保持恒定，避免与展开态顶栏选拼音条重复
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
@@ -2756,40 +2749,27 @@ final class KeyLayoutStyleTests: XCTestCase {
       .filter { ($0.accessibilityIdentifier ?? "").hasPrefix("panelCandidate-") && !$0.isHidden }
     XCTAssertFalse(panelChips.isEmpty, "候选面板展示候选词")
 
-    // 九键展开候选面板右栏顶部为「选拼音」键（非「返回」），按选拼音切到下一项且仅当前选中项显示容器
+    // 展开态的单音节轻点也不应把任何拼音误画为已选或改动引擎。
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanelBack" })
-    let cycleSpelling = try button("candidatePanelSpellingCycle", in: controller)
-    XCTAssertEqual(cycleSpelling.configuration?.title, "选拼音")
-    let beforePanelCycleTitle = descendants(spellingBar).compactMap { $0 as? UIButton }
-      .first { !$0.isHidden && $0.isSelected }?.configuration?.title
-    cycleSpelling.sendActions(for: .primaryActionTriggered)
+    let spellingInPanel = try button("candidatePanelSpellingCycle", in: controller)
+    XCTAssertEqual(spellingInPanel.configuration?.title, "选拼音")
+    let expandedBeforeTap = controller.session.currentSnapshot()
+    for _ in 0..<2 { spellingInPanel.sendActions(for: .primaryActionTriggered) }
     controller.view.layoutIfNeeded()
-    XCTAssertNotNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" }, "按选拼音切换候选拼音时面板保持打开")
-    let afterFirstTapButtons = descendants(spellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
-    let firstSelectedButtons = afterFirstTapButtons.filter(\.isSelected)
-    XCTAssertEqual(firstSelectedButtons.count, 1, "点选拼音后顶部候选拼音条仅有一项处于选中高亮状态")
-    for btn in afterFirstTapButtons {
-      if btn.isSelected {
-        XCTAssertNotEqual(btn.configuration?.background.backgroundColor, .clear, "当前选中拼音应显示容器底色")
-      } else {
-        XCTAssertEqual(btn.configuration?.background.backgroundColor, .clear, "未选中拼音应去掉底部容器")
-        XCTAssertEqual(btn.configuration?.background.strokeWidth ?? 0, 0, accuracy: 0.01, "未选中拼音不应有边框")
-      }
-    }
-    let firstSelectedTitle = firstSelectedButtons.first?.configuration?.title
-    XCTAssertNotEqual(firstSelectedTitle, beforePanelCycleTitle, "面板内按选拼音应继续切换到下一个候选拼音")
-    cycleSpelling.sendActions(for: .primaryActionTriggered)
-    controller.view.layoutIfNeeded()
-    let nextSelectedTitle = descendants(spellingBar).compactMap { $0 as? UIButton }
-      .first { !$0.isHidden && $0.isSelected }?.configuration?.title
-    XCTAssertNotEqual(nextSelectedTitle, firstSelectedTitle, "再次按选拼音应切换到下一个候选拼音")
+    XCTAssertTrue(shown(panel))
+    XCTAssertEqual(controller.session.currentSnapshot(), expandedBeforeTap)
+    XCTAssertTrue(topBarSpellings.allSatisfy {
+      !$0.isSelected && !$0.accessibilityTraits.contains(.selected)
+    })
 
     // 点击顶栏收起箭头收起候选面板：仍在组字态，上方候选拼音条恢复展示与展开高度；再点按重输清空组字、隐藏拼音条并折叠回空闲高度
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertNil(descendants(controller.view).first { $0.accessibilityIdentifier == "candidatePanel" })
     XCTAssertFalse(shown(spellingBar))
-    XCTAssertTrue(shown(nativeTopSpellingBar), "收起候选面板后仍在组字态，应恢复候选词上方拼音条")
+    XCTAssertEqual(frame(nativeTopSpellingBar), nativeBarBeforeExpand)
+    XCTAssertEqual(frame(candidateScroll), candidateStripBeforeExpand)
+    XCTAssertTrue(shown(nativeTopSpellingBar), "收起候选面板后仍在组字态，原生独立拼音条保持显示")
     XCTAssertEqual(height(of: controller), composingHeight, accuracy: 0.5)
     middle.sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
@@ -2837,8 +2817,10 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(height(of: standardNineKey), standardIdleHeight, accuracy: 0.5, "标准九键组字态高度不变")
   }
 
-  /// 九键展开候选面板：未限定拼音时不提前伪造高亮，按「选拼音」原地循环顶栏全部项（含音节、首字母与末尾数字），且仅当前实际选中项画容器。
-  func testNineKeyExpandedPanelCyclesSpellingsAndHighlightsOnlySelectedContainer() throws {
+  /// 九键展开面板：横滑只浏览当前音节且两端夹紧，多音节轻点则确认并推进到下一段。
+  func testNineKeyExpandedPanelSwipesAndHighlightsOnlyBrowsedSpelling() throws {
+    let document = SidebarDocument()
+    try attach(document)
     select(.nineKey)
     XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
     let controller = keyboard()
@@ -2891,75 +2873,80 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(NineKeySpellingCyclePolicy.selectedIndex(in: singleDigitChoices, preedit: "q", reading: "qi"), 1)
     XCTAssertEqual(NineKeySpellingCyclePolicy.nextIndex(in: singleDigitChoices, currentSelected: 1), 2)
 
-    // 2. 真实输入多音节 64426（ni'hao）并通过右侧 ⌄ 展开候选面板：刚展开时未限定拼音，顶栏不显示高亮胶囊；
-    //    连续点击「选拼音」应原地走遍顶栏全部项（ni -> mi -> o -> M -> N -> O -> 6 -> ni），
-    //    切到 M/N/O 不缩表、切到 6 在候选首位展示 6 而不误上屏、绕回开头恢复第 0 项。
-    for digit in ["6", "4", "4", "2", "6"] {
+    // 着手时不高亮任何候选拼音；在同一展开面板里浏览时不锁定首段。
+    for digit in "64426" {
       try button("iosNativeNineKey\(digit)", in: controller).sendActions(for: .primaryActionTriggered)
     }
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-
     let spellingBar = try view("nineKeyStripSpellingBar", in: controller)
     let cycleButton = try button("candidatePanelSpellingCycle", in: controller)
-    XCTAssertEqual(cycleButton.configuration?.title, "选拼音")
+    let panel = try view("candidatePanel", in: controller)
 
     func visibleSpellingButtons() -> [UIButton] {
       descendants(spellingBar).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
     }
-    func assertNoSelectedContainer(_ buttons: [UIButton]) {
-      XCTAssertTrue(buttons.allSatisfy { !$0.isSelected }, "未限定拼音时顶栏不应高亮任何容器")
-      for btn in buttons {
-        XCTAssertEqual(btn.configuration?.background.backgroundColor, .clear)
-        XCTAssertEqual(btn.configuration?.background.strokeWidth ?? 0, 0, accuracy: 0.01)
-      }
+
+    let initialTitles = visibleSpellingButtons().compactMap { $0.configuration?.title }
+    guard initialTitles.count >= 2 else { return XCTFail("64426 应有至少两个可浏览的拼音") }
+    XCTAssertTrue(initialTitles.allSatisfy(NineKeySpellingCyclePolicy.isSyllable), "\(initialTitles)")
+    XCTAssertTrue(visibleSpellingButtons().allSatisfy { !$0.isSelected })
+    XCTAssertEqual(controller.session.currentSnapshot().preedit, "64426")
+
+    final class SpellingPan: UIPanGestureRecognizer {
+      var phase: UIGestureRecognizer.State = .possible
+      var x: CGFloat = 0
+      override var state: UIGestureRecognizer.State { get { phase } set { phase = newValue } }
+      override func translation(in view: UIView?) -> CGPoint { CGPoint(x: x, y: 0) }
+      override func velocity(in view: UIView?) -> CGPoint { CGPoint(x: 240, y: 0) }
     }
-    func assertOnlySelectedHasContainer(_ buttons: [UIButton], expectedTitle: String) {
-      let selected = buttons.filter(\.isSelected)
-      XCTAssertEqual(selected.count, 1)
-      XCTAssertEqual(selected.first?.configuration?.title, expectedTitle)
-      for btn in buttons {
-        if btn.isSelected {
-          XCTAssertNotEqual(btn.configuration?.background.backgroundColor, .clear)
+    let pan = SpellingPan()
+    pan.name = "nineKeySpellingPan"
+    cycleButton.addGestureRecognizer(pan)
+    defer { cycleButton.removeGestureRecognizer(pan) }
+    let step = controller.nineKeySpellingSwipe.resolvedStepDistance(forSensitivity: controller.spaceCursorSensitivity)
+    pan.phase = .began
+    controller.handleNineKeySpellingPan(pan)
+    func browse(at stepIndex: Int, expected: String) {
+      pan.phase = .changed
+      pan.x = CGFloat(stepIndex) * (step + 0.01)
+      controller.handleNineKeySpellingPan(pan)
+      controller.view.layoutIfNeeded()
+      let buttons = visibleSpellingButtons()
+      XCTAssertEqual(buttons.compactMap { $0.configuration?.title }, initialTitles)
+      XCTAssertEqual(buttons.filter(\.isSelected).compactMap { $0.configuration?.title }, [expected])
+      XCTAssertEqual(buttons.filter { $0.accessibilityTraits.contains(.selected) }.compactMap { $0.configuration?.title }, [expected])
+      for button in buttons {
+        if button.isSelected {
+          XCTAssertNotEqual(button.configuration?.background.backgroundColor, .clear)
         } else {
-          XCTAssertEqual(btn.configuration?.background.backgroundColor, .clear)
-          XCTAssertEqual(btn.configuration?.background.strokeWidth ?? 0, 0, accuracy: 0.01)
+          XCTAssertEqual(button.configuration?.background.backgroundColor, .clear)
+          XCTAssertEqual(button.configuration?.background.strokeWidth ?? 0, 0, accuracy: 0.01)
         }
       }
+      XCTAssertTrue(controller.currentNativeNineKeyLockedBubbleText.isEmpty)
+      XCTAssertEqual(controller.session.currentSnapshot().editingText, "64426")
+      XCTAssertTrue(controller.lastChosenNineKeySpelling?.isBrowsing == true)
     }
-
-    let initialButtons = visibleSpellingButtons()
-    let initialRawTitles = initialButtons.compactMap { $0.configuration?.title }
-    XCTAssertFalse(initialRawTitles.isEmpty)
-    XCTAssertTrue(initialRawTitles.allSatisfy(NineKeySpellingCyclePolicy.isSyllable), "\(initialRawTitles)")
-    XCTAssertFalse(initialRawTitles.contains("M") || initialRawTitles.contains("6"), "\(initialRawTitles)")
-    let cyclableTitles = NineKeySpellingCyclePolicy.cyclableIndices(in: initialRawTitles).map { initialRawTitles[$0] }
-    XCTAssertEqual(cyclableTitles, initialRawTitles)
-    assertNoSelectedContainer(initialButtons)
-
-    // 连续按完一整圈再多按 1 下验证回绕（第 1 下命中第 0 项 ni，最后一项后回绕到 ni）：
-    for step in 0...cyclableTitles.count {
-      cycleButton.sendActions(for: .primaryActionTriggered)
-      controller.view.layoutIfNeeded()
-      let currentButtons = visibleSpellingButtons()
-      XCTAssertEqual(
-        currentButtons.compactMap { $0.configuration?.title },
-        initialRawTitles,
-        "多音节下按「选拼音」循环不得提前跳段或缩表")
-      let expectedTitle = cyclableTitles[step % cyclableTitles.count]
-      assertOnlySelectedHasContainer(currentButtons, expectedTitle: expectedTitle)
-    }
-
-    // 浏览后再直接点顶栏中的具体拼音，正式锁定并推进到下一段拼音，且新段未选前不高亮容器。
-    let directButton = try XCTUnwrap(visibleSpellingButtons().first { $0.configuration?.title == cyclableTitles[1] })
-    directButton.sendActions(for: .primaryActionTriggered)
+    for (i, spelling) in initialTitles.enumerated() { browse(at: i + 1, expected: spelling) }
+    let last = try XCTUnwrap(initialTitles.last)
+    browse(at: initialTitles.count + 1, expected: last)
+    // 越过右端不回绕；向左一步仍可退回前一项。
+    let chosen = initialTitles[initialTitles.count - 2]
+    browse(at: initialTitles.count, expected: chosen)
+    pan.phase = .ended
+    controller.handleNineKeySpellingPan(pan)
+    let beforeConfirmation = controller.session.currentSnapshot()
+    cycleButton.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    let advancedButtons = visibleSpellingButtons()
-    XCTAssertNotEqual(
-      advancedButtons.compactMap { $0.configuration?.title },
-      initialRawTitles,
-      "直接点选顶栏具体拼音应正式锁定并推进到下一段剩余数字")
-    assertNoSelectedContainer(advancedButtons)
+    let afterConfirmation = controller.session.currentSnapshot()
+    XCTAssertNotEqual(afterConfirmation.generation, beforeConfirmation.generation)
+    XCTAssertEqual(controller.currentNativeNineKeyLockedBubbleText, chosen)
+    XCTAssertTrue(afterConfirmation.preedit.hasPrefix(chosen + "'"))
+    XCTAssertTrue(afterConfirmation.preedit.utf8.contains { (48...57).contains($0) })
+    XCTAssertTrue(shown(panel), "确认首段后面板应保持打开")
+    XCTAssertTrue(visibleSpellingButtons().allSatisfy { !$0.isSelected })
+    XCTAssertTrue(document.text.isEmpty, "浏览或锁定首段都不能提前上屏")
   }
 
   /// 回归：九键输入 56（默认首选「口」、读音 `ko`，顶栏首位是精确 2 键音节 `lo`）展开候选面板并切单字时，
@@ -3089,6 +3076,13 @@ final class KeyLayoutStyleTests: XCTestCase {
     try attach(document)
     select(.nineKey)
     XCTAssertTrue(write(TouchKeyLayoutStyle(nineKey: .iosNative)))
+    // 钉住胶囊样式、关闭过渡，检查视觉标记的位置而不是透明按钮的底色。
+    let defaults = CandidateSelectionPreference.defaults
+    let keys = [CandidateSelectionPreference.styleKey, CandidateTransitionPreference.key]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    defer { for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) } }
+    defaults.set(CandidateSelectionStyle.capsule.rawValue, forKey: CandidateSelectionPreference.styleKey)
+    CandidateTransitionPreference.style = .none
     let controller = keyboard()
     defer { controller.viewDidDisappear(false) }
 
@@ -3104,10 +3098,15 @@ final class KeyLayoutStyleTests: XCTestCase {
         } as? UIButton
       }
     }
-    func assertHighlightedChip(at expectedIndex: Int, in chips: [UIButton]) {
+    func assertHighlightedChip(at expectedIndex: Int, in chips: [UIButton]) throws {
+      let selected = try XCTUnwrap(chips.indices.contains(expectedIndex) ? chips[expectedIndex] : nil)
+      let pill = controller.candidateSelectionPill
+      XCTAssertFalse(pill.isHidden, "独立高亮胶囊应当可见")
+      XCTAssertGreaterThan(pill.backgroundColor?.cgColor.alpha ?? 0, 0, "胶囊应有可见底色")
+      let selectedFrame = selected.convert(selected.bounds, to: controller.candidateScrollView)
+      XCTAssertEqual(pill.frame.midX, selectedFrame.midX, accuracy: 1, "胶囊应跟随当前选中的符号")
       for (idx, chip) in chips.enumerated() {
-        let isHighlighted = chip.configuration?.background.backgroundColor != .clear
-        XCTAssertEqual(isHighlighted, idx == expectedIndex, "符号候选第 \(idx) 项高亮底框状态不符")
+        XCTAssertEqual(chip.configuration?.background.backgroundColor, .clear, "符号按钮保持透明，由独立胶囊呈现选中底色")
         XCTAssertEqual(chip.accessibilityTraits.contains(.selected), idx == expectedIndex, "符号候选第 \(idx) 项无障碍选中态不符")
       }
     }
@@ -3118,18 +3117,18 @@ final class KeyLayoutStyleTests: XCTestCase {
     var chips = visibleStripChips()
     let expectedSymbols = ["，", "。", "？", "！", "、", "；", "："]
     XCTAssertEqual(chips.compactMap { $0.configuration?.title }, expectedSymbols)
-    assertHighlightedChip(at: 0, in: chips)
+    try assertHighlightedChip(at: 0, in: chips)
 
     // 2. 连按两下「选拼音」依次高亮「。」与「？」
     spelling.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     chips = visibleStripChips()
-    assertHighlightedChip(at: 1, in: chips)
+    try assertHighlightedChip(at: 1, in: chips)
 
     spelling.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     chips = visibleStripChips()
-    assertHighlightedChip(at: 2, in: chips)
+    try assertHighlightedChip(at: 2, in: chips)
 
     // 3. 按「空格」确认当前高亮的「？」上屏并清空常用符号栏（不插空格）
     space.sendActions(for: .primaryActionTriggered)
@@ -3144,7 +3143,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       spelling.sendActions(for: .primaryActionTriggered)
     }
     controller.view.layoutIfNeeded()
-    assertHighlightedChip(at: 0, in: visibleStripChips())
+    try assertHighlightedChip(at: 0, in: visibleStripChips())
     space.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(document.text, "？，", "循环回绕到首位后空格应确认「，」上屏")

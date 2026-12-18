@@ -16,6 +16,12 @@ enum PairedPunctuationPolicy {
     ("\"", "『", "』"), ("'", "「", "」"), ("[", "〖", "〗"),
   ]
 
+  private static let openingKeys = Set(completions.map(\.opening))
+
+  static func canCompleteOpeningKey(_ ascii: String) -> Bool {
+    openingKeys.contains(ascii)
+  }
+
   /// With pairing on, every quote press opens a fresh pair, as the reference's `KeyHandler.cpp` does. The Engine alternates the quote keys (“ then ”) because a host without pairing needs that, but a host that supplies the closing half itself never sends the press that would have produced it, so the next quote would otherwise arrive as a lone ”. A closing quote at the end of the commit is therefore rewritten to the opening one before the pair is completed; with pairing off the commit is left to the Engine's alternation.
   static func reopenQuote(_ commit: String?, ascii: String, enabled: Bool) -> String? {
     guard enabled, let commit else { return commit }
@@ -71,6 +77,12 @@ struct PairedPunctuationStack {
   }
 
   mutating func clear() { entries.removeAll() }
+
+  /// Only a matching closing key in the same editor needs the host's right context.
+  func needsFollowingText(ascii: String, editor: UInt64) -> Bool {
+    guard let top = entries.last, editor != 0, top.editor == editor else { return false }
+    return Self.closings[ascii]?.contains(top.closing) == true
+  }
 
   /// Whether pressing `ascii` steps over the innermost closing half, popping it if so.
   ///

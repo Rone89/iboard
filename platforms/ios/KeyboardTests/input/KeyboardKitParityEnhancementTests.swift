@@ -228,6 +228,53 @@ final class KeyboardKitParityEnhancementTests: XCTestCase {
     controller.viewDidDisappear(false)
   }
 
+  /// 在中/英文数字键盘布局下点击候选栏的中英文切换按钮，应直接切到目标语言的默认键盘布局，而非停留在数字键盘层。
+  @MainActor
+  func testToolbarLanguageShortcutExitsNumericLayerToDefaultLanguageLayout() throws {
+    let previousLang = TouchToolbarLocalPreference.language
+    let previousScheme = InputSchemePreference.scheme
+    defer {
+      TouchToolbarLocalPreference.language = previousLang
+      InputSchemePreference.scheme = previousScheme
+    }
+    TouchToolbarLocalPreference.language = true
+    InputSchemePreference.scheme = .nineKey
+
+    let controller = KeyboardViewController()
+    controller.loadViewIfNeeded()
+    controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+    controller.view.layoutIfNeeded()
+
+    let languageShortcut = try XCTUnwrap(
+      allSubviews(in: controller.view).first { $0.accessibilityIdentifier == "languageShortcut" } as? UIButton
+    )
+    if !controller.isChineseMode {
+      languageShortcut.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+    }
+    XCTAssertTrue(controller.isChineseMode)
+
+    // 进入中文数字键盘层，再点候选栏中英文切换按钮：应切到英文默认字母布局，而不是英文 123 数字键盘。
+    controller.toggleLayout()
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(controller.showsSymbols)
+    languageShortcut.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(controller.isChineseMode)
+    XCTAssertFalse(controller.showsSymbols, "从中文数字键盘切英文后应直接进入英文默认布局")
+
+    // 进入英文数字/符号层，再点候选栏中英文切换按钮：应切回中文默认键盘布局，而不是中文数字键盘。
+    controller.toggleLayout()
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(controller.showsSymbols)
+    languageShortcut.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(controller.isChineseMode)
+    XCTAssertFalse(controller.showsSymbols, "从英文数字键盘切中文后应直接进入中文默认布局")
+
+    controller.viewDidDisappear(false)
+  }
+
   func testQuickPasteToolbarPolicyHidesAfterHandledAndShowsOnNewCopy() throws {
     let suiteName = "QuickPasteToolbarPolicyTests.\(UUID().uuidString)"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

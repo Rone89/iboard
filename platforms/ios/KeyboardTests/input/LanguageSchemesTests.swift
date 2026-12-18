@@ -41,6 +41,38 @@ final class LanguageSchemesTests: XCTestCase {
     })
   }
 
+  func testOrdinaryInputSchemesDoNotReadOptionalAvailability() {
+    var languageReads = 0
+    var japaneseReads = 0
+    func installed(_ available: Set<ChineseInputScheme>) -> Set<ChineseInputScheme> {
+      languageReads += 1
+      return available
+    }
+    func japanese(_ available: Bool) -> Bool {
+      japaneseReads += 1
+      return available
+    }
+
+    XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: [.quanpin, .nineKey],
+      installed: installed([.stroke]), japaneseAvailable: japanese(true)), [.quanpin, .nineKey])
+    XCTAssertEqual(languageReads, 0)
+    XCTAssertEqual(japaneseReads, 0)
+
+    XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: [.nineKey, .stroke],
+      installed: installed([.stroke]), japaneseAvailable: japanese(false)), [.nineKey, .stroke])
+    XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: [.nineKey, .stroke],
+      installed: installed([]), japaneseAvailable: japanese(true)), [.nineKey])
+    XCTAssertEqual(languageReads, 2)
+    XCTAssertEqual(japaneseReads, 0)
+
+    XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: [.nineKey, .japanese],
+      installed: installed([]), japaneseAvailable: japanese(true)), [.nineKey, .japanese])
+    XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: [.nineKey, .japanese],
+      installed: installed([]), japaneseAvailable: japanese(false)), [.nineKey])
+    XCTAssertEqual(languageReads, 4)
+    XCTAssertEqual(japaneseReads, 2)
+  }
+
   func testAMissingDictionaryHidesOnlyItsScheme() {
     let enabled: [ChineseInputScheme] = [.quanpin, .cantonese, .cantoneseShuangpin, .zhuyin, .vietnamese]
     XCTAssertEqual(InputSchemePreference.offeredSchemes(enabled: enabled, installed: nil), enabled,

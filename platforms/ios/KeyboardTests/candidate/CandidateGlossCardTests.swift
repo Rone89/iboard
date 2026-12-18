@@ -191,10 +191,13 @@ final class CandidateGlossCardTests: XCTestCase {
     setCandidateGloss(false)
     let (controller, _) = try makeKeyboard()
     type("nihao", in: controller)
-    let shown = try separateSessionSnapshot(typing: "nihao")
-    try XCTSkipIf(shown.candidates.count < 2, "the fixture spelling needs at least two candidates")
-    let second = try XCTUnwrap(try button("candidate-2", in: controller).accessibilityLabel?
-      .split(separator: "：").dropFirst().first.map { String($0.split(separator: "，").first ?? "") })
+    let shown = controller.session.currentSnapshot()
+    let visible = controller.visibleCandidates
+    try XCTSkipIf(visible.count < 2, "the fixture spelling needs at least two candidates")
+    XCTAssertEqual(shown.preedit, controller.visiblePreedit)
+    let rawSecond = visible[1]
+    let secondSource = controller.visibleCandidateSources.indices.contains(1) ? controller.visibleCandidateSources[1] : -1
+    let second = controller.chineseOutput(rawSecond, source: secondSource)
 
     let chip = try button("candidate-2", in: controller)
     let hold = try XCTUnwrap(chip.accessibilityCustomActions?.first { $0.name == "查看释义" })
@@ -205,20 +208,22 @@ final class CandidateGlossCardTests: XCTestCase {
     func padded<T>(_ values: [T], _ first: T) -> [T] { [first] + values }
     let late = MetasequoiaInputSnapshot(
       isHandled: true, preedit: shown.preedit, reading: shown.reading, phrasePrefix: shown.phrasePrefix,
-      candidates: padded(shown.candidates, "合成云词"), candidateCodes: padded(shown.candidateCodes, ""),
-      candidateIdentities: padded(shown.candidateIdentities, nil), generation: (shown.generation ?? 0) &+ 1_000,
-      candidateGlosses: padded(shown.candidateGlosses, ""), candidateAnnotations: padded(shown.candidateAnnotations, ""),
-      candidateSources: padded(shown.candidateSources, 0), candidateFixedPositions: padded(shown.candidateFixedPositions, 0),
-      candidateHighlighted: padded(shown.candidateHighlighted.map { _ in false }, true),
-      candidateConfidentCorrections: padded(shown.candidateConfidentCorrections, false),
+      candidates: padded(visible, "合成云词"), candidateCodes: padded(controller.visibleCandidateCodes, ""),
+      candidateIdentities: padded(controller.visibleCandidateIdentities, nil), generation: (shown.generation ?? 0) &+ 1_000,
+      candidateGlosses: padded(controller.visibleCandidateGlosses, ""), candidateAnnotations: padded(controller.visibleCandidateAnnotations, ""),
+      candidateSources: padded(controller.visibleCandidateSources, 0), candidateFixedPositions: padded(controller.visibleCandidateFixedPositions, 0),
+      candidateHighlighted: padded(controller.visibleCandidateHighlighted.map { _ in false }, true),
+      candidateConfidentCorrections: padded(controller.visibleCandidateConfidentCorrections, false),
       candidatePageCount: shown.candidatePageCount, editingText: shown.editingText, caretPosition: shown.caretPosition)
     controller.render(late)
     controller.view.layoutIfNeeded()
     let card = try XCTUnwrap(self.card(in: controller), "新的一代候选不关卡片")
     XCTAssertEqual(label("glossCardCandidate", in: card)?.text, second)
     XCTAssertTrue(keysCovered(controller))
+    XCTAssertEqual(controller.visibleCandidates.dropFirst(2).first, rawSecond,
+                   "同一个键盘自己的候选必须右移一格")
     XCTAssertTrue(try button("candidate-3", in: controller).accessibilityLabel?.contains("：\(second)") == true,
-                  "fixture: the candidate moved one seat right")
+                  "真实按钮的读屏文本也应跟着该候选右移")
     let titles = try XCTUnwrap(card.moreButton.menu).children.map(\.title)
     XCTAssertTrue(titles.contains("优先显示") && titles.contains("固定排位"), "词库操作跟着候选到了新位置：\(titles)")
 

@@ -23,8 +23,22 @@ final class EmailSuffixKeyboardTests: XCTestCase {
     var documentContextAfterInput: String? {
       selectedRange.map { (text as NSString).substring(from: NSMaxRange($0)) }
     }
+    var selectionReads = 0
+    var afterNextSelectionRead: (() -> Void)?
+    var isSecureTextEntry = false
+    var textContentType: UITextContentType?
+    var hidesDocumentIdentifier = false
+    override func responds(to selector: Selector!) -> Bool {
+      if hidesDocumentIdentifier && selector == #selector(getter: UITextDocumentProxy.documentIdentifier) { return false }
+      return super.responds(to: selector)
+    }
     var selectedText: String? {
-      selectedRange.map { (text as NSString).substring(with: $0) }
+      selectionReads += 1
+      let result = selectedRange.map { (text as NSString).substring(with: $0) }
+      let after = afterNextSelectionRead
+      afterNextSelectionRead = nil
+      after?()
+      return result
     }
     var documentInputMode: UITextInputMode? { nil }
     var documentIdentifier = UUID()
@@ -163,6 +177,197 @@ final class EmailSuffixKeyboardTests: XCTestCase {
     }
     try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
   }
+
+  // MARK: - 复用上面的文档代理，验证中文同音重选在真实候选条上的交付顺序
+
+  /// 仅替换异步预览的返回时机，选区、拼音请求、候选按钮和写回都走键盘原路径。
+  private func pendingReconversion(
+    _ controller: KeyboardViewController, reading: String
+  ) throws -> @MainActor (MetasequoiaGlidePreview?) -> Void {
+    var reply: (@MainActor (MetasequoiaGlidePreview?) -> Void)?
+    controller.refreshReconversionCandidates { request, _, completion in
+      let payload = try? JSONSerialization.jsonObject(with: request) as? [String: Any]
+      XCTAssertEqual(payload?["readings"] as? [String], [reading])
+      reply = completion
+    }
+    return try XCTUnwrap(reply)
+  }
+
+  func testChineseReconversionRejectsCredentialAndAnonymousEditors() throws {
+    let document = Document("请旅行约定")
+    let controller = try makeKeyboard(document)
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    let reply = MetasequoiaGlidePreview(reading: "lvxing", candidates: ["旅行", "履行"])
+    for scheme in [ChineseInputScheme.quanpin, .nineKey] {
+      controller.inputScheme = scheme
+      for scenario in ["same", "anonymous", "credential after preview", "credential during lookup",
+                       "identity lost after preview", "focus callback after preview",
+                       "focus while reading request", "focus while reading reply",
+                       "focus while reading choice", "OTP while reading choice"] {
+        document.documentIdentifier = UUID()
+        document.text = "请旅行约定"
+        document.selectedRange = nil
+        document.isSecureTextEntry = false
+        document.textContentType = nil
+        document.hidesDocumentIdentifier = false
+        controller.selectionDidChange(nil)
+        document.selectedRange = NSRange(location: 1, length: 2)
+        if scenario == "anonymous" { document.hidesDocumentIdentifier = true }
+        document.selectionReads = 0
+        if scenario == "focus while reading request" {
+          document.afterNextSelectionRead = { document.documentIdentifier = UUID() }
+        }
+        var completion: (@MainActor (MetasequoiaGlidePreview?) -> Void)?
+        controller.refreshReconversionCandidates { request, _, ready in
+          let payload = try? JSONSerialization.jsonObject(with: request) as? [String: Any]
+          XCTAssertEqual(payload?["readings"] as? [String], ["lvxing"])
+          completion = ready
+        }
+        if ["anonymous", "focus while reading request"].contains(scenario) {
+          XCTAssertNil(completion)
+          XCTAssertEqual(document.selectionReads, scenario == "anonymous" ? 0 : 1)
+          XCTAssertTrue(chips(in: controller).isEmpty)
+          continue
+        }
+        if scenario == "anonymous" { document.documentIdentifier = UUID() }
+        if scenario == "credential during lookup" {
+          document.textContentType = .oneTimeCode
+          document.selectionReads = 0
+        }
+        if scenario == "focus while reading reply" {
+          document.afterNextSelectionRead = { document.documentIdentifier = UUID() }
+        }
+        try XCTUnwrap(completion)(reply)
+        if scenario == "focus while reading reply" {
+          XCTAssertTrue(chips(in: controller).isEmpty)
+          XCTAssertEqual(document.text, "请旅行约定")
+          continue
+        }
+        if scenario == "credential during lookup" {
+          XCTAssertTrue(chips(in: controller).isEmpty)
+          XCTAssertEqual(document.selectionReads, 0)
+          XCTAssertEqual(document.text, "请旅行约定")
+          continue
+        }
+        let visible = chips(in: controller)
+        XCTAssertEqual(visible.compactMap { $0.configuration?.title }, ["履行"])
+        let choice = try XCTUnwrap(visible.first)
+        if scenario == "focus callback after preview" {
+          document.documentIdentifier = UUID()
+          controller.textDidChange(nil)
+          XCTAssertTrue(chips(in: controller).isEmpty)
+          choice.sendActions(for: .primaryActionTriggered)
+          XCTAssertEqual(document.text, "请旅行约定")
+          continue
+        }
+        if scenario == "identity lost after preview" { document.hidesDocumentIdentifier = true }
+        if scenario == "credential after preview" { document.textContentType = .oneTimeCode }
+        document.selectionReads = 0
+        if scenario == "focus while reading choice" {
+          document.afterNextSelectionRead = { document.documentIdentifier = UUID() }
+        } else if scenario == "OTP while reading choice" {
+          document.afterNextSelectionRead = { document.textContentType = .oneTimeCode }
+        }
+        choice.sendActions(for: .primaryActionTriggered)
+        let writes = scenario == "same"
+        let context = "\(scheme.rawValue) \(scenario)"
+        XCTAssertEqual(document.text, writes ? "请履行约定" : "请旅行约定", context)
+        if !writes {
+          XCTAssertEqual(document.selectionReads, scenario.hasSuffix("while reading choice") ? 1 : 0, context)
+        }
+        XCTAssertTrue(chips(in: controller).isEmpty, context)
+      }
+    }
+  }
+
+  func testReconversionUsesActualPreviewToReplaceOnlySelectedUmlautWord() throws {
+    let document = Document("请旅行约定")
+    let controller = try makeKeyboard(document)
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    document.selectedRange = NSRange(location: 1, length: 2)
+    controller.selectionDidChange(nil)
+
+    let deadline = Date().addingTimeInterval(5)
+    while chips(in: controller).isEmpty && Date() < deadline {
+      RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    let shown = chips(in: controller)
+    let match = try XCTUnwrap(shown.first { $0.configuration?.title == "履行" },
+                             "实际同音候选：\(shown.compactMap { $0.configuration?.title })")
+    match.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(document.text, "请履行约定")
+    XCTAssertTrue(chips(in: controller).isEmpty)
+  }
+
+  func testReconversionDropsOldChipsBeforeNextQueryAndOnEmptyReply() throws {
+    let document = Document("旅行效率")
+    let controller = try makeKeyboard(document)
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    document.selectedRange = NSRange(location: 0, length: 2)
+    let first = try pendingReconversion(controller, reading: "lvxing")
+    first(.init(reading: "lvxing", candidates: ["旅行", "履行"]))
+    XCTAssertEqual(chips(in: controller).compactMap { $0.configuration?.title }, ["履行"])
+
+    document.selectedRange = NSRange(location: 2, length: 2)
+    let next = try pendingReconversion(controller, reading: "xiaolv")
+    XCTAssertTrue(chips(in: controller).isEmpty, "新选区还在查询，旧词不能留在候选条")
+    next(nil)
+    XCTAssertTrue(chips(in: controller).isEmpty)
+    XCTAssertEqual(document.text, "旅行效率")
+
+    document.selectedRange = NSRange(location: 0, length: 2)
+    let repeatQuery = try pendingReconversion(controller, reading: "lvxing")
+    repeatQuery(.init(reading: "lvxing", candidates: ["履行"]))
+    XCTAssertFalse(chips(in: controller).isEmpty)
+    let filtered = try pendingReconversion(controller, reading: "lvxing")
+    filtered(.init(reading: "lvxing", candidates: ["旅行", "旅"]))
+    XCTAssertTrue(chips(in: controller).isEmpty, "仅有原词或非等长候选也应收起")
+  }
+
+  func testReconversionRejectsLateRepliesEvenWhenSelectionReturns() throws {
+    let document = Document("吕路")
+    let controller = try makeKeyboard(document)
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    controller.inputScheme = .nineKey
+    document.selectedRange = NSRange(location: 0, length: 1)
+    let superseded = try pendingReconversion(controller, reading: "lv")
+    document.selectedRange = nil
+    controller.selectionDidChange(nil)
+    document.selectedRange = NSRange(location: 0, length: 1)
+    superseded(.init(reading: "lv", candidates: ["旅"]))
+    XCTAssertTrue(chips(in: controller).isEmpty, "取消选区即使还没显示候选，也必须让在途查询失效")
+
+    let old = try pendingReconversion(controller, reading: "lv")
+    document.selectedRange = NSRange(location: 1, length: 1)
+    let current = try pendingReconversion(controller, reading: "lu")
+    current(.init(reading: "lu", candidates: ["路", "录"]))
+    old(.init(reading: "lv", candidates: ["旅"]))
+    XCTAssertEqual(chips(in: controller).compactMap { $0.configuration?.title }, ["录"])
+    try button("candidate-1", in: controller).sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(document.text, "吕录")
+    XCTAssertTrue(chips(in: controller).isEmpty)
+  }
+
+  func testReconversionDoesNotReplaceAnotherDocumentOrComposition() throws {
+    let document = Document("女")
+    let controller = try makeKeyboard(document)
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    document.selectedRange = NSRange(location: 0, length: 1)
+    let previous = try pendingReconversion(controller, reading: "nv")
+    document.documentIdentifier = UUID()
+    previous(.init(reading: "nv", candidates: ["钕"]))
+    XCTAssertTrue(chips(in: controller).isEmpty)
+    let delayed = try pendingReconversion(controller, reading: "nv")
+    controller.render(MetasequoiaInputSnapshot(
+      isHandled: true, preedit: "ni", candidates: ["你"], candidateSources: [0], editingText: "ni"))
+    controller.selectionDidChange(nil)
+    delayed(.init(reading: "nv", candidates: ["钕"]))
+    XCTAssertEqual(chips(in: controller).compactMap { $0.configuration?.title }, ["你"])
+    XCTAssertEqual(document.text, "女")
+  }
+
+  // MARK: - 英文纠错
 
   /// 编辑器改了上文、变化回报尚未到达时，点击旧答案也不能替换另一词。
   func testEnglishCorrectionDoesNotReplaceADifferentCurrentWord() throws {

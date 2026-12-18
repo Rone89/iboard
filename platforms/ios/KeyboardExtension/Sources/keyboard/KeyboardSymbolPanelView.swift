@@ -5,7 +5,7 @@ import UIKit
 /// 第一页「常用」是用户点过的符号在前，后面用默认常用标点补满六行（`commonSymbols`），与 Android、鸿蒙的「常用」同一份默认内容；只列点过的符号时，刚开始用的人打开面板只看到一两个符号，一整屏几乎是空的。The hand-picked phone categories come next; after them come the parents of the Engine's symbol catalog in `msime-others.db`, the same catalog the desktop, macOS and Harmony panels browse, loaded a parent at a time off the main thread.
 ///
 /// 搜索 looks the whole catalog up by keyword, as the search box of the Windows panel does. A keyboard extension has no text field of its own to type into, so the search swaps the category column for a letter pad under the results; the catalog files every symbol under English words, full pinyin and pinyin initials, which letters are enough to type.
-final class KeyboardSymbolPanelView: UIView {
+final class KeyboardSymbolPanelView: UIView, UICollectionViewDataSource {
   struct Category {
     let title: String
     let symbols: [String]
@@ -110,11 +110,15 @@ final class KeyboardSymbolPanelView: UIView {
   private let pluginGroups: [KeyboardEmojiCatalog.PluginSymbolGroup]
   private let loadQueue = DispatchQueue(label: "app.msime.ios.symbol-catalog", qos: .userInitiated)
   private var loadGeneration: UInt64 = 0
+  private var searchWork: DispatchWorkItem?
   private var entries: [Entry]
   private let skin = KeyboardTheme.current
   /// 面板的底和选中分类的底：皮肤的背景；把背景交给系统底板的皮肤（原生皮肤、经典兜底）只铺一层几乎透明的 `nativeBackgroundFill`，与主键盘透出同一块系统底板，面板自己又带内容，触摸有落点（#10173）。这时键盘在打开面板时把下面的按键藏起来（`KeyboardViewController.showSymbolPanel`）。
   private var surface: UIColor { skin.drawsNativeBackground ? skin.nativeBackgroundFill : skin.background }
   private let grid = UIStackView()
+  private var reusableGrid: UICollectionView?
+  private var reusableItems: [String?] = []
+  private var gridRevision: UInt64 = 0
   private let scroll = UIScrollView()
   private var categoryButtons: [UIButton] = []
   private(set) var selected = 0
@@ -266,6 +270,8 @@ final class KeyboardSymbolPanelView: UIView {
 
   private static let columns = 5
   private static let rowHeight: CGFloat = 46
+  /// Keep small grids simple; reuse cells only when browsing or searching through several screens.
+  private static let reusableGridThreshold = 60
   private static let categoryHeight: CGFloat = 40
 
   /// The number of categories on the left: 最近 when there is one, the phone ones, and any catalog parents.
@@ -274,6 +280,7 @@ final class KeyboardSymbolPanelView: UIView {
   private func select(_ index: Int) {
     guard entries.indices.contains(index) else { return }
     selected = index
+    supersedeSearchLookup()
     loadGeneration &+= 1
     for (position, button) in categoryButtons.enumerated() {
       let active = position == index
@@ -300,6 +307,36 @@ final class KeyboardSymbolPanelView: UIView {
 
   private func show(_ symbols: [String]) {
     shownSymbols = symbols
+    gridRevision &+= 1
+    if symbols.count > Self.reusableGridThreshold {
+      for row in grid.arrangedSubviews {
+        grid.removeArrangedSubview(row)
+        row.removeFromSuperview()
+      }
+      let collection = ensureReusableGrid()
+      scroll.isHidden = true
+      scroll.accessibilityIdentifier = nil
+      collection.isHidden = false
+      collection.accessibilityIdentifier = "symbolGrid"
+      UIView.performWithoutAnimation {
+        reusableItems = Self.rows(symbols).flatMap { row in
+          row.map(Optional.some) + Array(repeating: nil, count: Self.columns - row.count)
+        }
+        collection.reloadData()
+        collection.collectionViewLayout.invalidateLayout()
+        collection.setContentOffset(.zero, animated: false)
+        collection.layoutIfNeeded()
+      }
+      return
+    }
+    if let reusableGrid, !reusableGrid.isHidden {
+      reusableGrid.isHidden = true
+      reusableGrid.accessibilityIdentifier = nil
+      scroll.isHidden = false
+      scroll.accessibilityIdentifier = "symbolGrid"
+      reusableItems.removeAll(keepingCapacity: true)
+      reusableGrid.reloadData()
+    }
     for row in grid.arrangedSubviews {
       grid.removeArrangedSubview(row)
       row.removeFromSuperview()
@@ -374,10 +411,17 @@ final class KeyboardSymbolPanelView: UIView {
     showSearch()
   }
 
+  private func supersedeSearchLookup() {
+    // Let any executing lookup finish; its generation check still rejects old answers.
+    searchWork?.cancel()
+    searchWork = nil
+  }
+
   /// Show the query on the search key and look it up off the main thread; an answer for an older query is dropped by the generation check.
   private func showSearch() {
     guard let query = searchQuery, let search = catalog?.search else { return }
     searchButton?.setTitle(query.isEmpty ? nil : " \(query)", for: .normal)
+    supersedeSearchLookup()
     loadGeneration &+= 1
     show([])
     guard !query.isEmpty else {
@@ -388,13 +432,14 @@ final class KeyboardSymbolPanelView: UIView {
     let generation = loadGeneration
     // 插件条目接在内置结果后面，同一个符号只列一次。
     let plugins = pluginGroups.flatMap { $0.matches(query) }
-    loadQueue.async { [weak self] in
+    let work = DispatchWorkItem { [weak self] in
       let result = Result { try search(query) ?? [] }.map { found in
         var seen = Set(found)
         return found + plugins.filter { seen.insert($0).inserted }
       }
       DispatchQueue.main.async {
         guard let self, self.loadGeneration == generation, self.searchQuery == query else { return }
+        self.searchWork = nil
         switch result {
         case .success(let symbols):
           self.show(symbols)
@@ -404,6 +449,8 @@ final class KeyboardSymbolPanelView: UIView {
         }
       }
     }
+    searchWork = work
+    loadQueue.async(execute: work)
   }
 
   private func setStatus(_ text: String?) {
@@ -440,8 +487,49 @@ final class KeyboardSymbolPanelView: UIView {
     }
   }
 
-  private func key(_ symbol: String) -> UIButton {
-    let button = KeyboardKeyButton(type: .system)
+  private func ensureReusableGrid() -> UICollectionView {
+    if let reusableGrid { return reusableGrid }
+    let collection = UICollectionView(frame: .zero, collectionViewLayout: ReusableSymbolGridLayout())
+    collection.translatesAutoresizingMaskIntoConstraints = false
+    collection.backgroundColor = scroll.backgroundColor
+    collection.showsVerticalScrollIndicator = true
+    collection.disableEdgeEffects()
+    collection.accessibilityIdentifier = "symbolGrid"
+    collection.dataSource = self
+    collection.register(ReusableSymbolCell.self, forCellWithReuseIdentifier: "symbol")
+    addSubview(collection)
+    NSLayoutConstraint.activate([
+      collection.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
+      collection.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+      collection.topAnchor.constraint(equalTo: scroll.topAnchor),
+      collection.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
+    ])
+    reusableGrid = collection
+    return collection
+  }
+
+  func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+    reusableItems.count
+  }
+
+  func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+    let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "symbol", for: indexPath) as! ReusableSymbolCell
+    let symbol = reusableItems[indexPath.item]
+    let revision = gridRevision
+    cell.configure(symbol: symbol) { [weak self] symbol in
+      guard let self, gridRevision == revision, reusableGrid?.isHidden == false else { return }
+      activateSymbol(symbol)
+    }
+    if let symbol { styleKey(cell.button, symbol: symbol) }
+    return cell
+  }
+
+  private func activateSymbol(_ symbol: String) {
+    onInsert(symbol)
+    if !locked { onClose() }
+  }
+
+  private func styleKey(_ button: UIButton, symbol: String) {
     button.setTitle(symbol, for: .normal)
     button.titleLabel?.font = .systemFont(ofSize: 18)
     button.titleLabel?.adjustsFontSizeToFitWidth = true
@@ -449,10 +537,15 @@ final class KeyboardSymbolPanelView: UIView {
     button.setTitleColor(skin.keyForeground, for: .normal)
     button.backgroundColor = skin.keyBackground
     button.accessibilityIdentifier = "symbolKey_\(symbol)"
+  }
+
+  private func key(_ symbol: String) -> UIButton {
+    let button = KeyboardKeyButton(type: .system)
+    styleKey(button, symbol: symbol)
+    let revision = gridRevision
     button.addAction(UIAction { [weak self] _ in
-      guard let self else { return }
-      onInsert(symbol)
-      if !locked { onClose() }
+      guard let self, gridRevision == revision, !scroll.isHidden else { return }
+      activateSymbol(symbol)
     }, for: .primaryActionTriggered)
     return button
   }
@@ -509,5 +602,81 @@ enum KeyboardSymbolRecents {
       if output.count == limit { break }
     }
     return output
+  }
+}
+
+@MainActor
+private final class ReusableSymbolGridLayout: UICollectionViewLayout {
+  private var count: Int {
+    guard let collectionView, collectionView.numberOfSections > 0 else { return 0 }
+    return collectionView.numberOfItems(inSection: 0)
+  }
+  private var width: CGFloat { collectionView?.bounds.width ?? 0 }
+  private var preparedWidth: CGFloat = 0
+
+  override func prepare() {
+    super.prepare()
+    preparedWidth = width
+  }
+
+  override var collectionViewContentSize: CGSize {
+    let rows = (count + 4) / 5
+    return CGSize(width: width, height: max(0, CGFloat(rows) * 47 - 1))
+  }
+
+  override func layoutAttributesForItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+    guard indexPath.item < count else { return nil }
+    let item = UICollectionViewLayoutAttributes(forCellWith: indexPath)
+    let step = (width + 1) / 5
+    item.frame = CGRect(x: CGFloat(indexPath.item % 5) * step, y: CGFloat(indexPath.item / 5) * 47,
+                        width: max(0, step - 1), height: 46)
+    return item
+  }
+
+  override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
+    guard !rect.isNull, !rect.isInfinite else { return nil }
+    let first = min(count, max(0, Int(floor(rect.minY / 47)) * 5))
+    let last = min(count, max(first, Int(ceil(rect.maxY / 47)) * 5))
+    return (first..<last).compactMap { layoutAttributesForItem(at: IndexPath(item: $0, section: 0)) }
+  }
+
+  override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool {
+    newBounds.width != preparedWidth
+  }
+}
+
+@MainActor
+private final class ReusableSymbolCell: UICollectionViewCell {
+  let button = KeyboardKeyButton(type: .system)
+  private var symbol: String?
+  private var action: ((String) -> Void)?
+  private var revision = 0
+  private var pressedRevision: Int?
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    contentView.addSubview(button)
+    button.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    button.frame = contentView.bounds
+    button.addAction(UIAction { [weak self] _ in self?.pressedRevision = self?.revision }, for: .touchDown)
+    button.addAction(UIAction { [weak self] _ in self?.pressedRevision = nil }, for: [.touchCancel, .touchUpOutside])
+    button.addAction(UIAction { [weak self] _ in
+      guard let self else { return }
+      let pressed = pressedRevision
+      pressedRevision = nil
+      guard pressed == nil || pressed == revision, let symbol else { return }
+      action?(symbol)
+    }, for: .primaryActionTriggered)
+  }
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+  func configure(symbol: String?, action: @escaping (String) -> Void) {
+    revision &+= 1
+    self.symbol = symbol
+    self.action = action
+    button.isHidden = symbol == nil
+    accessibilityElementsHidden = symbol == nil
+    if symbol == nil { button.accessibilityIdentifier = nil }
   }
 }

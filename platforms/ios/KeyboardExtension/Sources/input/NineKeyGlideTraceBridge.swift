@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 /// 键盘控制器与共享 `NineKeyGlideTraceRecorder` 之间的薄桥接，避免继续膨胀巨型控制器文件。
 enum NineKeyGlideTraceBridge {
@@ -14,11 +15,11 @@ enum NineKeyGlideTraceBridge {
     landscape: Bool,
     digitsBefore: String,
     snapshot: MetasequoiaInputSnapshot,
-    startedAt: CFAbsoluteTime,
+    startedAt: CFTimeInterval,
     stageTiming: NineKeyGlideTraceRecorder.StageTiming? = nil
   ) -> UInt64? {
     guard let strokeId, NineKeyGlideTraceRecorder.shared.isEnabled else { return nil }
-    let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000)
+    let elapsedMs = max(0, (CACurrentMediaTime() - startedAt) * 1_000)
     NineKeyGlideTraceRecorder.shared.recordStroke(
       strokeId: strokeId,
       frames: frames,

@@ -35,6 +35,7 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
   }
 
   private let onInsert: (String) -> Void
+  private let mayRecordRecent: () -> Bool
   /// 点一张表情包；没有它时面板不显示表情包分类。
   private let onSticker: ((KeyboardStickerCatalog.Sticker) -> Void)?
   private let stickers: [KeyboardStickerCatalog.Sticker]
@@ -64,6 +65,7 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
   private var complete = false
   private var loading = false
   private var loadGeneration: UInt64 = 0
+  private var pageWork: DispatchWorkItem?
   private let skin = KeyboardTheme.current
   private let titleLabel = UILabel()
   private let letterPad = UIStackView()
@@ -109,12 +111,14 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
     onClose: @escaping () -> Void,
     onABC: (() -> Void)? = nil,
     onCatalogChange: (() -> Void)? = nil,
+    mayRecordRecent: @escaping () -> Bool = { true },
     stickers: [KeyboardStickerCatalog.Sticker] = KeyboardStickerCatalog.bundled,
     onSticker: ((KeyboardStickerCatalog.Sticker) -> Void)? = nil,
     pluginKaomoji: [KeyboardEmojiCatalog.PluginSymbolGroup] = []
   ) {
     self.pluginKaomoji = KeyboardEmojiCatalog.pluginKaomojiGroups(pluginKaomoji)
     self.onInsert = onInsert
+    self.mayRecordRecent = mayRecordRecent
     self.onSticker = onSticker
     self.stickers = onSticker == nil ? [] : stickers
     self.onDelete = onDelete
@@ -510,7 +514,7 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
 
   private func selectTab(_ index: Int) {
     guard availableTabs.indices.contains(index) else { return }
-    loadGeneration &+= 1
+    supersedePageLoad()
     selectedTab = index
     items = []
     nextOffset = 0
@@ -560,6 +564,13 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
     tabScroll.scrollRectToVisible(tabButtons[selectedTab].frame.insetBy(dx: -8, dy: 0), animated: false)
   }
 
+  private func supersedePageLoad() {
+    // Skip queued reads from older categories or queries; accept still rejects any read already running.
+    pageWork?.cancel()
+    pageWork = nil
+    loadGeneration &+= 1
+  }
+
   private func loadNextPage() {
     guard !loading, !complete, case .category(let category) = currentTab,
           items.count < KeyboardEmojiCatalog.maximumItems else { return }
@@ -568,12 +579,14 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
     let offset = nextOffset
     let generation = loadGeneration
     let targetLoader = loader
-    loadQueue.async { [weak self] in
+    let work = DispatchWorkItem { [weak self] in
       let page = try? targetLoader(category, offset)
       DispatchQueue.main.async { [weak self] in
         self?.accept(page: page, category: category, offset: offset, generation: generation)
       }
     }
+    pageWork = work
+    loadQueue.async(execute: work)
   }
 
   private func accept(
@@ -582,6 +595,7 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
   ) {
     guard generation == loadGeneration, currentTab == .category(category),
           nextOffset == offset else { return }
+    pageWork = nil
     loading = false
     guard let page, items.count + page.items.count <= KeyboardEmojiCatalog.maximumItems else {
       complete = true
@@ -758,7 +772,7 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
     }
     titleLabel.text = query.isEmpty ? (searchesKaomoji ? "搜索颜文字" : "搜索表情") : query
     titleLabel.textColor = query.isEmpty ? skin.keyForeground.withAlphaComponent(0.5) : skin.keyForeground
-    loadGeneration &+= 1
+    supersedePageLoad()
     items = []
     nextOffset = 0
     loading = false
@@ -800,8 +814,10 @@ final class KeyboardEmojiPickerView: UIView, UICollectionViewDataSource, UIColle
     guard items.indices.contains(indexPath.item) else { return }
     collectionView.deselectItem(at: indexPath, animated: false)
     let emoji = items[indexPath.item].text
-    if showsKaomoji { KeyboardKaomojiRecents.record(emoji) } else { KeyboardEmojiRecents.record(emoji) }
+    let kaomoji = showsKaomoji
     onInsert(emoji)
+    guard mayRecordRecent() else { return }
+    if kaomoji { KeyboardKaomojiRecents.record(emoji) } else { KeyboardEmojiRecents.record(emoji) }
   }
 
   /// 先用缓存里的缩略图；没有就在后台按格子大小解码，回来时格子若已被复用给别的表情包就不再设置。

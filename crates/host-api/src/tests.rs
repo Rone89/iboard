@@ -13478,7 +13478,11 @@ fn complete_candidate_abi_keeps_view_paged_and_selects_a_later_entry() {
     assert!(visible_count > 0);
 
     let complete = read(msime_client_all_candidates(handle));
-    assert_eq!(complete["ok"], true);
+    let expected = with_session(handle, |session| {
+        serde_json::to_value(session.runtime.all_candidates()).map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(complete, json!({"ok": true, "value": expected}));
     assert_eq!(complete["value"]["session"], handle);
     assert_eq!(complete["value"]["generation"], generation);
     assert_eq!(complete["value"]["preedit"], "Trq");
@@ -13515,6 +13519,10 @@ fn complete_candidate_abi_keeps_view_paged_and_selects_a_later_entry() {
         .as_str()
         .is_some_and(|value| !value.is_empty()));
     assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+    assert_eq!(
+        read(msime_client_all_candidates(handle)),
+        json!({"ok": false, "error": "unknown session or wrong thread"})
+    );
 }
 
 /// 表情目录请求列出插件符号组：不需要 msime-others.db，没传插件目录时为空，相对路径被拒绝。
@@ -25529,4 +25537,147 @@ fn local_reporting_consent_alone_does_not_schedule_an_engine_rebuild() {
     // 别的项不同照样要重建。
     requested.learning = !requested.learning;
     assert!(session_preferences_differ(&requested, &without));
+}
+
+#[test]
+fn expanded_nine_key_word_edge_commits_han_without_changing_legacy_page_rules() {
+    for (edge, expected) in [(0, "拟"), (1, "好")] {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = test_host_with_pinyin_fixture(
+            dir.path(),
+            Preferences {
+                candidate_page_size: 1,
+                ..chinese_preferences()
+            },
+        );
+        assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+        assert_eq!(
+            read(msime_client_set_nine_key_mode(handle, true))["value"]["nine_key"],
+            true
+        );
+        for byte in b"64426" {
+            assert_eq!(
+                read(msime_client_character(handle, *byte, false))["value"]["handled"],
+                true
+            );
+        }
+        let whole = read(msime_client_all_candidates(handle))["value"].clone();
+        let row = whole["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["text"] == "拟好")
+            .expect("synthetic second word");
+        let generation = row["id"]["generation"].as_u64().unwrap();
+        let index = row["id"]["index"].as_u64().unwrap() as usize;
+        let before = read(msime_client_view(handle))["value"].clone();
+        assert_eq!(before["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(before["candidates"][0]["text"], "本地");
+        assert_eq!(index, 1);
+        assert_eq!(
+            read(msime_client_select_edge(handle, generation, index, edge))["ok"],
+            false
+        );
+        for (g, i, e) in [
+            (generation - 1, index, edge),
+            (
+                generation,
+                whole["candidates"].as_array().unwrap().len(),
+                edge,
+            ),
+            (generation, index, 2),
+        ] {
+            assert_eq!(
+                read(msime_client_select_any_edge(handle, g, i, e))["ok"],
+                false
+            );
+            assert_eq!(read(msime_client_view(handle))["value"], before);
+        }
+        let chosen = read(msime_client_select_any_edge(
+            handle, generation, index, edge,
+        ));
+        assert_eq!(chosen["ok"], true, "{chosen}");
+        assert_eq!(chosen["value"]["commit"], expected);
+        assert_eq!(chosen["value"]["view"]["editing_text"], "");
+        let undone = read(unsafe {
+            msime_client_undo_last_learning(handle, expected.as_ptr(), expected.len())
+        });
+        assert_eq!(undone["value"]["undone"], false, "{undone}");
+        assert_eq!(
+            read(msime_client_select_any_edge(
+                handle, generation, index, edge
+            ))["ok"],
+            false
+        );
+        assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+    }
+}
+
+#[test]
+fn nine_key_word_edge_commits_each_han_without_learning_the_whole_word() {
+    // The same real SQLite fixture is used through both input controllers. Full pinyin is
+    // the existing-working positive control. A nine-key mode flag is not a synthetic result.
+    for nine in [false, true] {
+        for (edge, expected) in [(0, "本"), (1, "地")] {
+            let dir = tempfile::tempdir().unwrap();
+            let handle = test_host_with_pinyin_fixture(dir.path(), chinese_preferences());
+            assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+            if nine {
+                assert_eq!(
+                    read(msime_client_set_nine_key_mode(handle, true))["value"]["nine_key"],
+                    true
+                );
+            }
+            for byte in if nine {
+                b"64426".as_slice()
+            } else {
+                b"nihao".as_slice()
+            } {
+                let key = read(msime_client_character(handle, *byte, false));
+                assert_eq!(key["value"]["handled"], true, "{key}");
+            }
+            let before = read(msime_client_view(handle))["value"].clone();
+            let item = before["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["text"] == "本地")
+                .unwrap_or_else(|| {
+                    panic!("The candidate must exist in this real mode; nine={nine}: {before}")
+                });
+            let generation = item["id"]["generation"].as_u64().unwrap();
+            let index = item["id"]["index"].as_u64().unwrap() as usize;
+            assert_eq!(
+                read(msime_client_select_edge(
+                    handle,
+                    generation - 1,
+                    index,
+                    edge
+                ))["ok"],
+                false
+            );
+            assert_eq!(read(msime_client_view(handle))["value"], before);
+            let action = read(msime_client_select_edge(handle, generation, index, edge));
+            assert_eq!(action["ok"], true, "nine={nine}: {action}");
+            assert_eq!(
+                action["value"]["handled"], true,
+                "nine={nine}, edge={edge}: {action}"
+            );
+            assert_eq!(action["value"]["commit"], expected, "nine={nine}");
+            assert_eq!(action["value"]["view"]["editing_text"], "");
+            assert!(action["value"]["view"]["candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            let reverted = read(unsafe {
+                msime_client_undo_last_learning(handle, expected.as_ptr(), expected.len())
+            });
+            assert_eq!(reverted["value"]["undone"], false, "{reverted}");
+            assert_eq!(
+                read(msime_client_select_edge(handle, generation, index, edge))["ok"],
+                false
+            );
+            assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+        }
+    }
 }

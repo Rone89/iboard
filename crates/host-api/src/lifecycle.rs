@@ -114,6 +114,7 @@ impl InputClass {
             Action::Select(_)
             | Action::SelectAnyCandidate(_)
             | Action::SelectEdge(..)
+            | Action::SelectAnyEdge(..)
             | Action::SelectHighlighted
             | Action::ChooseNineKeySpelling(_)
             | Action::BrowseNineKeySpelling(_) => Self::Selection,

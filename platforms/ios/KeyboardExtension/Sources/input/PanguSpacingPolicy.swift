@@ -5,19 +5,19 @@ import Foundation
 /// 仅在提交文本的左边界（`beforeCursor` 末尾与本次上屏文本开头）生效，不改写候选词内部（避免把
 /// 「B站」「U盘」「A股」拆开），也不在右边界注入尾随空格（避免句中逐字输入英文时每键插空格）。
 enum PanguSpacingPolicy {
-  /// 依据光标前文本与输入法状态，计算是否需要在 `text` 前补充单个半角空格。
+  /// 只有可能补空格时才读取输入框类别和光标前文本。
   static func apply(
     inserting text: String,
-    beforeCursor: String?,
+    beforeCursor: @autoclosure () -> String?,
     inlineMarkedText: String = "",
     enabled: Bool,
-    isSensitiveOrStructuredField: Bool = false
+    isSensitiveOrStructuredField: @autoclosure () -> Bool = false
   ) -> String {
-    guard enabled, !isSensitiveOrStructuredField, !text.isEmpty else { return text }
-    guard let textFirst = text.unicodeScalars.first else { return text }
-    guard isHan(textFirst) || isAsciiLetter(textFirst) else { return text }
+    guard enabled, let textFirst = text.unicodeScalars.first,
+          isHan(textFirst) || isAsciiLetter(textFirst),
+          !isSensitiveOrStructuredField() else { return text }
 
-    guard var before = beforeCursor, !before.isEmpty else { return text }
+    guard var before = beforeCursor(), !before.isEmpty else { return text }
     if !inlineMarkedText.isEmpty, before.hasSuffix(inlineMarkedText) {
       before.removeLast(inlineMarkedText.count)
     }

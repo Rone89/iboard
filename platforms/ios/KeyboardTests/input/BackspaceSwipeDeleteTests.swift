@@ -147,23 +147,40 @@ final class BackspaceSwipeDeleteTests: XCTestCase {
   func testSwipeDeleteDuringCompositionClearsOnlyCompositionAndKeepsCommittedText() throws {
     let document = FakeDocument(text: "你好")
     let controller = try makeKeyboard(document)
-    for letter in "SHIJIE" {
-      let key = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 \(letter)" } as? UIButton)
-      key.sendActions(for: .primaryActionTriggered)
-    }
-    XCTAssertEqual(document.markedText.replacingOccurrences(of: "'", with: ""), "shijie")
-
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    try controller.session.resumeDictionarySession()
+    controller.asynchronousInputEnabled = false
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
     let mockPan = MockSwipePan()
     mockPan.name = "backspaceSwipeDelete"
-    try dispatchSwipe(.began, x: 0, velocityX: -300, pan: mockPan, to: controller)
-    try dispatchSwipe(.changed, x: -36, velocityX: -300, pan: mockPan, to: controller)
-    try dispatchSwipe(.changed, x: -90, velocityX: -300, pan: mockPan, to: controller)
-    try dispatchSwipe(.ended, x: -90, velocityX: -200, pan: mockPan, to: controller)
 
-    XCTAssertEqual(document.markedText, "")
-    XCTAssertEqual(document.text, "你好", "清空组字后同一次左滑绝不能跨边界删掉已上屏正文")
-    let undoButton = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "undoDeleteShortcut" } as? UIButton)
-    XCTAssertTrue(undoButton.isHidden)
+    for (keys, reading) in [("SHIJIE", "shijie"), ("NIHAO", "nihao")] {
+      for letter in keys {
+        let key = try XCTUnwrap(descendants(controller.view).first {
+          $0.accessibilityLabel == "字母 \(letter)"
+        } as? UIButton)
+        key.sendActions(for: .primaryActionTriggered)
+      }
+      XCTAssertTrue(controller.renderedComposition)
+      XCTAssertEqual(controller.topBarComposingReading.replacingOccurrences(of: "'", with: "")
+        .replacingOccurrences(of: " ", with: ""), reading)
+      XCTAssertEqual(document.text, "你好")
+      XCTAssertEqual(document.markedText, "", "26 键全拼只在候选区展示未确认拼音")
+
+      try dispatchSwipe(.began, x: 0, velocityX: -300, pan: mockPan, to: controller)
+      try dispatchSwipe(.changed, x: -36, velocityX: -300, pan: mockPan, to: controller)
+      try dispatchSwipe(.changed, x: -90, velocityX: -300, pan: mockPan, to: controller)
+      try dispatchSwipe(.ended, x: -90, velocityX: -200, pan: mockPan, to: controller)
+
+      XCTAssertFalse(controller.hasComposition)
+      XCTAssertTrue(controller.topBarComposingReading.isEmpty)
+      XCTAssertEqual(document.markedText, "")
+      XCTAssertEqual(document.text, "你好", "清空组字后同一次左滑绝不能跨边界删掉已上屏正文")
+      let undoButton = try XCTUnwrap(descendants(controller.view).first {
+        $0.accessibilityIdentifier == "undoDeleteShortcut"
+      } as? UIButton)
+      XCTAssertTrue(undoButton.isHidden)
+    }
   }
 
   func testTypingNewTextDismissesUndoDeletePill() throws {
@@ -184,6 +201,100 @@ final class BackspaceSwipeDeleteTests: XCTestCase {
     XCTAssertTrue(undoButton.isHidden)
   }
 
+  func testSwipeDeleteUndoDoesNotCrossEditorOrCredentialTransition() throws {
+    let document = FakeDocument(text: "synthetic word")
+    let controller = try makeKeyboard(document)
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    let pan = MockSwipePan()
+    pan.name = "backspaceSwipeDelete"
+    let undo = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "undoDeleteShortcut"
+    } as? UIButton)
+    func reset() {
+      document.text = "synthetic word"
+      document.documentIdentifier = UUID()
+      document.hidesIdentifier = false
+      document.isSecureTextEntry = false
+      document.textContentType = nil
+      document.readsBefore = 0
+      controller.clearUndoDeleteShortcut()
+    }
+    func drag() throws {
+      try dispatchSwipe(.began, x: 0, velocityX: -260, pan: pan, to: controller)
+      try dispatchSwipe(.changed, x: -32, velocityX: -260, pan: pan, to: controller)
+    }
+    func end() throws {
+      try dispatchSwipe(.ended, x: -32, velocityX: -180, pan: pan, to: controller)
+    }
+
+    for _ in 0..<2 {
+      for mode in ["same editor", "new editor", "unknown", "password", "OTP"] {
+        reset()
+        try drag()
+        try end()
+        XCTAssertEqual(document.text, "synthetic ", mode)
+        XCTAssertFalse(undo.isHidden, mode)
+        document.text = "other "
+        switch mode {
+        case "new editor": document.documentIdentifier = UUID()
+        case "unknown": document.hidesIdentifier = true
+        case "password": document.isSecureTextEntry = true
+        case "OTP": document.textContentType = .oneTimeCode
+        default: break
+        }
+        document.readsBefore = 0
+        undo.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(document.text, mode == "same editor" ? "other word" : "other ", mode)
+        XCTAssertTrue(undo.isHidden, mode)
+        if mode == "password" || mode == "OTP" { XCTAssertEqual(document.readsBefore, 0, mode) }
+      }
+
+      reset()
+      document.hidesIdentifier = true
+      try drag()
+      try end()
+      XCTAssertEqual(document.text, "synthetic ", "deliberate deletion still works without an identifier")
+      XCTAssertTrue(undo.isHidden)
+      XCTAssertEqual(controller.backspaceSwipeSession.deletedText, "")
+
+      reset()
+      try drag()
+      document.documentIdentifier = UUID()
+      document.text = "other content"
+      try dispatchSwipe(.changed, x: -90, velocityX: -260, pan: pan, to: controller)
+      try end()
+      XCTAssertEqual(document.text, "other content", "ongoing gesture must not delete in the new field")
+      XCTAssertTrue(undo.isHidden)
+
+      reset()
+      try dispatchSwipe(.began, x: 0, velocityX: -260, pan: pan, to: controller)
+      document.text = "example 123456"
+      document.textContentType = .oneTimeCode
+      document.readsBefore = 0
+      try dispatchSwipe(.changed, x: -32, velocityX: -260, pan: pan, to: controller)
+      XCTAssertEqual(document.text, "example 123456")
+      XCTAssertEqual(document.readsBefore, 0)
+      XCTAssertEqual(controller.backspaceSwipeSession.deletedText, "")
+      document.textContentType = nil
+      try end()
+      XCTAssertTrue(undo.isHidden, "ending after credential mode must never reveal deleted text")
+      XCTAssertEqual(controller.backspaceSwipeSession.deletedText, "")
+
+      reset()
+      try drag()
+      document.documentIdentifier = UUID()
+      document.text = "new editor"
+      try dispatchSwipe(.cancelled, x: -32, velocityX: -180, pan: pan, to: controller)
+      XCTAssertEqual(document.text, "new editor")
+      XCTAssertTrue(undo.isHidden, "cancelling in a new field cannot show old content")
+
+      reset()
+      document.textContentType = .oneTimeCode
+      pan.velocityValue = CGPoint(x: -240, y: 0)
+      XCTAssertFalse(controller.gestureRecognizerShouldBegin(pan))
+    }
+  }
+
   // MARK: - 测试夹具
 
   private final class FakeDocument: NSObject, UITextDocumentProxy {
@@ -191,12 +302,22 @@ final class BackspaceSwipeDeleteTests: XCTestCase {
     private(set) var markedText = ""
     var documentIdentifier = UUID()
     var isSecureTextEntry: Bool = false
+    var textContentType: UITextContentType?
+    var readsBefore = 0
+    var hidesIdentifier = false
 
     init(text: String) {
       self.text = text
     }
 
-    var documentContextBeforeInput: String? { text }
+    override func responds(to selector: Selector!) -> Bool {
+      if hidesIdentifier && selector == #selector(getter: UITextDocumentProxy.documentIdentifier) { return false }
+      return super.responds(to: selector)
+    }
+    var documentContextBeforeInput: String? {
+      readsBefore += 1
+      return text
+    }
     var documentContextAfterInput: String? { nil }
     var selectedText: String? { nil }
     var documentInputMode: UITextInputMode? { nil }

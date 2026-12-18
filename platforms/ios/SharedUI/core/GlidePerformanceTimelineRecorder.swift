@@ -20,6 +20,38 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let renderMs: Double
     let firstFrameProxyMs: Double?
     let totalToRenderMs: Double
+    let physFootprintMb: Double?
+    let availableMemoryMb: Double?
+
+    init(
+      strokeId: UInt64,
+      grid: Int,
+      deliveryPath: String,
+      handled: Bool,
+      liftToEnqueueMs: Double,
+      queueWaitMs: Double,
+      engineMs: Double,
+      mainHopMs: Double,
+      renderMs: Double,
+      firstFrameProxyMs: Double?,
+      totalToRenderMs: Double,
+      physFootprintMb: Double? = nil,
+      availableMemoryMb: Double? = nil
+    ) {
+      self.strokeId = strokeId
+      self.grid = grid
+      self.deliveryPath = deliveryPath
+      self.handled = handled
+      self.liftToEnqueueMs = liftToEnqueueMs
+      self.queueWaitMs = queueWaitMs
+      self.engineMs = engineMs
+      self.mainHopMs = mainHopMs
+      self.renderMs = renderMs
+      self.firstFrameProxyMs = firstFrameProxyMs
+      self.totalToRenderMs = totalToRenderMs
+      self.physFootprintMb = physFootprintMb
+      self.availableMemoryMb = availableMemoryMb
+    }
   }
 
   static let shared = GlidePerformanceTimelineRecorder()
@@ -39,6 +71,11 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
   static func url(in directory: String) -> URL? {
     guard directory.hasPrefix("/") else { return nil }
     return URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(fileName)
+  }
+
+  /// 共享状态目录中的时间线文件地址（供设置页与分析工具读取）。
+  static func sharedFileURL() -> URL? {
+    url(in: MetasequoiaInputSessionBridge.sharedStateDirectory)
   }
 
   /// 按约定清理临时性能计时文件及其 `.1` 轮转备份（若路径包含符号链接祖先则拒绝触碰）。
@@ -91,6 +128,12 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     ]
     if let proxy = entry.firstFrameProxyMs {
       object["first_frame_proxy_ms"] = Self.rounded2(max(0, proxy))
+    }
+    if let footprintMb = entry.physFootprintMb {
+      object["phys_footprint_mb"] = Self.rounded2(max(0, footprintMb))
+    }
+    if let availableMb = entry.availableMemoryMb {
+      object["available_memory_mb"] = Self.rounded2(max(0, availableMb))
     }
     appendJSONLine(object)
   }

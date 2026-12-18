@@ -36,6 +36,7 @@ Status: implemented
      - `Prefix.letters` 与 `Prefix.states` 改为栈上定长数组（≤30 字节 / ≤6 状态），把 `TOKENS_PER_SAMPLE` 从 6 扩至 12、`GLIDE_HYPOTHESES` 从 16 扩至 48，并引入 `LONGER_WORD_MARGIN = 5.5` 防止短词在词典重排前提前剪死长词，同时长句堆分配仍远低于既有预算。
      - 放宽中段弧线容差（`NEAR_DISTANCE = 1.65`、`ALIGN_SCALE = 0.33`、`LINE_SCALE = 0.20`），同时强化首尾采样点锚定（`ENDPOINT_NEAR_DISTANCE = 1.25`、`ENDPOINT_ALIGN_WEIGHT = 1.65`），并放通音节边界同辅音单遍重键（`dian'nao`、`zhong'guo`、`nan'ning` 允许在同采样点低价复对齐）。
      - 新增按起手字母懒加载缓存的中文高频词直评通道（`PinyinDatabase::top_glide_lexicon_for_initial` + `QuanpinDictionary::with_glide_lexicon_for_initials` + `GlideMatcher::score_lexicon`，每字母取 `tbl_1..4` 高频键至多 `64/1400/1000/500` 条），结合 **SHARK2 24 点归一化形状 + 切向 + 弧长比例门控双通道**，并在二期升级为 **锐角 + Chaikin 圆角切弯双模板（`t = 0.25`）+ 有界 Sakoe-Chiba 带状 DTW（`DTW_BAND = 2`，早退零堆分配）+ 局部峰值偏移罚分 + 严格代价下界短路**，短词与长词（`>= 3` 独立键位）在大角度缩手切弯下均可安全兜底；`rank_by_dictionary_with_prefix` 支持 2–6 音节组合 DP（`COMPOSITIONAL_SPLIT_PENALTY = 1.95`）与连续滑行跨笔前缀整词桥接（如已有 `wo` 续滑 `men` 同步查询 `wo'men`）。
+     - SQLite 懒加载词表和个人词表直评按代价、读音字典序保留前若干项。只为入选读音复制字符串，满额后把末项代价传入形状匹配。预览要为锐角优先分支保留余量，即使扣掉位置失配罚分也能作出相同判断。带状 DTW 原地更新一行，左上角在覆盖前保存，带外左邻始终不可达。[对照测试](../../../../crates/engine/src/pinyin/glide/tests/lexicon_equivalence.rs)用完整矩阵核对距离，用无界打分核对预览和抬手的入选顺序及分数。
      - 多音节一笔整词滑行抬手后在首屏前排（1..3 位）轮转插入最多 3 组相近次优读音的首选词；连续滑行（`had_composition == true`）同样把代价接近的次优组合整词合并到首屏前排（1..2 位）；实时预览条直接渲染在正式候选栏中（最多 9 条）并优先使用带分词撇号的 `canonical_pinyin`，减少翻页与抬手跳动。
      - 60 词出货词库真实弧线切弯基准对比：`clean` Top-1 `86.7% → 96.7%`（Top-3 `98.3%`、召回 `100%`），`human-medium` Top-1 `31.7% → 68.3% → 88.3%`、Top-3 `51.7% → 85.0% → 93.3%`、召回 `60.0% → 96.7%`，`human-sloppy` Top-1 `20.0% → 36.7% → 76.7%`、Top-3 `28.3% → 50.0% → 88.3%`、召回 `38.3% → 78.3% → 96.7%`。
    - `QuanpinDictionary::best_weights_with_context` 叠加当前未上屏组字首位词（`extra_context`）与 `rescoring_context`，在个人词频/二元语境（封顶 4× / 3×）之外进一步引入出货静态中文二元 PMI（`SentenceNgramTables::bigram_score`，封顶约 5×），使首笔与续滑均具备语境消歧能力。
@@ -56,3 +57,9 @@ Status: implemented
   - `selection_completes_composition` 对 `glide_candidates` 直接返回 `true`，移除对 `row.corrected_from` 的占位写入，消除所有中文候选下方冗余的拼音灰字副标题。
   - 主中文读音上限由 3 扩至 16（次优读音仍各取 3 条，阈值由 `+6.0` 收紧为 `+4.5`），保证 `xing` 等单音节同音字完整展示；英文词频归一化以词库常见词基准（`the / 1000`）作下限，避免滑中文时偶遇的生僻英文词因批内最大权重而获得 0 频度惩罚。
 - **验证**：由 `cargo test -p msime-engine glide`、`cargo test -p msime-engine ordering`、`cargo test -p msime-input-runtime the_reranker_leaves_a_leading_english_word_in_place`、`cargo test -p msime-host-api glide`、`pnpm run verify-notes`、iOS 真机/模拟器静态库重编及 `GlideTypingTests` / `GlideEngineTests` / `GlideLivePreviewAndUndoTests` / `BackspaceSyllableTests` 覆盖验证。
+
+### 2026-12-14 中文连滑的预览归属
+
+第二笔已起滑时，第一笔的异步结果仍可能是最新一笔已提交的组字结果。仅检查提交代次会把第二笔顶部预览清掉。异步提交现在同时记住预览代次，旧结果只能清理自己的预览。引擎查询在每次发预览时检查积压，避免起滑时有上一笔待交付就整笔退回键序。直接丢掉上一笔的有效组字会造成界面与引擎不一致。
+
+`GlideTypingTests.testChineseGlideDeliveryPreservesNextStrokePreview` 用同一主线程轮次延后首笔结果，修复前预览变为空、代次被重置，修复后第二笔预览保留、第一笔已组字且取消时能清空。逐字退格测试仍用原输入、原键和默认配置，未确认读音改从实际显示的顶栏逐步核对，并确认宿主没有标记文本、原有前文未删除。iPhone 18 Pro Max、iOS 27.0 模拟器的预览、退格、换框、连滑和异步候选点选共 23 项通过。未验证真机。

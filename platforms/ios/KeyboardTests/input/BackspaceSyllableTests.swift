@@ -5,13 +5,10 @@ import XCTest
 /// 「按音节回删」开关：打开后全拼 26 键组字里的单次 ⌫ 一次删掉最后一个完整音节（meiyou 退一格变 mei），关闭时照旧按字母删。组字真源在 Rust 会话，按音节路径就是长按 ⌫ 已有的 `segmentBackspace`（command 12，桥级行为在 CompositionCaretTests），这里验证的是开关接线和删除粒度。
 @MainActor
 final class BackspaceSyllableTests: XCTestCase {
-  /// 测试宿主里的 `textDocumentProxy` 没有文档（见 EmailSuffixKeyboardTests）：行内预编辑写进输入框的标记文本（拼写分词）是这里能看到的组字真相，上屏和退格落在内存文本上。
+  /// 中文拼音只显示在键盘顶栏，不应把未确认拼音写入宿主的标记文本。
   private final class Document: NSObject, UITextDocumentProxy {
     var text = ""
     private(set) var markedText = ""
-
-    /// 标记文本去掉分词分隔符后的拼写：meiyou、mei，断言不钉分隔符的画法。
-    var spelling: String { markedText.replacingOccurrences(of: "'", with: "") }
 
     var documentContextBeforeInput: String? { text }
     var documentContextAfterInput: String? { nil }
@@ -68,6 +65,20 @@ final class BackspaceSyllableTests: XCTestCase {
     return controller
   }
 
+  /// 从键盘实际展示的拼音行核对删除粒度；同时检查没有用行内预编辑替代顶栏。
+  private func spelling(_ controller: KeyboardViewController, _ document: Document) throws -> String {
+    XCTAssertEqual(document.markedText, "")
+    XCTAssertTrue(document.text.isEmpty)
+    let preview = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
+    } as? UILabel)
+    if controller.hasComposition {
+      XCTAssertFalse(preview.isHidden)
+      XCTAssertFalse(controller.nativeNineKeyTopSpellingBar.isHidden)
+    }
+    return (preview.text ?? "").filter(\.isLetter)
+  }
+
   private func key(_ letter: Character, in controller: KeyboardViewController) throws -> UIButton {
     try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 \(letter)" } as? UIButton)
   }
@@ -94,10 +105,10 @@ final class BackspaceSyllableTests: XCTestCase {
     TouchBackspaceSyllablePreference.glideOnly = false
 
     for letter in "MEIYOU" { try key(letter, in: controller).sendActions(for: .primaryActionTriggered) }
-    XCTAssertEqual(document.spelling, "meiyou")
+    XCTAssertEqual(try spelling(controller, document), "meiyou")
 
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "mei", "一次 ⌫ 删掉整个 you，不是字母 y")
+    XCTAssertEqual(try spelling(controller, document), "mei", "一次 ⌫ 删掉整个 you，不是字母 y")
   }
 
   func testToggleOffStillTakesOneLetterOff() throws {
@@ -107,13 +118,13 @@ final class BackspaceSyllableTests: XCTestCase {
     TouchBackspaceSyllablePreference.glideOnly = false
 
     for letter in "MEIYOU" { try key(letter, in: controller).sendActions(for: .primaryActionTriggered) }
-    XCTAssertEqual(document.spelling, "meiyou")
+    XCTAssertEqual(try spelling(controller, document), "meiyou")
 
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "meiyo", "开关关闭时照旧按字母删")
+    XCTAssertEqual(try spelling(controller, document), "meiyo", "开关关闭时照旧按字母删")
   }
 
-  func testGlideOnlyDeletesTypedByLetterAndGlidedBySyllable() throws {
+  func testGlideOnlyDeletesTypedLettersAndUndoesActiveGlideStrokes() throws {
     let previousGlide = KeyboardLayoutPreference.defaults.object(forKey: KeyboardLayoutPreference.glideTypingKey)
     let previousBilingual = KeyboardLayoutPreference.defaults.object(forKey: KeyboardLayoutPreference.bilingualGlideKey)
     let previousEngine = GlideEnginePreference.choice
@@ -135,35 +146,46 @@ final class BackspaceSyllableTests: XCTestCase {
 
     // 1. 纯点按输入：仅滑行生效开启时，仍逐字母删除。
     for letter in "MEIYOU" { try key(letter, in: controller).sendActions(for: .primaryActionTriggered) }
-    XCTAssertEqual(document.spelling, "meiyou")
+    XCTAssertEqual(try spelling(controller, document), "meiyou")
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "meiyo", "仅滑行生效时，逐键点按的字母仍按单字母回删")
+    XCTAssertEqual(try spelling(controller, document), "meiyo", "仅滑行生效时，逐键点按的字母仍按单字母回删")
 
     // 清空残余组字。
-    while !document.spelling.isEmpty {
+    for _ in 0..<5 {
       try deleteKey(in: controller).sendActions(for: .touchUpInside)
     }
+    XCTAssertFalse(controller.hasComposition)
+    XCTAssertEqual(try spelling(controller, document), "")
 
-    // 2. 纯滑行输入多音节：按音节一次删一个音节，而不是一次清空整段或逐字母退。
+    // 一笔覆盖两个音节，组字末尾退格先撤整笔，而不是仅删除 hao。
     let glide = try XCTUnwrap(descendants(controller.view)
       .compactMap { ($0 as? KeyAreaStackView)?.gestureRecognizers?.first { $0 is GlideTypingGestureRecognizer } as? GlideTypingGestureRecognizer }
       .first)
     let frames = glide.keyFrames()
     glide.onEnded(Self.stroke("nihao", in: frames), frames)
-    XCTAssertEqual(document.spelling, "nihao")
+    XCTAssertEqual(try spelling(controller, document), "nihao")
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "ni", "滑行输入在仅滑行按音节回删下应一次删掉最后一个音节 hao")
-    try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "", "再次退格删掉剩余滑行音节 ni")
+    XCTAssertFalse(controller.hasComposition)
+    XCTAssertEqual(try spelling(controller, document), "", "nihao 来自同一笔，应一起撤销")
 
-    // 3. 点按 + 滑行混打：末尾滑行音节按音节删，回到前面点按部分后自动切回单字母删。
+    // 两笔有独立的撤销边界：删去 hao 不应删掉之前滑出的 ni。
+    glide.onEnded(Self.stroke("ni", in: frames), frames)
+    XCTAssertEqual(try spelling(controller, document), "ni")
+    glide.onEnded(Self.stroke("hao", in: frames), frames)
+    XCTAssertEqual(try spelling(controller, document), "nihao")
+    try deleteKey(in: controller).sendActions(for: .touchUpInside)
+    XCTAssertEqual(try spelling(controller, document), "ni")
+    try deleteKey(in: controller).sendActions(for: .touchUpInside)
+    XCTAssertEqual(try spelling(controller, document), "")
+
+    // 点按和滑行混打时，先撤末尾滑行笔划，回到点按部分后逐字母删。
     for letter in "NI" { try key(letter, in: controller).sendActions(for: .primaryActionTriggered) }
     glide.onEnded(Self.stroke("hao", in: frames), frames)
-    XCTAssertEqual(document.spelling, "nihao")
+    XCTAssertEqual(try spelling(controller, document), "nihao")
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "ni", "末尾滑行段 hao 一次按音节删掉")
+    XCTAssertEqual(try spelling(controller, document), "ni", "末尾滑行段 hao 一次按音节删掉")
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
-    XCTAssertEqual(document.spelling, "n", "退回点按段 ni 后恢复单字母回删")
+    XCTAssertEqual(try spelling(controller, document), "n", "退回点按段 ni 后恢复单字母回删")
   }
 
   private static func stroke(_ word: String, in frames: [CGRect]) -> [GlideTyping.Sample] {
@@ -194,6 +216,7 @@ final class BackspaceSyllableTests: XCTestCase {
 
     try deleteKey(in: controller).sendActions(for: .touchUpInside)
     XCTAssertEqual(document.text, "ab", "无组字时 ⌫ 照旧删正文，不受开关影响")
-    XCTAssertEqual(document.spelling, "")
+    XCTAssertEqual(document.markedText, "")
+    XCTAssertFalse(controller.hasComposition)
   }
 }

@@ -1,4 +1,5 @@
 /target/
+/build/ios-derived/
 # `nix build` 在当前目录留下的输出链接。
 /result
 /result-*

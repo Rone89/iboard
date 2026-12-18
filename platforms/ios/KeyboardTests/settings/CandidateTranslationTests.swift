@@ -280,6 +280,78 @@ final class CandidateTranslationTests: XCTestCase {
     ]))
   }
 
+  func testOfflineTargetGlossMatchesValidatedJSONIncludingDuplicateWords() throws {
+    let generation = NSNumber(value: UInt64.max)
+    let word = "好/\u{0000}🙂"
+    let rows = [
+      ["text": word, "translation": "première"],
+      ["text": "女", "translation": "femme"],
+      ["text": word, "translation": "dernière\n\t\"/"],
+    ]
+    let value: [String: Any] = ["generation": generation, "translations": rows]
+    let legacy = try CandidateGlossModel.decode(value)
+    let decoded = try CandidateGlossModel.decodeTarget(value)
+    let roundTrip = try XCTUnwrap(JSONSerialization.jsonObject(with: legacy.translations) as? [[String: Any]])
+    var glosses = [String: String]()
+    for row in roundTrip {
+      let key = try XCTUnwrap(row["text"] as? String)
+      glosses[key] = try XCTUnwrap(row["translation"] as? String)
+    }
+    XCTAssertEqual(decoded.generation, UInt64.max)
+    XCTAssertEqual(decoded.generation, legacy.generation)
+    XCTAssertEqual(decoded.glosses, glosses)
+    XCTAssertEqual(decoded.glosses[word], rows.last?["translation"])
+    XCTAssertEqual(try CandidateGlossModel.decodeTarget([
+      "generation": generation, "translations": [[String: String]](),
+    ]).glosses, [:])
+
+    let invalid: [[String: Any]] = [
+      ["generation": true, "translations": rows],
+      ["generation": NSNumber(value: 3.5), "translations": rows],
+      ["generation": -1, "translations": rows],
+      ["generation": "1", "translations": rows],
+      ["generation": generation, "translations": [["text": "你好", "translation": ""]]],
+      ["generation": generation, "translations": [["text": "你好"]]],
+      ["generation": generation, "translations": Array(repeating: rows[0], count: 4097)],
+    ]
+    for value in invalid {
+      XCTAssertThrowsError(try CandidateGlossModel.decode(value))
+      XCTAssertThrowsError(try CandidateGlossModel.decodeTarget(value))
+    }
+  }
+
+  func testOfflineTargetGlossKeepsTheExactSerializedSizeLimit() throws {
+    let cap = CandidateGlossModel.maxResponseBytes
+    // Repeating the same word must still count every row against the wire limit.
+    let long: [String: Any] = ["text": "重复", "translation": String(repeating: "x", count: 4000)]
+    let stub: [String: Any] = ["text": "末尾", "translation": "x"]
+    func encodedLength(_ row: [String: Any]) throws -> Int {
+      try JSONSerialization.data(withJSONObject: [row.merging(["gloss": true]) { first, _ in first }]).count
+    }
+    let rowCost = try encodedLength(long) - 1 // includes the per-row comma, excludes the two brackets
+    let tailCost = try encodedLength(stub) - 1
+    let count = (cap - tailCost - 1) / rowCost
+    let extra = cap - (rowCost * count + tailCost + 1)
+    XCTAssertGreaterThan(count, 0)
+    XCTAssertLessThanOrEqual(extra + 2, CandidateGlossModel.maxEntryBytes)
+    let tail = String(repeating: "x", count: 1 + extra)
+    let prefix = Array(repeating: long, count: count)
+    let exact: [String: Any] = [
+      "generation": 3, "translations": prefix + [["text": "末尾", "translation": tail]],
+    ]
+    XCTAssertEqual(try CandidateGlossModel.decode(exact).translations.count, cap)
+    XCTAssertEqual(try CandidateGlossModel.decodeTarget(exact).glosses["末尾"], tail)
+    let over: [String: Any] = [
+      "generation": 3, "translations": prefix + [["text": "末尾", "translation": tail + "x"]],
+    ]
+    XCTAssertThrowsError(try CandidateGlossModel.decode(over)) {
+      guard case CandidateGlossModel.Failure.oversized = $0 else { return XCTFail("wrong error: \($0)") }
+    }
+    XCTAssertThrowsError(try CandidateGlossModel.decodeTarget(over)) {
+      guard case CandidateGlossModel.Failure.oversized = $0 else { return XCTFail("wrong error: \($0)") }
+    }
+  }
+
   func testOnlyCandidatesWithHanCharactersGoOutToTheNetwork() {
     XCTAssertTrue(CandidateTranslationStore.translatable("你好"))
     XCTAssertTrue(CandidateTranslationStore.translatable("啊"))
@@ -593,6 +665,53 @@ final class CandidateTranslationTests: XCTestCase {
                    "an installed Japanese dictionary fills that row without any network")
     XCTAssertEqual(KeyboardViewController.configuredGlossLines(fullAccess: false, onlineRoute: false, offline: ["FR"]), 0,
                    "a dictionary for a language nobody picked reserves nothing")
+  }
+
+  func testGlossLayoutQueriesOnlyNeededPermissionsAndOfflineFilesAtTheSameHeight() throws {
+    let previousGloss = CandidateGlossPreference.enabled
+    let previousPrimary = CandidateTranslationPreference.primaryIndex
+    let previousOnline = CandidateTranslationPreference.onlineEnabled
+    defer {
+      CandidateGlossPreference.enabled = previousGloss
+      CandidateTranslationPreference.primaryIndex = previousPrimary
+      CandidateTranslationPreference.onlineEnabled = previousOnline
+    }
+    let french = try XCTUnwrap(CandidateTranslationPreference.languages.firstIndex { $0.code == "FR" })
+    let english = try XCTUnwrap(CandidateTranslationPreference.languages.firstIndex { $0.code == "EN" })
+    func check(_ name: String, enabled: Bool, language: Int, hasOffline: Bool, route: Bool, online: Bool,
+               fullAccess: Bool, lines: Int, permissionReads: Int, offlineReads: Int) {
+      CandidateGlossPreference.enabled = enabled
+      CandidateTranslationPreference.primaryIndex = language
+      CandidateTranslationPreference.onlineEnabled = online
+      for scheme in [ChineseInputScheme.nineKey, .korean] {
+        var permissions = 0
+        var files = 0
+        func permission() -> Bool { permissions += 1; return fullAccess }
+        func offline() -> Set<String> { files += 1; return hasOffline ? ["FR"] : [] }
+        let measured = KeyboardViewController.stripGlossLines(
+          scheme: scheme, fullAccess: permission(), onlineRoute: route, offline: offline())
+        let expected = lines + (scheme.isKorean ? 1 : 0)
+        XCTAssertEqual(measured, expected, name)
+        XCTAssertEqual(KeyboardViewController.keyboardHeight(glossLines: measured),
+                       KeyboardViewController.keyboardHeight(glossLines: expected), name)
+        XCTAssertEqual(permissions, permissionReads, name)
+        XCTAssertEqual(files, offlineReads, name)
+      }
+    }
+    check("off", enabled: false, language: french, hasOffline: false, route: true, online: true,
+          fullAccess: true, lines: 0, permissionReads: 0, offlineReads: 0)
+    check("English", enabled: true, language: english, hasOffline: false, route: true, online: true,
+          fullAccess: true, lines: 1, permissionReads: 0, offlineReads: 0)
+    check("French installed", enabled: true, language: french, hasOffline: true, route: true, online: true,
+          fullAccess: false, lines: 1, permissionReads: 0, offlineReads: 1)
+    check("French missing no provider", enabled: true, language: french, hasOffline: false, route: false, online: true,
+          fullAccess: true, lines: 0, permissionReads: 0, offlineReads: 1)
+    check("French missing online off", enabled: true, language: french, hasOffline: false, route: true, online: false,
+          fullAccess: true, lines: 0, permissionReads: 0, offlineReads: 1)
+    check("French uses allowed service", enabled: true, language: french, hasOffline: false, route: true, online: true,
+          fullAccess: true, lines: 1, permissionReads: 1, offlineReads: 1)
+    check("French uses denied service", enabled: true, language: french, hasOffline: false, route: true, online: true,
+          fullAccess: false, lines: 0, permissionReads: 1, offlineReads: 1)
   }
 
   func testOfflineGlossSkipsSystemPermissionReads() throws {

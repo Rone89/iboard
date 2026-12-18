@@ -232,9 +232,18 @@ final class NineKeyLiftAndEditorOwnershipTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path), "敏感上下文绝不写入计时日志")
 
     recorder.record(sensitiveEntry, isSensitiveContext: false)
+    let memoryEntry = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: id &+ 1, grid: 9, deliveryPath: "sync", handled: true,
+      liftToEnqueueMs: 0.1, queueWaitMs: 0.0, engineMs: 2.0, mainHopMs: 0.1,
+      renderMs: 0.8, firstFrameProxyMs: 3.5, totalToRenderMs: 3.0,
+      physFootprintMb: 42.345, availableMemoryMb: 18.5
+    )
+    recorder.record(memoryEntry, isSensitiveContext: false)
     let raw = try String(contentsOf: logURL, encoding: .utf8)
     XCTAssertTrue(raw.contains("\"grid\":26"))
     XCTAssertTrue(raw.contains("\"first_frame_proxy_ms\":8"))
+    XCTAssertTrue(raw.contains("\"phys_footprint_mb\":42.35"))
+    XCTAssertTrue(raw.contains("\"available_memory_mb\":18.5"))
     XCTAssertFalse(raw.contains("candidates"))
     XCTAssertFalse(raw.contains("reading"))
     XCTAssertFalse(raw.contains("points"))

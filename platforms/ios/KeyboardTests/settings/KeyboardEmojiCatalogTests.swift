@@ -85,10 +85,7 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
   }
 
   func testSharedBridgeReadsVerifiedPackagedCatalog() throws {
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-emoji-catalog-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-emoji-catalog")
     let resources = try XCTUnwrap(bridge.candidateGlossResources())
     let category = try XCTUnwrap(KeyboardEmojiCatalog.categories.first)
     let page = try KeyboardEmojiCatalog.loadPage(
@@ -144,10 +141,7 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
   }
 
   func testSharedBridgeReadsPackagedSymbolCatalog() throws {
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-symbol-catalog-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-symbol-catalog")
     let resources = try XCTUnwrap(bridge.candidateGlossResources())
     let parents = try KeyboardEmojiCatalog.symbolParents(resources: resources)
     XCTAssertTrue(parents.contains("Punctuation"))
@@ -161,10 +155,7 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
   }
 
   func testSymbolSearchFindsSymbolsByEnglishPinyinAndInitials() throws {
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-symbol-search-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-symbol-search")
     let resources = try XCTUnwrap(bridge.candidateGlossResources())
     for query in ["arrow", "jiantou", "JT"] {
       let found = try XCTUnwrap(KeyboardEmojiCatalog.searchSymbols(resources: resources, query: query), query)
@@ -362,10 +353,7 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
   }
 
   func testSharedBridgeSearchesPackagedCatalogByPinyinAndEnglish() throws {
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-emoji-search-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-emoji-search")
     let resources = try XCTUnwrap(bridge.candidateGlossResources())
     for query in ["xiao", "smile"] {
       let page = try KeyboardEmojiCatalog.loadPage(
@@ -473,10 +461,8 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
     XCTAssertEqual(search.search, "kiss")
     XCTAssertNil(KeyboardEmojiCatalog.search("笑", kaomoji: true))
 
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-kaomoji-search-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let resources = try XCTUnwrap(MetasequoiaInputSessionBridge(stateRoot: state).candidateGlossResources())
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-kaomoji-search")
+    let resources = try XCTUnwrap(bridge.candidateGlossResources())
     for query in ["kiss", "qian"] {
       let page = try KeyboardEmojiCatalog.loadPage(
         resources: resources, category: try XCTUnwrap(KeyboardEmojiCatalog.search(query, kaomoji: true)), offset: 0)
@@ -565,10 +551,7 @@ final class KeyboardEmojiCatalogTests: XCTestCase {
   }
 
   func testSharedBridgeReadsPackagedKaomoji() throws {
-    let state = FileManager.default.temporaryDirectory
-      .appendingPathComponent("msime-kaomoji-catalog-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: state) }
-    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let bridge = MSIMETestState.readOnlyBridge(in: self, prefix: "msime-kaomoji-catalog")
     let resources = try XCTUnwrap(bridge.candidateGlossResources())
     let page = try KeyboardEmojiCatalog.loadPage(
       resources: resources, category: KeyboardEmojiCatalog.kaomoji, offset: 0)

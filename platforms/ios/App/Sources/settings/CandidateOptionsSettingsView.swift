@@ -130,7 +130,7 @@ struct CandidateOptionsSettingsView: View {
             .accessibilityIdentifier("mixedEnglish")
           DesignDivider()
           stepperRow("触发字母数", value: "\(minimumPrefix)", binding: stored("mixed_input", "minimum_prefix", $minimumPrefix),
-                     in: 1...8, identifier: "mixedEnglishMinimumPrefix", info: "达到此长度后补全英文；26 键中更短的完整词仍可选",
+                     in: 1...8, identifier: "mixedEnglishMinimumPrefix", info: "达到此长度后补全英文；更短的完整词仍可选",
                      enabled: mixedEnabled && english)
           DesignDivider()
           stepperRow("首页英文候选数", value: "\(firstPageCount)",

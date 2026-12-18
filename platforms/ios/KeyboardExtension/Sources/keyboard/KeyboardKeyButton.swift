@@ -2,6 +2,15 @@ import UIKit
 
 /// Animate the key itself without changing the stack view's layout or input timing.
 final class KeyboardKeyButton: UIButton {
+  var candidateGlossHold: CandidateStripGlossHold?
+  override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
+    get {
+      if let candidateGlossHold { return candidateGlossHold.accessibilityActions() }
+      return super.accessibilityCustomActions
+    }
+    set { super.accessibilityCustomActions = newValue }
+  }
+
   static let glossColumns: CGFloat = 3
 
   static func glossColumnWidth(
@@ -1033,8 +1042,10 @@ final class KeyboardKeyButton: UIButton {
 
   // MARK: - 按下即反馈（#10768）
 
-  /// 按下时播哪一类按键音：空格、退格、回车各有一声，与它们的动作在 `playInputClick` 里用的类别相同。控制器造这几个键时设好。
+  /// 按下时播哪一类按键音：空格、退格、回车、功能各有一声，与它们的动作在 `playInputClick` 里用的类别相同。控制器造这几个键时设好。
   var pressSoundClass: KeySoundClass = .standard
+  /// 按下时用于音高/槽位映射的键面文字（如钢琴音阶映射）；为 nil 时由控制器回退读取按钮标题或无障碍标签。
+  var pressSoundKeyText: String?
 
   /// 这个键最近一次按下已经给过按键音和振动（`beginPressFeedback`），由下一次松手（`releasing`）取走。触摸被手势接管而取消时不清：滑动选假名、18 键横滑在手势结束时才上屏，那时仍算这次按下的松手。每次按下都会重写它，所以留下的标记只可能被同一次按下的松手取走。
   private(set) var pressFedBack = false

@@ -59,6 +59,109 @@ final class CandidatePanelSelectionTests: XCTestCase {
   }
 
   @MainActor
+  func testPanelPressCannotSelectReplacementCandidate() throws {
+    var words = ["原词"]
+    var selections: [String] = []
+    let panel = KeyboardCandidatePanelView(
+      candidates: words, preedit: "y", showsHeader: false, display: { $0 },
+      onSelect: { selections.append(words[$0]) }, onClose: {})
+    let controller = UIViewController()
+    controller.view = panel
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 240))
+    window.rootViewController = controller
+    window.isHidden = false
+    defer { window.isHidden = true }
+    panel.frame = window.bounds
+    panel.layoutIfNeeded()
+    let pressed = try XCTUnwrap(candidateButtons(panel).first)
+    XCTAssertTrue(pressed.accessibilityLabel?.contains("原词") == true)
+    pressed.sendActions(for: .touchDown)
+    // Controller updates its selection snapshot before the collection's next layout.
+    words = ["新词"]
+    panel.reload(candidates: words, annotations: [], markers: [], keepingScrollPosition: true)
+    pressed.sendActions(for: .primaryActionTriggered)
+    XCTAssertTrue(selections.isEmpty, "旧手势选中了新一代候选：\(selections)")
+    panel.layoutIfNeeded()
+    let current = try XCTUnwrap(candidateButtons(panel).first)
+    XCTAssertTrue(current.accessibilityLabel?.contains("新词") == true)
+    current.sendActions(for: .touchDown)
+    current.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selections, ["新词"])
+    current.sendActions(for: .touchDown)
+    panel.reload(candidates: words, annotations: [], markers: [])
+    current.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selections, ["新词"], "同词换代也不能复用旧手势")
+    panel.layoutIfNeeded()
+    let latest = try XCTUnwrap(candidateButtons(panel).first)
+    latest.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selections, ["新词", "新词"], "无按下事件的读屏直接激活仍然选取当前候选")
+    latest.sendActions(for: .touchDown)
+    panel.selectionIsCurrent = { false }
+    latest.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selections.count, 2, "已关闭或换框的面板不得响应")
+    panel.selectionIsCurrent = { true }
+    for cancel in [UIControl.Event.touchCancel, .touchUpOutside] {
+      latest.sendActions(for: .touchDown)
+      latest.sendActions(for: cancel)
+    }
+    XCTAssertEqual(selections.count, 2)
+    latest.sendActions(for: .touchDown)
+    panel.updateAnnotations([KeyboardCandidateAnnotation(text: "释义", accessibilityDescription: "释义")])
+    latest.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selections.count, 3, "仅释义刷新不应吞掉点击")
+  }
+
+  @MainActor
+  func testPanelGlossActionKeepsItsOriginalCandidateBinding() throws {
+    var words = ["原词"]
+    var opened: [String] = []
+    let panel = KeyboardCandidatePanelView(
+      candidates: words, preedit: "64", showsHeader: false, display: { $0 },
+      onLongPress: { opened.append(words[$0]) }, onSelect: { _ in }, onClose: {})
+    let host = UIViewController()
+    host.view = panel
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 240))
+    window.rootViewController = host
+    window.isHidden = false
+    defer { window.isHidden = true }
+    panel.frame = window.bounds
+    panel.layoutIfNeeded()
+    let oldButton = try XCTUnwrap(candidateButtons(panel).first)
+    let oldAction = try XCTUnwrap(oldButton.accessibilityCustomActions?.first)
+    XCTAssertTrue(oldAction.actionHandler?(oldAction) ?? false)
+    XCTAssertEqual(opened, ["原词"])
+
+    words = ["新词"]
+    panel.reload(candidates: words, annotations: [], markers: [])
+    panel.layoutIfNeeded()
+    let current = try XCTUnwrap(candidateButtons(panel).first)
+    let currentAction = try XCTUnwrap(current.accessibilityCustomActions?.first)
+    let late = withExtendedLifetime(oldButton) { oldAction.actionHandler?(oldAction) ?? false }
+    XCTAssertFalse(late, "读屏延迟回调不能拿新候选替代原词")
+    XCTAssertEqual(opened, ["原词"])
+    opened = ["原词"]
+
+    panel.updateAnnotations([KeyboardCandidateAnnotation(text: "新释义", accessibilityDescription: "新释义")])
+    panel.layoutIfNeeded()
+    XCTAssertTrue(withExtendedLifetime(current) { currentAction.actionHandler?(currentAction) ?? false })
+    XCTAssertEqual(opened, ["原词", "新词"], "仅视觉注释刷新不应使当前候选释义失效")
+
+    panel.selectionIsCurrent = { false }
+    XCTAssertFalse(currentAction.actionHandler?(currentAction) ?? false)
+    XCTAssertEqual(opened, ["原词", "新词"])
+    final class BeganHold: UILongPressGestureRecognizer {
+      override var state: UIGestureRecognizer.State { get { .began } set {} }
+    }
+    let held = BeganHold()
+    current.addGestureRecognizer(held)
+    _ = panel.perform(NSSelectorFromString("holdCandidate:"), with: held)
+    XCTAssertEqual(opened, ["原词", "新词"], "已过期的面板不接受迟到的真实长按入口")
+    panel.selectionIsCurrent = { true }
+    _ = panel.perform(NSSelectorFromString("holdCandidate:"), with: held)
+    XCTAssertEqual(opened.last, "新词", "当前面板的长按入口仍然有效")
+  }
+
+  @MainActor
   func testLargePanelReusesVisibleButtonsAndKeepsTailSelectionAfterRotation() throws {
     for threeColumns in [false, true] {
       var selections: [Int] = []
@@ -117,6 +220,21 @@ final class CandidatePanelSelectionTests: XCTestCase {
       let first = try XCTUnwrap(candidateButtons(panel).first { $0.accessibilityIdentifier == "panelCandidate-1" })
       first.sendActions(for: .primaryActionTriggered)
       XCTAssertEqual(selections.last, 0)
+    }
+  }
+
+  func testAnnotationLineCountingPreservesEmptyAndUnicodeSeparatedRows() {
+    let atoms = ["", "释", "\n", "\r\n", "\r", "\u{2028}", "\u{2029}", "e\u{0301}", "👩‍🔧"]
+    for a in atoms {
+      for b in atoms {
+        for c in atoms {
+          for d in atoms {
+            let text = a + b + c + d
+            let expected = text.isEmpty ? 0 : text.split(separator: "\n", omittingEmptySubsequences: false).count
+            XCTAssertEqual(KeyboardCandidateAnnotation(text: text, accessibilityDescription: "").lineCount, expected, "\(text.debugDescription)")
+          }
+        }
+      }
     }
   }
 

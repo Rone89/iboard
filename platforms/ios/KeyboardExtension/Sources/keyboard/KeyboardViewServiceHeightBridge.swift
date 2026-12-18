@@ -1,5 +1,6 @@
 import Foundation
 import ObjectiveC.runtime
+import os
 import QuartzCore
 import UIKit
 
@@ -257,6 +258,11 @@ final class KeyboardFirstFrameHold {
   }
 }
 
+/// 全屏挂载占位不是真实键盘帧，不能记为跳变或触发高度修复。
+private func isMeasuredKeyboardHeight(_ height: CGFloat, viewportHeight: CGFloat) -> Bool {
+  height.isFinite && height > 0 && (viewportHeight <= 0 || abs(height - viewportHeight) >= 2)
+}
+
 /// 单次键盘展示周期的高度协商与帧跳变遥测记录器：
 /// 仅在检测到非全屏有效键盘高度之间发生 `>= 1 pt` 跳变时追加 `height_frame`，
 /// 并在 `viewDidAppear` 落定时写入一条脱敏 ASCII `height_offer` 摘要供真机排障定位。
@@ -267,7 +273,7 @@ final class KeyboardHeightTelemetry {
 
   private var presentationStartedAt: TimeInterval = 0
   private(set) var initialHeight: Int?
-  private(set) var lastObservedHeight: Int?
+  private var lastObservedHeight: CGFloat?
   private(set) var jumpCount = 0
   private(set) var hasLoggedOffer = false
 
@@ -290,21 +296,19 @@ final class KeyboardHeightTelemetry {
 
   /// 采样当前视图高度；忽略 `<= 0` 或屏幕全高占位尺寸，仅在有效高度变化时记录 `height_frame`。
   func sampleViewHeight(_ height: CGFloat, phase: String, hostPID: Int32, viewportHeight: CGFloat) {
-    guard height.isFinite, height > 0 else { return }
-    if viewportHeight > 0, abs(height - viewportHeight) < 2.0 {
-      return
-    }
+    guard isMeasuredKeyboardHeight(height, viewportHeight: viewportHeight) else { return }
     let rounded = Int(height.rounded())
     guard rounded > 0 else { return }
     guard let previous = lastObservedHeight else {
       initialHeight = rounded
-      lastObservedHeight = rounded
+      lastObservedHeight = height
       return
     }
-    guard abs(rounded - previous) >= 1 else { return }
+    // 先比原始点数，再四舍五入显示，避免 267.49 → 267.51 被算成 1 pt。
+    guard abs(height - previous) >= 1 else { return }
     jumpCount += 1
-    lastObservedHeight = rounded
-    logSink("height_frame host=\(hostPID) from=\(previous) to=\(rounded) phase=\(phase)")
+    lastObservedHeight = height
+    logSink("height_frame host=\(hostPID) from=\(Int(previous.rounded())) to=\(rounded) phase=\(phase)")
   }
 
   /// 在展示落定后记录一次本次协商摘要（幂等）。
@@ -438,7 +442,7 @@ final class KeyboardHeightGuard {
     }
 
     guard let actual = currentActualHeight?(), let expected = currentExpectedHeight?(),
-          actual > 0, expected > 0 else {
+          actual.isFinite, actual > 0, expected.isFinite, expected > 0 else {
       return
     }
 
@@ -492,6 +496,30 @@ final class KeyboardTopBandCoordinator {
   private let topBand: KeyboardTopBand
   private let bridge: KeyboardViewServiceHeightBridge
   private let logSink: (String) -> Void
+
+  private static let validationHeightTraceEnabled =
+    Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationHeightTrace") as? Bool == true
+  private static let validationHeightLogger = Logger(subsystem: "com.rayc.corvid.validation", category: "KeyboardHeight")
+  private enum HeightTracePhase: String {
+    case ready, willAppear, didAppear, disappear, resign, active, handoff, arbiter, layout, push
+  }
+  private static let validationRun = UInt32.random(in: 1...UInt32.max)
+  private static var nextValidationControllerNumber = 0
+  private(set) lazy var validationControllerNumber: Int = {
+    Self.nextValidationControllerNumber += 1
+    return Self.nextValidationControllerNumber
+  }()
+  private(set) var validationPresentation = 0
+  private var validationLockedInPresentation: Int?
+  private var validationLockedSource: Int?
+  private var validationStripFromCache = false
+  var validationPaddingSample: (() -> (value: CGFloat, source: Int, cut: CGFloat?)?)?
+  private var lastHeightTraceByPhase: [HeightTracePhase: String] = [:]
+  var allowsValidationHeightTrace: (() -> Bool)?
+
+  var useSystemHeightNegotiation = Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationSystemSizing") as? Bool == true
+  // Acceptance-only A/B: keep view fitting and constraints, but omit the separate controller size hint.
+  var useIntrinsicHeightOnly = Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationIntrinsicHeightOnly") as? Bool == true
 
   let firstFrameHold = KeyboardFirstFrameHold()
   let heightTelemetry: KeyboardHeightTelemetry
@@ -564,13 +592,16 @@ final class KeyboardTopBandCoordinator {
 
     heightGuard.isActive = { [weak self] in
       guard let self else { return false }
-      return self.isPresented?() == true && self.isAdjustOverlayOpen?() != true
+      return !self.useSystemHeightNegotiation
+        && self.isPresented?() == true && self.isAdjustOverlayOpen?() != true
     }
     heightGuard.isTransitioningSize = { [weak self] in
       self?.isTransitioningSize == true
     }
     heightGuard.currentActualHeight = { [weak self] in
-      self?.controller?.viewIfLoaded?.bounds.height ?? 0
+      guard let self, let height = self.controller?.viewIfLoaded?.bounds.height,
+            isMeasuredKeyboardHeight(height, viewportHeight: self.viewportPortraitSize().height) else { return 0 }
+      return height
     }
     heightGuard.currentExpectedHeight = { [weak self] in
       guard let self else { return 0 }
@@ -594,7 +625,9 @@ final class KeyboardTopBandCoordinator {
   /// `viewDidLoad` 调用：安装进程级 Hook、注册弱引用仲裁监听，并在首帧约束生效前先做一次 `early`/缓存查表。
   func prepareOnViewDidLoad() {
     guard let controller else { return }
-    bridge.installHooksIfNeeded(controllerClass: type(of: controller))
+    if !useSystemHeightNegotiation {
+      bridge.installHooksIfNeeded(controllerClass: type(of: controller))
+    }
     topBand.startIfNeeded()
     guard topBand.isSupportedEnvironment else { return }
 
@@ -610,12 +643,22 @@ final class KeyboardTopBandCoordinator {
   func handleViewServiceHostReady() {
     guard let controller else { return }
     didReceiveHostReadyForPresentation = true
+    traceValidationHeight(.ready)
+    if hasCompletedDidAppearForPresentation, isPresented?() == true,
+       controller.viewIfLoaded?.window != nil {
+      // UIKit can retain the visible keyboard without starting another appearance cycle.
+      // This callback targets the controller attached to the new host, not the previous owner.
+      if topBand.isSupportedEnvironment { topBand.claimEarlyProbeOwnership(owner: self) }
+      reconcileVisibleHost(reassertHeight: true)
+      return
+    }
     let portraitPhone = (isPortraitPhone?() == true)
     if portraitPhone {
       heightTelemetry.beginPresentation()
       hasStartedTelemetryFromHostReady = true
     }
     guard topBand.isSupportedEnvironment else { return }
+    refreshHostIdentityForPresentation()
     topBand.claimEarlyProbeOwnership(owner: self)
     ensureReadingListenerRegistered()
     topBand.ensureArbiterConnectionAlive()
@@ -645,6 +688,7 @@ final class KeyboardTopBandCoordinator {
 
   /// `viewWillAppear` 前半段：在布局刷新与 `updateKeyboardLayoutIfNeeded()` 之前解封并同步宿主顶部带状态。
   func syncHostStripBeforeLayout() {
+    validationPresentation += 1
     dismissedForLeaveAt = 0
     wasPresentedAtWillResignActive = false
     hasLoggedInconclusiveForPresentation = false
@@ -665,6 +709,7 @@ final class KeyboardTopBandCoordinator {
       heightTelemetry.reset()
     }
     guard topBand.isSupportedEnvironment else { return }
+    refreshHostIdentityForPresentation()
     topBand.claimEarlyProbeOwnership(owner: self)
     ensureReadingListenerRegistered()
     topBand.ensureArbiterConnectionAlive()
@@ -687,10 +732,23 @@ final class KeyboardTopBandCoordinator {
       lastWillAppearNotifySucceeded = pushHeightToHost(for: controller)
     }
     lockPresentationHeight()
+    traceValidationHeight(.willAppear)
   }
 
   /// `viewIsAppearing` 调用：子视图已挂载入 `operator.view` 且首帧尚未提交，再次同步通知宿主以免 `addSubview`/`setFrame` 覆盖首帧高度。
   func handleViewIsAppearing() {
+    // 父级连接可能在 viewWillAppear 后才切换。只在首帧前且宿主确实变化时重锁，
+    // 同一宿主的迟到读数不允许改变已经提交的展示高度。
+    if !hasCompletedDidAppearForPresentation,
+       topBand.isSupportedEnvironment, isPortraitPhone?() == true,
+       refreshHostIdentityForPresentation(requireResolvedChange: true) {
+      isPresentationHeightLocked = false
+      lockedHostTopPadding = nil
+      runEarlyAndReturnChecks()
+      refreshCachedHostStrip(notifyIfChanged: false)
+      onEnsurePreferredHeightApplied?()
+      lockPresentationHeight()
+    }
     if isPortraitPhone?() == true, let viewHeight = controller?.viewIfLoaded?.bounds.height {
       sampleTelemetryHeight(viewHeight, phase: "is_appearing")
     }
@@ -722,7 +780,7 @@ final class KeyboardTopBandCoordinator {
         hostPID: hostPID,
         stripHeight: resolvedStripHeight,
         requestedHeight: requested,
-        settledHeight: viewHeight,
+        settledHeight: isMeasuredKeyboardHeight(viewHeight, viewportHeight: viewportPortraitSize().height) ? viewHeight : 0,
         holdDurationMs: firstFrameHold.currentOrLastHoldDurationMs,
         holdTimedOut: firstFrameHold.lastHoldTimedOut
       )
@@ -737,6 +795,7 @@ final class KeyboardTopBandCoordinator {
     }
     guard topBand.isSupportedEnvironment else { return }
     logGeometrySnapshot(phase: "appear", reading: refreshedReading ?? topBand.latestReading)
+    traceValidationHeight(.didAppear)
     heightGuard.scheduleChecks()
     if let reading = refreshedReading {
       evaluateSteadyState(with: reading)
@@ -761,6 +820,7 @@ final class KeyboardTopBandCoordinator {
 
   /// `viewDidLayoutSubviews` 调用：采样真实视图高度变化并触发一次稳态几何验证（若已在屏则只记缓存、不改当前高度）。
   func handleViewDidLayoutSubviews() {
+    traceValidationHeight(.layout)
     if isPortraitPhone?() == true, let viewHeight = controller?.viewIfLoaded?.bounds.height {
       sampleTelemetryHeight(viewHeight, phase: "layout")
     }
@@ -772,6 +832,8 @@ final class KeyboardTopBandCoordinator {
 
   /// `viewWillDisappear` 调用：解除展示期高度锁定、重置遥测、释放首帧锁、停止巡检与监听，并记录宿主最后有效高度。
   func handleViewWillDisappear() {
+    traceValidationHeight(.disappear)
+    lastHeightTraceByPhase.removeAll(keepingCapacity: true)
     hostReadyRetryGeneration &+= 1
     isPresentationHeightLocked = false
     lockedHostTopPadding = nil
@@ -797,6 +859,7 @@ final class KeyboardTopBandCoordinator {
 
   /// `NSExtensionHostWillResignActive` 调用：记录失活瞬间键盘是否在屏并预解析宿主 PID（不在此处直接收起，避免误伤控制/通知中心）。
   func handleHostWillResignActive() {
+    traceValidationHeight(.resign)
     guard topBand.isSupportedEnvironment, topBand.isLeaveDismissEnabled else { return }
     guard isPresented?() == true, isPortraitPhone?() == true, isSecureInputField?() != true else {
       wasPresentedAtWillResignActive = false
@@ -809,6 +872,8 @@ final class KeyboardTopBandCoordinator {
   /// `NSExtensionHostDidBecomeActive` 调用：清零失活在屏标记。
   func handleHostDidBecomeActive() {
     wasPresentedAtWillResignActive = false
+    reconcileVisibleHost(reassertHeight: true)
+    traceValidationHeight(.active)
   }
 
   /// 宿主退后台离场调用：在 iOS 26/27 竖屏非密码框下主动收起键盘并登记待返回核验，防止切回宿主后残留旧高度。
@@ -835,12 +900,63 @@ final class KeyboardTopBandCoordinator {
 
   @discardableResult
   private func pushHeightToHost(for controller: UIViewController) -> Bool {
-    (controller.viewIfLoaded as? KeyboardInputView)?.invalidateIntrinsicContentSize()
-    return bridge.notifyHostOfLayoutSizeChange(for: controller, force: !bridge.appearStateHookInstalled)
+    if let shell = controller.viewIfLoaded as? ValidationKeyboardSizingShell {
+      shell.invalidateIntrinsicContentSize()
+    } else {
+      (controller.viewIfLoaded as? KeyboardInputView)?.invalidateIntrinsicContentSize()
+    }
+    let pushed = !useSystemHeightNegotiation
+      && bridge.notifyHostOfLayoutSizeChange(for: controller, force: !bridge.appearStateHookInstalled)
+    traceValidationHeight(.push, sent: pushed)
+    return pushed
+  }
+
+  // Only the separately packaged validation keyboard emits this diagnostic. Neither
+  // input context, host identifiers nor input text are recorded or sent anywhere.
+  private func traceValidationHeight(_ phase: HeightTracePhase, sent: Bool? = nil) {
+    guard Self.validationHeightTraceEnabled, allowsValidationHeightTrace?() == true,
+          isPortraitPhone?() == true, let controller, let view = controller.viewIfLoaded else { return }
+    let reading = topBand.latestReading
+    let op = bridge.hostOperatorMetrics(for: controller)
+    func pt(_ value: CGFloat?) -> String {
+      guard let value, value.isFinite else { return "-" }
+      return String(format: "%.1f", Double(value))
+    }
+    let hostKind = hostBundleID == nil ? 0 : (isSpotlightHost ? 1 : 2)
+    let arbiterMatches = hostPID > 0 && reading?.hostPID == hostPID
+    let liveHostMatches = hostPID > 0 && topBand.resolveHostPID(for: controller) == hostPID
+    let shell = view as? ValidationKeyboardSizingShell
+    let padding = validationPaddingSample?()
+    // 0=无读数，1=尚未确认属于本轮，2=当前宿主在进场以后更新。
+    let freshness = reading.map {
+      arbiterMatches && $0.onScreen && $0.sequence > preAppearReadingSequence ? 2 : 1
+    } ?? 0
+    let snapshot = "host=\(hostKind) match=\(arbiterMatches ? 1 : 0) live=\(liveHostMatches ? 1 : 0) "
+      + "on=\(reading?.onScreen == true ? 1 : 0) lock=\(isPresentationHeightLocked ? 1 : 0) "
+      + "ask=\(pt(currentRequestedHeight?())) view=\(pt(view.bounds.height)) "
+      + "sys=\(pt(reading?.keyboardPosition.height)) iav=\(pt(reading?.iavHeight)) "
+      + "op=\(pt(op?.viewHeight))/\(pt(op?.preferredHeight)) pad=\(pt(lockedHostTopPadding ?? resolvedStripHeight)) "
+      + "root=\(pt(currentLayoutGeometry?().rootHeight)) sent=\(sent.map { $0 ? 1 : 0 } ?? -1)"
+      + " run=\(Self.validationRun) ctl=\(validationControllerNumber) pres=\(validationPresentation) "
+      + " src=\(padding?.source ?? 0) used=\(pt(padding?.value)) cut=\(pt(padding?.cut)) "
+      + " safe=\(pt(view.safeAreaInsets.top)) nudge=\(pt(heightGuard.heightNudge)) "
+      + " cache=\(validationStripFromCache ? 1 : 0) fresh=\(freshness) "
+      + " lockpres=\(lockedHostTopPadding == nil ? -1 : validationLockedInPresentation ?? -1) "
+      + " locksrc=\(lockedHostTopPadding == nil ? 0 : validationLockedSource ?? 0)"
+      + " native=\(shell == nil ? 0 : 1) target=\(pt(shell?.targetKeyboardHeight)) fit=\(shell?.fittingRequests ?? 0)"
+    if phase == .layout || phase == .arbiter {
+      guard snapshot != lastHeightTraceByPhase[phase] else { return }
+      lastHeightTraceByPhase[phase] = snapshot
+    }
+    Self.validationHeightLogger.notice("IBOARD_HEIGHT_TRACE \(phase.rawValue, privacy: .public) \(snapshot, privacy: .public)")
   }
 
   private func lockPresentationHeight() {
     if lockedHostTopPadding == nil, isPortraitPhone?() == true {
+      if Self.validationHeightTraceEnabled {
+        validationLockedInPresentation = validationPresentation
+        validationLockedSource = allowsValidationHeightTrace?() == true ? validationPaddingSample?()?.source : nil
+      }
       lockedHostTopPadding = currentHostTopPadding?()
     }
     isPresentationHeightLocked = true
@@ -929,6 +1045,29 @@ final class KeyboardTopBandCoordinator {
     return hostBundleID.caseInsensitiveCompare("com.apple.Spotlight") == .orderedSame
   }
 
+  /// 每次新展示先核对宿主：同一个控制器可能从 Spotlight 切到普通 App，不能继续用上次的顶部带。
+  /// 新连接若尚未给出 PID，也不能拿旧 App 的 PID 兜底；本轮稍后仍可走原有的懒解析。
+  @discardableResult
+  private func refreshHostIdentityForPresentation(
+    requireResolvedChange: Bool = false,
+    matchingPID: Int32? = nil
+  ) -> Bool {
+    guard let controller else { return false }
+    let pid = topBand.resolveHostPID(for: controller)
+    guard matchingPID == nil || matchingPID == pid else { return false }
+    let bundleID = topBand.resolveHostBundleID(for: controller)
+    if requireResolvedChange,
+       !(pid > 0 && pid != hostPID),
+       !(bundleID != nil && bundleID != hostBundleID) {
+      return false
+    }
+    let changed = pid != hostPID || bundleID != hostBundleID
+    if changed { measuredReadingSequence = 0 }
+    hostPID = pid
+    hostBundleID = bundleID
+    return changed
+  }
+
   private func resolveHostPIDIfNeeded() {
     guard let controller else { return }
     if hostPID <= 0 {
@@ -951,6 +1090,7 @@ final class KeyboardTopBandCoordinator {
   }
 
   private func refreshCachedHostStrip(notifyIfChanged: Bool) {
+    if !isPresentationHeightLocked { validationStripFromCache = false }
     guard isPortraitPhone?() == true else {
       applyResolvedStrip(nil, notifyIfChanged: notifyIfChanged)
       return
@@ -963,8 +1103,9 @@ final class KeyboardTopBandCoordinator {
     }
     // iOS 26/27 上绝大多数常规 App 均带 17 pt 顶部系统带，Spotlight（`com.apple.Spotlight`）默认无顶部带；
     // 按宿主类型给定先验默认值，避免冷启动常规 App 出现 17 pt 死区或 `viewDidLoad` 先按 297 pt 滑出。
-    let known = topBand.hostStore.knownStripHeight(for: hostPID) ?? defaultPrior
-    applyResolvedStrip(known, notifyIfChanged: notifyIfChanged)
+    let known = topBand.hostStore.knownStripHeight(for: hostPID)
+    if !isPresentationHeightLocked { validationStripFromCache = known != nil }
+    applyResolvedStrip(known ?? defaultPrior, notifyIfChanged: notifyIfChanged)
   }
 
   private func applyResolvedStrip(_ newStrip: CGFloat?, notifyIfChanged: Bool) {
@@ -1053,7 +1194,44 @@ final class KeyboardTopBandCoordinator {
     }
   }
 
+  /// Re-own the locked height on a confirmed cross-app handoff that keeps this keyboard onscreen.
+  /// An arbiter snapshot may still carry the outgoing app's geometry, so it cannot choose the new height.
+  @discardableResult
+  private func reconcileVisibleHost(expectedPID: Int32? = nil, reassertHeight: Bool = false) -> Bool {
+    guard topBand.isSupportedEnvironment, isPortraitPhone?() == true,
+          hasCompletedDidAppearForPresentation, isPresentationHeightLocked,
+          isPresented?() == true, topBand.isEarlyProbeOwner(self),
+          !isTransitioningSize, isAdjustOverlayOpen?() != true,
+          heightGuard.heightNudge == 0,
+          let controller, let view = controller.viewIfLoaded, view.window != nil else { return false }
+
+    if refreshHostIdentityForPresentation(requireResolvedChange: true, matchingPID: expectedPID) {
+      validationPresentation += 1
+      measuredReadingSequence = topBand.latestReading?.sequence ?? 0
+      preAppearReadingSequence = measuredReadingSequence
+      isPresentationHeightLocked = false
+      lockedHostTopPadding = nil
+      refreshCachedHostStrip(notifyIfChanged: false)
+      onEnsurePreferredHeightApplied?()
+      lockPresentationHeight()
+      logSink("topband_visible_handoff")
+      traceValidationHeight(.handoff)
+    } else {
+      let height = view.bounds.height
+      let requested = currentRequestedHeight?() ?? 0
+      guard reassertHeight, requested.isFinite, requested > 0,
+            isMeasuredKeyboardHeight(height, viewportHeight: viewportPortraitSize().height),
+            abs(height - requested) >= 0.5 else { return false }
+    }
+
+    _ = pushHeightToHost(for: controller)
+    heightGuard.scheduleChecks()
+    scheduleSteadyStateRechecks()
+    return true
+  }
+
   private func handleArbiterReading(_ reading: KeyboardTopBandArbiterReading) {
+    traceValidationHeight(.arbiter)
     guard topBand.isSupportedEnvironment else { return }
     // 刚唤醒且尚未锁定本轮展示高度时（未呈现或视图尚未入窗），仅当前归属协调器允许执行 `early` 抢判，防止后台旧实例旁路干扰。
     if !isPresentationHeightLocked && (isPresented?() != true || controller?.viewIfLoaded?.window == nil) {
@@ -1066,6 +1244,8 @@ final class KeyboardTopBandCoordinator {
       preAppearReadingSequence = max(preAppearReadingSequence, reading.sequence)
       return
     }
+    if reading.onScreen, reading.hostPID > 0, reading.hostPID != hostPID,
+       reconcileVisibleHost(expectedPID: reading.hostPID) { return }
     evaluateSteadyState(with: reading)
   }
 
@@ -1149,7 +1329,7 @@ final class KeyboardTopBandCoordinator {
       refreshCachedHostStrip(notifyIfChanged: true)
       view.setNeedsLayout()
       view.layoutIfNeeded()
-      if let controller {
+      if !useSystemHeightNegotiation, let controller {
         _ = bridge.notifyHostOfLayoutSizeChange(for: controller, force: true)
       }
     }

@@ -30,11 +30,32 @@ pub(crate) fn takes_priority_slot_or_own(
 /// 九键把查到的英文行 `english`（已按原来的先后排好）并进拼音候选 `candidates`。常见、不粗俗的英文（[`takes_priority_slot`]）坐第 2 位和首页剩余空间（`first_page_count` 行，不超出 `first_page_rows`），按原来的先后排在前面；其余的接在拼音末尾。用户自己加过或选过的词把拼写打全时也坐（[`takes_priority_slot_or_own`]）：只有字母数等于已打数字数 `typed` 的行要查日志 `journal`，一键查不了几次。没有拼音读法时（`candidates` 是空的）列表只有英文，照原来的先后给，只把英文粗俗词挪出首屏。
 pub(crate) fn seat_nine_key_english(
     candidates: &mut Vec<WordItem>,
+    english: Vec<WordItem>,
+    typed: usize,
+    journal: &Path,
+    first_page_count: usize,
+    first_page_rows: usize,
+) {
+    seat_nine_key_english_at(
+        candidates,
+        english,
+        typed,
+        journal,
+        first_page_count,
+        first_page_rows,
+        1,
+    );
+}
+
+/// 同 [`seat_nine_key_english`]，可指定优先英文插入的起始槽位（如存在完整中文音节时避开中文 Top 1–3，从第 4 位起落座）。
+pub(crate) fn seat_nine_key_english_at(
+    candidates: &mut Vec<WordItem>,
     mut english: Vec<WordItem>,
     typed: usize,
     journal: &Path,
     first_page_count: usize,
     first_page_rows: usize,
+    preferred_slot: usize,
 ) {
     let seated = if candidates.is_empty() {
         // 全是英文行，只看英文粗俗词表，中文那张用不上。
@@ -57,7 +78,7 @@ pub(crate) fn seat_nine_key_english(
     };
     if seated > 0 {
         let first = english.remove(0);
-        let slot = candidates.len().min(1);
+        let slot = candidates.len().min(preferred_slot);
         candidates.insert(slot, first);
         let extra = first_page_count
             .saturating_sub(1)

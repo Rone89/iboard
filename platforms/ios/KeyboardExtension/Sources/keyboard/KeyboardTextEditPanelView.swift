@@ -18,14 +18,17 @@ final class KeyboardTextEditPanelView: UIView {
   }
 
   private let onAction: (Action) -> Void
+  private let repeatDocumentIdentifier: () -> UUID?
   private var skin: KeyboardTheme
   private var actionButtons: [(button: UIButton, emphasized: Bool, primary: Bool)] = []
   private weak var undoButton: UIButton?
   private var repeatTimer: Timer?
   private var repeatingAction: Action?
 
-  init(skin: KeyboardTheme, canUndoDelete: Bool, onAction: @escaping (Action) -> Void) {
+  init(skin: KeyboardTheme, canUndoDelete: Bool,
+       repeatDocumentIdentifier: @escaping () -> UUID?, onAction: @escaping (Action) -> Void) {
     self.skin = skin
+    self.repeatDocumentIdentifier = repeatDocumentIdentifier
     self.onAction = onAction
     super.init(frame: .zero)
     accessibilityIdentifier = "keyboardTextEditPanel"
@@ -39,6 +42,11 @@ final class KeyboardTextEditPanelView: UIView {
 
   deinit {
     stopRepeat()
+  }
+
+  override func willMove(toSuperview newSuperview: UIView?) {
+    if newSuperview == nil { stopRepeat() }
+    super.willMove(toSuperview: newSuperview)
   }
 
   func updateUndoAvailable(_ available: Bool) {
@@ -219,12 +227,17 @@ final class KeyboardTextEditPanelView: UIView {
 
   private func startRepeat(action: Action) {
     stopRepeat()
+    let origin = repeatDocumentIdentifier()
     repeatingAction = action
     onAction(action)
+    guard let origin, repeatDocumentIdentifier() == origin else { stopRepeat(); return }
     repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.34, repeats: false) { [weak self] _ in
       guard let self, let active = self.repeatingAction else { return }
+      guard self.repeatDocumentIdentifier() == origin else { self.stopRepeat(); return }
       self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in
-        self?.onAction(active)
+        guard let self else { return }
+        guard self.repeatDocumentIdentifier() == origin else { self.stopRepeat(); return }
+        self.onAction(active)
       }
     }
   }

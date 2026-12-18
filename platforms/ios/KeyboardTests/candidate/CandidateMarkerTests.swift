@@ -41,6 +41,54 @@ final class CandidateMarkerTests: XCTestCase {
     XCTAssertEqual(snapshot.entries.first?.source, 1)
   }
 
+  func testExpandedCandidateNumbersKeepUInt64BoundsAndRejectStaleOrDuplicateIDs() throws {
+    let generation = UInt64.max
+    let first: [String: Any] = [
+      "id": ["generation": generation, "index": UInt64(0)],
+      "text": "测试甲", "translation": "probe\u{0}gloss",
+      "annotation": "刻", "source": 0, "fixed_position": Int.max,
+      "highlighted": true, "confident_correction": true,
+    ]
+    let hidden: [String: Any] = [
+      "id": ["generation": generation, "index": UInt64(1)],
+      "text": "占位", "source": CandidateMarker.cloudPendingSource,
+    ]
+    func decode(_ rows: [[String: Any]]) throws -> CandidatePanelSnapshot {
+      try CandidatePanelSnapshot.decode([
+        "generation": generation, "preedit": "64426", "candidates": rows,
+      ])
+    }
+
+    let result = try decode([hidden, first])
+    XCTAssertEqual(result.generation, generation)
+    let entry = try XCTUnwrap(result.entries.first)
+    XCTAssertEqual(result.entries.count, 1)
+    XCTAssertEqual(entry.index, 0)
+    XCTAssertEqual(entry.translation, "probe\u{0}gloss")
+    XCTAssertEqual(entry.fixedPosition, Int.max)
+    XCTAssertTrue(entry.highlighted)
+    XCTAssertTrue(entry.confidentCorrection)
+    XCTAssertThrowsError(try decode([hidden, hidden]), "不可见的席位也要求 ID 唯一")
+
+    for bad: Any in [true, NSNumber(value: -1), NSNumber(value: 0.5), UInt64.max, "0"] {
+      var invalid = first
+      invalid["id"] = ["generation": generation, "index": bad]
+      XCTAssertThrowsError(try decode([invalid, hidden]))
+    }
+    for bad: Any in [true, NSNumber(value: 1.5), generation - 1] {
+      var invalid = first
+      invalid["id"] = ["generation": bad, "index": 0]
+      XCTAssertThrowsError(try decode([invalid, hidden]))
+    }
+    for key in ["source", "fixed_position"] {
+      for bad: Any in [false, NSNumber(value: -1), NSNumber(value: 1.2), UInt64.max] {
+        var invalid = first
+        invalid[key] = bad
+        XCTAssertThrowsError(try decode([invalid, hidden]))
+      }
+    }
+  }
+
   func testOnlyNetworkSourcesAndPinnedWordsAreMarked() {
     XCTAssertEqual(CandidateMarker.markers(source: 0, fixedPosition: 0), [])
     XCTAssertEqual(CandidateMarker.markers(source: 1, fixedPosition: 0), [], "a user word is still a dictionary word")

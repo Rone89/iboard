@@ -289,6 +289,11 @@ targets:
         buildPhase: resources
         type: folder
         optional: true
+      # 内置 Y 键盘 ZKS1 按键音效库（主 App 通过内嵌的键盘扩展单份读取，不重复打包）。
+      - path: ../../target/ios/KeySounds
+        buildPhase: resources
+        type: folder
+        optional: true
       - path: ../../target/ios/language-dictionaries
         buildPhase: resources
         type: folder
@@ -369,6 +374,11 @@ targets:
         optional: true
       # 同键盘扩展：按键音包的测试经 `msime_client_key_sound_pack` 读这一份。
       - path: ../../target/ios/sound-packs
+        buildPhase: resources
+        type: folder
+        optional: true
+      # 同键盘扩展：内置 Y 键盘 ZKS1 按键音效库，供测试宿主验证解码与选槽。
+      - path: ../../target/ios/KeySounds
         buildPhase: resources
         type: folder
         optional: true

@@ -54,6 +54,10 @@ struct KeyboardLayoutSettingsView: View {
   private var soundPitchSemitones = KeyboardSoundTuning.defaultPitchSemitones
   @AppStorage(KeyboardFeedbackPreference.soundPitchSpreadKey, store: KeyboardFeedbackPreference.defaults)
   private var soundPitchSpreadSemitones = KeyboardSoundTuning.defaultPitchSpreadSemitones
+  @AppStorage(KeyboardFeedbackPreference.soundPianoSourceKey, store: KeyboardFeedbackPreference.defaults)
+  private var soundPianoSourceRaw = YKeySoundPianoSource.recorded.rawValue
+  @AppStorage(KeyboardFeedbackPreference.soundPianoToneKey, store: KeyboardFeedbackPreference.defaults)
+  private var soundPianoToneRaw = YKeySoundPianoTone.mellow.rawValue
   @AppStorage(KeyboardFeedbackPreference.hapticsKey, store: KeyboardFeedbackPreference.defaults)
   private var hapticsEnabled = false
   @AppStorage(KeyboardFeedbackPreference.strengthKey, store: KeyboardFeedbackPreference.defaults)
@@ -116,7 +120,7 @@ struct KeyboardLayoutSettingsView: View {
     .reloadOnAppearAndActive(readPreferences)
     .onAppear {
       if hapticsEnabled { previewHapticsEngine.warmUp(profile: currentHapticProfile) }
-      if soundEnabled { previewSoundPlayer.want(keySoundPack) }
+      if soundEnabled { previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone) }
     }
     .onDisappear {
       previewHapticsEngine.stop()
@@ -332,7 +336,7 @@ struct KeyboardLayoutSettingsView: View {
         .accessibilityIdentifier("keyboardSoundToggle")
         .onChange(of: soundEnabled) { _, enabled in
           if enabled {
-            previewSoundPlayer.want(keySoundPack) {
+            previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone) {
               previewSound(keyClass: .standard, throttle: false)
             }
           } else {
@@ -340,14 +344,50 @@ struct KeyboardLayoutSettingsView: View {
           }
         }
       DesignDivider()
-      DesignSelectRow(
-        title: "音效",
-        enabled: soundEnabled,
-        options: keySoundPackOptions,
-        selection: Binding(get: { keySoundPack }, set: { _ in }),
-        sheetTitle: "按键音效", sheetMessage: "支持分键音与旋律包，选中后即刻试听", identifier: "keyboardSoundPackPicker",
-        onSelect: selectKeySoundPack)
-      if soundEnabled {
+      NavigationLink(destination: KeySoundPickerView(
+        selectedPack: $keySoundPack,
+        pluginPacks: keySoundPacks ?? [],
+        soundTuning: currentSoundTuning,
+        onSelect: persistKeySoundPack
+      )) {
+        DesignNavRowLabel(title: "音效", value: currentSoundPackDisplayName)
+      }
+      .buttonStyle(PressFillButtonStyle())
+      .disabled(!soundEnabled)
+      .opacity(soundEnabled ? 1 : 0.45)
+      .accessibilityIdentifier("keyboardSoundPackPicker")
+      if soundEnabled && !isSystemSoundPack {
+        if currentSoundPackIsPiano {
+          DesignDivider()
+          HStack {
+            Text("钢琴音源")
+            Spacer()
+            DesignSegmentedControl(
+              items: YKeySoundPianoSource.allCases.map { ($0.title, $0.rawValue) },
+              selection: $soundPianoSourceRaw.markingSettingsChange(),
+              identifierPrefix: "keyboardSoundPianoSource"
+            )
+            .frame(width: 176)
+          }
+          .padding(.horizontal, 16)
+          .padding(.vertical, 10)
+          .onChange(of: soundPianoSourceRaw) { _, _ in reloadPianoSoundPreview() }
+
+          DesignDivider()
+          HStack {
+            Text("钢琴音色")
+            Spacer()
+            DesignSegmentedControl(
+              items: YKeySoundPianoTone.allCases.map { ($0.title, $0.rawValue) },
+              selection: $soundPianoToneRaw.markingSettingsChange(),
+              identifierPrefix: "keyboardSoundPianoTone"
+            )
+            .frame(width: 140)
+          }
+          .padding(.horizontal, 16)
+          .padding(.vertical, 10)
+          .onChange(of: soundPianoToneRaw) { _, _ in reloadPianoSoundPreview() }
+        }
         DesignDivider()
         DesignSliderRow(
           title: "按键音量",
@@ -372,10 +412,10 @@ struct KeyboardLayoutSettingsView: View {
         DesignDivider()
         DesignSliderRow(
           title: "音高随机变化",
-          info: currentSoundPackIsMelody
-            ? "当前为旋律包：演奏时保持原调准确，不叠加随机偏音。"
+          info: currentSoundPackFixedPitch
+            ? "当前为固定音高或旋律音色：演奏时保持原调准确，不叠加随机偏音。"
             : "每次击键附加细微随机音高微扰（最高 ±1.5 半音），消除连续打字时的机械重复感。",
-          enabled: !currentSoundPackIsMelody,
+          enabled: !currentSoundPackFixedPitch,
           value: soundPitchSpreadSlider,
           range: 0...100,
           step: 5,
@@ -397,6 +437,14 @@ struct KeyboardLayoutSettingsView: View {
             action: resetSoundTuning
           )
         }
+      } else if soundEnabled && isSystemSoundPack {
+        DesignDivider()
+        DesignInlineButtonRow(
+          title: "音效预览",
+          buttonTitle: "试听系统音",
+          identifier: "previewKeyboardSound",
+          action: { UIDevice.current.playInputClick() }
+        )
       }
       if UIDevice.current.userInterfaceIdiom == .phone {
         DesignDivider()
@@ -569,7 +617,9 @@ struct KeyboardLayoutSettingsView: View {
       DesignDivider()
       // 九键的滑动与 26 键的开关、方向各管各的，不跟着 26 键置灰；没有拼音九键的版本不列这一行。
       if Self.offersNineKeySwipeDigits {
-        DesignSelectRow(title: NineKeySwipeDigits.title, info: NineKeySwipeDigits.subtitle,
+        DesignSelectRow(title: NineKeySwipeDigits.title,
+                        subtitle: glideTyping && nineKeySwipeDigits != .off ? "滑行优先，长按输数字" : nil,
+                        info: NineKeySwipeDigits.subtitle + "开启滑行输入时，九键优先滑行，可长按按键选择数字；关闭滑行后恢复原方向。",
                         options: NineKeySwipeDigits.allCases.map {
                           DesignOption(title: $0.optionTitle, value: $0, identifier: Self.nineKeySwipeDigitsIdentifier($0))
                         },
@@ -592,13 +642,13 @@ struct KeyboardLayoutSettingsView: View {
                       }))
         .accessibilityIdentifier("appBilingualGlideSwitch")
       DesignDivider()
-      // 全拼 26 键与双拼的组字按音节缩，与长按 ⌫ 的连删同粒度；滑行打出的读音回删时不再逐个字母退。
-      DesignToggleRow(title: "按音节回删", info: "组字中按一次删除键删掉最后一个完整拼音音节，而不是单个字母；关闭时按字母删。适用于全拼 26 键与双拼。",
+      DesignToggleRow(title: "按音节回删",
+                      info: "全拼、双拼和拼音九键组字时，每次删一个音节。26 键和九键刚滑完时，先撤销最后一笔滑行；九键已选拼音时，先取消选择。",
                       isOn: Binding(get: { backspaceBySyllable }, set: { saveBackspaceBySyllable($0) }))
         .accessibilityIdentifier("appBackspaceBySyllableSwitch")
       DesignDivider()
       DesignToggleRow(title: "仅滑行输入生效",
-                      info: "开启后，只有滑行输入的拼音内容才按音节回删，逐键点按的字母仍按单个字母删除。",
+                      info: "点按输入仍逐键删。滑行输入按音节删，但在组字末尾优先整笔撤销。比如，26 键一笔滑出 nihao，按一次删除就会撤销整笔。",
                       enabled: backspaceBySyllable,
                       isOn: Binding(get: { backspaceBySyllableGlideOnly }, set: { enabled in
                         backspaceBySyllableGlideOnly = enabled
@@ -879,11 +929,41 @@ struct KeyboardLayoutSettingsView: View {
     )
   }
 
+  private var currentPianoSource: YKeySoundPianoSource {
+    YKeySoundPianoSource(rawValue: soundPianoSourceRaw) ?? .recorded
+  }
+
+  private var currentPianoTone: YKeySoundPianoTone {
+    YKeySoundPianoTone(rawValue: soundPianoToneRaw) ?? .mellow
+  }
+
+  private var isSystemSoundPack: Bool {
+    YKeySoundCatalog.isSystemPack(keySoundPack)
+  }
+
+  private var currentSoundPackIsPiano: Bool {
+    YKeySoundCatalog.builtIn(forPackID: keySoundPack)?.isPiano ?? false
+  }
+
+  private var currentSoundPackDisplayName: String {
+    YKeySoundCatalog.displayName(forPackID: keySoundPack, pluginPacks: keySoundPacks ?? [])
+  }
+
   private var currentSoundPackIsMelody: Bool {
     if let loaded = previewSoundPlayer.loaded, loaded.pack == keySoundPack {
       return loaded.isMelody
     }
     return keySoundPacks?.first(where: { $0.id == keySoundPack })?.isMelody ?? false
+  }
+
+  private var currentSoundPackFixedPitch: Bool {
+    if let loaded = previewSoundPlayer.loaded, loaded.pack == keySoundPack {
+      return loaded.isFixedPitch
+    }
+    if let builtIn = YKeySoundCatalog.builtIn(forPackID: keySoundPack) {
+      return builtIn.fixedPitch
+    }
+    return currentSoundPackIsMelody
   }
 
   private var isDefaultSoundTuning: Bool {
@@ -932,33 +1012,31 @@ struct KeyboardLayoutSettingsView: View {
     )
   }
 
-  private var keySoundPackOptions: [DesignOption<String>] {
-    guard let keySoundPacks else { return [] }
-    return KeySoundPackPolicy.options(keySoundPacks, selected: keySoundPack).map { pack in
-      let title = pack.isMelody && !pack.missing ? "\(pack.name)（旋律）" : pack.name
-      return DesignOption(title: title, value: pack.id, identifier: "keyboardSoundPack.\(pack.id)")
-    }
-  }
-
-  /// 写进共享文档的 `plugins.key_sound.pack`，键盘下次出现时换上；写不进去时这一行回到已存的选择。选中的（包括再点一次当前的）都用当前调音实时试听一下。
-  private func selectKeySoundPack(_ id: String) {
+  /// 写进共享文档的 `plugins.key_sound.pack`，键盘下次出现时换上；写不进去时这一行回到已存的选择。
+  @discardableResult
+  private func persistKeySoundPack(_ id: String) -> Bool {
     let saved = MetasequoiaInputSessionBridge.updateSharedPreferences { KeySoundPackPolicy.choose(id, document: &$0) }
     keySoundSaveFailed = !saved
     keySoundPack = saved ? id : KeySoundPackPolicy.selectedPack(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
-    guard saved else { return }
-    previewKeyClassCursor = 0
-    previewSoundPlayer.want(id) {
-      previewSoundPlayer.resetMelodyCursor()
-      previewSound(keyClass: .standard, throttle: false)
+    if saved {
+      previewKeyClassCursor = 0
+    }
+    return saved
+  }
+
+  private func reloadPianoSoundPreview() {
+    guard currentSoundPackIsPiano, soundEnabled else { return }
+    previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone) {
+      previewSoundPlayer.play(keyClass: .standard, keyText: "1", secure: false, tuning: currentSoundTuning)
     }
   }
 
   private func previewNextSoundSample() {
     let keyClass: KeySoundClass
-    if currentSoundPackIsMelody {
+    if currentSoundPackIsMelody || currentSoundPackIsPiano {
       keyClass = .standard
     } else {
-      let order: [KeySoundClass] = [.standard, .space, .enter, .backspace]
+      let order: [KeySoundClass] = [.standard, .space, .enter, .backspace, .function]
       keyClass = order[previewKeyClassCursor % order.count]
       previewKeyClassCursor &+= 1
     }
@@ -974,6 +1052,10 @@ struct KeyboardLayoutSettingsView: View {
 
   private func previewSound(keyClass: KeySoundClass, throttle: Bool) {
     guard soundEnabled else { return }
+    if isSystemSoundPack {
+      UIDevice.current.playInputClick()
+      return
+    }
     let now = ProcessInfo.processInfo.systemUptime
     if throttle && now - lastSoundPreviewTime < 0.11 {
       return
@@ -985,7 +1067,7 @@ struct KeyboardLayoutSettingsView: View {
         KeySoundPackPreview.play(keySoundPack)
       }
     } else {
-      previewSoundPlayer.want(keySoundPack) {
+      previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone) {
         if !previewSoundPlayer.play(keyClass: keyClass, secure: false, tuning: tuning) {
           KeySoundPackPreview.play(keySoundPack)
         }
@@ -1090,7 +1172,9 @@ struct KeyboardLayoutSettingsView: View {
     spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
     keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
-    if soundEnabled { previewSoundPlayer.want(keySoundPack) }
+    if soundEnabled {
+      previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone)
+    }
     // The document is what the keyboard will use, including a value synced from another device that no keyboard has mirrored into the App Group yet.
     guard let preferences else { return }
     tabOpensCandidates = KeyboardLayoutPreference.tabShowsMoreCandidates(preferences)

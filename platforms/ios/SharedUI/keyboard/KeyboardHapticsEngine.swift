@@ -154,7 +154,7 @@ final class KeyboardHapticsEngine: @unchecked Sendable {
     switch (strength, event) {
     case (.system, _):
       return []
-    case (.light, .key(.standard)):
+    case (.light, .key(.standard)), (.light, .key(.function)):
       return [Pulse(relativeTime: 0, intensity: 0.42, sharpness: 0.85)]
     case (.light, .key(.space)), (.light, .key(.enter)):
       return [Pulse(relativeTime: 0, intensity: 0.52, sharpness: 0.55)]
@@ -177,7 +177,7 @@ final class KeyboardHapticsEngine: @unchecked Sendable {
         Pulse(relativeTime: 0.020, intensity: 0.46, sharpness: 0.88),
       ]
 
-    case (.medium, .key(.standard)):
+    case (.medium, .key(.standard)), (.medium, .key(.function)):
       return [Pulse(relativeTime: 0, intensity: 0.62, sharpness: 0.78)]
     case (.medium, .key(.space)), (.medium, .key(.enter)):
       return [Pulse(relativeTime: 0, intensity: 0.76, sharpness: 0.45)]
@@ -200,7 +200,7 @@ final class KeyboardHapticsEngine: @unchecked Sendable {
         Pulse(relativeTime: 0.020, intensity: 0.65, sharpness: 0.90),
       ]
 
-    case (.strong, .key(.standard)):
+    case (.strong, .key(.standard)), (.strong, .key(.function)):
       // 双脉冲：先一声高锐度触发点，12ms 后叠加略低沉的触底回弹，模拟机械段落轴。
       return [
         Pulse(relativeTime: 0, intensity: 0.82, sharpness: 0.85),
@@ -239,7 +239,7 @@ final class KeyboardHapticsEngine: @unchecked Sendable {
     let baseI = clampUnit(uI, min: Float(KeyboardHapticProfile.minCustomIntensity))
     let baseS = clampUnit(uS)
     switch event {
-    case .key(.standard):
+    case .key(.standard), .key(.function):
       if dualPulse {
         return [
           Pulse(relativeTime: 0, intensity: baseI, sharpness: baseS),

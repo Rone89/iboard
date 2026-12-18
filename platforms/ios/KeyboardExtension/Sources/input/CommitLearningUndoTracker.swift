@@ -49,7 +49,7 @@ struct CommitLearningUndoTracker: Equatable {
   /// - 退格直接删到刚上屏的词面且处于同一输入框与有效时间窗口内时，一次性消费并返回 `engineCommittedText`；
   /// - 其余情况（换框、超时、光标已移走）清空记录并返回 `nil`。
   mutating func consumeBeforeBackspace(
-    beforeCursor: String?,
+    beforeCursor: @autoclosure () -> String?,
     document: UUID?,
     now: TimeInterval,
     deletesWholeChunk: Bool = false
@@ -57,7 +57,7 @@ struct CommitLearningUndoTracker: Equatable {
     guard var current = pending else { return nil }
     guard current.document == document,
           now - current.recordedAt <= Self.expirationInterval,
-          let beforeCursor,
+          let beforeCursor = beforeCursor(),
           !beforeCursor.isEmpty else {
       pending = nil
       return nil

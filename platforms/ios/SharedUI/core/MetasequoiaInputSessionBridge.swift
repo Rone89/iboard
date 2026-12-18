@@ -1,5 +1,6 @@
 import CoreFoundation
 import Foundation
+import QuartzCore
 
 private typealias MSIMEByte = UInt8
 
@@ -43,6 +44,8 @@ private func msimeClientSelectRaw(_ session: UInt64, _ generation: UInt64, _ ind
 private func msimeClientSelectAnyCandidateRaw(_ session: UInt64, _ generation: UInt64, _ index: UInt) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_select_edge")
 private func msimeClientSelectEdgeRaw(_ session: UInt64, _ generation: UInt64, _ index: UInt, _ edge: UInt8) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("msime_client_select_any_edge")
+private func msimeClientSelectAnyEdgeRaw(_ session: UInt64, _ generation: UInt64, _ index: UInt, _ edge: UInt8) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_pin_candidate")
 private func msimeClientPinCandidateRaw(_ session: UInt64, _ generation: UInt64, _ index: UInt) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_remove_candidate")
@@ -278,6 +281,10 @@ private func msimeClientSelectAnyCandidate(_ session: UInt64, _ generation: UInt
 
 private func msimeClientSelectEdge(_ session: UInt64, _ generation: UInt64, _ index: UInt, _ edge: UInt8) -> UnsafeMutablePointer<CChar>? {
   MSIMEInputThread.shared.sync { msimeClientSelectEdgeRaw(session, generation, index, edge) }
+}
+
+private func msimeClientSelectAnyEdge(_ session: UInt64, _ generation: UInt64, _ index: UInt, _ edge: UInt8) -> UnsafeMutablePointer<CChar>? {
+  MSIMEInputThread.shared.sync { msimeClientSelectAnyEdgeRaw(session, generation, index, edge) }
 }
 
 private func msimeClientPinCandidate(_ session: UInt64, _ generation: UInt64, _ index: UInt) -> UnsafeMutablePointer<CChar>? {
@@ -667,11 +674,11 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   private let asyncResume = AsyncResumeState()
   private var resumeCompletions: [(Result<Void, Error>) -> Void] = []
   private var pendingKeyGeometry: (epoch: UInt64, id: UInt32)?
-  /// 异步滑行单笔执行阶段时间戳，用于拆清输入线程排队、纯 FFI 解码与主线程切回耗时。
+  /// 异步滑行单笔执行阶段单调时钟时间戳（`CACurrentMediaTime()` 秒），用于拆清输入线程排队、纯 FFI 解码与主线程切回耗时。
   struct GlideExecutionTiming {
-    let enqueuedAt: CFAbsoluteTime
-    let engineStartedAt: CFAbsoluteTime
-    let engineFinishedAt: CFAbsoluteTime
+    let enqueuedAt: CFTimeInterval
+    let engineStartedAt: CFTimeInterval
+    let engineFinishedAt: CFTimeInterval
   }
 
   private final class PendingCharacter {
@@ -731,10 +738,10 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let y: Float
   }
 
-  /// 能交给会话线程异步处理的按键：九键网格下的数字 2–9，不用网格（26 键）时的小写字母和微软双拼的 `;`；按下点只在 26 键上带。其余按键（分词、大写、标点、其他网格）仍走同步入口。
-  static func acceptsAsynchronousCharacter(_ byte: UInt8, grid: KeyGrid, touched: Bool) -> Bool {
+  /// 九键全拼 2–9 和 26 键字母可异步处理；落点与键位代次一同入队。其他网格、控制键仍使用同步入口。
+  static func acceptsAsynchronousCharacter(_ byte: UInt8, grid: KeyGrid) -> Bool {
     switch grid {
-    case .nineKey: return !touched && (50...57).contains(byte)
+    case .nineKey: return (50...57).contains(byte)
     case .none: return (97...122).contains(byte) || byte == 59
     default: return false
     }
@@ -748,7 +755,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     precondition(Thread.isMainThread)
     let resumeEpoch = asyncResume.activeEpoch
     guard (handle != 0 || resumeEpoch != nil), let byte = Self.ascii(character),
-          Self.acceptsAsynchronousCharacter(byte, grid: keyGrid, touched: touch != nil) else { return false }
+          Self.acceptsAsynchronousCharacter(byte, grid: keyGrid) else { return false }
     let pending = PendingCharacter(completion)
     let capturedHandle = handle
     let resumeState = asyncResume
@@ -797,7 +804,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     for scalar in text.unicodeScalars {
       guard scalar.isASCII else { return false }
       let byte = UInt8(scalar.value)
-      guard Self.acceptsAsynchronousCharacter(byte, grid: keyGrid, touched: false) else { return false }
+      guard Self.acceptsAsynchronousCharacter(byte, grid: keyGrid) else { return false }
       bytes.append(byte)
     }
     let pending = PendingCharacter(completion)
@@ -1537,7 +1544,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
         return
       }
       let byte = UInt8(scalar.value)
-      guard Self.acceptsAsynchronousCharacter(byte, grid: keyGrid, touched: false) else {
+      guard Self.acceptsAsynchronousCharacter(byte, grid: keyGrid) else {
         completion(nil)
         return
       }
@@ -1675,7 +1682,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     cancelPendingGlidePreviews()
     let resumeEpoch = asyncResume.activeEpoch
     guard (handle != 0 || resumeEpoch != nil), !request.isEmpty, request.count <= 65_536 else { return false }
-    let enqueuedAt = CFAbsoluteTimeGetCurrent()
+    let enqueuedAt = CACurrentMediaTime()
     let pending = PendingCharacter(onGlideTiming: onTiming, completion)
     let capturedHandle = handle
     let resumeState = asyncResume
@@ -1684,7 +1691,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     pendingCharactersLock.unlock()
     MSIMEInputThread.shared.async { [weak self] in
       guard let self else { return }
-      let engineStartedAt = CFAbsoluteTimeGetCurrent()
+      let engineStartedAt = CACurrentMediaTime()
       let sessionHandle = capturedHandle != 0
         ? capturedHandle
         : (resumeEpoch.map { resumeState.liveHandle(for: $0) } ?? 0)
@@ -1703,7 +1710,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           snapshot = MetasequoiaInputSnapshot(diagnosticText: error.localizedDescription)
         }
       }
-      let engineFinishedAt = CFAbsoluteTimeGetCurrent()
+      let engineFinishedAt = CACurrentMediaTime()
       let timing = GlideExecutionTiming(
         enqueuedAt: enqueuedAt,
         engineStartedAt: engineStartedAt,
@@ -1858,6 +1865,12 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   func selectCandidateEdge(generation: UInt64, globalIndex: UInt64, last: Bool) -> MetasequoiaInputSnapshot {
     guard let index = UInt(exactly: globalIndex) else { return diagnostic("候选已失效") }
     return dispatch(preservingViewOnRejection: true) { msimeClientSelectEdge(handle, generation, index, last ? 1 : 0) }
+  }
+
+  /// 只用于显式展开的完整候选列表；普通候选条与旧按键继续受当前页限制。
+  func selectExpandedCandidateEdge(generation: UInt64, globalIndex: UInt64, last: Bool) -> MetasequoiaInputSnapshot {
+    guard let index = UInt(exactly: globalIndex) else { return diagnostic("候选已失效") }
+    return dispatch(preservingViewOnRejection: true) { msimeClientSelectAnyEdge(handle, generation, index, last ? 1 : 0) }
   }
 
   func allCandidates() throws -> [String: Any] {
@@ -2416,8 +2429,19 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     catch { return diagnostic(error.localizedDescription) }
   }
 
+  /// 查询正在运行的候选代次，刷新待处理字符但不展开、拷贝完整候选表。
+  func currentCandidateGeneration() -> UInt64? {
+    guard let view = try? view() else { return nil }
+    return Self.strictUInt64(view["generation"])
+  }
+
   func snapshot(from value: [String: Any]) throws -> MetasequoiaInputSnapshot {
     try Self.snapshot(value)
+  }
+
+  /// 引擎实际生效的方案；缺少码表时可能与宿主请求的方案不同。
+  func activeEngineSchemeCode() throws -> UInt64 {
+    try Self.number(view()["scheme"])
   }
 
   func chooseNineKeySpelling(at index: UInt) -> MetasequoiaInputSnapshot {

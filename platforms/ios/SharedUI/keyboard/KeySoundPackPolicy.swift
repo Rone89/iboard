@@ -1,8 +1,8 @@
 import Foundation
 
-/// 按键音的声音类别，与 Android `ImeKeyFeedback` 的 `KEY_*`、HarmonyOS 的 `KeySoundClass` 和 client-services 的 `key_sample` 相同：空格、回车、退格各有一声，其余的键都是普通键。
+/// 按键音的声音类别：普通键、空格、回车、退格与功能键（Shift/123/符号/语言）。
 enum KeySoundClass: CaseIterable {
-  case standard, space, enter, backspace
+  case standard, space, enter, backspace, function
 }
 
 /// 按键音效包的选择与播放规则，键盘扩展和设置 App 共用。这里不碰音频和 SwiftUI，单元测试直接测它。
@@ -98,17 +98,22 @@ enum KeySoundPackPolicy {
     let enter: URL?
     let backspace: URL?
     let sequence: SequenceSpec?
+    /// 若为 Y 键盘内置 `ZKS1` 音效，则携带槽位调度规格。
+    let zks1: ZKS1SoundBank.SlotSpec?
 
-    var isMelody: Bool { sequence != nil }
+    var isMelody: Bool { sequence != nil || (zks1?.isMelodicPhrase ?? false) }
+    /// 固定音高（旋律短句、钢琴、固定音高开关等）播放时不叠加随机音高微扰。
+    var isFixedPitch: Bool { isMelody || (zks1?.fixedPitch ?? false) }
 
     init(pack: String, standard: URL, space: URL? = nil, enter: URL? = nil, backspace: URL? = nil,
-         sequence: SequenceSpec? = nil) {
+         sequence: SequenceSpec? = nil, zks1: ZKS1SoundBank.SlotSpec? = nil) {
       self.pack = pack
       self.standard = standard
       self.space = space
       self.enter = enter
       self.backspace = backspace
       self.sequence = sequence
+      self.zks1 = zks1
     }
 
     /// `value` 是 `msime_client_key_sound_pack` 应答里的 value；支持 `mode = "keys"` 与 `mode = "sequence"`，缺核心样本或路径非绝对路径时返回 nil。
@@ -147,7 +152,7 @@ enum KeySoundPackPolicy {
       if let sequence { return sequence.sample }
       if secure { return standard }
       switch keyClass {
-      case .standard: return standard
+      case .standard, .function: return standard
       case .space: return space ?? standard
       case .enter: return enter ?? standard
       case .backspace: return backspace ?? standard
@@ -211,10 +216,11 @@ enum KeySoundPackPolicy {
     soundEnabled && fullAccess ? selectedPack(in: preferences) : nil
   }
 
-  /// 这一下按键的声音。`loaded` 是键盘已经加载好的样本，`wanted` 是 `wantedPack` 的结果：两者是同一个包时播包里的样本，否则（没有完全访问、还在加载、加载失败或刚换了包）退回系统按键声。
+  /// 这一下按键的声音。`loaded` 是键盘已经加载好的样本，`wanted` 是 `wantedPack` 的结果：选中 `"system"` 时直接走系统声；两者是同一个包时播包里的样本，否则退回系统按键声。
   static func playback(soundEnabled: Bool, wanted: String?, loaded: Samples?, keyClass: KeySoundClass,
                        secure: Bool) -> Playback {
     guard soundEnabled else { return .silent }
+    if wanted == YKeySoundCatalog.systemPackID { return .system }
     guard let wanted, let loaded, loaded.pack == wanted else { return .system }
     return .sample(loaded.sample(for: keyClass, secure: secure))
   }

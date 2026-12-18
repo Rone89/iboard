@@ -14,7 +14,7 @@ enum EnglishCapitalizationPolicy {
 
   static func shouldShift(
     for mode: EnglishCapitalizationMode,
-    contextBeforeInput: String?
+    contextBeforeInput: @autoclosure () -> String?
   ) -> Bool {
     switch mode {
     case .none:
@@ -22,7 +22,7 @@ enum EnglishCapitalizationPolicy {
     case .allCharacters:
       return true
     case .words:
-      guard let contextBeforeInput else { return false }
+      guard let contextBeforeInput = contextBeforeInput() else { return false }
       guard let lastCharacter = contextBeforeInput.last else { return true }
       if apostrophes.contains(lastCharacter) {
         return false
@@ -32,7 +32,7 @@ enum EnglishCapitalizationPolicy {
       }
       return !continuesWord
     case .sentences:
-      guard let contextBeforeInput else { return false }
+      guard let contextBeforeInput = contextBeforeInput() else { return false }
       guard !contextBeforeInput.isEmpty else { return true }
       // 句末标点后要隔着空白才算新句，与系统键盘一致；否则刚点下 `.`、删字删到 `abc.` 后面或在 `你好。` 后切到英文都会立刻变成大写。
       var whitespaceAfter = false

@@ -19,6 +19,9 @@ extension KeyboardViewController {
   }
 
   func handleBackspace() {
+    discardStaleNineKeyCompositionAtControlBoundary()
+    discardStaleLetterCompositionFromAnotherEditor(
+      document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
     clearUndoDeleteShortcut()
     let hadBrowsedNineKeySpelling = lastChosenNineKeySpelling != nil
     lastChosenNineKeySpelling = nil
@@ -38,10 +41,12 @@ extension KeyboardViewController {
       glideAtCaret: glideAtCaret
     )
     // 26 键中文滑行组字走逐字/按音节回删；纯英文滑行刚上屏整词紧接着轻点 ⌫ 时一次删掉整个滑行英文词（含智能前置空格）。
-    let pendingEnglishGlideUndo: String? = !isChineseMode
-      ? glideUndoTracker.consumeCommittedUndo(
-        beforeCursor: textDocumentProxy.documentContextBeforeInput,
-        document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+    let englishCredential = !isChineseMode && isCredentialField
+    let englishGlideDocument = !isChineseMode && !englishCredential
+      ? KeyboardHostContext.documentIdentifier(for: textDocumentProxy) : nil
+    lazy var beforeGlideUndo = textDocumentProxy.documentContextBeforeInput
+    let pendingEnglishGlideUndo: String? = !isChineseMode && !englishCredential
+      ? glideUndoTracker.consumeCommittedUndo(beforeCursor: beforeGlideUndo, document: englishGlideDocument)
       : nil
     glideUndoTracker.clearAll()
     lastEnglishGlideWord = nil
@@ -55,6 +60,13 @@ extension KeyboardViewController {
     dynamicHitboxRevertTracker.noteBackspace(now: ProcessInfo.processInfo.systemUptime)
     if !isChineseMode {
       nineKeyLastGlideUndo = nil
+      if englishCredential {
+        englishTypingAssist.clearAll()
+        englishTouchBuffer.clear()
+        deleteOwnBackward()
+        refreshEnglishSuggestions()
+        return
+      }
       if let undone = pendingEnglishGlideUndo {
         for _ in 0..<undone.count { deleteOwnBackward() }
         updateAutomaticCapitalization()
@@ -62,8 +74,11 @@ extension KeyboardViewController {
         return
       }
       let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      // Share only when the host still confirms the same document; an unavailable snapshot is cached too.
+      lazy var beforeUndo = document != nil && document == englishGlideDocument
+        ? beforeGlideUndo : textDocumentProxy.documentContextBeforeInput
       if let autocorrectUndo = englishTypingAssist.consumeAutocorrectUndo(
-        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        beforeCursor: beforeUndo,
         document: document
       ) {
         for _ in 0..<autocorrectUndo.deleteCount { deleteOwnBackward() }
@@ -78,7 +93,7 @@ extension KeyboardViewController {
         return
       }
       if englishTypingAssist.consumeDoubleSpacePeriodUndo(
-        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        beforeCursor: beforeUndo,
         document: document
       ) {
         deleteOwnBackward()
@@ -168,7 +183,7 @@ extension KeyboardViewController {
 
   /// 误上屏后紧接着回删正文时，通知引擎撤销该次上屏的新造词、调频与个人计数（不留墓碑）。
   func undoCommittedLearningIfDeleting(deletesWholeChunk: Bool = false) {
-    guard isChineseMode else {
+    guard isChineseMode, privacyGate.allows(.typing) else {
       commitLearningUndo.clear()
       return
     }
@@ -188,6 +203,7 @@ extension KeyboardViewController {
     cancelBackspacePress()
     didRepeatBackspace = false
     backspaceRepeatSteps = 0
+    backspacePressOrigin = (KeyboardHostContext.documentIdentifier(for: textDocumentProxy), isCredentialField)
     scheduleBackspaceRepeat(after: BackspaceRepeatPolicy.initialDelay)
   }
 
@@ -195,7 +211,7 @@ extension KeyboardViewController {
     let timer = Timer(
       timeInterval: delay,
       target: self,
-      selector: #selector(repeatBackspace),
+      selector: #selector(repeatBackspace(_:)),
       userInfo: nil,
       repeats: false)
     RunLoop.main.add(timer, forMode: .common)
@@ -203,9 +219,10 @@ extension KeyboardViewController {
   }
 
   @objc func finishBackspacePress() {
-    let repeated = didRepeatBackspace
+    // A direct accessibility activation has no recorded touch-down and still deletes once.
+    let shouldDelete = !didRepeatBackspace && (backspacePressOrigin.map(isBackspacePressCurrent) ?? true)
     cancelBackspacePress()
-    if !repeated {
+    if shouldDelete {
       handleBackspace()
     }
   }
@@ -215,9 +232,25 @@ extension KeyboardViewController {
     backspaceRepeatTimer = nil
     didRepeatBackspace = false
     backspaceRepeatSteps = 0
+    backspacePressOrigin = nil
   }
 
-  @objc func repeatBackspace() {
+  private func isBackspacePressCurrent(_ origin: (document: UUID?, credential: Bool)) -> Bool {
+    origin.document == KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+      && origin.credential == isCredentialField
+  }
+
+  @objc func repeatBackspace(_ timer: Timer) {
+    guard timer === backspaceRepeatTimer, let origin = backspacePressOrigin else { return }
+    let matches = isBackspacePressCurrent(origin)
+    guard matches, origin.document != nil else {
+      timer.invalidate()
+      backspaceRepeatTimer = nil
+      // A press in an unverifiable editor can still delete once on release, but not repeat.
+      // A press that crossed into another editor must not delete anything on release.
+      if !matches { didRepeatBackspace = true }
+      return
+    }
     let repeatStartedAt = CACurrentMediaTime()
     glideUndoTracker.clearAll()
     chineseCommitUndo = nil
@@ -281,7 +314,7 @@ extension KeyboardViewController {
       composesInPlace: composesInPlace,
       isChineseMode: isChineseMode,
       hasInk: hasHandwritingInk
-    )
+    ) && !isCredentialField
     if deletesWord {
       deleteWordBackward()
     } else {
@@ -309,11 +342,17 @@ extension KeyboardViewController {
   /// 支持右拉刹车停删并在工具栏露出「撤销删除」胶囊。
   @objc func handleBackspaceSwipePan(_ pan: UIPanGestureRecognizer) {
     let translationX = pan.translation(in: view).x
+    let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    // An in-flight swipe belongs to the editor that received the original touch.
+    let continues = pan.state == .changed || pan.state == .ended || pan.state == .cancelled || pan.state == .failed
+    guard !isCredentialField, !continues || backspaceSwipeSession.isCurrent(document: document) else {
+      backspaceSwipeSession.cancel()
+      return
+    }
     switch pan.state {
     case .began:
       cancelBackspacePress()
       clearUndoDeleteShortcut()
-      let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
       backspaceSwipeSession.begin(at: translationX, document: document)
     case .changed:
       let blocks = backspaceSwipeSession.advanceBlocks(to: translationX)
@@ -324,12 +363,12 @@ extension KeyboardViewController {
       if backspaceSwipeSession.shouldTriggerFlickOnEnd(at: translationX, velocityX: pan.velocity(in: view).x) {
         performBackspaceSwipeDeleteStep(granularity: .word)
       }
-      let record = backspaceSwipeSession.finish(allowsUndoRecord: !isCredentialField)
+      let record = backspaceSwipeSession.finish(allowsUndoRecord: !isCredentialField && document != nil)
       if let record {
         showUndoDeleteShortcut(record)
       }
     case .cancelled, .failed:
-      let record = backspaceSwipeSession.finish(allowsUndoRecord: !isCredentialField)
+      let record = backspaceSwipeSession.finish(allowsUndoRecord: !isCredentialField && document != nil)
       if let record {
         showUndoDeleteShortcut(record)
       }
@@ -389,6 +428,8 @@ extension KeyboardViewController {
   func performUndoDelete() {
     guard let record = undoDeleteRecord else { return }
     clearUndoDeleteShortcut()
+    guard !isCredentialField, let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+          document == record.document else { return }
     emitSpecialKeyFeedback(soundClass: .standard, hapticEvent: .undo)
     insertOwnText(record.deletedText)
     if !isChineseMode {
@@ -398,10 +439,17 @@ extension KeyboardViewController {
 
   /// 退格左滑删除与撤销按钮的组合声振反馈：声音按 `KeySoundPackPolicy`，震动走专属 CoreHaptics 脉冲（不支持时回退原生反馈）。
   func emitSpecialKeyFeedback(soundClass: KeySoundClass, hapticEvent: KeyboardHapticsEngine.EventKind) {
-    if let wantedKeySoundPack, keySounds.loaded == nil {
-      keySounds.want(wantedKeySoundPack)
+    if let wantedKeySoundPack,
+       wantedKeySoundPack != YKeySoundCatalog.systemPackID,
+       keySounds.loaded == nil {
+      keySounds.want(
+        wantedKeySoundPack,
+        pianoSource: KeyboardFeedbackPreference.soundPianoSource,
+        pianoTone: KeyboardFeedbackPreference.soundPianoTone
+      )
     }
-    let secure = (soundClass != .standard || keySounds.loaded?.isMelody == true) && isCredentialField
+    let sensitiveBank = keySounds.loaded?.isMelody == true || keySounds.loaded?.zks1?.isPiano == true
+    let secure = (soundClass != .standard || sensitiveBank) && isCredentialField
     let playback = KeySoundPackPolicy.playback(
       soundEnabled: soundEnabled, wanted: wantedKeySoundPack, loaded: keySounds.loaded,
       keyClass: soundClass, secure: secure)
@@ -433,7 +481,7 @@ extension KeyboardViewController {
     let anySwipeSelectionActive = spaceCandidateSwipe.isActive || nineKeySpellingSwipe.isActive
     if gestureRecognizer.name == "backspaceSwipeDelete", let pan = gestureRecognizer as? UIPanGestureRecognizer {
       guard !cursorMovement.isActive, !anySwipeSelectionActive, !didRepeatBackspace,
-            !hasHandwritingInk else { return false }
+            !hasHandwritingInk, !isCredentialField else { return false }
       return BackspaceSwipeDeletePolicy.shouldBegin(velocity: pan.velocity(in: view))
     }
     if gestureRecognizer.name == "keyboardCursorPan", let pan = gestureRecognizer as? UIPanGestureRecognizer {
@@ -574,8 +622,8 @@ extension KeyboardViewController {
     if let snapshot { render(snapshot) }
   }
 
-  func moveCursor(by offset: Int) {
-    guard offset != 0 else { return }
+  func moveCursor(by offset: Int, whileContextIsCurrent: (() -> Bool)? = nil) {
+    guard offset != 0, whileContextIsCurrent?() ?? true else { return }
     clearUndoDeleteShortcut()
     glideUndoTracker.clearAll()
     lastEnglishGlideWord = nil
@@ -583,9 +631,11 @@ extension KeyboardViewController {
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
     clearNineKeyQuickSymbols(refreshStrip: true)
-    guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy) else { return }
-    if hasComposition { render(session.finishComposition()) }
-    guard KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document else { return }
+    guard let document = KeyboardHostContext.documentIdentifier(for: textDocumentProxy),
+          whileContextIsCurrent?() ?? true else { return }
+    if hasComposition, !discardStaleNineKeyCompositionAtControlBoundary() { render(session.finishComposition()) }
+    guard KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document,
+          whileContextIsCurrent?() ?? true else { return }
     pairedPunctuation.clear()
     textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
     noteOwnEdit()
@@ -664,6 +714,7 @@ extension KeyboardViewController {
   }
 
   func cancelSpaceCandidateSwipe(clearSelection: Bool) {
+    ordinaryNineKeySpaceSwipeStart = nil
     if spaceCandidateSwipe.isActive {
       let button = spaceCandidateSwipeButton
       spaceCandidateSwipe.cancel()
@@ -723,6 +774,13 @@ extension KeyboardViewController {
     switch state {
     case .began:
       spaceCandidateSwipe.begin(at: position, sensitivity: spaceCursorSensitivity)
+      ordinaryNineKeySpaceSwipeStart = nil
+      if spaceCandidateSwipe.isActive, inputScheme == .nineKey, isChineseMode, hasComposition,
+         !visibleCandidatesArePrediction, nineKeyQuickSymbols.isEmpty, visibleEmailSuffixes.isEmpty {
+        let start = spaceHighlightedCandidateIndex
+        let identity = start.flatMap { visibleCandidateIdentities.indices.contains($0) ? visibleCandidateIdentities[$0] : nil }
+        ordinaryNineKeySpaceSwipeStart = (start, identity)
+      }
       spaceCandidateSwipeButton = space
       setSpaceCandidateSwipeVisuals(active: true, space: space)
       triggerSwipeStepHaptic(isStart: true)
@@ -753,9 +811,27 @@ extension KeyboardViewController {
       renderCandidateStrip()
       scrollHighlightedCandidateIntoView(at: next)
       triggerSwipeStepHaptic(isStart: false)
-    case .ended, .cancelled, .failed:
-      // 松手保持当前高亮候选，等待用户轻点空格确认上屏。
+    case .ended:
+      // 正常松手保持当前高亮候选，等待轻点空格确认。
       cancelSpaceCandidateSwipe(clearSelection: false)
+    case .cancelled, .failed:
+      let original = ordinaryNineKeySpaceSwipeStart
+      cancelSpaceCandidateSwipe(clearSelection: false)
+      guard let original, inputScheme == .nineKey, isChineseMode, hasComposition,
+            !visibleCandidatesArePrediction, nineKeyQuickSymbols.isEmpty, visibleEmailSuffixes.isEmpty else { return }
+      let restored: Int? = original.index.flatMap { index in
+        // 换批后旧名次不再代表原来的词；正在交付的数字也不应复活旧高亮。
+        guard !hasPendingAsynchronousInput, let id = original.identity,
+              (0..<activeStripCandidateCount).contains(index),
+              visibleCandidateIdentities.indices.contains(index),
+              visibleCandidateIdentities[index] == id else { return nil }
+        return index
+      }
+      if spaceHighlightedCandidateIndex != restored {
+        spaceHighlightedCandidateIndex = restored
+        renderCandidateStrip()
+        scrollHighlightedCandidateIntoView(at: restored ?? 0)
+      }
     default: break
     }
   }
@@ -801,7 +877,10 @@ extension KeyboardViewController {
   /// 按横向步进在当前九键候选拼音列表里左右切换（原地浏览，不提前锁定跳段）；返回切换后的显示拼音文本。
   @discardableResult
   func stepNineKeySpelling(by delta: Int) -> String? {
-    guard hasComposition, !currentNineKeySpellings.isEmpty, delta != 0 else { return nil }
+    guard delta != 0 else { return nil }
+    session.flushPendingCharacters()
+    flushDeferredInputSnapshot()
+    guard hasComposition, !currentNineKeySpellings.isEmpty else { return nil }
     let displayedItems = visibleTopBarNineKeySpellings
     guard !displayedItems.isEmpty else { return nil }
     let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }
@@ -818,8 +897,8 @@ extension KeyboardViewController {
       current: currentDisplayed, delta: delta, count: displayedItems.count),
       nextDisplayed != currentDisplayed,
       displayedItems.indices.contains(nextDisplayed) else { return nil }
-    browseVisibleNineKeySpelling(at: UInt(displayedItems[nextDisplayed].engineIndex))
-    return displayedItems[nextDisplayed].title
+    let target = displayedItems[nextDisplayed]
+    return browseVisibleNineKeySpelling(at: UInt(target.engineIndex)) ? target.title : nil
   }
 
   /// 拖动和长按共用步进、文档身份检查与结束清理，慢速编辑始终按字母移动拼音光标；文档光标态支持温和的 2D 纵向换行移动。
@@ -876,7 +955,7 @@ extension KeyboardViewController {
         if let verticalPosition {
           let vSteps = cursorVerticalStepper.advance(to: verticalPosition, document: document)
           if vSteps != 0 {
-            moveCursorVertically(byLines: vSteps)
+            moveCursorVertically(byLines: vSteps, expectedDocument: document)
             movedAny = true
           }
         }
@@ -900,20 +979,41 @@ extension KeyboardViewController {
     }
   }
 
-  /// 按 `TextCursorEditingPolicy` 逐行上下移动文档光标（正数向下、负数向上）。
-  func moveCursorVertically(byLines lines: Int) {
-    guard lines != 0 else { return }
-    let stepCount = min(abs(lines), 6)
-    let downward = lines > 0
-    for _ in 0..<stepCount {
-      let before = textDocumentProxy.documentContextBeforeInput ?? ""
-      let after = textDocumentProxy.documentContextAfterInput ?? ""
-      let offset = downward
-        ? TextCursorEditingPolicy.moveDownOffset(beforeCursor: before, afterCursor: after)
-        : TextCursorEditingPolicy.moveUpOffset(beforeCursor: before)
-      guard offset != 0 else { break }
-      moveCursor(by: offset)
+  /// 行移需要先读偏移依据。只读同一编辑框的上下文，不能在换框后套用旧偏移。
+  enum CursorLineMove { case start, end, up, down }
+
+  func moveCursorAlongLine(_ movement: CursorLineMove, steps: Int = 1, expectedDocument: UUID? = nil) {
+    let proxy = textDocumentProxy
+    guard let document = KeyboardHostContext.documentIdentifier(for: proxy),
+          expectedDocument == nil || expectedDocument == document else { return }
+    let credential = isCredentialField
+    func contextIsCurrent() -> Bool {
+      KeyboardHostContext.documentIdentifier(for: textDocumentProxy) == document && isCredentialField == credential
     }
+    for _ in 0..<steps {
+      guard contextIsCurrent() else { return }
+      let offset: Int
+      switch movement {
+      case .start:
+        offset = TextCursorEditingPolicy.lineStartOffset(beforeCursor: proxy.documentContextBeforeInput ?? "")
+      case .end:
+        offset = TextCursorEditingPolicy.lineEndOffset(afterCursor: proxy.documentContextAfterInput ?? "")
+      case .up:
+        offset = TextCursorEditingPolicy.moveUpOffset(beforeCursor: proxy.documentContextBeforeInput ?? "")
+      case .down:
+        let before = proxy.documentContextBeforeInput ?? ""
+        guard contextIsCurrent() else { return }
+        offset = TextCursorEditingPolicy.moveDownOffset(beforeCursor: before, afterCursor: proxy.documentContextAfterInput ?? "")
+      }
+      guard offset != 0, contextIsCurrent() else { return }
+      moveCursor(by: offset, whileContextIsCurrent: contextIsCurrent)
+    }
+  }
+
+  /// 正数向下、负数向上。
+  func moveCursorVertically(byLines lines: Int, expectedDocument: UUID? = nil) {
+    guard lines != 0 else { return }
+    moveCursorAlongLine(lines > 0 ? .down : .up, steps: min(abs(lines), 6), expectedDocument: expectedDocument)
   }
 
   /// 空格轨道板拖动期间适度淡出周围按键并施加轻柔压陷缩放，仅保留正在拖动的空格视觉聚焦与轨道板锁定态（覆盖 26 键、传统九键与原生九键等全部键面）。
@@ -1164,7 +1264,7 @@ extension KeyboardViewController {
   }
 
   /// 只有明确键入普通九键、即将用控制键的结果替换候选时才可省掉中间帧。
-  private var canCoalescePlainNineKeyFrame: Bool {
+  var canCoalescePlainNineKeyFrame: Bool {
     guard let stage = deferredInputSnapshot,
       inputScheme == .nineKey, isChineseMode, suppressesInlineComposition,
       hasComposition, !isInLocalMode, !hasHandwritingInk, !showsSymbols,
@@ -1184,6 +1284,9 @@ extension KeyboardViewController {
   }
 
   func handleSpace() {
+    discardStaleNineKeyCompositionAtControlBoundary()
+    discardStaleLetterCompositionFromAnotherEditor(
+      document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
     session.flushPendingCharacters()
     let coalescesInputFrame = canCoalescePlainNineKeyFrame
     if !coalescesInputFrame { flushDeferredInputSnapshot() }
@@ -1199,17 +1302,29 @@ extension KeyboardViewController {
     // user is correcting the mark they just typed, not typing a mark and then a space. Checked
     // before anything else claims the key, and before the English branch, because the mark it
     // corrects was committed while the keyboard was in Chinese.
-    let conversion = session.smartPunctuationDecision(
-      character: " ", preceding: precedingCharacter,
-      timestampMilliseconds: smartPunctuationNow, editorGeneration: smartPunctuationEditor,
-      repeatSnapshot: nil, spaceSnapshot: armedSpaceConversion)
-    if let ascii = conversion["space_ascii"]
-        .flatMap({ MetasequoiaInputSessionBridge.strictUInt64($0) })
-        .flatMap(UInt8.init(exactly:)),
-       let scalar = UnicodeScalar(UInt32(ascii)) {
-      clearSmartPunctuationArming()
-      replacePrecedingCharacter(with: String(Character(scalar)))
-      return
+    // 没有已武装的标点时，引擎必定不转换；普通选词不必向宿主读光标前文字或跨桥查询。
+    if let armedSpaceConversion {
+      let origin = nineKeyPunctuationEditorContext(
+        for: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
+      if origin?.isCurrent() != false {
+        let preceding = precedingCharacter
+        if origin?.isCurrent() == false {
+          clearSmartPunctuationArming()
+          return
+        }
+        let conversion = session.smartPunctuationDecision(
+          character: " ", preceding: preceding,
+          timestampMilliseconds: smartPunctuationNow, editorGeneration: origin?.generation ?? smartPunctuationEditor,
+          repeatSnapshot: nil, spaceSnapshot: armedSpaceConversion)
+        if let ascii = conversion["space_ascii"]
+            .flatMap({ MetasequoiaInputSessionBridge.strictUInt64($0) })
+            .flatMap(UInt8.init(exactly:)),
+           let scalar = UnicodeScalar(UInt32(ascii)) {
+          clearSmartPunctuationArming()
+          replacePrecedingCharacter(with: String(Character(scalar)), whileEditorIsCurrent: origin?.isCurrent)
+          return
+        }
+      }
     }
     clearSmartPunctuationArming()
     // 用户刚通过左右滑空格主动选中某候选词（含组字候选、中/英联想候选、邮箱后缀）时，轻点空格即确认上屏该高亮项。
@@ -1272,6 +1387,8 @@ extension KeyboardViewController {
       insertDirectText(" ")
       return
     }
+    // 只给正在确认的九键组字绑定旧输入框；空闲的空格和此前已换框仍是普通按键。
+    let editorIsCurrent = hasComposition ? nineKeyCandidateEditorGuard() : nil
     let snapshot = commitVisibleCandidate()
     // 只有正常结束组字的上屏才覆盖中间帧；未完成或遇到诊断时照常应用该候选帧。
     if coalescesInputFrame && (!snapshot.isHandled || snapshot.commitText == nil
@@ -1279,9 +1396,9 @@ extension KeyboardViewController {
       flushDeferredInputSnapshot()
     }
     // An unhandled Space can still carry a commit: the Korean syllable it ended. That goes in first and the space after it.
-    render(snapshot)
+    render(snapshot, whileEditorIsCurrent: editorIsCurrent)
     if !snapshot.isHandled {
-      insertDirectText(" ")
+      insertDirectText(" ", whileEditorIsCurrent: editorIsCurrent)
     }
   }
 
@@ -1290,6 +1407,9 @@ extension KeyboardViewController {
   // newline after every committed word, and in a field whose return key is 发送 or 完成 it also
   // fired that field's primary action. macOS swallows Return during a composition for this reason.
   func handleReturn() {
+    discardStaleNineKeyCompositionAtControlBoundary()
+    discardStaleLetterCompositionFromAnotherEditor(
+      document: KeyboardHostContext.documentIdentifier(for: textDocumentProxy))
     session.flushPendingCharacters()
     flushDeferredInputSnapshot()
     if hasHandwritingInk { _ = handwritingView?.commitFirst(); return }
@@ -1305,12 +1425,31 @@ extension KeyboardViewController {
         ?? session.commitReading())
       return
     }
+    let editorIsCurrent = hasComposition ? nineKeyCandidateEditorGuard() : nil
+    // 九键组字态下若用户已点选或浏览了候选拼音，按「确认」直接把对应拼音写入输入框，而不是上屏首个中文候选词。
+    if isChineseMode, !isInLocalMode, inputScheme.isMandarinNineKey, hasComposition,
+       let committedPinyin = NineKeySpellingCyclePolicy.returnCommitPinyin(
+         phrasePrefix: visiblePhrasePrefix,
+         preedit: currentNineKeyPreedit,
+         reading: currentNineKeyReading,
+         lastChosen: lastChosenNineKeySpelling.map { ($0.spelling, $0.isBrowsing) }
+       ) {
+      let source = typingSource
+      let cleared = discardComposition()
+      render(cleared, whileEditorIsCurrent: editorIsCurrent)
+      guard editorIsCurrent?() ?? true else { return }
+      chineseCommitUndo = nil
+      commitLearningUndo.clear()
+      session.invalidateSurroundingContextCache()
+      insertOwnText(committedPinyin, source: source, whileEditorIsCurrent: editorIsCurrent)
+      return
+    }
     let snapshot = endComposition(at: .returnKey)
     // 未处理的回车仍可能带着上屏内容：它结束的韩语音节或越南语单词。先写入上屏内容，再换行。从打开的列表里选的汉字、注音转换结果和藏文音节以已处理返回，不换行。
-    render(snapshot)
+    render(snapshot, whileEditorIsCurrent: editorIsCurrent)
     if !snapshot.isHandled {
       pairedPunctuation.clear()
-      insertOwnText("\n")
+      insertOwnText("\n", whileEditorIsCurrent: editorIsCurrent)
     }
   }
 
@@ -1326,10 +1465,17 @@ extension KeyboardViewController {
     }
   }
 
+  func finishCompositionAtModeSwitch() {
+    guard !discardStaleNineKeyCompositionAtControlBoundary() else { return }
+    let editorIsCurrent = nineKeyCandidateEditorGuard(includeUnpaintedComposition: true)
+    let snapshot = endComposition(at: .modeSwitch)
+    render(snapshot, whileEditorIsCurrent: snapshot.commitText == nil ? nil : editorIsCurrent)
+  }
+
   @objc func handleInputModeButton(_ sender: UIButton, event: UIEvent) {
     if event.allTouches?.contains(where: { touch in touch.phase == .began }) == true {
       countKeyPress(TypingKeyID.globe)
-      render(endComposition(at: .modeSwitch))
+      finishCompositionAtModeSwitch()
     }
     handleInputModeList(from: sender, with: event)
   }
@@ -1351,7 +1497,9 @@ extension KeyboardViewController {
 
   /// 运行时提交替换行内预编辑；显式定位在同一次临时标记里指定选区，再取消标记提交完整正文。`continuesComposition` 表示同一次渲染随后还要标记剩下的组字（部分选词）。
   func insertOwnText(_ text: String, source: TypingSource? = nil, replacingComposition: Bool = false,
-                             cursorSuffix: String? = nil, continuesComposition: Bool = false) {
+                             cursorSuffix: String? = nil, continuesComposition: Bool = false,
+                             whileEditorIsCurrent: (() -> Bool)? = nil) {
+    guard whileEditorIsCurrent?() ?? true else { return }
     clearUndoDeleteShortcut()
     glideUndoTracker.clearAll()
     lastEnglishGlideWord = nil
@@ -1359,25 +1507,25 @@ extension KeyboardViewController {
     englishTypingAssist.clearAll()
     lastChosenNineKeySpelling = nil
     clearNineKeyQuickSymbols(refreshStrip: true)
-    let isSensitiveOrStructuredField =
-      textDocumentProxy.isSecureTextEntry == true
-      || [.URL, .emailAddress, .webSearch, .numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad]
-        .contains(inputContext.keyboardType)
-      || [.password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL]
-        .contains(textDocumentProxy.textContentType ?? .init(rawValue: ""))
     let outputText = cursorSuffix == nil
       ? PanguSpacingPolicy.apply(
         inserting: text,
-        beforeCursor: textDocumentProxy.documentContextBeforeInput,
+        beforeCursor: whileEditorIsCurrent?() == false ? nil : textDocumentProxy.documentContextBeforeInput,
         inlineMarkedText: replacingComposition ? inlineMarkedText : "",
         enabled: KeyboardLayoutPreference.autoSpaceCjkLatin,
-        isSensitiveOrStructuredField: isSensitiveOrStructuredField
+        isSensitiveOrStructuredField:
+          textDocumentProxy.isSecureTextEntry == true
+          || [.URL, .emailAddress, .webSearch, .numberPad, .decimalPad, .asciiCapableNumberPad, .phonePad]
+            .contains(inputContext.keyboardType)
+          || [.password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL]
+            .contains(textDocumentProxy.textContentType ?? .init(rawValue: ""))
       )
       : text
     let cursor = cursorSuffix.flatMap { suffix -> Int? in
       guard !suffix.isEmpty, outputText.utf16.suffix(suffix.utf16.count).elementsEqual(suffix.utf16) else { return nil }
       return outputText.utf16.count - suffix.utf16.count
     }
+    guard whileEditorIsCurrent?() ?? true else { return }
     if replacingComposition && (!inlineMarkedText.isEmpty || cursor != nil) {
       // 正文与 UTF-16 选区一起交给 UIKit，避免方向移动在 emoji、组合字符或双向文本里猜错单位。
       inlineMarkedText = ""
@@ -1388,11 +1536,14 @@ extension KeyboardViewController {
         // 组字到此结束时用「改标记再取消标记」上屏，不用 insertText：系统文本框的 insertText 会替换标记文本，自绘输入框（如 Flutter 的 FlutterTextInputView）的 insertText 只替换当前选区，而选区是标记末尾的光标，拼音会留在原处、汉字插在后面（#10873）。
         if cursor != nil { pairedPunctuation.clear() }
         textDocumentProxy.setMarkedText(outputText, selectedRange: NSRange(location: cursor ?? outputText.utf16.count, length: 0))
+        guard whileEditorIsCurrent?() ?? true else { return }
         textDocumentProxy.unmarkText()
       }
+      guard whileEditorIsCurrent?() ?? true else { return }
       noteOwnEdit()
     } else {
       showInlineComposition("")
+      guard whileEditorIsCurrent?() ?? true else { return }
       textDocumentProxy.insertText(outputText)
       noteOwnEdit()
     }
@@ -1400,8 +1551,9 @@ extension KeyboardViewController {
   }
 
   /// 韩语、越南语和藏文不论全角开关如何都写半角 ASCII，与运行时对它们上屏内容的处理一致。
-  func insertDirectText(_ text: String, source: TypingSource? = nil) {
-    insertOwnText(FullWidthInputPolicy.output(text, enabled: fullWidthInput && !typesKorean && !typesCasedLetters), source: source)
+  func insertDirectText(_ text: String, source: TypingSource? = nil, whileEditorIsCurrent: (() -> Bool)? = nil) {
+    insertOwnText(FullWidthInputPolicy.output(text, enabled: fullWidthInput && !typesKorean && !typesCasedLetters),
+                  source: source, whileEditorIsCurrent: whileEditorIsCurrent)
   }
 
   /// The runtime converts what it commits and the keyboard converts what it inserts itself, so both are told together.

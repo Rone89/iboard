@@ -193,7 +193,11 @@ enum KeyboardLayoutPreference {
   }
   /// 「滑行输入」：在全拼 26 键的字母键上连续滑动输入拼音（#5347），由 Engine 把一笔滑行解码成拼音字母。默认关；只存在本机 App Group，不进共享文档，也不随设置同步。
   static var glideTyping: Bool {
-    get { defaults.object(forKey: glideTypingKey) as? Bool ?? false }
+    get {
+      if let saved = defaults.object(forKey: glideTypingKey) as? Bool { return saved }
+      // 独立真机验收包不依赖给键盘开放完全访问来启用测试所需的滑行。
+      return Bundle.main.object(forInfoDictionaryKey: "MSIMEValidationEnableGlide") as? Bool ?? false
+    }
     set { defaults.set(newValue, forKey: glideTypingKey) }
   }
   /// 中英混合滑行只在本机启用，缺省关闭，不改变现有中文滑行。

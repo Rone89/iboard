@@ -252,6 +252,93 @@ final class SpaceCandidateSwipeTests: XCTestCase {
     controller.perform(selector, with: pan)
   }
 
+  func testNineKeySpellingTapDoesNotUseAnIndexFromThePreviousFrame() throws {
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .standard)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.standard.rawValue
+    })
+    let (controller, proxy) = try makeController()
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    controller.asynchronousInputEnabled = false
+    controller.handleCharacter("6")
+    let oldFrame = try XCTUnwrap(controller.visibleInputGeneration)
+    let oldItem = try XCTUnwrap(controller.visibleTopBarNineKeySpellings.first)
+
+    controller.asynchronousInputEnabled = true
+    controller.handleCharacter("4")
+    XCTAssertTrue(controller.hasPendingAsynchronousInput)
+    XCTAssertEqual(controller.visibleInputGeneration, oldFrame)
+    // 点击下标来自仍在屏幕上的 "6"；选择回调会同步排空 "4"。
+    controller.chooseVisibleNineKeySpelling(at: UInt(oldItem.engineIndex))
+    XCTAssertNotEqual(controller.visibleInputGeneration, oldFrame)
+    XCTAssertEqual(controller.currentNineKeyPreedit, "64")
+    XCTAssertNil(controller.lastChosenNineKeySpelling)
+    XCTAssertTrue(proxy.insertions.isEmpty)
+
+    let freshItem = try XCTUnwrap(controller.visibleTopBarNineKeySpellings.first)
+    XCTAssertNotEqual(freshItem.title, oldItem.title)
+    controller.chooseVisibleNineKeySpelling(at: UInt(freshItem.engineIndex))
+    XCTAssertNotEqual(controller.currentNineKeyPreedit, "64", "新一帧的拼音仍可以正常点选")
+  }
+
+  func testNineKeySpellingPressCannotLockReplacementBeforeLift() throws {
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences { doc in
+      doc[TouchKeyLayoutStyle.nineKeyDocumentKey] = TouchNineKeyStyle.iosNative.rawValue
+    })
+    let (controller, proxy) = try makeController()
+    controller.asynchronousInputEnabled = false
+    let bar = controller.nativeNineKeyTopSpellingBar
+    func firstOption() throws -> UIButton {
+      XCTAssertFalse(bar.isHidden)
+      return try XCTUnwrap(nodes(bar).compactMap { $0 as? UIButton }.first { !$0.isHidden })
+    }
+
+    controller.handleCharacter("6")
+    let button = try firstOption()
+    let oldTitle = button.configuration?.title
+    button.sendActions(for: .touchDown)
+    controller.handleCharacter("4")
+    XCTAssertTrue(button === (try firstOption()), "需要覆盖同一个控件被复用")
+    XCTAssertNotEqual(button.configuration?.title, oldTitle)
+    button.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(controller.currentNineKeyPreedit, "64", "不能锁定抬手时才出现的拼音")
+    XCTAssertNil(controller.lastChosenNineKeySpelling)
+    XCTAssertTrue(proxy.insertions.isEmpty)
+
+    let fresh = try firstOption()
+    fresh.sendActions(for: .touchDown)
+    // 宿主已换输入框，但旧画面还没被换掉。单独验证文档身份，不靠候选列表刷新。
+    proxy.documentIdentifier = UUID()
+    XCTAssertEqual(controller.currentNineKeyPreedit, "64")
+    fresh.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(controller.currentNineKeyPreedit, "64", "不能跨输入框沿用旧手势，即使拼音一样")
+
+    let oldForNewTouch = try firstOption()
+    oldForNewTouch.sendActions(for: .touchDown)
+    oldForNewTouch.sendActions(for: .primaryActionTriggered)
+    XCTAssertTrue(controller.currentNineKeyPreedit.isEmpty, "新手势也不能采用另一个输入框的拼音")
+    XCTAssertTrue(proxy.insertions.isEmpty)
+
+    controller.textDidChange(nil)
+    controller.handleCharacter("6")
+    controller.handleCharacter("4")
+    let current = try firstOption()
+    current.sendActions(for: .touchDown)
+    current.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(controller.currentNineKeyPreedit, "ni", "新输入框的新组字仍能选拼音")
+    controller.render(controller.discardComposition())
+    controller.handleCharacter("6")
+    controller.handleCharacter("4")
+    let direct = try firstOption()
+    direct.sendActions(for: .touchDown)
+    direct.sendActions(for: .touchCancel)
+    direct.sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(controller.currentNineKeyPreedit, "ni", "读屏可以直接激活当前项")
+  }
+
   func testNineKeySpaceSwipeSelectsCandidateAndSpellingButtonSwipeSwitchesSpellingsLeftAndRight() throws {
     InputSchemePreference.scheme = .nineKey
     TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: .iosNative)
@@ -339,6 +426,65 @@ final class SpaceCandidateSwipeTests: XCTestCase {
 
     spaceButton.sendActions(for: .primaryActionTriggered)
     XCTAssertEqual(proxy.insertions, [secondWord], "九键轻点空格应上屏刚才滑选的第 2 个候选词")
+  }
+
+  func testStandardNineKeySpaceSwipeCancellationRestoresOnlyThePreviousCompletedSelection() throws {
+    try verifyNineKeySpaceSwipeCancellation(style: .standard)
+  }
+
+  func testNativeNineKeySpaceSwipeCancellationRestoresOnlyThePreviousCompletedSelection() throws {
+    try verifyNineKeySpaceSwipeCancellation(style: .iosNative)
+  }
+
+  private func verifyNineKeySpaceSwipeCancellation(style: TouchNineKeyStyle) throws {
+    InputSchemePreference.scheme = .nineKey
+    TouchKeyLayoutStyle.mirrored = TouchKeyLayoutStyle(nineKey: style)
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences {
+      $0[TouchKeyLayoutStyle.nineKeyDocumentKey] = style.rawValue
+    })
+    let (controller, proxy) = try makeController()
+    XCTAssertEqual(controller.activeKeyLayoutStyle.nineKey, style)
+    func tap(_ digits: String) throws {
+      for digit in digits {
+        try XCTUnwrap(controller.nineKeyTapDigitButton(for: String(digit))).sendActions(for: .primaryActionTriggered)
+      }
+      controller.view.layoutIfNeeded()
+    }
+    let identifier = style == .iosNative ? "iosNativeNineKeySpace" : "spaceKey"
+    let space = try XCTUnwrap(nodes(controller.view).compactMap { $0 as? UIButton }.first {
+      $0.accessibilityIdentifier == identifier && sequence(first: $0 as UIView, next: \.superview).allSatisfy { !$0.isHidden }
+    })
+    let pan = SimulatedPan()
+    pan.name = "spaceCursorPan"
+    space.addGestureRecognizer(pan)
+    func act(_ state: UIGestureRecognizer.State, _ position: CGFloat) {
+      pan.phase = state
+      pan.position = position
+      controller.handleSpacePan(pan)
+    }
+    for baseline in [nil, 1] as [Int?] {
+      for nextInput in [false, true] {
+        controller.render(controller.discardComposition())
+        try tap("64")
+        XCTAssertGreaterThanOrEqual(controller.activeStripCandidateCount, 3)
+        let writesBefore = proxy.insertions.count
+        if baseline != nil {
+          act(.began, 0); act(.changed, 28); act(.ended, 28)
+        }
+        XCTAssertEqual(controller.spaceHighlightedCandidateIndex, baseline)
+        act(.began, 0); act(.changed, 28)
+        XCTAssertEqual(controller.spaceHighlightedCandidateIndex, (baseline ?? 0) + 1)
+        if nextInput { try tap("4") }
+        act(.cancelled, 28)
+        let expectedIndex = nextInput ? nil : baseline
+        XCTAssertFalse(controller.spaceCandidateSwipe.isActive)
+        XCTAssertEqual(controller.spaceHighlightedCandidateIndex, expectedIndex)
+        XCTAssertEqual(proxy.insertions.count, writesBefore)
+        let expected = controller.visibleCandidates[expectedIndex ?? 0]
+        space.sendActions(for: .primaryActionTriggered)
+        XCTAssertEqual(Array(proxy.insertions.dropFirst(writesBefore)), [expected])
+      }
+    }
   }
 
   func testNineKeySpellingButtonSwipesEvenWhenSpaceSwipeDisabledAndTapConfirmsOnlyMultiSyllable() throws {

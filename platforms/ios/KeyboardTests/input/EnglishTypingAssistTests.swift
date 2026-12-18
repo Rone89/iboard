@@ -85,6 +85,53 @@ final class EnglishTypingAssistTests: XCTestCase {
     XCTAssertFalse(document.text.contains(" ,") || document.text.contains(" ."), "实际文本: \(document.text)")
   }
 
+
+  func testConstantCapitalizationModesNeverReadTheEditorsText() throws {
+    let doc = FakeEnglishDocument(text: "")
+    let keyboard = try makeEnglishKeyboard(doc)
+    defer { keyboard.viewWillDisappear(false); keyboard.viewDidDisappear(false) }
+    let cases: [(String, UITextAutocapitalizationType, UIKeyboardType, UITextAutocorrectionType, Bool, String,
+                 KeyboardViewController.LetterCaseState, Bool, Int)] = [
+      ("none", .none, .default, .no, false, "Sentences. ", .lowercase, false, 0),
+      ("all", .allCharacters, .default, .no, false, "inside a word", .shifted, true, 0),
+      ("URL", .sentences, .URL, .no, false, "https://", .lowercase, false, 0),
+      ("email", .sentences, .emailAddress, .no, false, "someone@", .lowercase, false, 0),
+      ("correction handles case", .sentences, .default, .yes, false, "A sentence. ", .lowercase, false, 0),
+      ("secure with none", .none, .default, .yes, true, "synthetic", .lowercase, false, 0),
+      ("start word", .words, .default, .no, false, "a ", .shifted, true, 1),
+      ("apostrophe", .words, .default, .no, false, "don't’", .lowercase, false, 1),
+      ("bare period", .sentences, .default, .no, false, "A sentence.", .lowercase, false, 1),
+      ("new sentence", .sentences, .default, .no, false, "A sentence. ", .shifted, true, 1),
+      ("new line", .sentences, .default, .no, false, "Text\n", .shifted, true, 1)
+    ]
+    for (name, mode, field, corrections, secure, text, finalCase, automatic, reads) in cases {
+      doc.autocapitalizationType = mode
+      doc.keyboardType = field
+      doc.autocorrectionType = corrections
+      doc.isSecureTextEntry = secure
+      doc.documentIdentifier = UUID()
+      doc.text = text
+      keyboard.applyInputContext(keyboardType: field, documentIdentifier: doc.documentIdentifier)
+      keyboard.isChineseMode = false
+      keyboard.letterCaseState = .lowercase
+      keyboard.isAutomaticShift = false
+      doc.capitalizationContextReads = 0
+      keyboard.updateAutomaticCapitalization()
+      XCTAssertEqual(keyboard.letterCaseState, finalCase, name)
+      XCTAssertEqual(keyboard.isAutomaticShift, automatic, name)
+      XCTAssertEqual(doc.capitalizationContextReads, reads, "read count: \(name)")
+    }
+    doc.keyboardType = .default
+    doc.autocapitalizationType = .sentences
+    doc.autocorrectionType = .no
+    keyboard.letterCaseState = .shifted
+    keyboard.isAutomaticShift = false
+    doc.capitalizationContextReads = 0
+    keyboard.updateAutomaticCapitalization()
+    XCTAssertEqual(keyboard.letterCaseState,.shifted,"manual one-shot Shift remains armed")
+    XCTAssertEqual(doc.capitalizationContextReads,0)
+  }
+
   // MARK: - 夹具
 
   private final class FakeEnglishDocument: NSObject, UITextDocumentProxy {
@@ -97,7 +144,8 @@ final class EnglishTypingAssistTests: XCTestCase {
 
     init(text: String) { self.text = text }
 
-    var documentContextBeforeInput: String? { text }
+    var capitalizationContextReads = 0
+    var documentContextBeforeInput: String? { capitalizationContextReads += 1; return text }
     var documentContextAfterInput: String? { nil }
     var selectedText: String? { nil }
     var documentInputMode: UITextInputMode? { nil }

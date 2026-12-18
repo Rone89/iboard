@@ -5,6 +5,20 @@ import XCTest
 @MainActor
 final class KeyboardTopBandTests: XCTestCase {
 
+  func testHeightTraceDistinguishesControllerReuseFromAReplacement() {
+    let first = KeyboardTopBandCoordinator(controller: UIViewController())
+    let second = KeyboardTopBandCoordinator(controller: UIViewController())
+    let firstNumber = first.validationControllerNumber
+    XCTAssertNotEqual(firstNumber, second.validationControllerNumber)
+    first.syncHostStripBeforeLayout()
+    XCTAssertEqual(first.validationPresentation, 1)
+    first.handleViewWillDisappear()
+    first.syncHostStripBeforeLayout()
+    XCTAssertEqual(first.validationPresentation, 2)
+    XCTAssertEqual(second.validationPresentation, 0)
+    XCTAssertEqual(first.validationControllerNumber, firstNumber)
+  }
+
   // MARK: - 1. KeyboardInputView 自尺寸锁高与零泄漏契约
 
   func testKeyboardInputViewLocksSelfSizingHeightWhileStayingPlainUIView() {
@@ -35,6 +49,24 @@ final class KeyboardTopBandTests: XCTestCase {
     XCTAssertEqual(KeyboardTopBandClassifier.normalizedBaseBottomPadding(rawDeviceBottomPadding: 34.0), 34.0, accuracy: 0.01)
     XCTAssertEqual(KeyboardTopBandClassifier.normalizedBaseBottomPadding(rawDeviceBottomPadding: 0), 58.0, accuracy: 0.01)
     XCTAssertEqual(KeyboardTopBandClassifier.normalizedBaseBottomPadding(rawDeviceBottomPadding: .nan), 58.0, accuracy: 0.01)
+  }
+
+  func testObservedHostShellChangesWithoutAnExtensionHeightChange() {
+    let viewport = CGSize(width: 440, height: 956)
+    func classify(_ shellHeight: CGFloat) -> KeyboardTopBandDecision {
+      KeyboardTopBandClassifier.classifySteadyState(
+        keyboardPosition: CGRect(x: 0, y: viewport.height - shellHeight, width: viewport.width, height: shellHeight),
+        extensionViewHeight: 284,
+        viewportSize: viewport,
+        rawDeviceBottomPadding: 75
+      )
+    }
+    // On-device arbiter readings while the extension stayed at 284 pt:
+    // 342 = 284 + 58; 359 = 284 + 58 + 17.
+    XCTAssertEqual(classify(342), .unpadded)
+    XCTAssertEqual(classify(359), .padded)
+    // An additional 17 pt outside that known shell must not become a keyboard-layout update.
+    XCTAssertEqual(classify(376), .inconclusive)
   }
 
   func testEarlyClassifierDistinguishesZeroAndSeventeenPointEmptyStripBeforeViewSettles() {
@@ -265,6 +297,30 @@ final class KeyboardTopBandTests: XCTestCase {
 
   // MARK: - 5. KeyboardHeightGuard 四档巡检与 1 pt heightNudge
 
+  func testCoordinatorDoesNotRepairFullscreenHostPlaceholder() {
+    let vc = UIViewController()
+    vc.loadViewIfNeeded()
+    let viewport = UIScreen.main.bounds.size
+    vc.view.frame = CGRect(origin: .zero, size: CGSize(
+      width: min(viewport.width, viewport.height), height: max(viewport.width, viewport.height)
+    ))
+    let coordinator = KeyboardTopBandCoordinator(controller: vc)
+    coordinator.isPresented = { true }
+    coordinator.currentRequestedHeight = { 283.5 }
+    var appliedNudges: [CGFloat] = []
+    coordinator.onApplyHeightNudge = { appliedNudges.append($0) }
+    defer { coordinator.heightGuard.cancel() }
+
+    coordinator.heightGuard.performCheck()
+    XCTAssertTrue(appliedNudges.isEmpty, "全屏挂载占位尺寸不是真实的键盘高度")
+    XCTAssertEqual(coordinator.heightGuard.repairCount, 0)
+
+    vc.view.frame.size.height = 260
+    coordinator.heightGuard.performCheck()
+    XCTAssertEqual(appliedNudges, [1.0], "真实的小尺寸失配仍可走修复")
+    XCTAssertEqual(coordinator.heightGuard.repairCount, 1)
+  }
+
   func testHeightGuardAppliesAndRevertsNudgeAndRespectsRepairLimitAndTransition() {
     var now: TimeInterval = 100.0
     var actualHeight: CGFloat = 260.0
@@ -371,6 +427,52 @@ final class KeyboardTopBandTests: XCTestCase {
   }
 
   // MARK: - 6. KeyboardViewController 负偏移背景与自尺寸同步集成
+
+  func testInitialHeightUsesSharedDocumentBeforeReload() throws {
+    let state = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let defaults = KeyboardFeedbackPreference.defaults
+    let keys = [KeyboardLayoutPreference.heightAdjustmentKey, KeyboardLayoutPreference.keySpacingKey,
+                KeyboardLayoutPreference.rowSpacingKey, KeyboardLayoutPreference.quickPunctuationSymbolsKey]
+    let saved = keys.map { defaults.object(forKey: $0) }
+    defer {
+      for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) }
+      try? FileManager.default.removeItem(at: state)
+    }
+
+    XCTAssertTrue(MetasequoiaInputSessionBridge.updateSharedPreferences(stateRoot: state) {
+      $0["touch_keyboard_height_adjustment"] = 24
+    })
+    KeyboardLayoutPreference.heightAdjustment = 0 // 模拟已落盘的新文档和滞后的镜像。
+    let controller = KeyboardViewController()
+    controller.session = MetasequoiaInputSessionBridge(stateRoot: state, startsSuspended: true)
+    controller.loadViewIfNeeded()
+    let view = try XCTUnwrap(controller.view as? KeyboardInputView)
+    let constraint = try XCTUnwrap(controller.keyboardHeightConstraint)
+    XCTAssertEqual(controller.sharedKeyboardHeightAdjustment, 24)
+    let firstHeight = constraint.constant
+    XCTAssertEqual(view.intrinsicContentSize.height, firstHeight, accuracy: 0.01)
+    XCTAssertEqual(controller.preferredContentSize.height, firstHeight, accuracy: 0.01)
+
+    _ = controller.synchronizeSharedTouchPreferences()
+    XCTAssertEqual(constraint.constant, firstHeight, accuracy: 0.01, "同一份偏好重读不应在首帧后再改高度")
+  }
+
+  func testIntrinsicOnlySizingKeepsContentHeightWithoutTouchingTheControllerSizeHint() throws {
+    let control = KeyboardViewController()
+    control.loadViewIfNeeded()
+    let controller = KeyboardViewController()
+    controller.configureTopBandCoordinator()
+    try XCTUnwrap(controller.topBandCoordinator).useIntrinsicHeightOnly = true
+    let originalHint = controller.preferredContentSize
+    controller.loadViewIfNeeded()
+    let view = try XCTUnwrap(controller.view as? KeyboardInputView)
+    let height = try XCTUnwrap(controller.keyboardHeightConstraint).constant
+    XCTAssertGreaterThan(height, 0)
+    XCTAssertEqual(height, try XCTUnwrap(control.keyboardHeightConstraint).constant, accuracy: 0.01)
+    XCTAssertEqual(view.intrinsicContentSize.height, height, accuracy: 0.01)
+    XCTAssertEqual(view.targetKeyboardHeight, height, accuracy: 0.01)
+    XCTAssertEqual(controller.preferredContentSize, originalHint)
+  }
 
   func testControllerSyncsInputViewHeightAndNegativeTopBackdropFor17PtStrip() throws {
     let savedScheme = InputSchemePreference.scheme
@@ -600,6 +702,138 @@ final class KeyboardTopBandTests: XCTestCase {
     XCTAssertTrue(logs.contains("topband_early_ignored_zero host=5151"))
   }
 
+  func testReusedControllerReadsNewHostBeforeReportingHeight() {
+    let suite = "KeyboardTopBandTests.HostHandoff.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("isolated defaults") }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = KeyboardTopBandHostStore(defaults: defaults, bootTimeProvider: { 1_760_000_000.0 })
+    store.record(hostPID: 8101, padded: false)
+    store.record(hostPID: 8102, padded: true)
+    var pid: Int32 = 8101
+    let topBand = KeyboardTopBand(
+      hostStore: store, isSupportedOverride: true,
+      hostPIDResolver: { _ in pid },
+      hostBundleIDResolver: { _ in pid == 8101 ? "com.apple.Spotlight" : "example.editor" }
+    )
+    let vc = UIViewController()
+    let coordinator = KeyboardTopBandCoordinator(controller: vc, topBand: topBand, logSink: { _ in })
+    coordinator.isPortraitPhone = { true }
+
+    coordinator.handleViewWillAppear()
+    XCTAssertEqual(coordinator.hostPID, 8101)
+    XCTAssertEqual(coordinator.resolvedStripHeight, 0)
+    coordinator.handleViewWillDisappear()
+
+    pid = 8102
+    coordinator.syncHostStripBeforeLayout()
+    XCTAssertEqual(coordinator.hostPID, 8102, "must not keep the previous app PID")
+    XCTAssertEqual(coordinator.hostBundleID, "example.editor")
+    XCTAssertEqual(coordinator.resolvedStripHeight, 17, "the first height uses the new app profile")
+    coordinator.handleViewWillDisappear()
+
+    pid = 8101
+    coordinator.handleViewServiceHostReady()
+    XCTAssertEqual(coordinator.hostPID, 8101, "host-ready can precede viewWillAppear on the way back")
+    XCTAssertEqual(coordinator.resolvedStripHeight, 0)
+    coordinator.handleViewWillDisappear()
+  }
+
+  func testLateHostHandoffRebindsLockedHeightBeforeTheFirstVisibleFrame() {
+    let suite = "KeyboardTopBandTests.LateHostHandoff.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("isolated defaults") }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = KeyboardTopBandHostStore(defaults: defaults, bootTimeProvider: { 1_760_000_000.0 })
+    store.record(hostPID: 8101, padded: false)
+    store.record(hostPID: 8102, padded: true)
+    var pid: Int32 = 8101
+    let topBand = KeyboardTopBand(
+      hostStore: store, isSupportedOverride: true,
+      hostPIDResolver: { _ in pid },
+      hostBundleIDResolver: { _ in pid == 8101 ? "com.apple.Spotlight" : "example.editor" }
+    )
+    let vc = UIViewController()
+    let coordinator = KeyboardTopBandCoordinator(controller: vc, topBand: topBand, logSink: { _ in })
+    coordinator.isPortraitPhone = { true }
+    coordinator.currentHostTopPadding = { [weak coordinator] in coordinator?.resolvedStripHeight ?? 0 }
+    var requested: CGFloat = 297
+    var reapplications = 0
+    coordinator.onEnsurePreferredHeightApplied = { [weak coordinator] in
+      requested = 297 - (coordinator?.resolvedStripHeight ?? 0)
+      reapplications += 1
+    }
+
+    coordinator.handleViewWillAppear()
+    XCTAssertEqual(coordinator.lockedHostTopPadding, 0)
+    // UIKit attaches the new host after viewWillAppear but before the visible layout pass.
+    pid = 8102
+    coordinator.handleViewIsAppearing()
+    XCTAssertEqual(coordinator.hostPID, 8102)
+    XCTAssertEqual(coordinator.lockedHostTopPadding, 17)
+    XCTAssertEqual(requested, 280)
+    coordinator.handleViewIsAppearing()
+    XCTAssertEqual(reapplications, 1, "same host must not renegotiate the locked height")
+  }
+
+  func testVisibleKeyboardUsesNewHostWithoutAnAppearanceCycle() {
+    let suite = "KeyboardTopBandTests.VisibleHandoff.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("isolated defaults") }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = KeyboardTopBandHostStore(defaults: defaults, bootTimeProvider: { 1_760_000_000.0 })
+    store.record(hostPID: 8101, padded: false)
+    store.record(hostPID: 8102, padded: true)
+    var pid: Int32 = 8102
+    let topBand = KeyboardTopBand(
+      hostStore: store, isSupportedOverride: true,
+      hostPIDResolver: { _ in pid },
+      hostBundleIDResolver: { _ in pid == 8101 ? "com.apple.Spotlight" : "example.editor" }
+    )
+    let vc = UIViewController()
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 440, height: 956))
+    window.rootViewController = vc
+    window.makeKeyAndVisible()
+    if vc.view.window == nil { window.addSubview(vc.view) }
+    defer { window.isHidden = true }
+    let coordinator = KeyboardTopBandCoordinator(controller: vc, topBand: topBand, logSink: { _ in })
+    coordinator.isPortraitPhone = { true }
+    coordinator.isPresented = { true }
+    coordinator.currentHostTopPadding = { [weak coordinator] in coordinator?.resolvedStripHeight ?? 0 }
+    var requested: CGFloat = 280
+    var reapplications = 0
+    coordinator.onEnsurePreferredHeightApplied = { [weak coordinator] in
+      requested = 297 - (coordinator?.resolvedStripHeight ?? 0)
+      reapplications += 1
+    }
+    func emit(_ host: Int32, _ sequence: UInt64) {
+      topBand.applyReadingForTesting(.init(keyboardPosition: .zero, hostPID: host, onScreen: true, sequence: sequence))
+    }
+
+    coordinator.handleViewWillAppear()
+    coordinator.handleViewDidAppear()
+    XCTAssertEqual(coordinator.lockedHostTopPadding, 17)
+
+    // A reported host not yet attached to the view service must not unlock the current height.
+    emit(8101, 1)
+    XCTAssertEqual(reapplications, 0)
+    pid = 8101
+    emit(8101, 2)
+    XCTAssertEqual(coordinator.lockedHostTopPadding, 0)
+    XCTAssertEqual(requested, 297)
+
+    // A separately prewarmed Spotlight controller may still own the last probe.
+    // No disappear/willAppear pair when the existing keyboard returns to the editor.
+    let oldOwner = NSObject()
+    topBand.claimEarlyProbeOwnership(owner: oldOwner)
+    pid = 8102
+    coordinator.handleViewServiceHostReady()
+    XCTAssertTrue(topBand.isEarlyProbeOwner(coordinator))
+    XCTAssertEqual(coordinator.lockedHostTopPadding, 17)
+    XCTAssertEqual(requested, 280)
+    emit(8101, 3)
+    emit(8102, 4)
+    coordinator.handleHostDidBecomeActive()
+    XCTAssertEqual(reapplications, 2, "same host and stale readings must not republish")
+  }
+
   func testPresentationHeightLocksAfterPushAndDefersSteadyStateCorrectionToNextPresentation() {
     let suiteName = "KeyboardTopBandTests.Lock.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -706,6 +940,7 @@ final class KeyboardTopBandTests: XCTestCase {
 
     telemetry.sampleViewHeight(267, phase: "will_appear", hostPID: 7001, viewportHeight: 956)
     telemetry.sampleViewHeight(267.2, phase: "layout", hostPID: 7001, viewportHeight: 956)
+    telemetry.sampleViewHeight(267.51, phase: "layout", hostPID: 7001, viewportHeight: 956)
     XCTAssertEqual(telemetry.initialHeight, 267)
     XCTAssertEqual(telemetry.jumpCount, 0)
     XCTAssertEqual(logs, [])
@@ -738,6 +973,22 @@ final class KeyboardTopBandTests: XCTestCase {
       logs[1],
       "height_offer host=7001 strip=17 init=267 asked=250 settled=250 jumps=1 ms=105 holdMs=105 holdTimeout=1"
     )
+  }
+
+  func testHeightOfferDoesNotReportFullscreenPlaceholderAsSettled() {
+    let vc = UIViewController()
+    vc.loadViewIfNeeded()
+    let viewport = UIScreen.main.bounds
+    vc.view.frame.size.height = max(viewport.width, viewport.height)
+    let topBand = KeyboardTopBand(isSupportedOverride: false)
+    var logs: [String] = []
+    let coordinator = KeyboardTopBandCoordinator(controller: vc, topBand: topBand, logSink: { logs.append($0) })
+    coordinator.isPortraitPhone = { true }
+    coordinator.currentRequestedHeight = { 283.5 }
+    coordinator.handleViewWillAppear()
+    coordinator.handleViewDidAppear()
+    XCTAssertTrue(logs.contains { $0.contains("init=-1 asked=284 settled=-1 jumps=0") })
+    coordinator.handleViewWillDisappear()
   }
 
   func testCoordinatorEmitsHeightOfferAndFrameLogsEvenWhenTopBandDisabled() {

@@ -96,8 +96,6 @@ for scheme in "${schemes[@]}"; do
   # second invocation fail with "Existing file at -resultBundlePath", because the build phase has
   # already created it. Removing a bundle left by an earlier attempt keeps a re-run idempotent.
   result_bundle="$derived_data/Logs/Test/$scheme.xcresult"
-  rm -rf "$result_bundle"
-  mkdir -p "$(dirname "$result_bundle")"
   # Only MSIMEClientTests contains the handwriting cases; passing -skip-testing for a target a scheme does not build makes xcodebuild fail outright.
   if [[ "$scheme" == MSIMEClientTests ]]; then
     for case_name in "${recognition_cases[@]}" "${known_failures[@]}"; do
@@ -106,6 +104,9 @@ for scheme in "${schemes[@]}"; do
   fi
   # Separate phases so a compile failure is reported as a compile failure rather than as a test run that produced nothing.
   xcodebuild "${arguments[@]}" build-for-testing
+  # Keep the previous result when compilation fails; clear it only before running tests.
+  rm -rf "$result_bundle"
+  mkdir -p "$(dirname "$result_bundle")"
   xcodebuild "${arguments[@]}" -resultBundlePath "$result_bundle" test-without-building || status=$?
 done
 
