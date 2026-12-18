@@ -100,9 +100,9 @@ Mac ARM64 Release，使用上一份已签名扩展的词典、二进制索引与
 
 - [x] **S1.1 边界。** 只补判仍处于等待状态的九键单指手势。按下在键内，时长 14–100 ms，至少三个采样，终点位于另一键宽和高的中央 50%，净位移至少为目标键短边的 0.85 倍，弧长不超过净位移的 1.2 倍。至少一个中间点到终点距离不超过净位移的 0.65 倍。继续执行原起滑曲线、角标、长按、布局和误滑检查。覆盖阈值两侧及恰好相等的情况。（已补齐 [NineKeyLiftAndEditorOwnershipTests](../platforms/ios/KeyboardTests/input/NineKeyLiftAndEditorOwnershipTests.swift) 边界单测并全绿）
 - [x] **S1.2 编辑器归属。** 控制器在 `onBegan` 捕获编辑器，末点补判可能在抬手才执行该回调。已新增 `onTouchDown` 与 `canBeginFromDown` 在按下时捕获并在起滑/补判前校验文档、输入代次、敏感框与布局，并将异步回调归属守卫扩至 26 键中文；已通过模拟器 `testEditorOwnershipChangeBetweenTouchDownAndBeginBlocksLiftAndAsyncCommit` 验证，真机人工复验仍待 S1.3。
-- [ ] **S1.3 真实交互。** 每个版本、每种九键布局各做至少 100 笔目标短滑和 100 次反例，标准与原生分别计数。再做 26 键点按、短滑对照。覆盖横竖斜、双指交错、连点后快划、长按、角标、键缝、主动回环、系统取消、旋转、键盘重载和后台切换。补判成功只允许一次起滑、一次结束、零次额外点按，不发无效尾帧预览。（已完成状态机 `unfinished`/合并采样加固、模拟器自动化矩阵单测与 `lift.csv` 逐字节复验；真机人工采样清单与执行步骤见 [S1.3 验收矩阵](measurements/2026-12-17-ios-glide/2026-12-18-s1-3-device-gesture-matrix.md)，真机人工采样待完成）
-- [x] **S1.4 回放一致性。** [起滑记录器](../platforms/ios/SharedUI/core/GlideStartTouchRecorder.swift)和[历史回放](../platforms/ios/scripts/glide-start-replay/GlideStartReplay.swift)已区分移动起滑（`.move`）、抬手补判（`.lift`）和未起滑，缺中间采样、已截断或缺宿主状态的记录标为 `undecidable`，独立 CLI `glide-start-replay.sh` 与 `GlideStartReplayTests`（9 项）全绿。
-- [x] **S1.5 时间线。** 已统一 `CACurrentMediaTime()` 单调时钟并新增匿名全链路记录器 [GlidePerformanceTimelineRecorder](../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)（受统一隐私闸默认关闭），覆盖 26 键与九键抬手→入队→排队→引擎→主线程→渲染→首帧提交代理；已通过单测校验不写敏感上下文。
+- [ ] **S1.3 真实交互。** 每个版本、每种九键布局各做至少 100 笔目标短滑和 100 次反例，标准与原生分别计数。再做 26 键点按、短滑对照。覆盖横竖斜、双指交错、连点后快划、长按、角标、键缝、主动回环、系统取消、旋转、键盘重载和后台切换。补判成功只允许一次起滑、一次结束、零次额外点按，不发无效尾帧预览。（已完成状态机 `unfinished`/合并采样加固、模拟器自动化矩阵单测与 `lift.csv` 逐字节复验；2026-12-19 已在 `RCe2027` 完成首轮 21.3h 真机采样 1,147 笔触摸与 `1,145/1,147` 离线回放保真校验，见 [真机实测验收报告](measurements/2026-12-17-ios-glide/2026-12-19-s1-3-s6-device-verification.md) 与 [S1.3 验收矩阵](measurements/2026-12-17-ios-glide/2026-12-18-s1-3-device-gesture-matrix.md)，原生十键独立分表、九键抬手补判、横屏与中断注入人工计数待补）
+- [x] **S1.4 回放一致性。** [起滑记录器](../platforms/ios/SharedUI/core/GlideStartTouchRecorder.swift)和[历史回放](../platforms/ios/scripts/glide-start-replay/GlideStartReplay.swift)已区分移动起滑（`.move`）、抬手补判（`.lift`）和未起滑，缺中间采样、已截断或缺宿主状态的记录标为 `undecidable`，独立 CLI `glide-start-replay.sh` 与 `GlideStartReplayTests`（10 项，含零移动纯点按与多指打断）全绿。
+- [x] **S1.5 时间线。** 已统一 `CACurrentMediaTime()` 单调时钟并新增匿名全链路记录器 [GlidePerformanceTimelineRecorder](../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)（受统一隐私闸默认关闭，含 `phys_footprint_mb` 读数），覆盖 26 键与九键抬手→入队→排队→引擎→主线程→渲染→首帧提交代理；2026-12-19 真机 208 笔实测已定位九键 `render_ms` P50/P95 `10.66/16.21 ms` 与 26 键真机 `engine_ms` `43.34/56.36 ms`（6 笔小样本）两大热点，见 [真机实测验收报告](measurements/2026-12-17-ios-glide/2026-12-19-s1-3-s6-device-verification.md)。
 
 | 样本 | 分母 | 失败如何归类 |
 |---|---|---|
@@ -131,7 +131,7 @@ Mac ARM64 Release，使用上一份已签名扩展的词典、二进制索引与
 
 ### S4　先区分召回和排序，再调参数
 
-> 2026-12-17 只读诊断与 S4.4 冻结盲测报告已完成：[九键单笔与多笔诊断报告](measurements/2026-12-17-ios-glide/s4-nine-key-diagnosis.md) · [26 键剖析与只读诊断报告](measurements/2026-12-17-ios-glide/s3-s4-26key-diagnosis.md) · [S4 盲测与多笔多样性修复报告](measurements/2026-12-17-ios-glide/s4-blind-and-lattice-report.md) · [Stage 1 26 键强切角专项调优报告](measurements/2026-12-17-ios-glide/2026-12-18-s4-stage1-corner-cut-tuning.md)。S4.1–S4.3 只读诊断、S4.2 终态/神经打分池多样性修复、S4.4 冻结开发/保留集（`s4-dataset-v1`，`holdout_26key=617`、`holdout_ninekey=461`）及 **Stage 1（26 键强切角拐点制动解耦 + 外法向窄锥扩域 + 形状越界罚分校准）** 已完成：`holdout_26key` 从 `576/617 (93.35%)` 跃升至 `591/617 (95.79%)`（`+15 wins / 0 losses`, `McNemar p = 0.0001`，`corner_cut` `59/80 -> 74/80`）。
+> 2026-12-17 只读诊断与 S4.4 冻结盲测报告已完成：[九键单笔与多笔诊断报告](measurements/2026-12-17-ios-glide/s4-nine-key-diagnosis.md) · [26 键剖析与只读诊断报告](measurements/2026-12-17-ios-glide/s3-s4-26key-diagnosis.md) · [S4 盲测与多笔多样性修复报告](measurements/2026-12-17-ios-glide/s4-blind-and-lattice-report.md) · [Stage 1 26 键强切角专项调优报告](measurements/2026-12-17-ios-glide/2026-12-18-s4-stage1-corner-cut-tuning.md) · [S4 Round 2 消融与帕累托边界报告](measurements/2026-12-17-ios-glide/2026-12-18-s4-round2-ablation-report.md)。S4.1–S4.3 只读诊断、S4.2 终态/神经打分池多样性修复、S4.4 冻结开发/保留集（`s4-dataset-v1`，`holdout_26key=617`、`holdout_ninekey=461`）及 **Stage 1（26 键强切角拐点制动解耦 + 外法向窄锥扩域 + 形状越界罚分校准）** 已完成：`holdout_26key` 从 `576/617 (93.35%)` 跃升至 `591/617 (95.79%)`（`+15 wins / 0 losses`, `McNemar p = 0.0001`，`corner_cut` `59/80 -> 74/80`）；Round 2 已验证静态启发式调参触及帕累托边界并回滚试验改动。
 
 | 顺序 | 实验 | 产物和判断 |
 |---|---|---|
@@ -159,7 +159,7 @@ Mac ARM64 Release，使用上一份已签名扩展的词典、二进制索引与
 | 学习撤销 | 核对词频、校准、被挤出的旧词、个人上下文、落盘和重启。验证错误请求不消耗正确撤销机会 | 九键与 26 键 `undo_last_learning`（含 `GlideCalibrationUndo` 淘汰恢复与 `PersonalNgramStore::unrecord` `CHECK(count>0)` 内存/磁盘对称修复）均已通过重启持久化与错词不消耗验证 |
 
 - [x] 只对明确确认的本地反馈学习。分握姿限制校准偏移，验证关闭、重置、错选与撤销，先冻结非个性化基线。（已补齐四握姿隔离封顶、`reset`、关闭学习隔离与撤销闭环单测）
-- [ ] 每版至少 30 分钟连续输入，覆盖横竖屏、切换宿主、低电量、重载、冷启动和内存压力。记录扩展进程峰值、压力前后常驻量和恢复后首笔。模拟器内存单列，不当作设备峰值。（引擎与模拟器自动化已验，真机 30 分钟连续长测待人工复验）
+- [ ] 每版至少 30 分钟连续输入，覆盖横竖屏、切换宿主、低电量、重载、冷启动和内存压力。记录扩展进程峰值、压力前后常驻量和恢复后首笔。模拟器内存单列，不当作设备峰值。（引擎与模拟器自动化已验；2026-12-19 `RCe2027` 真机 208 笔实测已验证最长单进程连续 5.25 小时无泄漏、`phys_footprint` 峰值 `86.27 MiB`、最低剩余可用内存 `90.73 MiB`，见 [真机实测验收报告](measurements/2026-12-17-ios-glide/2026-12-19-s1-3-s6-device-verification.md)；`diagnostic.log` 为 0 字节致缺 `memory_warning` / 压力恢复首笔记录，该项待补）
 - [x] 默认关闭详细录制。[现有九键记录器](../platforms/ios/SharedUI/core/NineKeyGlideTraceRecorder.swift)、[起滑触摸记录器](../platforms/ios/SharedUI/core/GlideStartTouchRecorder.swift)与[耗时记录器](../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)默认关闭，敏感框、隐私模式与归属不明时强制拒绝记录，已补齐符号/硬链接防护、`removeFiles` 清理及模拟器单测。
 
 ## 验收与回退

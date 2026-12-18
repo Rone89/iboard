@@ -159,11 +159,17 @@ enum GlideStartReplay {
     guard GlideTyping.isNineKeyFrames(touch.frames) else {
       return .neverStarted
     }
+    if !touch.outcome.hasEnd || touch.outcome == .cancelled {
+      return .neverStarted
+    }
     guard !touch.truncated else {
       return .undecidable("移动事件被截断")
     }
     guard let end = touch.end, let path = touch.path else {
       return .undecidable("缺少抬手终点或路径")
+    }
+    if touch.outcome == .tap && touch.events.count == 1 && path <= 1 {
+      return .neverStarted
     }
     guard touch.events.count >= 2 else {
       return .undecidable("缺少中间移动采样")

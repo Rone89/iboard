@@ -328,5 +328,60 @@ final class GlideStartReplayTests: XCTestCase {
     XCTAssertEqual(GlideStartReplay.decision(of: disallowed, curve: .smoothDecay), .neverStarted)
   }
 
+  func testNineKeyZeroMoveTapAndMultiTouchAreNeverStartedNotUndecidable() throws {
+    let rects = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+      let x = CGFloat((digit - 1) % 3) * 86
+      let y = CGFloat((digit - 1) / 3) * 56
+      return (digit, CGRect(x: x, y: y, width: 80, height: 49))
+    })
+    let nkFrames = GlideTyping.nineKeyFrames(from: rects)
+    let key7 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 7)!
+    let p7 = CGPoint(x: nkFrames[key7].midX, y: nkFrames[key7].midY)
+
+    let zeroMoveTap = GlideStartReplay.Touch(
+      curve: .smoothDecay,
+      downKey: key7,
+      down: p7,
+      sinceTap: 120,
+      rapidTyping: false,
+      startedInGap: false,
+      frames: nkFrames,
+      semicolon: nil,
+      events: [Event(point: p7, milliseconds: 0, allowVertical: true)],
+      began: nil,
+      beganKind: nil,
+      liftAllowVertical: nil,
+      liftHostReady: true,
+      outcome: .tap,
+      end: Event(point: p7, milliseconds: 35, allowVertical: true),
+      path: 0,
+      truncated: false
+    )
+    XCTAssertEqual(GlideStartReplay.decision(of: zeroMoveTap, curve: .smoothDecay), .neverStarted)
+    XCTAssertTrue(GlideStartReplay.isFaithful(zeroMoveTap))
+
+    let multiTouch = GlideStartReplay.Touch(
+      curve: .smoothDecay,
+      downKey: key7,
+      down: p7,
+      sinceTap: 120,
+      rapidTyping: false,
+      startedInGap: false,
+      frames: nkFrames,
+      semicolon: nil,
+      events: [Event(point: p7, milliseconds: 0, allowVertical: true)],
+      began: nil,
+      beganKind: nil,
+      liftAllowVertical: nil,
+      liftHostReady: nil,
+      outcome: .multiTouch,
+      end: nil,
+      path: nil,
+      truncated: false
+    )
+    XCTAssertEqual(GlideStartReplay.decision(of: multiTouch, curve: .smoothDecay), .neverStarted)
+    XCTAssertTrue(GlideStartReplay.isFaithful(multiTouch))
+  }
+
   private var g: CGPoint { center("g") }
 }
