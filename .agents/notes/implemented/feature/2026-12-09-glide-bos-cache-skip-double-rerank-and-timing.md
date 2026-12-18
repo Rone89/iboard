@@ -45,5 +45,5 @@ Status: implemented
 
 ## Consequences
 
-- **收益**：单笔带前文 PMI 推理少跑一次 `[BOS]` 图且批宽从 20 降至 12，多笔与复合滑行消除无几何二次 ONNX 翻盘与重复耗时；下一次真机采数可直接按 `queue_wait_ms` / `engine_ms` / `main_hop_ms` / `render_ms` 精确定位端侧残留延迟。
+- **收益**：单笔带前文 PMI 推理少跑一次 `[BOS]` 图且批宽从 20 降至 12，多笔与复合滑行消除无几何二次 ONNX 翻盘与重复耗时；下一次真机采数可直接按 `queue_wait_ms` / `engine_ms` / `main_hop_ms` / `render_ms` 精确定位端侧残留延迟。2026-12-19 起这四段又各自向内细分（渲染九阶段与候选条五子阶段、引擎 FFI/解码/快照三段与缺页数），见 [渲染时间线细分与顺序测量基准](2026-12-19-ios-glide-render-phase-timeline-and-benchmark.md)。
 - **验证边界**：本地 Rust 单测、ONNX 离线基准与 iOS 模拟器测试已全部通过；待合入七合一真机包并装入 `RCe2027` 实测四段耗时分布。
