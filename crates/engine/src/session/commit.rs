@@ -190,6 +190,34 @@ impl InputSession {
                 return KeyResult::committed(text);
             };
             let selected = row.clone();
+            if !self.selection_completes_composition_at(index, &selected) {
+                // 区间外追加自引擎基础列表的局部前缀候选交回普通提交流程，保留剩余音节并复用调频、上下文与自动造词逻辑。
+                let base_index = self
+                    .mixed_candidates
+                    .iter()
+                    .position(|item| {
+                        item.word == selected.word
+                            && item.pinyin == selected.pinyin
+                            && item.canonical_pinyin == selected.canonical_pinyin
+                            && item.source == selected.source
+                    })
+                    .or_else(|| {
+                        self.mixed_candidates.iter().position(|item| {
+                            item.word == selected.word && item.pinyin == selected.pinyin
+                        })
+                    });
+                self.clear_glide_candidates();
+                self.glide_selection_pending = false;
+                self.glide_lattice = None;
+                if let Some(base_index) = base_index {
+                    return self.commit_plain(base_index);
+                }
+                let copy_sentence = self.personal_context_applies();
+                let cloned = clone_selected_candidate(&selected, copy_sentence);
+                let text = Some(selected.word.to_string());
+                self.last_learning = None;
+                return self.commit_selection(Some(cloned), text, None);
+            }
             let mut text = selected.word.clone();
             let ends_english = text.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
             let contains_english = text.bytes().any(|b| b.is_ascii_alphabetic());

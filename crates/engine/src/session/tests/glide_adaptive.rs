@@ -716,3 +716,128 @@ fn external_glide_fallback_takes_over_builtin_at_most_once_and_preserves_composi
     assert_eq!(bi_fallback.snapshot().editing_text, "xi'an");
     assert_eq!(words(&bi_fallback).first().map(String::as_str), Some("西安"));
 }
+
+#[test]
+fn glide_partial_prefix_selection_keeps_remaining_syllables_and_creates_phrase() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_p(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_p VALUES('pin','p','拼',50000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('yin','y','音',60000),('yin','y','因',40000);\
+         CREATE TABLE tbl_2_p(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_p VALUES('ping''yin','py','评音',30000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session_with(|options| {
+        options.learning = true;
+        options.personal_context = true;
+    });
+
+    // 1. 单笔滑行 `pinyin` 触发次优 `ping'yin` 进入 `glide_candidates`，但词库不含整词「拼音」，尾部追加前缀字「拼」。
+    assert!(session.glide(&kb, &stroke("pinyin", 0.0, &[])).handled);
+    assert!(session.input.glide_candidates.is_some());
+    let list = words(&session);
+    let pin_idx = list
+        .iter()
+        .position(|w| w == "拼")
+        .unwrap_or_else(|| panic!("expected partial prefix 拼 in {list:?}"));
+    assert!(
+        !session.snapshot().candidate_answers_key[pin_idx],
+        "partial prefix candidate 拼 must not claim full coverage of pinyin"
+    );
+
+    // 2. 选中前缀字「拼」：上屏「拼」，剩余 `yin` 保留在组字中并刷新候选，且不触发整笔校准。
+    let first_commit = session.select(pin_idx);
+    assert_eq!(first_commit.commit.as_deref(), Some("拼"));
+    assert!(session.input.has_composition());
+    assert!(session.input.glide_candidates.is_none());
+    assert_eq!(session.snapshot().editing_text, "yin");
+    assert_eq!(session.input.glide_calibrator.total_observations(), 0);
+    let remaining_list = words(&session);
+    assert!(
+        remaining_list.contains(&"音".to_owned()),
+        "expected 音 in remaining candidates: {remaining_list:?}"
+    );
+
+    // 3. 接着选中「音」：结束组字，并完成联词造词（后续再次滑行 `pinyin` 可直接出「拼音」）。
+    let yin_idx = remaining_list
+        .iter()
+        .position(|w| w == "音")
+        .expect("音 in remaining candidates");
+    let second_commit = session.select(yin_idx);
+    assert_eq!(second_commit.commit.as_deref(), Some("音"));
+    assert!(!session.input.has_composition());
+
+    assert!(session.glide(&kb, &stroke("pinyin", 0.0, &[])).handled);
+    assert!(
+        words(&session).contains(&"拼音".to_owned()),
+        "expected learned phrase 拼音 in {:?}",
+        words(&session)
+    );
+}
+
+#[test]
+fn glide_partial_prefix_finish_commits_remaining_syllables_without_looping() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_p(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_p VALUES('pin','p','拼',50000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('yin','y','音',60000);\
+         CREATE TABLE tbl_2_p(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_p VALUES('ping''yin','py','评音',30000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session();
+
+    assert!(session.glide(&kb, &stroke("pinyin", 0.0, &[])).handled);
+    assert!(session.input.glide_candidates.is_some());
+    let pin_idx = words(&session)
+        .iter()
+        .position(|w| w == "拼")
+        .expect("partial prefix 拼");
+
+    // 选中前缀索引触发 finish：应先提交「拼」，再继续把剩余 `yin` 上屏为「音」，不死循环也不丢字。
+    let finished = session.finish(pin_idx);
+    assert!(finished.handled);
+    assert_eq!(finished.commit.as_deref(), Some("拼音"));
+    assert!(!session.input.has_composition());
+}
+
+#[test]
+fn glide_short_secondary_complete_reading_finishes_composition_without_leaving_tail() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_p(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_p VALUES('ping','p','平',50000),('pin','p','拼',45000);",
+    );
+    let kb = keyboard();
+    let mut session = fixture.session();
+
+    // 主读音为 `ping`（「平」），次优完整读音为 `pin`（「拼」），落在 `glide_complete_range` 内。
+    assert!(
+        session
+            .glide_with_readings_and_scores(
+                &kb,
+                &stroke("ping", 0.0, &[]),
+                &["ping".to_owned(), "pin".to_owned()],
+                &[0.0, -0.5],
+            )
+            .handled
+    );
+    assert!(session.input.glide_candidates.is_some());
+    let list = words(&session);
+    let pin_idx = list
+        .iter()
+        .position(|w| w == "拼")
+        .unwrap_or_else(|| panic!("expected secondary complete candidate 拼 in {list:?}"));
+    assert!(
+        session.snapshot().candidate_answers_key[pin_idx],
+        "secondary complete candidate 拼 must answer the whole stroke"
+    );
+
+    let committed = session.select(pin_idx);
+    assert_eq!(committed.commit.as_deref(), Some("拼"));
+    assert!(
+        !session.input.has_composition(),
+        "selecting secondary complete reading pin must not leave trailing 'g' in preedit"
+    );
+}

@@ -120,7 +120,7 @@ impl InputSession {
                 return;
             }
         }
-        self.glide_candidates = None;
+        self.clear_glide_candidates();
         self.multilingual_conversion = None;
         if self.update_literal_candidates() {
             return;

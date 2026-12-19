@@ -426,7 +426,7 @@ impl InputSession {
             .glide_lattice
             .as_deref()
             .is_some_and(GlideStrokeLattice::has_any_stroke);
-        self.glide_candidates = None;
+        self.clear_glide_candidates();
         self.glide_selection_pending = false;
         if remaining.is_empty() {
             self.reset_composition();
@@ -451,6 +451,7 @@ impl InputSession {
                                 merged.push(item.row.clone());
                             }
                         }
+                        let complete_count = merged.len();
                         for row in &base_candidates {
                             if !merged.iter().any(|w| w.word == row.word) {
                                 merged.push(row.clone());
@@ -458,7 +459,7 @@ impl InputSession {
                         }
                         let _ = best_path;
                         let key = self.raw_with_cases().to_owned();
-                        self.glide_candidates = Some((key, merged));
+                        self.set_glide_candidates(key, merged, 0..complete_count);
                     }
                 }
             }
@@ -1500,7 +1501,7 @@ impl InputSession {
                             prev.chosen_spelling = new_prev_sp;
                         }
                         let rewritten_prefix = lattice.joined_raw();
-                        self.glide_candidates = None;
+                        self.clear_glide_candidates();
                         let _ = self.replace_editing_text(&rewritten_prefix, rewritten_prefix.len());
                         effective_prefix = Some(rewritten_prefix);
                     }
@@ -1566,7 +1567,8 @@ impl InputSession {
                 rows.push(candidate.clone());
             }
         }
-        self.glide_candidates = Some((spelling, rows));
+        let complete_count = rows.len();
+        self.set_glide_candidates(spelling, rows, 0..complete_count);
         self.glide_selection_pending = true;
         result
     }
@@ -2559,6 +2561,7 @@ impl InputSession {
                 single_stroke_rerank
             };
             if let Some(reranked) = final_rerank {
+                let complete_count = reranked.candidates.len();
                 let mut merged = reranked.candidates;
                 for row in &base_candidates {
                     if !merged.iter().any(|existing| existing.word == row.word) {
@@ -2572,7 +2575,7 @@ impl InputSession {
                     .any(|(a, b)| a.word != b.word);
                 if reranked.has_secondary_candidates || reordered_head {
                     // 纯中文滑行保留常规标点顶字与失焦上屏语义，不设置仅限中英混滑使用的 `glide_selection_pending`。
-                    self.glide_candidates = Some((best.letters, merged));
+                    self.set_glide_candidates(best.letters, merged, 0..complete_count);
                 }
             }
         } else if had_composition && result.handled {
@@ -2586,17 +2589,19 @@ impl InputSession {
                         merged.push(item.row);
                     }
                 }
+                let complete_count = merged.len();
                 for row in &base_candidates {
                     if !merged.iter().any(|existing| existing.word == row.word) {
                         merged.push(row.clone());
                     }
                 }
-                self.glide_candidates = Some((combined_best, merged));
+                self.set_glide_candidates(combined_best, merged, 0..complete_count);
             } else if let Some(prefix_raw) = prefix_before_glide.filter(|p| !p.is_empty()) {
                 // 双拼或点按+滑行混合续滑：将代价接近的次优读音拼上原前缀后的高频整词前置到 1..2 位，减少续滑微偏时的整段重打。
                 let combined_best = self.raw_with_cases().to_owned();
                 let mut merged = self.candidates().to_vec();
-                let mut insert_at = merged.len().min(1);
+                let insert_start = merged.len().min(1);
+                let mut insert_at = insert_start;
                 let mut added_secondary = false;
                 for alt in ranked_iter
                     .filter(|alt| alt.letters != best.letters && alt.cost <= best.cost + 3.5)
@@ -2624,7 +2629,7 @@ impl InputSession {
                     }
                 }
                 if added_secondary {
-                    self.glide_candidates = Some((combined_best, merged));
+                    self.set_glide_candidates(combined_best, merged, insert_start..insert_at);
                 }
             }
         }

@@ -52,7 +52,12 @@ impl InputSession {
                 row.source = CandidateSource::Generated;
             }
         }
-        self.glide_candidates = (!rows.is_empty()).then_some((combined, rows));
+        if rows.is_empty() {
+            self.clear_glide_candidates();
+        } else {
+            let complete_count = rows.len();
+            self.set_glide_candidates(combined, rows, 0..complete_count);
+        }
         self.glide_selection_pending = true;
         result
     }

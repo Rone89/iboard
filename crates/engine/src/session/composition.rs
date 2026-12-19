@@ -328,6 +328,31 @@ impl InputSession {
         self.selection_completes_request(self.engine.request(), selected)
     }
 
+    /// 带候选下标的整段覆盖判定：`glide_candidates` 中属于整笔假设区间的条目直接视为完整；
+    /// 区间外追加自引擎基础列表的纯中文词条，按当前请求核对是否消费完全部拼写。
+    pub(super) fn selection_completes_composition_at(
+        &self,
+        index: usize,
+        selected: &WordItem,
+    ) -> bool {
+        if self.glide_candidates.is_some() {
+            if self.glide_selection_pending || self.glide_complete_range.contains(&index) {
+                return true;
+            }
+            let has_pinyin_reading = selected.source.is_dictionary()
+                || (selected.source.is_generated_or_fallback()
+                    && !selected.canonical_pinyin.is_empty());
+            if !has_pinyin_reading
+                || selected.source == CandidateSource::EnglishDictionary
+                || selected.word.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                return true;
+            }
+            return self.selection_completes_request(self.engine.request(), selected);
+        }
+        self.selection_completes_composition(selected)
+    }
+
     /// 全拼或双拼的这一行是否用完了 `request` 的全部拼写。光标后编辑拿光标前那段的临时请求问同一个问题，所以请求由调用方给。
     pub(super) fn selection_completes_request(
         &self,
