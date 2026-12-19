@@ -34,3 +34,4 @@ Status: implemented
 - **成本**：采样开启时每笔 `render()` 多十几次 `CACurrentMediaTime()` 读数与固定槽位累加，Mac 上计时开与关的 `render_ms` 差异在噪声内；引擎三段只在异步路径多两个时间点与两次 `getrusage`。采样关闭时全部路径只多布尔读。
 - **旧基准数据作废范围**：2026-12-19 之前三键盘共存轮的九键行（`run-1..3`、`extra-2..4`、`lldb-1..12` 中的九键）不可作为九键口径使用；26 键行与崩溃现场仍可查。
 - **遗留**：基准在无调试器下 19 轮出过 1 次收尾崩溃（Auto Layout 引擎 `_engineVar_rawRemove` 断言；lldb 附着下 12 轮零复现，未抓到栈），与 [iOS 键盘重排内存笔记](../bug-fix/2026-11-02-ios-keyboard-reranker-memory.md) 记录的是同一类销毁路径断言，崩溃发生在数据落盘之后，本项不处理。26 键在 Mac 上有约 6–8 ms 的队列/跳回开销而九键没有，原因未知，采真机数据时一并核对。
+- **真机采样包的签装流程**（2026-12-19 装机时踩过）：`ios-18pm-install` 脚本的重签只给主程序带 entitlements，framework 和 `.appex` 是裸签——装出来的键盘扩展没有 App Group 权限，组偏好、词典共享与采样落盘全部静默失效（键盘能弹出、点按照常，极易误判成「滑行坏了」）。正确做法：`codesign -f` 逐层重签（`.appex` 与主程序都带描述文件权限并加 `--generate-entitlement-der`），然后用 `xcrun devicectl device install app` 直接安装，不要再过一遍脚本的重签。滑行开关在采样包里应依赖包内置的 `MSIMEValidationEnableGlide=true`（读 Info.plist，不受进程偏好域冲刷影响），不要依赖写 App Group 偏好——运行中的进程会把外部改写的键冲掉。
