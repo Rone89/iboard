@@ -1922,6 +1922,9 @@ pub enum GlideRankSource {
 }
 
 /// 全拼滑行词典重排的附加选项（连滑前文音节、模糊音开关、个人滑行词频加分回调、假设来源与自适应语言权重）。
+/// 统计切分中共线高速过键非首音节数的回调类型。
+pub type CollinearFastPassOnsetsFn<'a> = &'a dyn Fn(&[&str]) -> usize;
+
 pub struct GlideRankOptions<'a> {
     pub prefix_syllables: Option<&'a str>,
     pub fuzzy: crate::types::FuzzyPinyinOptions,
@@ -1932,7 +1935,7 @@ pub struct GlideRankOptions<'a> {
     /// 单条读音至多展开的音节切分数量（`0` 表示默认 `8`；实时预览可用 `4` 降低 SQLite 查键数）。
     pub max_splits: usize,
     /// 可选回调：统计某切分中高速直线掠过的共线非首音节数，用于撤销对应数量的 `WORD_SYLLABLE_BONUS`。
-    pub collinear_fast_pass_onsets: Option<&'a dyn Fn(&[&str]) -> usize>,
+    pub collinear_fast_pass_onsets: Option<CollinearFastPassOnsetsFn<'a>>,
 }
 
 impl Default for GlideRankOptions<'_> {

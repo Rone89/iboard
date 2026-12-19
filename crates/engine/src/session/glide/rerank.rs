@@ -202,9 +202,7 @@ where
                 if let Some(ln_w) = row_ln_opt {
                     let char_diff = (row.word.chars().count().max(1) as f32 - primary_chars).max(0.0);
                     let expected_ln = (primary_anchor_ln - 1.2 * char_diff).max(0.0);
-                    (expected_ln - ln_w - SECONDARY_CROSS_FREQ_DEADZONE)
-                        .max(0.0)
-                        .min(6.0)
+                    (expected_ln - ln_w - SECONDARY_CROSS_FREQ_DEADZONE).clamp(0.0, 6.0)
                 } else {
                     0.0
                 }
@@ -222,7 +220,7 @@ where
                 (cross_freq_deficit, pen)
             } else if let Some(ln_w) = row_ln_opt {
                 (
-                    (reading_anchor_ln - ln_w).max(0.0).min(6.0).max(cross_freq_deficit),
+                    (reading_anchor_ln - ln_w).clamp(0.0, 6.0).max(cross_freq_deficit),
                     0.0,
                 )
             } else {
