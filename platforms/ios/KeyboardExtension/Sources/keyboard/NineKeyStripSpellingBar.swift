@@ -452,6 +452,14 @@ final class NineKeyStripSpellingBar: UIView {
     let animatedCapsule: Bool
     let selectedStyle: SelectedVisualStyle?
     let regularTextColor: UIColor?
+
+    /// 比较决定按钮外观的四个字段，仅供增量更新判断能否复用原 configuration。
+    func matchesAppearance(of other: AppliedButtonState) -> Bool {
+      isSelected == other.isSelected
+        && animatedCapsule == other.animatedCapsule
+        && selectedStyle == other.selectedStyle
+        && regularTextColor == other.regularTextColor
+    }
   }
 
   private let itemIdentifierPrefix: String
@@ -911,10 +919,15 @@ final class NineKeyStripSpellingBar: UIView {
     if readingPrefixLabel.isHidden == visible { readingPrefixLabel.isHidden = !visible }
     let showDivider = visible && hasItems
     if readingPrefixDivider.isHidden == showDivider { readingPrefixDivider.isHidden = !showDivider }
-    scrollLeadingToEdgeConstraint?.isActive = !visible
-    scrollLeadingAfterPrefixConstraint?.isActive = visible
-    prefixMaxWidthWithItemsConstraint?.isActive = visible && hasItems
-    prefixMaxWidthFullConstraint?.isActive = visible && !hasItems
+    func setActive(_ constraint: NSLayoutConstraint?, _ active: Bool) {
+      if let constraint, constraint.isActive != active {
+        constraint.isActive = active
+      }
+    }
+    setActive(scrollLeadingToEdgeConstraint, !visible)
+    setActive(scrollLeadingAfterPrefixConstraint, visible)
+    setActive(prefixMaxWidthWithItemsConstraint, visible && hasItems)
+    setActive(prefixMaxWidthFullConstraint, visible && !hasItems)
   }
 
   /// 26 键输入 / 滑行实时预览态：在候选词上方行里直接展示当前未确认拼音串（不拦截触摸），空态自动折叠归零。
@@ -1135,7 +1148,27 @@ final class NineKeyStripSpellingBar: UIView {
           selectedStyle: isSelected ? style : nil,
           regularTextColor: isSelected ? nil : regularTextColor
         )
-        if appliedButtonStates[index] == targetState {
+        let previousState = appliedButtonStates[index]
+        if previousState == targetState {
+          continue
+        }
+        if let previous = appliedButtonStates[index],
+           previous.matchesAppearance(of: targetState),
+           var config = button.configuration {
+          // 外观未变，仅标题、原始串或引擎下标变化：复用原 configuration，避免逐钮重建字体与背景。
+          appliedButtonStates[index] = targetState
+          if previous.title != targetState.title {
+            config.title = item.title
+            button.configuration = config
+            button.accessibilityIdentifier = "\(itemIdentifierPrefix)\(item.title)"
+            anyButtonOrVisibilityChanged = true
+          }
+          if previous.raw != targetState.raw {
+            button.accessibilityLabel = KeyboardNineKeyPanelColumns.spellingAccessibilityLabel(item.raw)
+          }
+          if previous.engineIndex != targetState.engineIndex {
+            button.tag = item.engineIndex
+          }
           continue
         }
         appliedButtonStates[index] = targetState

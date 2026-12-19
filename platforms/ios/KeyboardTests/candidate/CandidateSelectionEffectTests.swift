@@ -1346,6 +1346,86 @@ final class CandidateSelectionEffectTests: XCTestCase {
     XCTAssertTrue(firstButtons[1].isSelected)
   }
 
+  /// 验证仅标题、原始串或引擎下标变化时复用已建按钮与配置，仍同步触发的引擎下标、无障碍信息和选中后预览返回状态。
+  func testNineKeyStripSpellingBarReusesConfigurationAcrossTitleOnlyAndIndexOnlyUpdates() throws {
+    let bar = NineKeyStripSpellingBar(
+      accessibilityIdentifier: "testTopSpellingBar",
+      itemIdentifierPrefix: "testSpelling_",
+      showsSeparators: true
+    )
+    bar.frame = CGRect(x: 0, y: 0, width: 390, height: 26)
+    let skin = KeyboardTheme.current
+    var selectedEngineIndices: [Int] = []
+    bar.onSelect = { selectedEngineIndices.append($0) }
+
+    let initial = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "ni", raw: "ni", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mi", raw: "mi", engineIndex: 1),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mh", raw: "mh", engineIndex: 2),
+    ]
+    bar.update(items: initial, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    let buttons = descendants(bar.scrollView).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    XCTAssertEqual(buttons.map { $0.configuration?.title }, ["ni", "mi", "mh"])
+    XCTAssertEqual(buttons.map(\.tag), [0, 1, 2])
+    XCTAssertEqual(buttons[0].accessibilityTraits, [.button, .selected])
+
+    // 连续只改标题时按钮实例与配置复用，标题、无障碍标识同步更新。
+    let renamed = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "nu", raw: "ni", engineIndex: 0),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mu", raw: "mi", engineIndex: 1),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mh", raw: "mh", engineIndex: 2),
+    ]
+    bar.update(items: renamed, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    let renamedButtons = descendants(bar.scrollView).compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+    XCTAssertEqual(renamedButtons.count, buttons.count)
+    for (lhs, rhs) in zip(buttons, renamedButtons) {
+      XCTAssertTrue(lhs === rhs)
+    }
+    XCTAssertEqual(renamedButtons.map { $0.configuration?.title }, ["nu", "mu", "mh"])
+    XCTAssertEqual(renamedButtons.map(\.accessibilityIdentifier), ["testSpelling_nu", "testSpelling_mu", "testSpelling_mh"])
+
+    // 同标题只换原始串与引擎下标时，配置可复用但 tag、无障碍标签与点击回调必须指向新引擎下标。
+    let reindexed = [
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "nu", raw: "nv", engineIndex: 4),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mu", raw: "mv", engineIndex: 5),
+      NineKeySpellingCyclePolicy.DisplayedItem(title: "mh", raw: "mw", engineIndex: 6),
+    ]
+    bar.update(items: reindexed, selectedIndex: 0, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    XCTAssertEqual(renamedButtons.map { $0.configuration?.title }, ["nu", "mu", "mh"])
+    XCTAssertEqual(renamedButtons.map(\.tag), [4, 5, 6])
+    XCTAssertEqual(
+      renamedButtons.map(\.accessibilityLabel),
+      reindexed.map { KeyboardNineKeyPanelColumns.spellingAccessibilityLabel($0.raw) }
+    )
+    XCTAssertEqual(renamedButtons[0].accessibilityTraits, [.button, .selected])
+    XCTAssertEqual(renamedButtons[1].accessibilityTraits, [.button])
+    selectedEngineIndices.removeAll()
+    renamedButtons[0].sendActions(for: .primaryActionTriggered)
+    renamedButtons[1].sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selectedEngineIndices, [4, 5])
+
+    // 切换选中项走完整视觉更新路径，旧选中取消、新选中高亮。
+    bar.update(items: reindexed, selectedIndex: 1, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    XCTAssertEqual(bar.appliedSelectedIndex, 1)
+    XCTAssertFalse(renamedButtons[0].isSelected)
+    XCTAssertTrue(renamedButtons[1].isSelected)
+    XCTAssertEqual(renamedButtons[0].accessibilityTraits, [.button])
+    XCTAssertEqual(renamedButtons[1].accessibilityTraits, [.button, .selected])
+
+    // 切入实时预览后返回，缓存失效并恢复选中状态与正确引擎下标。
+    bar.showPreviewReading("ni'hao", skin: skin, palette: nil)
+    bar.update(items: reindexed, selectedIndex: 1, readingPrefix: nil, skin: skin, palette: nil, canvasLoaded: false)
+    XCTAssertFalse(bar.scrollView.isHidden)
+    XCTAssertEqual(bar.appliedSelectedIndex, 1)
+    XCTAssertEqual(renamedButtons.map(\.tag), [4, 5, 6])
+    XCTAssertEqual(renamedButtons.map { $0.configuration?.title }, ["nu", "mu", "mh"])
+    XCTAssertTrue(renamedButtons[1].isSelected)
+    XCTAssertEqual(renamedButtons[1].accessibilityTraits, [.button, .selected])
+    selectedEngineIndices.removeAll()
+    renamedButtons[1].sendActions(for: .primaryActionTriggered)
+    XCTAssertEqual(selectedEngineIndices, [5])
+  }
+
   /// 验证原生九键 `updateState` 在连续组字态下缓存按键状态，空态/数字模式往返后仍正确同步 `key1` 与「重输」键面，
   /// 且原生九键渲染时跳过隐藏的经典侧栏拼音按钮构建、候选条词块顺序收敛正常。
   func testIOSNativeNineKeyRenderHotPathSkipsClassicSideRailAndCachesKeyState() throws {
