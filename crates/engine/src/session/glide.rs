@@ -1358,6 +1358,9 @@ impl InputSession {
                     source: GlideRankSource::Geometric,
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                     max_splits: 0,
+                    collinear_fast_pass_onsets: Some(&|syls| {
+                        matcher.collinear_fast_pass_onset_count(syls)
+                    }),
                 };
                 rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2005,6 +2008,7 @@ impl InputSession {
                     },
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                     max_splits: 4,
+                    collinear_fast_pass_onsets: None,
                 };
                 let ranked = rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                     engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2050,6 +2054,9 @@ impl InputSession {
                     source: GlideRankSource::Geometric,
                     lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                     max_splits: 4,
+                    collinear_fast_pass_onsets: Some(&|syls| {
+                        matcher.collinear_fast_pass_onset_count(syls)
+                    }),
                 };
                 let d_t0 = profile_on.then(std::time::Instant::now);
                 let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
@@ -2256,6 +2263,7 @@ impl InputSession {
                         },
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                         max_splits: 0,
+                        collinear_fast_pass_onsets: None,
                     };
                     rank_by_dictionary_with_options(external_hyps, &opts, |keys| {
                         let weights = engine
@@ -2298,6 +2306,9 @@ impl InputSession {
                         source: GlideRankSource::Geometric,
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                         max_splits: 0,
+                        collinear_fast_pass_onsets: Some(&|syls| {
+                            matcher.collinear_fast_pass_onset_count(syls)
+                        }),
                     };
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
                         engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
@@ -2338,6 +2349,9 @@ impl InputSession {
                         source: GlideRankSource::Geometric,
                         lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
                         max_splits: 0,
+                        collinear_fast_pass_onsets: Some(&|syls| {
+                            matcher.collinear_fast_pass_onset_count(syls)
+                        }),
                     };
                     let d_t0 = profile_on.then(std::time::Instant::now);
                     let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {

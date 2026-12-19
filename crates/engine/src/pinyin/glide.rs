@@ -1931,6 +1931,8 @@ pub struct GlideRankOptions<'a> {
     pub lm_scale: f32,
     /// 单条读音至多展开的音节切分数量（`0` 表示默认 `8`；实时预览可用 `4` 降低 SQLite 查键数）。
     pub max_splits: usize,
+    /// 可选回调：统计某切分中高速直线掠过的共线非首音节数，用于撤销对应数量的 `WORD_SYLLABLE_BONUS`。
+    pub collinear_fast_pass_onsets: Option<&'a dyn Fn(&[&str]) -> usize>,
 }
 
 impl Default for GlideRankOptions<'_> {
@@ -1942,6 +1944,7 @@ impl Default for GlideRankOptions<'_> {
             source: GlideRankSource::Geometric,
             lm_scale: 1.0,
             max_splits: 0,
+            collinear_fast_pass_onsets: None,
         }
     }
 }
@@ -2156,7 +2159,16 @@ pub fn rank_by_dictionary_with_options(
                     }
                 }
                 if let Some(ln_w) = lookup_ln_weight(&range.key) {
-                    let score = ln_w + syllable_bonus * (k - 1) as f32;
+                    let skipped = if k >= 2 {
+                        options
+                            .collinear_fast_pass_onsets
+                            .map_or(0, |f| f(split))
+                            .min(k - 1)
+                    } else {
+                        0
+                    };
+                    let score = ln_w + syllable_bonus * (k - 1 - skipped) as f32
+                        - 0.50 * skipped as f32;
                     best_word = Some(best_word.map_or(score, |b| b.max(score)));
                     // 1–2 音节整词直接结束；3 音节以上低权整词（如「明天见」「晚上好」「谷歌邮箱」）仍继续评估组合 DP，
                     // 防止由高频子词构成的真整词反而输给未收录的拼词（如「明天年」「完善好」「谷歌偶像」）。

@@ -136,6 +136,18 @@ where
         .map(|b| b.reading_cost)
         .fold(f32::INFINITY, f32::min);
     let primary_reading = non_empty[0].reading.as_str();
+    let primary_anchor_ln = non_empty[0]
+        .rows
+        .iter()
+        .take(PRIMARY_POOL_DEPTH)
+        .filter_map(positive_dict_ln_weight)
+        .fold(0.0f32, f32::max)
+        .min(13.5);
+    let primary_chars = non_empty[0]
+        .rows
+        .first()
+        .map_or(1, |r| r.word.chars().count().max(1)) as f32;
+    const SECONDARY_CROSS_FREQ_DEADZONE: f32 = 2.5;
 
     // 1. 收集参与联合重排的唯一中文词列表，单次批量查语境加成。
     let mut unique_words: Vec<&str> = Vec::new();
@@ -177,17 +189,44 @@ where
 
         for (within_rank, row) in batch.rows.iter().take(depth).enumerate() {
             let is_top_or_pinned = within_rank == 0 || row.fixed_position == 1;
-            let (within_freq_drop, lattice_pen) = if is_top_or_pinned {
-                let pen = if positive_dict_ln_weight(row).is_some() {
+            let row_ln_opt = positive_dict_ln_weight(row);
+            // 过滤次选读音中明显生僻的尾部噪音词，防止其污染前排或挤占 12 槽神经 LM 打分池。
+            if batch_idx > 0 && within_rank > 0 && row.fixed_position != 1 {
+                if let Some(ln_w) = row_ln_opt {
+                    if ln_w < 6.0 && reading_anchor_ln - ln_w > 4.0 {
+                        continue;
+                    }
+                }
+            }
+            let cross_freq_deficit = if batch_idx > 0 && row.fixed_position != 1 {
+                if let Some(ln_w) = row_ln_opt {
+                    let char_diff = (row.word.chars().count().max(1) as f32 - primary_chars).max(0.0);
+                    let expected_ln = (primary_anchor_ln - 1.2 * char_diff).max(0.0);
+                    (expected_ln - ln_w - SECONDARY_CROSS_FREQ_DEADZONE)
+                        .max(0.0)
+                        .min(6.0)
+                } else {
                     0.0
+                }
+            } else {
+                0.0
+            };
+            let (within_freq_drop, lattice_pen) = if is_top_or_pinned {
+                let pen = if row_ln_opt.is_some() {
+                    0.0
+                } else if batch_idx > 0 && within_rank == 0 && row.fixed_position != 1 {
+                    profile.lattice_fallback_penalty
                 } else {
                     profile.lattice_fallback_penalty * 0.5
                 };
-                (0.0, pen)
-            } else if let Some(ln_w) = positive_dict_ln_weight(row) {
-                ((reading_anchor_ln - ln_w).max(0.0).min(6.0), 0.0)
+                (cross_freq_deficit, pen)
+            } else if let Some(ln_w) = row_ln_opt {
+                (
+                    (reading_anchor_ln - ln_w).max(0.0).min(6.0).max(cross_freq_deficit),
+                    0.0,
+                )
             } else {
-                (1.5, profile.lattice_fallback_penalty)
+                (1.5f32.max(cross_freq_deficit), profile.lattice_fallback_penalty)
             };
 
             let within_rank_penalty = if is_top_or_pinned {
@@ -504,5 +543,59 @@ mod tests {
         .expect("rerank outcome");
         assert_eq!(outcome.candidates[0].word.as_ref(), "实用");
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn rare_secondary_reading_does_not_outrank_high_freq_primary_homophone() {
+        let batches = vec![
+            ReadingCandidateBatch {
+                reading: "biancheng".into(),
+                reading_cost: 0.0,
+                rows: vec![
+                    dict_row("bian'cheng", "bian'cheng", "变成", 1_135_473),
+                    dict_row("bian'cheng", "bian'cheng", "编程", 374_468),
+                ],
+            },
+            ReadingCandidateBatch {
+                reading: "birancheng".into(),
+                reading_cost: 0.25,
+                rows: vec![dict_row("bi'ran'cheng", "bi'ran'cheng", "必然呈", 26)],
+            },
+            ReadingCandidateBatch {
+                reading: "buwancheng".into(),
+                reading_cost: 0.30,
+                rows: vec![dict_row("bu'wan'cheng", "bu'wan'cheng", "不完成", 1_996)],
+            },
+            ReadingCandidateBatch {
+                reading: "bianzheng".into(),
+                reading_cost: 0.35,
+                rows: vec![
+                    dict_row("bian'zheng", "bian'zheng", "辩证", 35_328),
+                    dict_row("bian'zheng", "bian'zheng", "辨证", 99),
+                    dict_row("bian'zheng", "bian'zheng", "辨正", 5),
+                ],
+            },
+        ];
+        let outcome = rerank_cross_pinyin_candidates(
+            &batches,
+            RerankProfile::GEOMETRIC,
+            |words| vec![0.0; words.len()],
+        )
+        .expect("rerank outcome");
+        let pos = |w: &str| outcome.candidates.iter().position(|c| c.word.as_ref() == w);
+        let bc_pos = pos("编程").expect("编程 必须在候选列表中");
+        assert_eq!(outcome.candidates[0].word.as_ref(), "变成");
+        assert!(
+            pos("必然呈").is_none_or(|p| bc_pos < p),
+            "编程({bc_pos}) 应排在 必然呈 前: {:?}",
+            outcome.candidates.iter().map(|c| c.word.as_ref()).collect::<Vec<_>>()
+        );
+        assert!(
+            pos("不完成").is_none_or(|p| bc_pos < p),
+            "编程({bc_pos}) 应排在 不完成 前: {:?}",
+            outcome.candidates.iter().map(|c| c.word.as_ref()).collect::<Vec<_>>()
+        );
+        assert!(pos("辨证").is_none(), "极低频次选尾部词 辨证 应被过滤");
+        assert!(pos("辨正").is_none(), "极低频次选尾部词 辨正 应被过滤");
     }
 }

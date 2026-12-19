@@ -363,6 +363,12 @@ pub(super) fn resample_polyline(
     (raw, norm, dirs, total_len)
 }
 
+/// 判断 ASCII 字节是否为全拼元音字母（不含 `v`）。
+#[inline]
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
 /// 英文词表与拼音共用同一套轨迹几何；英文的连续重复字母不要求手指重复画一遍。
 /// 预计算起点/终点/可达字母位掩码以及 SHARK2 24 点归一化形状模板，让双语滑行与中文整词直评都能零堆分配完成 O(1) 剪枝与形状+位置双通道计分。
 pub struct GlideMatcher {
@@ -388,6 +394,10 @@ pub struct GlideMatcher {
     /// 26×26 键心欧氏距离查找表，供形状通道与双段组合弧长门控零 `sqrt` 查表。
     pub(super) key_dist: [f32; 26 * 26],
     pause_anchors: Vec<geometry::PauseAnchor>,
+    /// 原始主动停留坐标（不受急转拐角抑制，专供 `da'an` 等折返元音重复判定放宽罚分）。
+    raw_dwell_points: Vec<(f32, f32)>,
+    /// 每个字母在整笔中段被直线高速掠过的最小罚分（无速度特征或存在减速/转弯经过点时为 `0.0`）。
+    key_min_fast_pass: [f32; 26],
 }
 
 impl GlideMatcher {
@@ -534,6 +544,107 @@ impl GlideMatcher {
         let (raw_env_min, raw_env_max) = compute_dtw_envelope(&stroke_raw);
         let (norm_env_min, norm_env_max) = compute_dtw_envelope(&stroke_norm);
         let pause_anchors = geometry::collect_pause_anchors(&samples);
+        let exempt_sq = ENDPOINT_EXEMPT_RADIUS * ENDPOINT_EXEMPT_RADIUS;
+        let raw_dwell_points: Vec<(f32, f32)> = dwell_locations(&points)
+            .into_iter()
+            .filter_map(|(dx, dy)| {
+                let x = dx - shift_x;
+                let y = dy - shift_y;
+                let d_head = (x - start_point.0).powi(2) + (y - start_point.1).powi(2);
+                let d_tail = (x - end_point.0).powi(2) + (y - end_point.1).powi(2);
+                (d_head > exempt_sq && d_tail > exempt_sq).then_some((x, y))
+            })
+            .collect();
+        let mut key_min_fast_pass = [0.0f32; 26];
+        let mut time_rel_speeds = vec![1.0f32; samples.len()];
+        let has_speed_profile = samples.iter().any(|s| (s.rel_speed - 1.0).abs() > 1e-4);
+        if has_speed_profile && samples.len() >= 7 {
+            // 基于原始时间序列做最近弧长投影估算时间加权相对速度，专供共线伪拆音节去加成，不干扰 `slow_valley` 与拐角对齐。
+            let mut raw_v_dt: Vec<(f32, f32)> = Vec::new();
+            for i in 2..points.len().saturating_sub(2) {
+                if let (Some(t0), Some(t1)) = (points[i - 2].time_ms, points[i + 2].time_ms) {
+                    let dt = t1.saturating_sub(t0) as f32;
+                    if dt > 1.0 {
+                        let ds = ((points[i + 2].x - points[i - 2].x).powi(2)
+                            + (points[i + 2].y - points[i - 2].y).powi(2))
+                        .sqrt();
+                        if ds > 1e-4 {
+                            raw_v_dt.push((ds / dt, dt));
+                        }
+                    }
+                }
+            }
+            if raw_v_dt.len() >= 4 {
+                raw_v_dt.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let half_dt = raw_v_dt.iter().map(|&(_, dt)| dt).sum::<f32>() * 0.5;
+                let mut acc_dt = 0.0f32;
+                let mut med_t = raw_v_dt[raw_v_dt.len() - 1].0;
+                for &(v, dt) in &raw_v_dt {
+                    acc_dt += dt;
+                    if acc_dt >= half_dt {
+                        med_t = v;
+                        break;
+                    }
+                }
+                if med_t > 1e-6 {
+                    for (si, s) in samples.iter().enumerate() {
+                        let sx = s.x + shift_x;
+                        let sy = s.y + shift_y;
+                        let mut best_j = 0usize;
+                        let mut best_d2 = f32::INFINITY;
+                        for (j, p) in points.iter().enumerate() {
+                            let d2 = (p.x - sx).powi(2) + (p.y - sy).powi(2);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_j = j;
+                            }
+                        }
+                        if best_j >= 2 && best_j + 2 < points.len() {
+                            if let (Some(t0), Some(t1)) =
+                                (points[best_j - 2].time_ms, points[best_j + 2].time_ms)
+                            {
+                                let dt = t1.saturating_sub(t0) as f32;
+                                if dt > 1.0 {
+                                    let ds = ((points[best_j + 2].x - points[best_j - 2].x).powi(2)
+                                        + (points[best_j + 2].y - points[best_j - 2].y).powi(2))
+                                    .sqrt();
+                                    time_rel_speeds[si] = ((ds / dt) / med_t).clamp(0.1, 4.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (letter, slot) in key_min_fast_pass.iter_mut().enumerate() {
+                let (cx, cy) = centers[letter];
+                let mut closest_d2 = f32::INFINITY;
+                let mut closest_pen = 0.0f32;
+                for (si, s) in samples.iter().enumerate() {
+                    let d_head = (s.x - start_point.0).powi(2) + (s.y - start_point.1).powi(2);
+                    let d_tail = (s.x - end_point.0).powi(2) + (s.y - end_point.1).powi(2);
+                    if d_head <= exempt_sq || d_tail <= exempt_sq {
+                        continue;
+                    }
+                    let d2 = (s.x - cx).powi(2) + (s.y - cy).powi(2);
+                    if d2 < closest_d2 {
+                        closest_d2 = d2;
+                        let rv = time_rel_speeds[si];
+                        closest_pen = if rv > geometry::FAST_PASS_SPEED_RATIO {
+                            let excess = (rv - geometry::FAST_PASS_SPEED_RATIO).min(2.2);
+                            let straightness = (1.0 - s.turn * 2.5).clamp(0.35, 1.0);
+                            excess * 0.85 * straightness
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                *slot = if closest_d2.is_finite() {
+                    closest_pen
+                } else {
+                    0.0
+                };
+            }
+        }
         let mut key_dist = [0.0f32; 26 * 26];
         for a in 0..26 {
             for b in 0..26 {
@@ -566,6 +677,8 @@ impl GlideMatcher {
             end_point,
             key_dist,
             pause_anchors,
+            raw_dwell_points,
+            key_min_fast_pass,
         };
         Some((matcher, reused))
     }
@@ -955,6 +1068,64 @@ impl GlideMatcher {
             .collect()
     }
 
+    /// 统计一组已切分音节中，有多少个非首音节的起始字母处于「高共线且仅高速直线掠过」状态，
+    /// 供词典重排撤销这类伪拆音节的 `WORD_SYLLABLE_BONUS`（不影响单音节自身声母及真减速/拐弯双字词）。
+    pub(crate) fn collinear_fast_pass_onset_count(&self, syllables: &[&str]) -> usize {
+        if syllables.len() < 2 {
+            return 0;
+        }
+        let mut letters = [0usize; MAX_GLIDE_LETTERS];
+        let mut onsets = [false; MAX_GLIDE_LETTERS];
+        let mut len = 0usize;
+        for (syl_idx, &syl) in syllables.iter().enumerate() {
+            for (byte_idx, &b) in syl.as_bytes().iter().enumerate() {
+                if !b.is_ascii_lowercase() || len >= MAX_GLIDE_LETTERS {
+                    continue;
+                }
+                letters[len] = usize::from(b - b'a');
+                if syl_idx > 0 && byte_idx == 0 {
+                    onsets[len] = true;
+                }
+                len += 1;
+            }
+        }
+        if len < 3 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for i in 1..(len - 1) {
+            if !onsets[i] {
+                continue;
+            }
+            let cur = letters[i];
+            if self.key_min_fast_pass[cur] <= 0.0 {
+                continue;
+            }
+            let Some(&prev) = letters[..i].iter().rev().find(|&&l| l != cur) else {
+                continue;
+            };
+            let Some(&next) = letters[(i + 1)..len].iter().find(|&&l| l != cur) else {
+                continue;
+            };
+            let (px, py) = self.centers[prev];
+            let (cx, cy) = self.centers[cur];
+            let (nx, ny) = self.centers[next];
+            let ax = cx - px;
+            let ay = cy - py;
+            let bx = nx - cx;
+            let by = ny - cy;
+            let al = (ax * ax + ay * ay).sqrt();
+            let bl = (bx * bx + by * by).sqrt();
+            if al > 1e-4 && bl > 1e-4 {
+                let cos = (ax * bx + ay * by) / (al * bl);
+                if cos >= 0.72 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     /// 供中文整词直评与英文 SHARK2 双通道查询的起手字母（允许首点微偏到邻键）。
     pub fn lexicon_starting_letters(&self) -> Vec<u8> {
         (0..26u8)
@@ -979,6 +1150,39 @@ impl GlideMatcher {
     /// 带无损分支定界上界 `max_cost` 的中文词典整词双通道计分：
     /// 若已知可容许下界（基础偏置 + 首尾端点对齐 + 弧长差 + 停顿锚点 + 字母步长）已不低于 `max_cost`，
     /// 直接跳过 SHARK2 模板重采样与带状 DTW，与无界版本数学等价。
+    /// 计算中文拼音词的连续重复字母代价：
+    /// - 音节边界同辅音（如 `dian'nao`、`jin'nian`）维持 `BOUNDARY_CONSONANT_REPEAT_COST`（`0.30`）；
+    /// - 元音重复（如 `da'an` 的 `aa`）若有就近停顿/减速锚点收 `LETTER_COST`（`0.55`），否则与束搜索对齐收 `LETTER_COST + REPEAT_COST`（`1.40`）。
+    fn chinese_repeat_cost(&self, word: &str) -> f32 {
+        const VOWEL_PAUSE_RADIUS_SQ: f32 = 0.75 * 0.75;
+        let bytes = word.as_bytes();
+        let mut cost = 0.0f32;
+        let mut prev_b = 0u8;
+        for (i, &b) in bytes.iter().enumerate() {
+            if i > 0 && b == prev_b {
+                if !is_ascii_vowel(b) {
+                    cost += BOUNDARY_CONSONANT_REPEAT_COST;
+                } else if let Some(idx) = b.checked_sub(b'a').filter(|&idx| idx < 26) {
+                    let (cx, cy) = self.centers[usize::from(idx)];
+                    let has_pause = self.pause_anchors.iter().any(|a| {
+                        (a.x - cx).powi(2) + (a.y - cy).powi(2) <= VOWEL_PAUSE_RADIUS_SQ
+                    }) || self.raw_dwell_points.iter().any(|&(dx, dy)| {
+                        (dx - cx).powi(2) + (dy - cy).powi(2) <= VOWEL_PAUSE_RADIUS_SQ
+                    });
+                    cost += if has_pause {
+                        LETTER_COST
+                    } else {
+                        LETTER_COST + REPEAT_COST
+                    };
+                } else {
+                    cost += LETTER_COST + REPEAT_COST;
+                }
+            }
+            prev_b = b;
+        }
+        cost
+    }
+
     pub(crate) fn score_pinyin_dual_bounded(
         &self,
         word: &str,
@@ -987,18 +1191,15 @@ impl GlideMatcher {
     ) -> Option<f32> {
         let bytes = word.as_bytes();
         let mut unique_len = 0usize;
-        let mut repeats = 0usize;
         let mut prev_b = 0u8;
         for (i, &b) in bytes.iter().enumerate() {
             if i == 0 || b != prev_b {
                 unique_len += 1;
                 prev_b = b;
-            } else {
-                repeats += 1;
             }
         }
-        let repeat_cost = repeats as f32 * BOUNDARY_CONSONANT_REPEAT_COST;
-        let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE;
+        let repeat_cost = self.chinese_repeat_cost(word);
+        let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE + repeat_cost;
         // 短词（`unique_len < 5`）无界逻辑会在 `t < unique_len * 1.45` 时直接返回 `Some(t)` 不跑形状通道；
         // 仅当 `max_cost` 低于 `shape_floor`、或已达 `unique_len * 1.45`、或长词（>= 5）时才允许位置 DP 提前超界返回 `AboveBound`。
         let allow_early_prune =
@@ -1193,7 +1394,7 @@ impl GlideMatcher {
         precomputed_segs: Option<(&[f32], f32)>,
         endpoint_cost: f32,
         unique_len: usize,
-        repeats: usize,
+        repeat_cost: f32,
         extra_bias: f32,
         max_cost: f32,
     ) -> Option<f32> {
@@ -1231,7 +1432,7 @@ impl GlideMatcher {
             + endpoint_cost
             + arc_penalty
             + unique_len as f32 * SHAPE_LETTER_SCALE
-            + repeats as f32 * BOUNDARY_CONSONANT_REPEAT_COST;
+            + repeat_cost;
         if base_lb >= max_cost {
             return None;
         }
@@ -1350,10 +1551,10 @@ impl GlideMatcher {
             return None;
         }
         let mut coords = [(0.0f32, 0.0f32); MAX_GLIDE_LETTERS];
+        let mut letter_indices = [0usize; MAX_GLIDE_LETTERS];
         let mut sharp_seg_lens = [0.0f32; MAX_GLIDE_LETTERS];
         let mut sharp_arc_len = 0.0f32;
         let mut len = 0usize;
-        let mut repeats = 0usize;
         let mut prev_idx = usize::MAX;
         for &b in bytes {
             if !b.is_ascii_lowercase() {
@@ -1364,9 +1565,6 @@ impl GlideMatcher {
                 return None;
             }
             if idx == prev_idx {
-                if charge_repeats {
-                    repeats += 1;
-                }
                 continue;
             }
             if len > 0 {
@@ -1375,18 +1573,24 @@ impl GlideMatcher {
                 sharp_arc_len += seg_len;
             }
             coords[len] = self.centers[idx];
+            letter_indices[len] = idx;
             len += 1;
             prev_idx = idx;
         }
         if len < 3 {
             return None;
         }
+        let repeat_cost = if charge_repeats {
+            self.chinese_repeat_cost(word)
+        } else {
+            0.0
+        };
         // 在构造停顿锚点罚分前先跑两道 100% 数学无损早退：
         // 1) 基础下界已超 `max_cost`；2) 由 Chaikin 弧长定理 `0.5 * L_sharp <= L_rounded <= L_sharp`，锐角过短或过长超过 2 倍上限时锐/圆两模板必均越界。
         let no_pause_lb = SHAPE_BASE_BIAS
             + endpoint_cost
             + len as f32 * SHAPE_LETTER_SCALE
-            + repeats as f32 * BOUNDARY_CONSONANT_REPEAT_COST;
+            + repeat_cost;
         if no_pause_lb >= max_cost {
             return None;
         }
@@ -1402,7 +1606,30 @@ impl GlideMatcher {
         if sharp_ratio < 0.60 || sharp_ratio > 2.0 * max_arc_ratio {
             return None;
         }
-        let pause_penalty = geometry::uncovered_pause_penalty(&self.pause_anchors, &coords[..len]);
+        let mut collinear_fast_pass = 0.0f32;
+        if charge_repeats && len >= 3 {
+            for i in 1..(len - 1) {
+                let pen = self.key_min_fast_pass[letter_indices[i]];
+                if pen <= 0.0 {
+                    continue;
+                }
+                let ax = coords[i].0 - coords[i - 1].0;
+                let ay = coords[i].1 - coords[i - 1].1;
+                let bx = coords[i + 1].0 - coords[i].0;
+                let by = coords[i + 1].1 - coords[i].1;
+                let al = sharp_seg_lens[i - 1];
+                let bl = sharp_seg_lens[i];
+                if al > 1e-4 && bl > 1e-4 {
+                    let cos = (ax * bx + ay * by) / (al * bl);
+                    if cos >= 0.65 {
+                        collinear_fast_pass += pen;
+                    }
+                }
+            }
+        }
+        let pause_penalty =
+            geometry::uncovered_pause_penalty(&self.pause_anchors, &coords[..len])
+                + collinear_fast_pass;
         let min_sharp_lb = no_pause_lb + pause_penalty;
         if min_sharp_lb >= max_cost {
             return None;
@@ -1413,7 +1640,7 @@ impl GlideMatcher {
                 Some((&sharp_seg_lens[..len - 1], sharp_arc_len)),
                 endpoint_cost,
                 len,
-                repeats,
+                repeat_cost,
                 pause_penalty,
                 max_cost,
             )
@@ -1435,7 +1662,7 @@ impl GlideMatcher {
             None,
             endpoint_cost,
             len,
-            repeats,
+            repeat_cost,
             SHAPE_ROUNDED_BIAS + pause_penalty,
             rounded_cap,
         );
