@@ -1277,7 +1277,8 @@ impl Session {
             // 纠错候选按原始按键长度消费；普通候选仍按 `pinyin`，两者都由组字推进判断。
             candidate_answers_key: candidates
                 .iter()
-                .map(|item| {
+                .enumerate()
+                .map(|(index, item)| {
                     // 占位行、网址补全和联系人不交给重排模型；联系人保留本地优先顺序。
                     !matches!(
                         item.source,
@@ -1285,7 +1286,7 @@ impl Session {
                             | CandidateSource::CloudPending
                             | CandidateSource::Contact
                     ) && !input.is_url_completion(item)
-                        && input.selection_completes_composition(item)
+                        && input.selection_completes_composition_at(index, item)
                 })
                 .collect(),
             candidate_contest: Vec::new(),

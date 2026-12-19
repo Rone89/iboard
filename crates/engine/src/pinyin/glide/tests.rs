@@ -1700,6 +1700,7 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
         source: GlideRankSource::Geometric,
         lm_scale: 1.0,
         max_splits: 0,
+        collinear_fast_pass_onsets: None,
     };
     let ranked_fuzzy = rank_by_dictionary_with_options(hyps.clone(), &fuzzy_opts, weights);
     assert_eq!(ranked_fuzzy[0].letters, "zongguo");
@@ -1762,6 +1763,7 @@ fn fuzzy_pinyin_ranking_and_calibrator_word_bonus_work_together() {
             source: GlideRankSource::Geometric,
             lm_scale: 1.0,
             max_splits: 0,
+            collinear_fast_pass_onsets: None,
         },
         equal_weights,
     );
@@ -2223,4 +2225,154 @@ fn strong_corner_cut_rescues_cut_apex_keys_and_ignores_turn_braking_dwell() {
         yl_cost < 8.0,
         "youle ({yl_cost:.2}) 不应再承受弯道伪停顿惩罚"
     );
+}
+
+/// 构造一段带自定义时间步长的多段轨迹（每段按 0.25 键宽近似等距采样），便于验证高速直线过键惩罚。
+fn timed_stroke_segments(segments: &[(&str, f32)], dt_ms: f32) -> Vec<GlidePoint> {
+    let kb = keyboard();
+    let mut points = Vec::new();
+    let mut t = 0.0f32;
+    for &(seg, step_scale) in segments {
+        let letters: Vec<usize> = seg.bytes().map(|b| usize::from(b - b'a')).collect();
+        for pair in letters.windows(2) {
+            let a = kb.centers[pair[0]];
+            let b = kb.centers[pair[1]];
+            let dist = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            let steps = ((dist / (kb.key_width * 0.25)).ceil() as usize).max(2);
+            for s in 0..steps {
+                if !points.is_empty() && s == 0 {
+                    continue;
+                }
+                let u = s as f32 / steps as f32;
+                points.push(GlidePoint {
+                    x: a.0 + (b.0 - a.0) * u,
+                    y: a.1 + (b.1 - a.1) * u,
+                    time_ms: Some(t.round() as u32),
+                });
+                t += dt_ms * step_scale;
+            }
+        }
+    }
+    if let Some(&(last_seg, _)) = segments.last() {
+        let last_ch = *last_seg.as_bytes().last().unwrap();
+        let last_c = kb.centers[usize::from(last_ch - b'a')];
+        points.push(GlidePoint {
+            x: last_c.0,
+            y: last_c.1,
+            time_ms: Some(t.round() as u32),
+        });
+    }
+    points
+}
+
+#[test]
+fn vowel_repeat_daan_costs_more_than_dan_without_pause_but_consonant_repeat_stays_cheap() {
+    let kb = keyboard();
+    // 1. 无停顿 `d→a→n`：元音重复 `daan` 必须明显贵于 `dan`（对齐束搜索 1.40 代价）。
+    let pts_dan = stroke("dan", 0.0, &[]);
+    let m_dan = GlideMatcher::new(&kb, &pts_dan).expect("dan matcher");
+    let dan_cost = m_dan.score_pinyin_dual("dan").expect("dan score");
+    let daan_cost = m_dan.score_pinyin_dual("daan").expect("daan score");
+    assert!(
+        daan_cost >= dan_cost + 1.3,
+        "无停顿 `d→a→n` 下 daan ({daan_cost:.2}) 应显著贵于 dan ({dan_cost:.2})"
+    );
+    let ranked = rank_by_dictionary(
+        vec![
+            GlideHypothesis {
+                letters: "dan".into(),
+                cost: dan_cost,
+            },
+            GlideHypothesis {
+                letters: "daan".into(),
+                cost: daan_cost,
+            },
+        ],
+        |keys| {
+            keys.iter()
+                .filter_map(|k| match k.as_str() {
+                    "dan" => Some((k.clone(), 1_910_960)),
+                    "da'an" => Some((k.clone(), 2_252_344)),
+                    _ => None,
+                })
+                .collect()
+        },
+    );
+    assert_eq!(ranked[0].letters, "dan", "dan 应稳居首位: {ranked:?}");
+
+    // 2. 在 `a` 键刻意停顿后，`daan` 重复罚分应显著下降且仍可解码。
+    let pts_daan_pause = stroke("dan", 0.0, &[1]);
+    let m_pause = GlideMatcher::new(&kb, &pts_daan_pause).expect("daan pause matcher");
+    let daan_pause = m_pause.score_pinyin_dual("daan").expect("daan pause score");
+    let dan_pause = m_pause.score_pinyin_dual("dan").expect("dan pause score");
+    assert!(
+        daan_pause - dan_pause < daan_cost - dan_cost - 0.5,
+        "停顿后的元音重复差值 ({:.2}) 应低于无停顿 ({:.2})",
+        daan_pause - dan_pause,
+        daan_cost - dan_cost
+    );
+
+    // 3. 辅音连字 `diannao` / `jinnian` 仍保持低重复代价无退化。
+    let pts_dn = stroke("diannao", 0.0, &[]);
+    let m_dn = GlideMatcher::new(&kb, &pts_dn).expect("diannao matcher");
+    let dn_cost = m_dn.score_pinyin_dual("diannao").expect("diannao score");
+    let dnao_cost = m_dn.score_pinyin_dual("dianao").expect("dianao score");
+    assert!(
+        dn_cost <= dnao_cost + 0.35,
+        "辅音连字 diannao ({dn_cost:.2}) 不应被误重罚 (dianao={dnao_cost:.2})"
+    );
+}
+
+#[test]
+fn fast_collinear_pass_through_rejects_niyao_nihao_and_pufa() {
+    let kb = keyboard();
+    // `n→i` 慢速停留、`i→a` 高速直线掠过 `y`/`h`、`a→o` 正常速度。
+    let pts_niao = timed_stroke_segments(&[("ni", 2.0), ("ia", 0.45), ("ao", 1.8)], 12.0);
+    let m_niao = GlideMatcher::new(&kb, &pts_niao).expect("niao matcher");
+    let niao_c = m_niao.score_pinyin_dual("niao").expect("niao score");
+    let niyao_c = m_niao.score_pinyin_dual("niyao").expect("niyao score");
+    assert!(
+        niyao_c > niao_c + 1.0,
+        "高速直穿 y 时 niyao ({niyao_c:.2}) 应明显贵于 niao ({niao_c:.2})"
+    );
+    let mut hyps = vec![
+        GlideHypothesis {
+            letters: "niao".into(),
+            cost: niao_c,
+        },
+        GlideHypothesis {
+            letters: "niyao".into(),
+            cost: niyao_c,
+        },
+    ];
+    if let Some(nihao_c) = m_niao.score_pinyin_dual("nihao") {
+        hyps.push(GlideHypothesis {
+            letters: "nihao".into(),
+            cost: nihao_c,
+        });
+    }
+    let opts = GlideRankOptions {
+        collinear_fast_pass_onsets: Some(&|syls| m_niao.collinear_fast_pass_onset_count(syls)),
+        ..Default::default()
+    };
+    let ranked = rank_by_dictionary_with_options(hyps, &opts, |keys| {
+        keys.iter()
+            .filter_map(|k| match k.as_str() {
+                "niao" => Some((k.clone(), 142_270)),
+                "ni'yao" => Some((k.clone(), 953_911)),
+                "ni'hao" => Some((k.clone(), 705_916)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(ranked[0].letters, "niao", "高速直穿下 niao 应胜过 niyao/nihao: {ranked:?}");
+    assert_eq!(m_niao.collinear_fast_pass_onset_count(&["ni", "yao"]), 1);
+
+    // 真实滑 `ni'hao`（在 `h` 处明显减速拐弯）仍应胜过 `niao`。
+    let pts_nihao = timed_stroke_segments(&[("ni", 1.0), ("ih", 1.2), ("ha", 1.6), ("ao", 1.0)], 14.0);
+    let m_nh = GlideMatcher::new(&kb, &pts_nihao).expect("nihao matcher");
+    let nh_c = m_nh.score_pinyin_dual("nihao").expect("nihao score");
+    let niao_on_nh = m_nh.score_pinyin_dual("niao").expect("niao on nihao");
+    assert!(nh_c < niao_on_nh + 1.5, "真滑 nihao ({nh_c:.2}) 不应输给 niao ({niao_on_nh:.2})");
+    assert_eq!(m_nh.collinear_fast_pass_onset_count(&["ni", "hao"]), 0);
 }

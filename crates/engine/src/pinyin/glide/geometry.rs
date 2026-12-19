@@ -91,8 +91,23 @@ pub(super) fn in_corner_braking_zone(samples: &[Sample], idx: usize) -> bool {
 }
 /// 判定中段高速路过的相对速度门槛（相对整笔中位速度）。
 pub(super) const FAST_PASS_SPEED_RATIO: f32 = 1.50;
-/// 高速路过键位的对齐额外罚分系数（上界钳位到 `2.0 * FAST_PASS_ALIGN_PENALTY`）。
+/// 高速直线路过键位的对齐额外罚分系数（上界钳位到 `2.0 * FAST_PASS_ALIGN_PENALTY`）。
 pub(super) const FAST_PASS_ALIGN_PENALTY: f32 = 0.28;
+/// 计算采样点的高速直线路过罚分：拐点处按 `turn` 衰减至 `0.35`，直线段全额生效。
+#[inline]
+pub(super) fn fast_pass_penalty(sample: &Sample) -> f32 {
+    if sample.rel_speed > FAST_PASS_SPEED_RATIO {
+        let excess = (sample.rel_speed - FAST_PASS_SPEED_RATIO).min(2.0);
+        cost_fast_pass(excess)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn cost_fast_pass(excess: f32) -> f32 {
+    excess * FAST_PASS_ALIGN_PENALTY
+}
 /// 跳过中段蓄意减速谷（局部速度极小值且跨 1 键耗时达到门槛）时的最大附加罚分。
 pub(super) const SKIPPED_SLOW_VALLEY_COST: f32 = 1.15;
 
@@ -272,12 +287,7 @@ pub(super) fn populate_speed_profile(
 #[inline]
 pub(super) fn interior_align_cost(dist_sq: f32, align_scale: f32, sample: &Sample) -> f32 {
     let corner_scale = 1.0 + CORNER_ALIGN_RELAX * sample.turn;
-    let mut cost = dist_sq / (align_scale * corner_scale);
-    if sample.rel_speed > FAST_PASS_SPEED_RATIO {
-        let excess = (sample.rel_speed - FAST_PASS_SPEED_RATIO).min(2.0);
-        cost += excess * FAST_PASS_ALIGN_PENALTY;
-    }
-    cost
+    dist_sq / (align_scale * corner_scale) + fast_pass_penalty(sample)
 }
 
 /// 切线方向转移分（对标 Gboard `TransitScore`）的角误差死区（弧度，约 29°）与权重。

@@ -186,7 +186,7 @@ impl InputSession {
         if matches!(
             row.source,
             CandidateSource::AiPending | CandidateSource::CloudPending
-        ) || !self.selection_completes_composition(row)
+        ) || !self.selection_completes_composition_at(row_index, row)
         {
             return None;
         }

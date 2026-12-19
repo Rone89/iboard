@@ -150,6 +150,8 @@ pub(super) struct InputSession {
     pub ranking_candidates: Option<Vec<WordItem>>,
     /// 中英混合滑行的一笔及其完整候选；普通编辑改变拼写或光标后失效。
     pub glide_candidates: Option<(String, Vec<WordItem>)>,
+    /// `glide_candidates` 中属于「整笔/连滑完整读音假设」的索引区间；区间外追加自 `base_candidates` 的前缀候选按引擎请求判定是否结束组字。
+    pub(super) glide_complete_range: std::ops::Range<usize>,
     /// 混合滑行的组字只能明确选词上屏；普通拼写编辑不解除此门禁。
     pub glide_selection_pending: bool,
     /// 只在当前会话保留最近一次滑行选词的语言倾向，不写个人词库。
@@ -299,6 +301,7 @@ impl InputSession {
             personal_reranked: false,
             ranking_candidates: None,
             glide_candidates: None,
+            glide_complete_range: 0..0,
             glide_selection_pending: false,
             glide_prefers_english: None,
             glide_calibrator: crate::pinyin::glide::GlideKeyCalibrator::load(
@@ -1808,9 +1811,24 @@ impl InputSession {
             .then(|| crate::local::date_time::date_time_menu_keyword(item).to_owned())
     }
 
+    pub(super) fn set_glide_candidates(
+        &mut self,
+        spelling: String,
+        rows: Vec<WordItem>,
+        complete_range: std::ops::Range<usize>,
+    ) {
+        self.glide_candidates = Some((spelling, rows));
+        self.glide_complete_range = complete_range;
+    }
+
+    pub(super) fn clear_glide_candidates(&mut self) {
+        self.glide_candidates = None;
+        self.glide_complete_range = 0..0;
+    }
+
     /// Clears caret, phrase progress, pending sequence, local mode, dedicated preedit and caches; returns from temporary Japanese.
     pub fn reset_composition(&mut self) {
-        self.glide_candidates = None;
+        self.clear_glide_candidates();
         self.glide_selection_pending = false;
         self.glide_lattice = None;
         self.date_time_menu_page = None;
