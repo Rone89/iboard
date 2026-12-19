@@ -222,6 +222,10 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["render_phase_strip_layout_ms"] = Self.rounded2(max(0, phases.stripLayoutMs))
       object["render_phase_strip_pill_ms"] = Self.rounded2(max(0, phases.stripPillMs))
       object["render_phase_strip_transition_ms"] = Self.rounded2(max(0, phases.stripTransitionMs))
+      object["render_phase_strip_chrome_snapshot_ms"] = Self.rounded2(max(0, phases.chromeSnapshotMs))
+      object["render_phase_strip_chrome_topbar_ms"] = Self.rounded2(max(0, phases.chromeTopbarMs))
+      object["render_phase_strip_chrome_layout_ms"] = Self.rounded2(max(0, phases.chromeLayoutMs))
+      object["render_phase_strip_chrome_decor_ms"] = Self.rounded2(max(0, phases.chromeDecorMs))
     }
     if let bucket = entry.sampleCountBucket {
       object["sample_count_bucket"] = bucket

@@ -604,6 +604,7 @@ extension KeyboardViewController {
     isRenderingCandidateStrip = true
     defer { isRenderingCandidateStrip = false }
     RenderPhaseTimeline.current?.begin(.stripChrome)
+    RenderPhaseTimeline.current?.begin(.chromeSnapshot)
     let previousStripSnapshot = pendingPreviousStripSnapshot
       ?? candidateTransitionAnimator.captureStripSnapshot(
         buttons: candidateStrip.buttons,
@@ -623,6 +624,7 @@ extension KeyboardViewController {
     stripShowsCandidates = showsCandidates
     compositionContainer?.backgroundColor = currentStripBackground(skin)
     compositionContainer?.canvasVisible = showsCandidates && candidateCanvasActive
+    RenderPhaseTimeline.current?.begin(.chromeTopbar)
     syncTopStripVisibility(previousStripSnapshot: previousStripSnapshot)
     var topRowHeightChanged = false
     var expandVisibilityChanged = false
@@ -665,6 +667,7 @@ extension KeyboardViewController {
         || preChipChromeChanged
         || (compositionContainer.map { $0.bounds.width <= 0 } ?? false)
         || (candidateContent.map { $0.bounds.width <= 0 } ?? false)
+      RenderPhaseTimeline.current?.begin(.chromeLayout)
       if showsCandidates, needsPreChipContainerLayout {
         var laidOutContainer = false
         if let container = compositionContainer {
@@ -687,6 +690,7 @@ extension KeyboardViewController {
       || diagnosticVisibilityChanged
       || preChipChromeChanged
     // 邮箱后缀不分页：二十个全排在候选条上横向滚动，与 Android 一样。
+    RenderPhaseTimeline.current?.begin(.chromeDecor)
     refreshDecorationWords()
     RenderPhaseTimeline.current?.begin(.stripChips)
     let page = showsGlidePreview

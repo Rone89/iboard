@@ -14,11 +14,16 @@ struct RenderPhaseRecord: Equatable {
   let onlineCandidatesMs: Double
   let tailMs: Double
   let otherMs: Double
+  /// chrome 父阶段自身耗时与四个子阶段耗时之和。
   let stripChromeMs: Double
   let stripChipsMs: Double
   let stripLayoutMs: Double
   let stripPillMs: Double
   let stripTransitionMs: Double
+  let chromeSnapshotMs: Double
+  let chromeTopbarMs: Double
+  let chromeDecorMs: Double
+  let chromeLayoutMs: Double
 
   init(
     stateUpdateMs: Double,
@@ -34,7 +39,11 @@ struct RenderPhaseRecord: Equatable {
     stripChipsMs: Double = 0,
     stripLayoutMs: Double = 0,
     stripPillMs: Double = 0,
-    stripTransitionMs: Double = 0
+    stripTransitionMs: Double = 0,
+    chromeSnapshotMs: Double = 0,
+    chromeTopbarMs: Double = 0,
+    chromeDecorMs: Double = 0,
+    chromeLayoutMs: Double = 0
   ) {
     self.stateUpdateMs = stateUpdateMs
     self.candidateMergeMs = candidateMergeMs
@@ -50,6 +59,10 @@ struct RenderPhaseRecord: Equatable {
     self.stripLayoutMs = stripLayoutMs
     self.stripPillMs = stripPillMs
     self.stripTransitionMs = stripTransitionMs
+    self.chromeSnapshotMs = chromeSnapshotMs
+    self.chromeTopbarMs = chromeTopbarMs
+    self.chromeDecorMs = chromeDecorMs
+    self.chromeLayoutMs = chromeLayoutMs
   }
 }
 
@@ -74,12 +87,18 @@ struct RenderPhaseTimeline {
     case stripLayout
     case stripPill
     case stripTransition
+    case chromeSnapshot
+    case chromeTopbar
+    case chromeDecor
+    case chromeLayout
 
     /// 子阶段的父阶段；顶层阶段返回 `nil`。
     var parent: Phase? {
       switch self {
       case .stripChrome, .stripChips, .stripLayout, .stripPill, .stripTransition:
         return .candidateStrip
+      case .chromeSnapshot, .chromeTopbar, .chromeDecor, .chromeLayout:
+        return .stripChrome
       default:
         return nil
       }
@@ -121,6 +140,10 @@ struct RenderPhaseTimeline {
   private var stripLayoutMs: Double = 0
   private var stripPillMs: Double = 0
   private var stripTransitionMs: Double = 0
+  private var chromeSnapshotMs: Double = 0
+  private var chromeTopbarMs: Double = 0
+  private var chromeDecorMs: Double = 0
+  private var chromeLayoutMs: Double = 0
 
   init(isRecording: Bool, clock: (() -> CFTimeInterval)? = nil) {
     self.isRecording = isRecording
@@ -150,7 +173,9 @@ struct RenderPhaseTimeline {
     if activePhase != nil { end() }
     let totalMs = max(0, (Self.now(clock) - startedAt) * 1_000)
     isRecording = false
-    let candidateStripTotalMs = candidateStripMs + stripChromeMs + stripChipsMs
+    let chromeTotalMs = stripChromeMs + chromeSnapshotMs + chromeTopbarMs
+      + chromeDecorMs + chromeLayoutMs
+    let candidateStripTotalMs = candidateStripMs + chromeTotalMs + stripChipsMs
       + stripLayoutMs + stripPillMs + stripTransitionMs
     let measured = stateUpdateMs + candidateMergeMs + candidateStripTotalMs
       + panelAnnotationsMs + spellingStripMs + glossesMs
@@ -165,11 +190,15 @@ struct RenderPhaseTimeline {
       onlineCandidatesMs: onlineCandidatesMs,
       tailMs: tailMs,
       otherMs: max(0, totalMs - measured),
-      stripChromeMs: stripChromeMs,
+      stripChromeMs: chromeTotalMs,
       stripChipsMs: stripChipsMs,
       stripLayoutMs: stripLayoutMs,
       stripPillMs: stripPillMs,
-      stripTransitionMs: stripTransitionMs
+      stripTransitionMs: stripTransitionMs,
+      chromeSnapshotMs: chromeSnapshotMs,
+      chromeTopbarMs: chromeTopbarMs,
+      chromeDecorMs: chromeDecorMs,
+      chromeLayoutMs: chromeLayoutMs
     )
   }
 
@@ -188,6 +217,10 @@ struct RenderPhaseTimeline {
     case .stripLayout: stripLayoutMs += elapsedMs
     case .stripPill: stripPillMs += elapsedMs
     case .stripTransition: stripTransitionMs += elapsedMs
+    case .chromeSnapshot: chromeSnapshotMs += elapsedMs
+    case .chromeTopbar: chromeTopbarMs += elapsedMs
+    case .chromeDecor: chromeDecorMs += elapsedMs
+    case .chromeLayout: chromeLayoutMs += elapsedMs
     }
   }
 

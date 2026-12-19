@@ -75,6 +75,19 @@ STRIP_PHASE_LABELS = {
     "render_phase_strip_pill_ms": "胶囊",
     "render_phase_strip_transition_ms": "过渡",
 }
+# chrome 控件阶段内部的四个子阶段；只用于候选条内部拆解表的细分列，不计入 STRIP_PHASE_KEYS 的子阶段之和。
+CHROME_SUBPHASE_KEYS = [
+    "render_phase_strip_chrome_snapshot_ms",
+    "render_phase_strip_chrome_topbar_ms",
+    "render_phase_strip_chrome_layout_ms",
+    "render_phase_strip_chrome_decor_ms",
+]
+CHROME_SUBPHASE_LABELS = {
+    "render_phase_strip_chrome_snapshot_ms": "控件·快照",
+    "render_phase_strip_chrome_topbar_ms": "控件·顶栏",
+    "render_phase_strip_chrome_layout_ms": "控件·布局",
+    "render_phase_strip_chrome_decor_ms": "控件·装饰",
+}
 # 距上次 9/26 网格切换的笔数按四档归并，0/1/2 单独保留，其余并入 3+。
 GRID_CHANGE_BUCKET_ORDER = ["0", "1", "2", "3+", "未知"]
 ENGINE_PHASE_KEYS = [
@@ -406,6 +419,15 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
             if all(isinstance(it.get(k), (int, float)) for k in STRIP_PHASE_KEYS)
         ]
         render_strip_sum = summarize_ms_list(strip_sums)
+        chrome_subphase_items = [
+            it for it in complete_items if any(isinstance(it.get(k), (int, float)) for k in CHROME_SUBPHASE_KEYS)
+        ]
+        chrome_subphases = {
+            k: summarize_ms_list(
+                [float(it[k]) for it in chrome_subphase_items if isinstance(it.get(k), (int, float))]
+            )
+            for k in CHROME_SUBPHASE_KEYS
+        }
 
         # 引擎三段只在带任一引擎阶段键的新版行里统计；旧行缺少键不按 0 参与分位数。
         engine_phase_items = [
@@ -477,6 +499,8 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
                 "render_strip_phases": strip_phases,
                 "render_strip_samples": len(strip_items),
                 "render_strip_sum": render_strip_sum,
+                "render_chrome_subphases": chrome_subphases,
+                "render_chrome_subphase_samples": len(chrome_subphase_items),
                 "engine_phases": engine_phases,
                 "engine_phase_samples": len(engine_phase_items),
                 "sample_count_buckets": _extra_group(sample_bucket_groups, ["1-8", "9-16", "17-24", "25-32", "33-48", "49-64", "65+"]),
@@ -499,7 +523,7 @@ def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[d
                         "strokes_since_grid_change": it.get("strokes_since_grid_change"),
                         "render_phases": {
                             k: it.get(k)
-                            for k in RENDER_PHASE_KEYS + STRIP_PHASE_KEYS
+                            for k in RENDER_PHASE_KEYS + STRIP_PHASE_KEYS + CHROME_SUBPHASE_KEYS
                             if isinstance(it.get(k), (int, float))
                         },
                         "engine_phases": {
@@ -716,20 +740,31 @@ def render_markdown(
     lines.extend(
         [
             "",
-            "### 2.1.1 候选条内部拆解（`candidateStrip` 的五个子阶段）",
+            "### 2.1.1 候选条内部拆解（`candidateStrip` 的五个子阶段及控件四个子阶段）",
             "",
             "| 键区 | 投递路径 | 子阶段样本 | "
-            + " | ".join(f"{STRIP_PHASE_LABELS[k]} P50/P95" for k in STRIP_PHASE_KEYS)
+            + " | ".join(
+                (f"{STRIP_PHASE_LABELS[k]} P50/P95" + (
+                    " | " + " | ".join(f"{CHROME_SUBPHASE_LABELS[c]} P50/P95" for c in CHROME_SUBPHASE_KEYS)
+                    if k == "render_phase_strip_chrome_ms" else ""
+                ))
+                for k in STRIP_PHASE_KEYS
+            )
             + " | 子阶段之和 P50 | 候选条 P50/P95 |",
-            "|---:|---|---:|" + "---:|" * (len(STRIP_PHASE_KEYS) + 2),
+            "|---:|---|---:|" + "---:|" * (len(STRIP_PHASE_KEYS) + len(CHROME_SUBPHASE_KEYS) + 2),
         ]
     )
     for g in timeline["groups"]:
         strip = g.get("render_strip_phases") or {}
+        chrome_sub = g.get("render_chrome_subphases") or {}
         cells = []
         for key in STRIP_PHASE_KEYS:
             stat = strip.get(key) or {}
             cells.append(f"{fmt_num(stat.get('p50'))} / {fmt_num(stat.get('p95'))}")
+            if key == "render_phase_strip_chrome_ms":
+                for ckey in CHROME_SUBPHASE_KEYS:
+                    cstat = chrome_sub.get(ckey) or {}
+                    cells.append(f"{fmt_num(cstat.get('p50'))} / {fmt_num(cstat.get('p95'))}")
         strip_sum = g.get("render_strip_sum") or {}
         strip_parent = (g.get("render_phases") or {}).get("render_phase_candidate_strip_ms") or {}
         lines.append(
@@ -1085,6 +1120,10 @@ def cmd_self_test(_: argparse.Namespace) -> int:
                 "render_phase_strip_layout_ms": 0.15,
                 "render_phase_strip_pill_ms": 0.1,
                 "render_phase_strip_transition_ms": 0.05,
+                "render_phase_strip_chrome_snapshot_ms": 0.03,
+                "render_phase_strip_chrome_topbar_ms": 0.04,
+                "render_phase_strip_chrome_layout_ms": 0.02,
+                "render_phase_strip_chrome_decor_ms": 0.01,
                 "sample_count_bucket": "9-16",
                 "stroke_index": 0,
                 "strokes_since_grid_change": 0,
@@ -1121,6 +1160,10 @@ def cmd_self_test(_: argparse.Namespace) -> int:
                 "render_phase_strip_layout_ms": 0.1,
                 "render_phase_strip_pill_ms": 0.1,
                 "render_phase_strip_transition_ms": 0.05,
+                "render_phase_strip_chrome_snapshot_ms": 0.02,
+                "render_phase_strip_chrome_topbar_ms": 0.01,
+                "render_phase_strip_chrome_layout_ms": 0.01,
+                "render_phase_strip_chrome_decor_ms": 0.01,
                 "sample_count_bucket": "25-32",
                 "stroke_index": 3,
                 "strokes_since_grid_change": 3,
@@ -1208,6 +1251,19 @@ def cmd_self_test(_: argparse.Namespace) -> int:
             sorted([0.2, 0.1]), 0.50
         )
         assert g26["render_strip_sum"]["p50"] == 0.4
+        assert g26["render_chrome_subphase_samples"] == 2
+        assert g26["render_chrome_subphases"]["render_phase_strip_chrome_snapshot_ms"]["p50"] == percentile_nearest_rank(
+            sorted([0.03, 0.02]), 0.50
+        )
+        assert g26["render_chrome_subphases"]["render_phase_strip_chrome_topbar_ms"]["p50"] == percentile_nearest_rank(
+            sorted([0.04, 0.01]), 0.50
+        )
+        assert g26["render_chrome_subphases"]["render_phase_strip_chrome_layout_ms"]["p50"] == percentile_nearest_rank(
+            sorted([0.02, 0.01]), 0.50
+        )
+        assert g26["render_chrome_subphases"]["render_phase_strip_chrome_decor_ms"]["p50"] == percentile_nearest_rank(
+            sorted([0.01, 0.01]), 0.50
+        )
         # 引擎三段与缺页档：旧格式 grid=9 组全部落「未知」，grid=26 组只统计带键的新行。
         assert g9["engine_phase_samples"] == 0
         assert all(stat["p50"] is None and stat["p95"] is None for stat in g9["engine_phases"].values())
@@ -1236,6 +1292,7 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         for key in (
             *RENDER_PHASE_KEYS,
             *STRIP_PHASE_KEYS,
+            *CHROME_SUBPHASE_KEYS,
             *ENGINE_PHASE_KEYS,
             "engine_page_faults",
             "sample_count_bucket",
@@ -1250,7 +1307,11 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         md_text = md_out.read_text(encoding="utf-8")
         assert "### 2.1 `render()` 内部阶段拆解" in md_text
         assert "### 2.1.1 候选条内部拆解" in md_text
-        assert "| 26 | async | 2 | 0.05 / 0.10 |" in md_text
+        assert "控件·快照 P50/P95" in md_text
+        assert "控件·顶栏 P50/P95" in md_text
+        assert "控件·布局 P50/P95" in md_text
+        assert "控件·装饰 P50/P95" in md_text
+        assert "| 26 | async | 2 | 0.05 / 0.10 | 0.02 / 0.03 | 0.01 / 0.04 | 0.01 / 0.02 | 0.01 / 0.01 |" in md_text
         assert "### 2.2 按轨迹长度档位分组" in md_text
         assert "### 2.3 按距切换 9/26 网格的笔数分组" in md_text
         assert "| 9 | async | 0 | - / - |" in md_text

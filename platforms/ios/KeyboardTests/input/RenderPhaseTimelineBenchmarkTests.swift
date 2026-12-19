@@ -57,6 +57,10 @@ final class RenderPhaseTimelineBenchmarkTests: XCTestCase {
     ("render_phase_strip_layout_ms", "候选条·布局"),
     ("render_phase_strip_pill_ms", "候选条·胶囊"),
     ("render_phase_strip_transition_ms", "候选条·过渡"),
+    ("render_phase_strip_chrome_snapshot_ms", "控件·快照"),
+    ("render_phase_strip_chrome_topbar_ms", "控件·顶栏"),
+    ("render_phase_strip_chrome_layout_ms", "控件·布局"),
+    ("render_phase_strip_chrome_decor_ms", "控件·装饰"),
   ]
   private static let layoutStyleDocumentKeys = [
     TouchKeyLayoutStyle.twentySixKeyDocumentKey, TouchKeyLayoutStyle.fourteenKeyDocumentKey,

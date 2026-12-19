@@ -165,6 +165,53 @@ final class RenderPhaseTimelineTests: XCTestCase {
     XCTAssertEqual(record.otherMs, max(0, total - measured), accuracy: 1e-6)
   }
 
+  func testChromeSubphasesAccumulateIntoParentAndKeepTopLevelSum() {
+    var now: CFTimeInterval = 0
+    var timeline = RenderPhaseTimeline(isRecording: true, clock: { now })
+    timeline.begin(.stateUpdate)
+    now += 0.002
+    timeline.end()
+    timeline.begin(.stripChrome)
+    now += 0.001
+    timeline.end()
+    timeline.begin(.chromeSnapshot)
+    now += 0.002
+    timeline.end()
+    timeline.begin(.chromeTopbar)
+    now += 0.003
+    timeline.end()
+    timeline.begin(.chromeLayout)
+    now += 0.0015
+    timeline.end()
+    timeline.begin(.chromeDecor)
+    now += 0.0005
+    timeline.end()
+    timeline.begin(.stripChips)
+    now += 0.001
+    timeline.end()
+    timeline.begin(.tail)
+    now += 0.001
+    let record = timeline.finish()
+    guard let record else { XCTFail("应返回记录"); return }
+    XCTAssertEqual(record.chromeSnapshotMs, 2.0, accuracy: 1e-6)
+    XCTAssertEqual(record.chromeTopbarMs, 3.0, accuracy: 1e-6)
+    XCTAssertEqual(record.chromeLayoutMs, 1.5, accuracy: 1e-6)
+    XCTAssertEqual(record.chromeDecorMs, 0.5, accuracy: 1e-6)
+    XCTAssertEqual(record.stripChromeMs, 8.0, accuracy: 1e-6)
+    XCTAssertEqual(record.stripChipsMs, 1.0, accuracy: 1e-6)
+    XCTAssertEqual(record.candidateStripMs, 9.0, accuracy: 1e-6)
+    XCTAssertEqual(RenderPhaseTimeline.Phase.chromeSnapshot.parent, .stripChrome)
+    XCTAssertEqual(RenderPhaseTimeline.Phase.chromeTopbar.parent, .stripChrome)
+    XCTAssertEqual(RenderPhaseTimeline.Phase.chromeLayout.parent, .stripChrome)
+    XCTAssertEqual(RenderPhaseTimeline.Phase.chromeDecor.parent, .stripChrome)
+    let measured = record.stateUpdateMs + record.candidateMergeMs + record.candidateStripMs
+      + record.panelAnnotationsMs + record.spellingStripMs + record.glossesMs
+      + record.onlineCandidatesMs + record.tailMs
+    let total = now * 1_000
+    XCTAssertEqual(measured + record.otherMs, total, accuracy: 1e-6)
+    XCTAssertEqual(record.otherMs, max(0, total - measured), accuracy: 1e-6)
+  }
+
   func testCurrentNestingRestoresOuterTimelineAndKeepsSubphaseTime() {
     var outerNow: CFTimeInterval = 0
     var innerNow: CFTimeInterval = 0
@@ -297,6 +344,35 @@ final class RenderPhaseTimelineTests: XCTestCase {
     XCTAssertEqual(row["sample_count_bucket"] as? String, "9-16")
     XCTAssertEqual(row["stroke_index"] as? Int, 4)
     XCTAssertEqual(row["strokes_since_grid_change"] as? Int, 2)
+  }
+
+  func testRecorderWritesChromeSubphaseFields() throws {
+    let dir = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let recorder = GlidePerformanceTimelineRecorder.shared
+    recorder.configure(directory: dir.path, enabled: true)
+    defer { recorder.configure(directory: nil, enabled: false) }
+
+    let phases = RenderPhaseRecord(
+      stateUpdateMs: 0.1, candidateMergeMs: 0.1, candidateStripMs: 0.5,
+      panelAnnotationsMs: 0, spellingStripMs: 0, glossesMs: 0,
+      onlineCandidatesMs: 0, tailMs: 0, otherMs: 0,
+      stripChromeMs: 0.4, stripChipsMs: 0.1,
+      chromeSnapshotMs: 0.25, chromeTopbarMs: 0.07, chromeDecorMs: 0.011, chromeLayoutMs: 0.06)
+    let entry = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 5, grid: 9, deliveryPath: "sync", handled: true,
+      liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 3.0, mainHopMs: 0.3,
+      renderMs: 4.0, firstFrameProxyMs: nil, totalToRenderMs: 7.0,
+      renderPhases: phases,
+      sampleCountBucket: "1-8", strokeIndex: 0, strokesSinceGridChange: 0)
+    recorder.record(entry, isSensitiveContext: false)
+
+    let url = try XCTUnwrap(GlidePerformanceTimelineRecorder.url(in: dir.path))
+    let row = try parsedLines(url)[0]
+    XCTAssertEqual(row["render_phase_strip_chrome_snapshot_ms"] as? Double, 0.25)
+    XCTAssertEqual(row["render_phase_strip_chrome_topbar_ms"] as? Double ?? -1, 0.07, accuracy: 1e-9)
+    XCTAssertEqual(row["render_phase_strip_chrome_layout_ms"] as? Double ?? -1, 0.06, accuracy: 1e-9)
+    XCTAssertEqual(row["render_phase_strip_chrome_decor_ms"] as? Double ?? -1, 0.01, accuracy: 1e-9)
   }
 
   func testRecorderOmitsNewFieldsWhenEntryHasNone() throws {
