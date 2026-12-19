@@ -26,6 +26,8 @@ mod nine_key_index;
 mod shuangpin;
 pub(crate) mod stream_cache;
 mod word_trie;
+#[cfg(test)]
+mod beam_storage_tests;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
@@ -151,6 +153,13 @@ const PREVIEW_TOKENS_PER_SAMPLE: usize = 5;
 /// 比同一采样点上最便宜的前缀贵出这么多的前缀会被丢掉。
 const BEAM: f32 = 12.0;
 const PREVIEW_BEAM: f32 = 7.5;
+// `PruneToken` 用 u16 存前缀下标：起始最多 26 个前缀，每轮剪枝后存活不超过
+// `MAX_SAMPLES * TOKENS_PER_SAMPLE` 个且每个最多扩展 26 个字母，总数需小于 65536。
+const _: () = assert!(
+    MAX_SAMPLES * TOKENS_PER_SAMPLE * 26 <= u16::MAX as usize
+        && PREVIEW_TOKENS_PER_SAMPLE <= TOKENS_PER_SAMPLE
+        && MAX_SAMPLES <= 128
+);
 
 /// 滑行解码算力档位：`Final` 用于抬手精解（满束宽 + 锐角/圆角双模板）；`Preview` 用于拖动中 55ms 节拍快速预览（对齐 Y 键盘 `hurriedBeam` 思路）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1024,9 +1033,23 @@ impl Prefix {
     }
 }
 
+/// `level`、`next` 与 `recycled` 只搬运指针而不是约 330 字节的 [`Prefix`]；
+/// 前缀在同一次解码内反复进出这些容器，复用堆上的对象，不做跨笔缓存。
+/// 这里刻意使用 `Box`。
+type BeamPrefix = Box<Prefix>;
+
+/// `prune` 在每个采样点上的候选令牌：综合代价、前缀下标与 `costs` 里的项下标。
+/// 三个字段共 8 字节，避免每个采样点为上百个令牌搬运更大的元组。
+#[derive(Clone, Copy)]
+struct PruneToken {
+    cost: f32,
+    prefix: u16,
+    entry: u8,
+}
+
 /// `prune` 跨 beam 轮次复用的临时容器，避免每轮为采样点和前缀重新建嵌套向量；`keep` 用 `u128` 位图替代 `Vec<Vec<bool>>`（`MAX_SAMPLES == 128`），零内层堆分配。
 struct PruneScratch {
-    at: Vec<Vec<(f32, usize, usize)>>,
+    at: Vec<Vec<PruneToken>>,
     keep: Vec<u128>,
 }
 
@@ -1445,6 +1468,7 @@ impl Decoder {
         )
     }
 
+    #[allow(clippy::vec_box)]
     pub(super) fn run_with_mode_and_budget(
         &self,
         limit: usize,
@@ -1467,8 +1491,8 @@ impl Decoder {
             .collect();
         let near_mask: u32 = near.iter().fold(0u32, |mask, &l| mask | (1u32 << l));
         let mut states = [0u16; MAX_TRIE_STATES];
-        let mut level: Vec<Prefix> = Vec::new();
-        let mut next: Vec<Prefix> = Vec::new();
+        let mut level: Vec<BeamPrefix> = Vec::new();
+        let mut next: Vec<BeamPrefix> = Vec::new();
         let mut order: Vec<(f32, usize)> = Vec::new();
         for &letter in &near {
             // 第一个字母在第一个采样点上。
@@ -1496,7 +1520,7 @@ impl Decoder {
             prefix.astar_cursor = astar_cache.0;
             prefix.astar_complete = astar_cache.1;
             prefix.astar_bonus = astar_cache.2;
-            level.push(prefix);
+            level.push(Box::new(prefix));
         }
         let mut finals: Vec<GlideHypothesis> = Vec::new();
         let mut floors = vec![f32::INFINITY; count];
@@ -1579,7 +1603,9 @@ impl Decoder {
                     } else {
                         LETTER_COST
                     };
-                    let mut candidate = recycled.pop().unwrap_or_else(Prefix::empty);
+                    let mut candidate = recycled
+                        .pop()
+                        .unwrap_or_else(|| Box::new(Prefix::empty()));
                     candidate.costs.clear();
                     let reach_to = &self.reach[usize::from(letter)];
                     let start_idx = reach_to.partition_point(|&j| {
@@ -1708,16 +1734,14 @@ impl Decoder {
                 let mut write = 0usize;
                 for read in 0..next.len() {
                     if next[read].costs.is_empty() {
-                        let placeholder = Prefix::empty();
-                        recycled.push(std::mem::replace(&mut next[read], placeholder));
-                    } else {
-                        if write != read {
-                            next.swap(write, read);
-                        }
-                        write += 1;
+                        continue;
                     }
+                    if write != read {
+                        next.swap(write, read);
+                    }
+                    write += 1;
                 }
-                next.truncate(write);
+                recycled.extend(next.drain(write..));
             }
             if next.is_empty() {
                 break;
@@ -1735,38 +1759,46 @@ impl Decoder {
 }
 
 /// 在每个采样点上只保留 `tokens_per_sample` 个综合几何与音节先验最便宜、且与最便宜者相差不超过 `beam` 的前缀；哪里都没保留的前缀丢掉。
+#[allow(clippy::vec_box)]
 fn prune(
-    prefixes: &mut Vec<Prefix>,
+    prefixes: &mut Vec<BeamPrefix>,
     scratch: &mut PruneScratch,
-    recycled: &mut Vec<Prefix>,
+    recycled: &mut Vec<BeamPrefix>,
     tokens_per_sample: usize,
     beam: f32,
 ) {
     debug_assert!(scratch.at.len() <= MAX_SAMPLES);
+    debug_assert!(prefixes.len() <= usize::from(u16::MAX));
     for tokens in &mut scratch.at {
         tokens.clear();
     }
     for (p, prefix) in prefixes.iter().enumerate() {
         let prior = prefix.prior;
-        debug_assert!(prefix.costs.len() <= 128);
+        debug_assert!(prefix.costs.len() <= MAX_SAMPLES);
         for (entry, &(j, cost)) in prefix.costs.iter().enumerate() {
-            scratch.at[j].push((cost + prior, p, entry));
+            scratch.at[j].push(PruneToken {
+                cost: cost + prior,
+                prefix: p as u16,
+                entry: entry as u8,
+            });
         }
     }
     scratch.keep.clear();
     scratch.keep.resize(prefixes.len(), 0u128);
     for tokens in &mut scratch.at {
         if tokens.len() > tokens_per_sample {
-            tokens.select_nth_unstable_by(tokens_per_sample - 1, |a, b| a.0.total_cmp(&b.0));
+            tokens.select_nth_unstable_by(tokens_per_sample - 1, |a, b| {
+                a.cost.total_cmp(&b.cost)
+            });
             tokens.truncate(tokens_per_sample);
         }
         let floor = tokens
             .iter()
-            .map(|token| token.0)
+            .map(|token| token.cost)
             .fold(f32::INFINITY, f32::min);
-        for &(cost, p, entry) in tokens.iter() {
-            if cost <= floor + beam {
-                scratch.keep[p] |= 1u128 << entry;
+        for &token in tokens.iter() {
+            if token.cost <= floor + beam {
+                scratch.keep[usize::from(token.prefix)] |= 1u128 << usize::from(token.entry);
             }
         }
     }
@@ -1774,8 +1806,6 @@ fn prune(
     for read in 0..prefixes.len() {
         let mask = scratch.keep[read];
         if mask == 0 {
-            let placeholder = Prefix::empty();
-            recycled.push(std::mem::replace(&mut prefixes[read], placeholder));
             continue;
         }
         let mut idx = 0usize;
@@ -1785,8 +1815,6 @@ fn prune(
             keep
         });
         if prefixes[read].costs.is_empty() {
-            let placeholder = Prefix::empty();
-            recycled.push(std::mem::replace(&mut prefixes[read], placeholder));
             continue;
         }
         if write != read {
@@ -1794,7 +1822,7 @@ fn prune(
         }
         write += 1;
     }
-    prefixes.truncate(write);
+    recycled.extend(prefixes.drain(write..));
 }
 
 /// 把 `letters` 切成完整音节的各种切法，至多 `limit` 种。
