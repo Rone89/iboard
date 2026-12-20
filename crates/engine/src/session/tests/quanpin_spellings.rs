@@ -170,3 +170,77 @@ fn quanpin_panel_filter_filters_glide_candidates_and_restores_them() {
     let restored = session.snapshot();
     assert!(restored.candidates.iter().any(|w| w.word == "我们"), "{:?}", restored.candidates);
 }
+
+#[test]
+fn typed_and_glide_quanpin_browse_spellings_round_trip_without_locking() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('mei','m','美',9000);\
+         CREATE TABLE tbl_1_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_n VALUES('nei','n','内',8000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('you','y','有',9000);\
+         CREATE TABLE tbl_1_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_x VALUES('xian','x','先',9000),('xi','x','西',8000);\
+         CREATE TABLE tbl_1_a(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_a VALUES('an','a','安',8000);\
+         CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_w VALUES('wo','w','我',9000);\
+         CREATE TABLE tbl_1_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_r VALUES('ren','r','人',9000);\
+         CREATE TABLE tbl_2_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_m VALUES('mei''you','my','没有',90000);\
+         CREATE TABLE tbl_2_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_n VALUES('nei''you','ny','内有',50000);\
+         CREATE TABLE tbl_2_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_x VALUES('xi''an','xa','西安',95000);\
+         CREATE TABLE tbl_2_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',90000),('wo''ren','wr','我人',2000);",
+    );
+    let mut session = fixture.session();
+
+    // 点按 meiyou：browse 到 nei 再退回 mei，列表保持不变且不提前插入分隔符。
+    type_letters(&mut session, "meiyou");
+    let base = session.snapshot();
+    let nei_idx = base.nine_key_spellings.iter().position(|s| s == "nei").expect("nei");
+    assert!(session.browse_nine_key_spelling(nei_idx).handled);
+    let browsed_nei = session.snapshot();
+    assert_eq!(browsed_nei.editing_text, "nei'you");
+    assert_eq!(browsed_nei.nine_key_spellings, base.nine_key_spellings);
+
+    assert!(session.browse_nine_key_spelling(0).handled);
+    let back_mei = session.snapshot();
+    assert_eq!(back_mei.editing_text, "meiyou");
+    assert_eq!(back_mei.nine_key_spellings, base.nine_key_spellings);
+
+    // 浏览期间直接点选 confirm 到 nei，应退出浏览态并切到后段。
+    assert!(session.choose_nine_key_spelling(nei_idx).handled);
+    let confirmed = session.snapshot();
+    assert_eq!(confirmed.editing_text, "nei'you");
+    assert!(!confirmed.nine_key_spellings.contains(&"mei".to_owned()));
+
+    // 点按 xian：往返 xian <-> xi 列表稳定。
+    assert!(session.command(Command::Cancel).handled);
+    type_letters(&mut session, "xian");
+    let xian_base = session.snapshot();
+    let xi_idx = xian_base.nine_key_spellings.iter().position(|s| s == "xi").expect("xi");
+    assert!(session.browse_nine_key_spelling(xi_idx).handled);
+    let browsed_xi = session.snapshot();
+    assert_eq!(browsed_xi.editing_text, "xi'an");
+    assert_eq!(browsed_xi.nine_key_spellings, xian_base.nine_key_spellings);
+    assert!(session.browse_nine_key_spelling(0).handled);
+    assert_eq!(session.snapshot().editing_text, "xian");
+
+    // 滑行态：往返 browse 保留 alternatives 列表。
+    assert!(session.command(Command::Cancel).handled);
+    let kb = keyboard();
+    assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
+    assert!(session
+        .glide_with_readings(&kb, &stroke("men", 0.0, &[]), &["men".into(), "ren".into()])
+        .handled);
+    assert!(session.browse_nine_key_spelling(1).handled);
+    assert_eq!(session.snapshot().editing_text, "wo'ren");
+    assert_eq!(session.snapshot().nine_key_spellings, vec!["men", "ren"]);
+    assert!(session.browse_nine_key_spelling(0).handled);
+    assert_eq!(session.snapshot().editing_text, "wo'men");
+}

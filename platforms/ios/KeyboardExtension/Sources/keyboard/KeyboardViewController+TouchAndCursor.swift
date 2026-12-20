@@ -674,7 +674,11 @@ extension KeyboardViewController {
 
   var canSwipeNineKeySpelling: Bool {
     if !nineKeyQuickSymbols.isEmpty { return nineKeyQuickSymbols.count >= 2 }
-    guard hasComposition, inputScheme.isMandarinNineKey, !nineKeyPanelStrokeMode else { return false }
+    guard hasComposition, !nineKeyPanelStrokeMode else { return false }
+    if inputScheme == .quanpin {
+      return isChineseMode && !isInLocalMode && !showsSymbols && visibleTopBarNineKeySpellings.count >= 2
+    }
+    guard inputScheme.isMandarinNineKey else { return false }
     if let native = iosNativeNineKeyView, !native.isHidden, native.isNumericMode { return false }
     return !visibleTopBarNineKeySpellings.isEmpty
   }
@@ -883,16 +887,28 @@ extension KeyboardViewController {
     guard hasComposition, !currentNineKeySpellings.isEmpty else { return nil }
     let displayedItems = visibleTopBarNineKeySpellings
     guard !displayedItems.isEmpty else { return nil }
-    let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }
-    let rawSelected = NineKeySpellingCyclePolicy.selectedIndex(
-      in: currentNineKeySpellings,
-      preedit: currentNineKeyPreedit,
-      reading: currentNineKeyReading,
-      lastChosen: lastChosen)
-    let currentDisplayed = NineKeySpellingCyclePolicy.displayedSelectedIndex(
-      in: displayedItems,
-      rawSelectedIndex: rawSelected,
-      rawSpellings: currentNineKeySpellings)
+    let currentDisplayed: Int?
+    if inputScheme == .quanpin {
+      if let last = lastChosenNineKeySpelling,
+         last.isBrowsing,
+         last.spellings == currentNineKeySpellings,
+         let idx = displayedItems.firstIndex(where: { $0.raw == last.spelling }) {
+        currentDisplayed = idx
+      } else {
+        currentDisplayed = 0
+      }
+    } else {
+      let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }
+      let rawSelected = NineKeySpellingCyclePolicy.selectedIndex(
+        in: currentNineKeySpellings,
+        preedit: currentNineKeyPreedit,
+        reading: currentNineKeyReading,
+        lastChosen: lastChosen)
+      currentDisplayed = NineKeySpellingCyclePolicy.displayedSelectedIndex(
+        in: displayedItems,
+        rawSelectedIndex: rawSelected,
+        rawSpellings: currentNineKeySpellings)
+    }
     guard let nextDisplayed = SpaceCandidateSwipePolicy.steppedSpellingIndex(
       current: currentDisplayed, delta: delta, count: displayedItems.count),
       nextDisplayed != currentDisplayed,

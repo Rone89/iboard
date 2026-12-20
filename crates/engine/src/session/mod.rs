@@ -550,12 +550,12 @@ impl Session {
         self.after_nine_key(result)
     }
 
-    /// 九宫格原地浏览切换当前排候选拼音（不提前锁定跳段，保留原列表供继续循环）。
+    /// 九宫格或 26 键全拼原地浏览切换当前排候选拼音（不提前锁定跳段，保留原列表供继续循环）。
     pub fn browse_nine_key_spelling(&mut self, index: usize) -> KeyResult {
         self.candidates_may_change();
         self.input.pending_touch = None;
         if !self.nine_key.active() {
-            return KeyResult::unhandled();
+            return self.input.browse_quanpin_spelling(index);
         }
         let result = self.nine_key.browse_spelling(index);
         self.after_nine_key(result)

@@ -25711,9 +25711,25 @@ fn quanpin_spellings_and_panel_filter_cross_the_host_boundary() {
         .iter()
         .position(|v| v == "nei")
         .expect("nei variant");
-    let chosen = read(msime_client_choose_nine_key_spelling(
+    let browsed = read(msime_client_browse_nine_key_spelling(
         handle,
         filtered_gen,
+        target_idx,
+    ));
+    assert_eq!(browsed["value"]["handled"], true);
+    assert_eq!(browsed["value"]["view"]["editing_text"], "nei'you");
+    assert_eq!(
+        browsed["value"]["view"]["nine_key_spellings"],
+        filtered["value"]["view"]["nine_key_spellings"]
+    );
+    let browsed_gen = browsed["value"]["view"]["generation"].as_u64().unwrap();
+    let browsed_back = read(msime_client_browse_nine_key_spelling(handle, browsed_gen, 0));
+    assert_eq!(browsed_back["value"]["handled"], true);
+    assert_eq!(browsed_back["value"]["view"]["editing_text"], "meiyou");
+    let back_gen = browsed_back["value"]["view"]["generation"].as_u64().unwrap();
+    let chosen = read(msime_client_choose_nine_key_spelling(
+        handle,
+        back_gen,
         target_idx,
     ));
     assert_eq!(chosen["value"]["handled"], true);

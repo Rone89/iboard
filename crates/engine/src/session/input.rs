@@ -191,6 +191,8 @@ pub(super) struct InputSession {
     pub panel_stroke_dict: Option<crate::language_dictionary::LanguageDictionary>,
     /// 开启面板筛选前的完整滑行候选备份，供关闭筛选时无损恢复并精确重算 `glide_complete_range`。
     pub panel_unfiltered_glide: Option<(String, Vec<WordItem>, std::ops::Range<usize>)>,
+    /// 26 键全拼左右滑/单击「选拼音」原地浏览状态（不提前锁段，保留原备选列表供往返切换）。
+    pub(super) quanpin_browse: Option<super::quanpin_spellings::QuanpinBrowseState>,
     /// Writes phrases under complete quanpin keys whatever the active scheme is, so a shuangpin session never feeds a canonical key back through its profile; opened on first use.
     pub canonical_phrase_engine: Option<QuanpinEngine>,
     /// 整句改字（`conversion`）进行中时的状态；改字期间候选是光标处那一段的字和词。
@@ -336,6 +338,7 @@ impl InputSession {
             panel_stroke_dictionary: options.stroke_dictionary.clone(),
             panel_stroke_dict: None,
             panel_unfiltered_glide: None,
+            quanpin_browse: None,
             canonical_phrase_engine: None,
             conversion: None,
             pending_touch: None,
@@ -1850,6 +1853,7 @@ impl InputSession {
     pub fn reset_composition(&mut self) {
         self.clear_glide_candidates();
         self.clear_panel_filter();
+        self.quanpin_browse = None;
         self.glide_selection_pending = false;
         self.glide_lattice = None;
         self.date_time_menu_page = None;

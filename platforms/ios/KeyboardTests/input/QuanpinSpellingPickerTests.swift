@@ -108,9 +108,21 @@ final class QuanpinSpellingPickerTests: XCTestCase {
       $0.accessibilityIdentifier == "candidatePanelSpellingColumn"
     })
     XCTAssertTrue(leadingColumn.isHidden, "展开态 26 键全拼应隐藏左栏重复拼音列表")
-    XCTAssertNotNil(try? button("candidatePanelBack", in: controller), "26 键右栏顶部应为返回键")
+    XCTAssertFalse(descendants(controller.view).contains {
+      $0.accessibilityIdentifier == "candidatePanelBack" && !$0.isHidden
+    }, "26 键右栏顶部应改为选拼音按钮而非返回键")
+    let cycleButton = try button("candidatePanelSpellingCycle", in: controller)
+    XCTAssertEqual(cycleButton.configuration?.title, "选拼音")
+    XCTAssertTrue(cycleButton.gestureRecognizers?.contains { $0.name == "nineKeySpellingPan" } == true, "选拼音按钮应挂载左右滑动手势")
     XCTAssertFalse(controller.nativeNineKeyTopSpellingBar.isHidden, "展开态顶栏应继续保留在键盘顶部原位")
     XCTAssertFalse(controller.nativeNineKeyTopSpellingBar.scrollView.isHidden, "展开态顶栏右侧候选拼音滚动条应保持可见")
+    XCTAssertTrue(controller.canSwipeNineKeySpelling)
+
+    let initialSpellings = controller.currentNineKeySpellings
+    XCTAssertGreaterThanOrEqual(initialSpellings.count, 3)
+    XCTAssertEqual(initialSpellings.first, "xian")
+    let second = initialSpellings[1]
+    XCTAssertTrue(initialSpellings.contains("xi"))
 
     let xianButton = try button("nativeNineKeySpelling_xian", in: controller)
     let xiButton = try button("nativeNineKeySpelling_xi", in: controller)
@@ -118,10 +130,33 @@ final class QuanpinSpellingPickerTests: XCTestCase {
     XCTAssertEqual(xianButton.configuration?.background.backgroundColor, xiButton.configuration?.background.backgroundColor)
     XCTAssertEqual(xianButton.configuration?.background.strokeWidth ?? 0, 0)
 
-    xiButton.sendActions(for: .primaryActionTriggered)
+    // 右滑原地切换到第 2 项，保留备选列表并高亮当前浏览项；左滑退回 xian，首项恢复无选中高亮。
+    XCTAssertEqual(controller.stepNineKeySpelling(by: 1), second)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeySpellings, initialSpellings)
+    XCTAssertTrue(try button("nativeNineKeySpelling_\(second)", in: controller).isSelected, "滑到第 2 项时应高亮当前浏览项")
+    XCTAssertNotNil(try? button("candidatePanelSpellingCycle", in: controller), "滑动切换拼音后展开面板应保持打开")
+
+    XCTAssertEqual(controller.stepNineKeySpelling(by: -1), "xian")
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeyEditingText, "xian")
+    XCTAssertFalse(try button("nativeNineKeySpelling_xian", in: controller).isSelected, "滑回首项后不应单独显示选中高亮")
+
+    // 单击选拼音按钮原地循环切换并可回绕到首项。
+    for expected in initialSpellings.dropFirst() {
+      cycleButton.sendActions(for: .primaryActionTriggered)
+      controller.view.layoutIfNeeded()
+      XCTAssertEqual(controller.currentNineKeySpellings, initialSpellings)
+      XCTAssertTrue(try button("nativeNineKeySpelling_\(expected)", in: controller).isSelected)
+    }
+    cycleButton.sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeyEditingText, "xian")
+
+    // 直接点顶栏 xi 锁定切分。
+    try button("nativeNineKeySpelling_xi", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(controller.currentNineKeyEditingText, "xi'an")
-    XCTAssertNotNil(try? button("candidatePanelBack", in: controller), "在展开态点选顶部拼音后应保持面板打开")
 
     let singleToggle = try button("candidatePanelSingleToggle", in: controller)
     singleToggle.sendActions(for: .primaryActionTriggered)
@@ -129,7 +164,7 @@ final class QuanpinSpellingPickerTests: XCTestCase {
     XCTAssertTrue(controller.currentNineKeySingleCharacter)
     XCTAssertEqual(singleToggle.configuration?.title, "全部")
 
-    try button("candidatePanelBack", in: controller).sendActions(for: .primaryActionTriggered)
+    try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertFalse(controller.currentNineKeySingleCharacter, "收起面板后应自动清除临时单字筛选")
   }
@@ -182,5 +217,15 @@ final class QuanpinSpellingPickerTests: XCTestCase {
     secondButton.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
     XCTAssertEqual(controller.currentNineKeySpellings, spellings, "滑行态切换备选读音后仍须保留原备选列表")
+
+    // 展开态下选拼音左右滑可在滑行备选读音间往返切换且保留列表。
+    try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.stepNineKeySpelling(by: 1), spellings[1])
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeySpellings, spellings)
+    XCTAssertEqual(controller.stepNineKeySpelling(by: -1), spellings[0])
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.currentNineKeySpellings, spellings)
   }
 }

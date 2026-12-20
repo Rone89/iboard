@@ -37,7 +37,7 @@ final class KeyboardNineKeyPanelColumns {
   private var singleToggle: UIButton!
 
   /// `makeKey` 造一个与键区同样外观的功能键：标题、无障碍名称、按下动作。
-  /// `cyclesSpellings` 为真时（九键布局），右栏顶部按钮由「返回」改为「选拼音」，按一下切换下一个候选拼音。
+  /// `cyclesSpellings` 为真时（九键与 26 键全拼展开面板），右栏顶部按钮由「返回」改为「选拼音」，支持点按与左右滑切换候选拼音。
   init(cyclesSpellings: Bool = false, makeKey: (String, String, @escaping () -> Void) -> UIButton) {
     leading.accessibilityIdentifier = "candidatePanelSpellingColumn"
     leading.backgroundColor = KeyboardTheme.current.opaqueKeyBackground.withAlphaComponent(0.5)
