@@ -39,14 +39,14 @@ pub(in crate::session) enum GlideSegment {
 }
 
 impl GlideSegment {
-    pub(super) fn spelling(&self) -> &str {
+    pub(in crate::session) fn spelling(&self) -> &str {
         match self {
             Self::Typed { text, .. } => text,
             Self::Stroke { node, .. } => &node.chosen_spelling,
         }
     }
 
-    pub(super) fn separated(&self) -> bool {
+    pub(in crate::session) fn separated(&self) -> bool {
         match self {
             Self::Typed { separated, .. } | Self::Stroke { separated, .. } => *separated,
         }

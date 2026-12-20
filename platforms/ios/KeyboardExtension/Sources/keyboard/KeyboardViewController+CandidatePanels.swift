@@ -1010,7 +1010,8 @@ extension KeyboardViewController {
     let bubblePrefixArg = lockedBubbleText.isEmpty ? nil : lockedBubbleText
 
     let showTopBarPinyinPreview = showsTopBarPinyinPreview
-    let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
+    let showQuanpinGlideTopSpellings = showsQuanpinGlideTopSpellingBar
+    let showNativeTopBar = showNativeTopSpellings || showQuanpinGlideTopSpellings || showTopBarPinyinPreview
     if showTopBarPinyinPreview {
       let showQuanpinChoicesInStrip = !nineKeyPanelStrokeMode
         && activeGlidePreviewWords.isEmpty
@@ -1048,6 +1049,30 @@ extension KeyboardViewController {
           skin: skin,
           palette: candidatePalette)
       }
+      let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
+      nativeNineKeyTopSpellingDivider.backgroundColor = usesDesktopPalette
+        ? (candidatePalette?.border ?? skin.hairline)
+        : skin.keyForeground.withAlphaComponent(0.10)
+    } else if showQuanpinGlideTopSpellings {
+      let items = currentNineKeySpellings.enumerated().map {
+        NineKeySpellingCyclePolicy.DisplayedItem(title: $0.element, raw: $0.element, engineIndex: $0.offset)
+      }
+      let bubbleText = visiblePhrasePrefix + currentQuanpinLockedSpelling
+      let browsingSelected: Int? = {
+        guard let last = lastChosenNineKeySpelling,
+              last.isBrowsing,
+              last.spellings == currentNineKeySpellings,
+              let idx = currentNineKeySpellings.firstIndex(of: last.spelling) else { return nil }
+        return idx
+      }()
+      nativeNineKeyTopSpellingBar.update(
+        items: items,
+        selectedIndex: browsingSelected,
+        readingPrefix: bubbleText.isEmpty ? nil : bubbleText,
+        skin: skin,
+        palette: candidatePalette,
+        canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
+        selectionConfig: effectiveSpellingSelectionConfig)
       let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
       nativeNineKeyTopSpellingDivider.backgroundColor = usesDesktopPalette
         ? (candidatePalette?.border ?? skin.hairline)
@@ -1149,6 +1174,30 @@ extension KeyboardViewController {
     chooseVisibleNineKeySpelling(at: UInt(target.engineIndex))
   }
 
+  /// 26 键全拼滑行态点击「选拼音」：多音节时确认锁定当前高亮项（未浏览时锁首项）进左侧气泡并切下一段；仅剩最后一段时原地循环浏览。
+  func confirmOrCycleQuanpinGlideSpelling() {
+    guard hasComposition, !currentNineKeySpellings.isEmpty else { return }
+    let displayedItems = visibleTopBarNineKeySpellings
+    guard !displayedItems.isEmpty else { return }
+    let readingWithoutPrefix = topBarComposingReading.hasPrefix(visiblePhrasePrefix)
+      ? String(topBarComposingReading.dropFirst(visiblePhrasePrefix.count))
+      : topBarComposingReading
+    let totalSyllables = readingWithoutPrefix.split(separator: "'", omittingEmptySubsequences: true).count
+    let lockedSyllables = currentQuanpinLockedSpelling.split(separator: "'", omittingEmptySubsequences: true).count
+    if totalSyllables > lockedSyllables + 1 {
+      let targetDisplayed: Int = {
+        guard let last = lastChosenNineKeySpelling,
+              last.isBrowsing,
+              last.spellings == currentNineKeySpellings,
+              let idx = displayedItems.firstIndex(where: { $0.raw == last.spelling }) else { return 0 }
+        return idx
+      }()
+      chooseVisibleNineKeySpelling(at: UInt(displayedItems[targetDisplayed].engineIndex))
+    } else {
+      cycleQuanpinSpellingInPlace()
+    }
+  }
+
   /// 26 键全拼展开面板点击「选拼音」：原地循环浏览下一个候选拼音（不提前锁段）。
   func cycleQuanpinSpellingInPlace() {
     guard hasComposition, currentNineKeySpellings.count >= 2 else { return }
@@ -1189,7 +1238,11 @@ extension KeyboardViewController {
         return
       }
       if inputScheme == .quanpin {
-        cycleQuanpinSpellingInPlace()
+        if currentQuanpinGlideSpellingActive {
+          confirmOrCycleQuanpinGlideSpelling()
+        } else {
+          cycleQuanpinSpellingInPlace()
+        }
       } else {
         confirmMultiSyllableNineKeySpelling()
       }

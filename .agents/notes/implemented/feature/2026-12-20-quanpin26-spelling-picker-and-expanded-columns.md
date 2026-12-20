@@ -15,7 +15,7 @@ Status: implemented
 复用既有 `nine_key_spellings` / `choose_nine_key_spelling` / `set_nine_key_filter` 契约，零 C ABI 变更落地 26 键全拼候选拼音选择与三栏展开面板：
 
 1. **共享 Rust 引擎模块（[quanpin_spellings.rs](../../../../crates/engine/src/session/quanpin_spellings.rs)、[input.rs](../../../../crates/engine/src/session/input.rs)、[candidates.rs](../../../../crates/engine/src/session/candidates.rs)、[mod.rs](../../../../crates/engine/src/session/mod.rs)）**：
-   - **滑行态**：暴露末尾 `GlideSegment::Stroke` 保存的 `alternatives`（格式化为带 `'` 的可读全拼，去重且至少 2 项）；点选后原地更新 `chosen_index` 与 `chosen_spelling`，**保留完整 `glide_lattice` 与 `alternatives`** 供用户反复切换；
+   - **滑行态（对齐原生九键）**：在 `InputSession` 新增 `QuanpinGlideLockState`，通过零 C ABI 破坏的两个可选快照字段 `quanpin_locked_spelling` 与 `quanpin_glide_spelling_active` 向宿主透传锁定前缀；顶栏去掉左侧重复 `previewLabel`，未锁定时整行直排当前段候选音节，点选某音节后锁进左侧合并气泡 `[xuan]` / `[xuan'yuan]`、右侧切到剩余音节备选（全部锁完后清空右侧），退格优先撤回浏览态或最后一段锁定供重选；展开态右栏「选拼音」左右滑原地浏览高亮且不锁段，单击在多音节下锁当前段进气泡、仅剩最后一段时原地循环；
    - **点按态**：针对未锁定尾段枚举合法前缀切分（如 `xian` → `xian / xi`；过滤掉剩余串非合理音节的无效切分，如 `meiyou` 不露出 `me'iyou`）与常见易混首音节变体（如 `m↔n`、`z↔zh`、`c↔ch`、`s↔sh`、`n↔l`、`f↔h`、`r↔l`、前后鼻音，如 `meiyou` → `mei / nei`）；点选后插入 `'` 或替换首音节并立即刷新候选；
    - **独立面板临时筛选**：在 `InputSession` 新增独立于全局 `single_character_only` 的 `panel_single_character` / `panel_strokes` / `panel_stroke_texts` 与 `panel_unfiltered_glide` 备份；开启/关闭筛选时可对 `mixed_candidates` 与 `glide_candidates` 均无损生效与恢复，随 `reset_composition()` 自动归零。
 2. **放行 `input-runtime` 选拼音校验（[runtime.rs](../../../../crates/input-runtime/src/runtime.rs)）**：

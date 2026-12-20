@@ -273,6 +273,7 @@ impl InputSession {
     /// input_session_editing.cpp:212-245.
     pub(super) fn replace_editing_text(&mut self, text: &str, caret: usize) -> KeyResult {
         self.quanpin_browse = None;
+        self.quanpin_glide_lock = None;
         let mut diagnostic = None;
         if self.dedicated_english {
             self.dedicated_english_preedit = text.to_owned();

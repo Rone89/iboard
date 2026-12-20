@@ -479,6 +479,9 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
   /// 九键候选当前的筛选：只留单字，以及首字笔顺前缀（`hspnz`，空表示不按笔画）。组字结束时 Engine 把两者都清掉。
   let nineKeySingleCharacter: Bool
   let nineKeyStrokes: String
+  /// 26 键滑行已逐段锁定的拼音文本（`'` 分隔，未锁定时为空）及是否处于原生九键式滑行候选拼音交互态。
+  let quanpinLockedSpelling: String
+  let isQuanpinGlideSpellingActive: Bool
   /// The Engine's ASCII spelling and the caret inside it, as a byte offset. The caret leaves the end only when the user moves it (dragging the space bar while composing), which is the Windows host's ← / → editing of the input string.
   let editingText: String
   let caretPosition: Int
@@ -518,7 +521,8 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
        candidatePageCount: Int = 0, answeredByPinyinFallback: Bool = false,
        diagnosticText: String? = nil, localMode: String = "none",
        nineKeySpellings: [String] = [], nineKeyReading: String = "", nineKeySingleCharacter: Bool = false,
-       nineKeyStrokes: String = "", editingText: String = "", caretPosition: Int = 0, gridComposing: Bool = false,
+       nineKeyStrokes: String = "", quanpinLockedSpelling: String = "",
+       isQuanpinGlideSpellingActive: Bool = false, editingText: String = "", caretPosition: Int = 0, gridComposing: Bool = false,
        cornerQuotes: Bool = false, hollowBrackets: Bool = false,
        enumerationCommaBackslash: Bool = true, enumerationCommaSlash: Bool = false,
        isPrediction: Bool = false, requiresCandidateSelection: Bool = false,
@@ -549,6 +553,8 @@ struct MetasequoiaInputSnapshot: Equatable, Sendable {
     self.nineKeyReading = nineKeyReading
     self.nineKeySingleCharacter = nineKeySingleCharacter
     self.nineKeyStrokes = nineKeyStrokes
+    self.quanpinLockedSpelling = quanpinLockedSpelling
+    self.isQuanpinGlideSpellingActive = isQuanpinGlideSpellingActive
     self.editingText = editingText
     self.caretPosition = caretPosition
     self.gridComposing = gridComposing
@@ -3367,6 +3373,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       nineKeyReading: view["nine_key_reading"] as? String ?? "",
       nineKeySingleCharacter: try strictBool(view["nine_key_single_character"], fallback: false),
       nineKeyStrokes: view["nine_key_strokes"] as? String ?? "",
+      quanpinLockedSpelling: view["quanpin_locked_spelling"] as? String ?? "",
+      isQuanpinGlideSpellingActive: try strictBool(view["quanpin_glide_spelling_active"], fallback: false),
       editingText: editingText,
       caretPosition: caretPosition,
       gridComposing: try strictBool(view["grid_composing"], fallback: false),

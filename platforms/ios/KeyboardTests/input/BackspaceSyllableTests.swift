@@ -73,8 +73,13 @@ final class BackspaceSyllableTests: XCTestCase {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
     } as? UILabel)
     if controller.hasComposition {
-      XCTAssertFalse(preview.isHidden)
       XCTAssertFalse(controller.nativeNineKeyTopSpellingBar.isHidden)
+      if controller.showsQuanpinGlideTopSpellingBar {
+        // 26 键滑行态对齐原生九键顶栏直排/合并气泡，无左侧重复 `previewLabel`。
+        XCTAssertTrue(preview.isHidden)
+        return controller.topBarComposingReading.filter(\.isLetter)
+      }
+      XCTAssertFalse(preview.isHidden)
     }
     return (preview.text ?? "").filter(\.isLetter)
   }

@@ -716,6 +716,7 @@ impl InputSession {
         points: &[GlidePoint],
         is_shuangpin: bool,
     ) {
+        self.quanpin_glide_lock = None;
         let mut alternatives: Vec<(String, f32)> = Vec::with_capacity(MAX_LATTICE_ALTERNATIVES);
         for hyp in ranked.iter().take(MAX_LATTICE_ALTERNATIVES) {
             let geom = geom_costs.get(&hyp.letters).copied().unwrap_or(hyp.cost);

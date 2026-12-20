@@ -205,27 +205,68 @@ final class QuanpinSpellingPickerTests: XCTestCase {
     glide.onEnded(samples, frames)
     controller.view.layoutIfNeeded()
 
-    let spellings = controller.currentNineKeySpellings
-    XCTAssertGreaterThanOrEqual(spellings.count, 2, "滑行后应露出 >= 2 条备选读音，实际: \(spellings)")
-    let firstButton = try button("nativeNineKeySpelling_\(spellings[0])", in: controller)
-    let second = spellings[1]
-    let secondButton = try button("nativeNineKeySpelling_\(second)", in: controller)
-    XCTAssertFalse(firstButton.isSelected, "滑行态顶栏首项同样不应单独高亮")
-    XCTAssertFalse(firstButton.accessibilityTraits.contains(.selected))
-    XCTAssertEqual(firstButton.configuration?.background.backgroundColor, secondButton.configuration?.background.backgroundColor)
-    XCTAssertEqual(firstButton.configuration?.background.strokeWidth ?? 0, 0)
-    secondButton.sendActions(for: .primaryActionTriggered)
-    controller.view.layoutIfNeeded()
-    XCTAssertEqual(controller.currentNineKeySpellings, spellings, "滑行态切换备选读音后仍须保留原备选列表")
+    let bar = controller.nativeNineKeyTopSpellingBar
+    let preview = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
+    } as? UILabel)
+    let lockedBubble = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
+    })
+    let lockedLabel = try XCTUnwrap(descendants(bar).first {
+      $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_readingPrefix"
+    } as? UILabel)
 
-    // 展开态下选拼音左右滑可在滑行备选读音间往返切换且保留列表。
+    // 1. 刚抬手未锁定：无左侧重复预览、无气泡，顶栏直接横排首音节备选且首项无高亮。
+    XCTAssertTrue(controller.currentQuanpinGlideSpellingActive)
+    XCTAssertTrue(preview.isHidden, "26 键滑行应去掉左侧重复 previewReading")
+    XCTAssertTrue(lockedBubble.isHidden, "未锁定时不应显示左侧气泡")
+    XCTAssertFalse(bar.scrollView.isHidden)
+    let firstSpellings = controller.currentNineKeySpellings
+    XCTAssertFalse(firstSpellings.isEmpty)
+    let firstBtn = try button("nativeNineKeySpelling_\(firstSpellings[0])", in: controller)
+    XCTAssertFalse(firstBtn.isSelected, "未滑选时首项不应单独高亮")
+
+    // 2. 点选首音节（优先选 `xuan`）：锁定进左侧气泡，右侧切到第二段音节（如 `yuan`）。
+    let targetFirst = firstSpellings.contains("xuan") ? "xuan" : firstSpellings[0]
+    try button("nativeNineKeySpelling_\(targetFirst)", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertFalse(lockedBubble.isHidden, "点选首音节后应显示左侧合并气泡")
+    XCTAssertEqual(lockedLabel.text, targetFirst)
+    let secondSpellings = controller.currentNineKeySpellings
+    XCTAssertFalse(secondSpellings.isEmpty, "多音节滑行锁首段后右侧应露出第二段候选")
+    let targetSecond = secondSpellings[0]
+    XCTAssertFalse(try button("nativeNineKeySpelling_\(targetSecond)", in: controller).isSelected)
+
+    // 3. 点选第二段音节：合并进左侧气泡并清空右侧待选。
+    try button("nativeNineKeySpelling_\(targetSecond)", in: controller).sendActions(for: .primaryActionTriggered)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedLabel.text, "\(targetFirst)'\(targetSecond)")
+    XCTAssertTrue(controller.currentNineKeySpellings.isEmpty)
+
+    // 4. 退格逐段解锁。
+    let deleteBtn = try XCTUnwrap(descendants(controller.view).first {
+      $0.accessibilityLabel == "删除"
+    } as? UIButton)
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertEqual(lockedLabel.text, targetFirst)
+    XCTAssertFalse(controller.currentNineKeySpellings.isEmpty)
+    deleteBtn.sendActions(for: .touchUpInside)
+    controller.view.layoutIfNeeded()
+    XCTAssertTrue(lockedBubble.isHidden)
+
+    // 5. 展开面板「选拼音」：右滑第 1 步落到第 0 项高亮且不锁进气泡；单击锁定当前段进气泡并切下一段。
     try button("expandCandidates", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(controller.stepNineKeySpelling(by: 1), spellings[1])
+    let cycleBtn = try button("candidatePanelSpellingCycle", in: controller)
+    let panelFirst = controller.currentNineKeySpellings[0]
+    XCTAssertEqual(controller.stepNineKeySpelling(by: 1), panelFirst)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(controller.currentNineKeySpellings, spellings)
-    XCTAssertEqual(controller.stepNineKeySpelling(by: -1), spellings[0])
+    XCTAssertTrue(lockedBubble.isHidden, "右滑原地浏览不应提前锁进气泡")
+    XCTAssertTrue(try button("nativeNineKeySpelling_\(panelFirst)", in: controller).isSelected)
+    cycleBtn.sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertEqual(controller.currentNineKeySpellings, spellings)
+    XCTAssertFalse(lockedBubble.isHidden, "多音节下单击「选拼音」应锁定当前段进左侧气泡")
+    XCTAssertEqual(lockedLabel.text, panelFirst)
   }
 }

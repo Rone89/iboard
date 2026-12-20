@@ -224,6 +224,10 @@ pub struct SessionSnapshot {
     pub nine_key_single_character: bool,
     /// 九宫格候选按笔画筛选时所选的笔顺前缀（`hspnz`），否则为空。
     pub nine_key_strokes: String,
+    /// 26 键滑行已逐段锁定的拼音文本（以 `'` 分隔，未锁定时为空）。
+    pub quanpin_locked_spelling: String,
+    /// 当前是否处于 26 键滑行原生九键式候选拼音交互态（顶栏直排拼音、无左侧重复预览标签）。
+    pub quanpin_glide_spelling_active: bool,
     /// 这次组字能用网格辅助码（[`crate::Session::grid_helpcode`]）：十四／十八键拼音组码、开关和码表都在。
     pub grid_helpcode_available: bool,
     /// 放下分隔符后宿主画在读音后面的辅助码，如 `|Q[ER]`；没有分隔符时为空。不进预编辑，不上屏。
