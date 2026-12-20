@@ -2001,7 +2001,8 @@ pub(super) fn nine_key_phrase_bonus(
     if long_single_competing {
         return 0.0;
     }
-    let exceeds_single_span = collapsed_len >= 4
+    // 放宽至 3 个折叠键（如 `963` 对 `93`），仅在无等长 3+ 键单音节竞争时恢复多音节补偿。
+    let exceeds_single_span = collapsed_len >= 3
         && item_geom + 0.05 < best_single_from_len[collapsed_len.min(16)]
         && item_geom <= best_single_geom + 0.45;
     if exceeds_single_span {
@@ -2673,6 +2674,24 @@ mod tests {
             ranked.first().map(|c| c.word.as_str()),
             Some("装"),
             "几何领先 0.29 的 6 键单字不应被 7 键双字词借结构加分反超，实际={ranked:?}"
+        );
+    }
+
+    #[test]
+    fn nine_key_phrase_bonus_grants_span_bonus_for_three_key_phrase_without_same_len_single() {
+        // 仅存在 2 键单音节竞争时，3 键双字词（如 `963` 对 `93`）应获得跨长补偿。
+        let mut from_len_two = [f32::INFINITY; 17];
+        from_len_two[..=2].fill(0.40);
+        assert!(
+            (nine_key_phrase_bonus(2, 3, 0.72, 0.40, &from_len_two, true, true) - 1.22).abs()
+                < 1e-5
+        );
+        // 若已存在等长 3 键单音节且几何接近，仍维持温和 0.10 加分，避免劫持单字。
+        let mut from_len_three = [f32::INFINITY; 17];
+        from_len_three[..=3].fill(0.40);
+        assert!(
+            (nine_key_phrase_bonus(2, 3, 0.42, 0.40, &from_len_three, true, true) - 0.10).abs()
+                < 1e-5
         );
     }
 

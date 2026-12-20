@@ -29,8 +29,8 @@ pub(crate) const NEURAL_SENTENCE_MAX_PEN: f32 = 5.20;
 /// 句首字承受额外的 BOS 无条件惊奇度 `-B`，在逐字均值 `S(w)/N` 里造成 `-B/N` 的长度负偏置；
 /// 补回 `+B/N` 后对同字数候选零影响，精准抵消 `2→3` 与 `3→4` 的过切偏袒，同时对 `4→5` 长句衰减 40% 以保护高流畅长整句。
 pub(crate) const MULTI_STROKE_BOS_DEBIAS: f32 = 3.5;
-/// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）的多笔整句打分池上限：仅跑单次条件前向，20 槽可避免长句截断。
-pub(crate) const MAX_SCORER_PATHS: usize = 20;
+/// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）的多笔整句打分池上限：仅跑单次条件前向，28 槽可减少同尾词挤压长句漏审。
+pub(crate) const MAX_SCORER_PATHS: usize = 28;
 /// 宿主共享 `SentenceScorer` 的单笔贝叶斯 PMI 打分池上限：单笔带前文需同时评估条件与无条件两路，
 /// 12 槽已覆盖全部几何护栏内同路径与跨读音头部位竞争词，同时显著压低无内存池 iOS 扩展上的推理与分配开销。
 pub(crate) const SINGLE_STROKE_SCORER_PATHS: usize = 12;
