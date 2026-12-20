@@ -2124,12 +2124,20 @@ pub fn rank_by_dictionary_with_options(
     let syllable_bonus = WORD_SYLLABLE_BONUS;
     // 查词键已交给回调，沿用这块分词缓冲处理所有候选的临时键。
     let mut sub_buf = sub_key_buf;
-    let scored: Vec<(f32, f32)> = splits
+    // 记录原始纯几何最佳代价，仅用于保护“贴近轨迹的低频 2 音节实词”免被高频近邻词反压。
+    let min_geom = hypotheses
         .iter()
-        .map(|splits| {
+        .map(|h| h.cost)
+        .fold(f32::INFINITY, f32::min);
+    let scored: Vec<(f32, f32)> = hypotheses
+        .iter()
+        .zip(splits.iter())
+        .map(|(hypothesis, splits)| {
+            let is_geom_leader = min_geom.is_finite() && hypothesis.cost <= min_geom + 0.15;
             let mut best_word: Option<f32> = None;
             let mut best_cross_bonus = 0.0f32;
             let mut best_compositional: Option<f32> = None;
+            let mut two_syl_floor_cap = false;
             let mut best_personal_bonus = 0.0f32;
             for (range, split) in splits.ranges.iter().zip(splits.iter()) {
                 let k = split.len();
@@ -2173,10 +2181,13 @@ pub fn rank_by_dictionary_with_options(
                     let score = ln_w + syllable_bonus * (k - 1 - skipped) as f32
                         - 0.50 * skipped as f32;
                     best_word = Some(best_word.map_or(score, |b| b.max(score)));
-                    // 1–2 音节整词直接结束；3 音节以上低权整词（如「明天见」「晚上好」「谷歌邮箱」）仍继续评估组合 DP，
-                    // 防止由高频子词构成的真整词反而输给未收录的拼词（如「明天年」「完善好」「谷歌偶像」）。
-                    if k < 3 {
+                    // 1 音节词直接结束；2 音节词仅在纯几何冠军梯队且自身词频偏低（`ln_w < 10.5`）时允许走组合 DP 保底并封顶 `12.0`，
+                    // 防止高频双字词被低权假竞争词反超；3 音节以上低权整词仍照常评估组合 DP。
+                    if k < 2 || (k == 2 && !(is_geom_leader && ln_w < 10.5)) {
                         continue;
+                    }
+                    if k == 2 {
+                        two_syl_floor_cap = true;
                     }
                 }
                 if (2..=MAX_COMP_SYLLABLES).contains(&k) {
@@ -2228,9 +2239,14 @@ pub fn rank_by_dictionary_with_options(
                         let (min_w, sum) = dp[k][segs];
                         if sum.is_finite() {
                             let blended = min_w * 0.65 + (sum / segs as f32) * 0.35;
-                            let score = blended
+                            let raw_score = blended
                                 + syllable_bonus * 0.5 * (k - segs) as f32
                                 - COMPOSITIONAL_SPLIT_PENALTY * (segs - 1) as f32;
+                            let score = if two_syl_floor_cap && k == 2 {
+                                raw_score.min(12.0)
+                            } else {
+                                raw_score
+                            };
                             best_compositional =
                                 Some(best_compositional.map_or(score, |b| b.max(score)));
                         }

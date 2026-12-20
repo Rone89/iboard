@@ -723,6 +723,36 @@ impl InputSession {
                 alternatives.push((hyp.letters.clone(), geom));
             }
         }
+        // 保送纯几何第一梯队读音（如低频双环词 `xuan'yuan`），避免仅因词频偏低被挤出备选拼音列表。
+        let min_geom = ranked
+            .iter()
+            .filter_map(|h| geom_costs.get(&h.letters).copied())
+            .fold(f32::INFINITY, f32::min);
+        if min_geom.is_finite() {
+            let mut promoted = 0usize;
+            for hyp in ranked.iter().skip(MAX_LATTICE_ALTERNATIVES) {
+                if promoted >= 2 {
+                    break;
+                }
+                let Some(&geom) = geom_costs.get(&hyp.letters) else {
+                    continue;
+                };
+                if geom <= min_geom + 0.25 && !alternatives.iter().any(|(sp, _)| sp == &hyp.letters)
+                {
+                    if alternatives.len() >= MAX_LATTICE_ALTERNATIVES {
+                        let drop_pos = alternatives.len() - 1 - promoted;
+                        if alternatives[drop_pos].0 != chosen_spelling {
+                            alternatives[drop_pos] = (hyp.letters.clone(), geom);
+                        } else {
+                            alternatives.push((hyp.letters.clone(), geom));
+                        }
+                    } else {
+                        alternatives.push((hyp.letters.clone(), geom));
+                    }
+                    promoted += 1;
+                }
+            }
+        }
         let chosen_index = if let Some(pos) =
             alternatives.iter().position(|(sp, _)| sp == chosen_spelling)
         {
@@ -1585,17 +1615,46 @@ impl InputSession {
         &mut self,
         scheme: SchemeType,
         ranked: &[GlideHypothesis],
+        geom_costs: Option<&std::collections::HashMap<String, f32>>,
         fuzzy: FuzzyPinyinOptions,
     ) -> Vec<rerank::ReadingCandidateBatch> {
         let Some(best_cost) = ranked.first().map(|h| h.cost) else {
             return Vec::new();
         };
         let cost_ceiling = best_cost + rerank::RERANK_COST_MARGIN;
-        let selected: Vec<&GlideHypothesis> = ranked
+        let mut selected: Vec<&GlideHypothesis> = ranked
             .iter()
             .filter(|h| h.cost <= cost_ceiling)
             .take(rerank::MAX_RERANK_READINGS)
             .collect();
+        // 额外保送纯几何第一梯队读音（最多 2 条）参与跨拼音重排与语境消歧，
+        // 防止低频词（如切角 `xuan'yuan`）被高频近邻词（`xiang'guan`/`xia'mian`）挤出重排窗而彻底消失。
+        if let Some(geom_costs) = geom_costs {
+            let min_geom = ranked
+                .iter()
+                .filter_map(|h| geom_costs.get(&h.letters).copied())
+                .fold(f32::INFINITY, f32::min);
+            if min_geom.is_finite() {
+                let geom_ceiling = min_geom + 0.25;
+                let promoted_cost_ceiling = cost_ceiling + 1.5;
+                let mut promoted = 0usize;
+                for hyp in ranked {
+                    if promoted >= 2 {
+                        break;
+                    }
+                    if hyp.cost > promoted_cost_ceiling {
+                        continue;
+                    }
+                    let Some(&geom) = geom_costs.get(&hyp.letters) else {
+                        continue;
+                    };
+                    if geom <= geom_ceiling && !selected.iter().any(|s| s.letters == hyp.letters) {
+                        selected.push(hyp);
+                        promoted += 1;
+                    }
+                }
+            }
+        }
         if selected.is_empty() {
             return Vec::new();
         }
@@ -1884,7 +1943,7 @@ impl InputSession {
         external_scored: bool,
         use_neural_lm: bool,
     ) -> Option<rerank::CrossPinyinRerankOutcome> {
-        let batches = self.collect_single_stroke_batches(scheme, ranked, fuzzy);
+        let batches = self.collect_single_stroke_batches(scheme, ranked, None, fuzzy);
         self.run_cross_pinyin_rerank(scheme, &batches, extra_context, external_scored, use_neural_lm)
     }
 
@@ -2384,7 +2443,8 @@ impl InputSession {
         }
         let post_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
         let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
-            let batches = self.collect_single_stroke_batches(scheme, &ranked, fuzzy);
+            let batches =
+                self.collect_single_stroke_batches(scheme, &ranked, Some(&geom_costs), fuzzy);
             let reranked = self.run_cross_pinyin_rerank(
                 scheme,
                 &batches,

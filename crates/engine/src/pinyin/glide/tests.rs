@@ -2376,3 +2376,75 @@ fn fast_collinear_pass_through_rejects_niyao_nihao_and_pufa() {
     assert!(nh_c < niao_on_nh + 1.5, "真滑 nihao ({nh_c:.2}) 不应输给 niao ({niao_on_nh:.2})");
     assert_eq!(m_nh.collinear_fast_pass_onset_count(&["ni", "hao"]), 0);
 }
+
+#[test]
+fn rank_by_dictionary_protects_geom_leader_low_freq_two_syllable_word_without_boosting_rivals() {
+    // 几何冠军梯队的低频双音节实词（如 `xuanyuan` 15,971）应获得封顶 `12.0` 的双单字组合保底，
+    // 不被高词频但几何落后的近邻词或三音节拆词压掉。
+    let hyps = vec![
+        GlideHypothesis {
+            letters: "xuanyuan".to_owned(),
+            cost: 7.24,
+        },
+        GlideHypothesis {
+            letters: "xuanyuyan".to_owned(),
+            cost: 8.14,
+        },
+        GlideHypothesis {
+            letters: "xiangguan".to_owned(),
+            cost: 9.86,
+        },
+    ];
+    let ranked = rank_by_dictionary(hyps, |keys| {
+        keys.iter()
+            .filter_map(|k| match k.as_str() {
+                "xuan'yuan" => Some((k.clone(), 15_971)),
+                "xuan" => Some((k.clone(), 981_159)),
+                "yuan" => Some((k.clone(), 2_656_054)),
+                "yu'yan" => Some((k.clone(), 1_412_568)),
+                "xiang'guan" => Some((k.clone(), 1_543_429)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(ranked[0].letters, "xiangguan");
+    let xy_cost = ranked
+        .iter()
+        .find(|h| h.letters == "xuanyuan")
+        .expect("xuanyuan present")
+        .cost;
+    let xyy_cost = ranked
+        .iter()
+        .find(|h| h.letters == "xuanyuyan")
+        .expect("xuanyuyan present")
+        .cost;
+    // 保底后应稳定压过三音节拆词 `xuanyuyan`，且精确落在 `7.24 - 0.70 * 12.0 = -1.16`（远优于无保底的 `-0.58`）。
+    assert!(
+        xy_cost < xyy_cost && (xy_cost - (7.24 - 0.70 * 12.0)).abs() < 1e-4,
+        "xuanyuan 保底得分异常: {ranked:?}"
+    );
+
+    // 落后于几何冠军梯队的低频假竞争词（如 `wei'ye`）不得触发保底反超正常高频词 `wo'ye`。
+    let rival_hyps = vec![
+        GlideHypothesis {
+            letters: "woye".to_owned(),
+            cost: 5.00,
+        },
+        GlideHypothesis {
+            letters: "weiye".to_owned(),
+            cost: 5.40,
+        },
+    ];
+    let rival_ranked = rank_by_dictionary(rival_hyps, |keys| {
+        keys.iter()
+            .filter_map(|k| match k.as_str() {
+                "wo'ye" => Some((k.clone(), 300_000)),
+                "wei'ye" => Some((k.clone(), 2_000)),
+                "wei" => Some((k.clone(), 2_500_000)),
+                "ye" => Some((k.clone(), 3_000_000)),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(rival_ranked[0].letters, "woye", "非几何冠军梯队的低权词不应被保底反超: {rival_ranked:?}");
+}
