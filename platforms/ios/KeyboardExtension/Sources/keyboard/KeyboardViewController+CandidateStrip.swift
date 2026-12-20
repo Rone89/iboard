@@ -726,8 +726,8 @@ extension KeyboardViewController {
         candidateButtonInputs.append(nil)
       }
       while candidateButtonInputs.count < candidateStrip.buttons.count { candidateButtonInputs.append(nil) }
-      // 原生九键展开期间词块只隐藏不收起，规则同 `applyExpandedStripVisibility`。
-      let preserveStripLayout = !showsGlidePreview && nativeNineKeyPanelExpanded
+      // 原生九键与 26 键全拼展开期间词块只隐藏不收起，规则同 `applyExpandedStripVisibility`。
+      let preserveStripLayout = !showsGlidePreview && (nativeNineKeyPanelExpanded || quanpinTopSpellingPanelExpanded)
       for (offset, chip) in candidateStrip.buttons.enumerated() {
         let hidden = offset >= page.count || (!showsGlidePreview && (expandedStripKeptOffsets.map { !$0.contains(offset) } ?? false))
         if candidateStrip.setHidden(hidden, at: offset, preservingSpace: preserveStripLayout && offset < page.count) {

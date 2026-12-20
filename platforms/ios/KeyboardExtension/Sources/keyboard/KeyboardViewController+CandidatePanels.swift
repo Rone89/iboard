@@ -845,6 +845,7 @@ extension KeyboardViewController {
 
   func applyExpandedStripVisibility(keptOffsets: Set<Int>?) {
     let pageCount = visibleEmailSuffixes.isEmpty ? min(visibleCandidates.count, candidatePageSize) : visibleEmailSuffixes.count
+    let keepsTopStrip = nativeNineKeyPanelExpanded || quanpinTopSpellingPanelExpanded
     for offset in 0..<candidateStrip.buttons.count {
       let visible: Bool
       if offset >= pageCount {
@@ -854,11 +855,11 @@ extension KeyboardViewController {
       } else {
         visible = true
       }
-      // 原生九键展开时候选条停在原位，页内的词块只隐藏不收起，横滑后左边的词块仍占着位置。
-      candidateStrip.setHidden(!visible, at: offset, preservingSpace: nativeNineKeyPanelExpanded && offset < pageCount)
+      // 原生九键与 26 键全拼展开时候选条停在原位，页内的词块只隐藏不收起，横滑后左边的词块仍占着位置。
+      candidateStrip.setHidden(!visible, at: offset, preservingSpace: keepsTopStrip && offset < pageCount)
     }
     candidateScrollView.isScrollEnabled = keptOffsets == nil
-    if keptOffsets != nil, !nativeNineKeyPanelExpanded, candidateScrollView.contentOffset != .zero {
+    if keptOffsets != nil, !keepsTopStrip, candidateScrollView.contentOffset != .zero {
       candidateScrollView.setContentOffset(.zero, animated: false)
     }
     syncCandidateSelectionPillGeometry(allowWhileMorphing: true)
@@ -923,10 +924,16 @@ extension KeyboardViewController {
     candidatePanel != nil && nineKeyPanelColumns != nil && usesNativeNineKeyTopSpellingRow
   }
 
+  /// 26 键全拼展开候选面板时与原生九键一致：保留顶部候选拼音行和下方候选词行原位不动，不搬移到左栏。
+  var quanpinTopSpellingPanelExpanded: Bool {
+    candidatePanel != nil && nineKeyPanelColumns != nil && inputScheme == .quanpin
+  }
+
   func updateNineKeyPanelColumns() {
-    let hidesDuplicateSpellings = nineKeyPanelUsesTopBarSpellings || nativeNineKeyPanelExpanded
-    let hidesEmptyQuanpinColumn = inputScheme == .quanpin && currentNineKeySpellings.isEmpty
-    candidatePanel?.setLeadingColumnHidden((hidesDuplicateSpellings || hidesEmptyQuanpinColumn) && !nineKeyPanelStrokeMode)
+    let hidesDuplicateSpellings = nineKeyPanelUsesTopBarSpellings
+      || nativeNineKeyPanelExpanded
+      || quanpinTopSpellingPanelExpanded
+    candidatePanel?.setLeadingColumnHidden(hidesDuplicateSpellings && !nineKeyPanelStrokeMode)
     nineKeyPanelColumns?.update(
       spellings: hidesDuplicateSpellings ? [] : currentNineKeySpellings,
       strokeMode: nineKeyPanelStrokeMode, strokes: currentNineKeyStrokes,
@@ -1005,7 +1012,7 @@ extension KeyboardViewController {
     let showTopBarPinyinPreview = showsTopBarPinyinPreview
     let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
     if showTopBarPinyinPreview {
-      let showQuanpinChoicesInStrip = candidatePanel == nil
+      let showQuanpinChoicesInStrip = !nineKeyPanelStrokeMode
         && activeGlidePreviewWords.isEmpty
         && QuanpinSpellingPickerPolicy.isActive(
           scheme: inputScheme,
@@ -1018,14 +1025,10 @@ extension KeyboardViewController {
         let items = currentNineKeySpellings.enumerated().map {
           NineKeySpellingCyclePolicy.DisplayedItem(title: $0.element, raw: $0.element, engineIndex: $0.offset)
         }
-        let selected = QuanpinSpellingPickerPolicy.selectedIndex(
-          in: currentNineKeySpellings,
-          preedit: currentNineKeyPreedit,
-          editingText: currentNineKeyEditingText)
         nativeNineKeyTopSpellingBar.showPreviewReadingWithChoices(
           reading: topBarComposingReading,
           items: items,
-          selectedIndex: selected,
+          selectedIndex: nil,
           skin: skin,
           palette: candidatePalette,
           canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
