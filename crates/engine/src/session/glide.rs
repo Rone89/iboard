@@ -980,7 +980,10 @@ impl InputSession {
                 .fold(f32::INFINITY, f32::min);
             // 当词典直评已拿到紧致低代价实词匹配（<= 7.0）时，无需再跑双段组合合成；
             // 其余情况以 `best_lex_cost + 11.5` 真实上界启动双段组合召回。
-            if !(best_lex_cost <= 7.0) {
+            // 当词典直评已拿到相对笔画弧长足够紧致的实词匹配（`<= max(7.0, 0.40 * arc_len)`）时，
+            // 跳过双段组合合成，避免真机长轨迹逐笔空耗 2.5–4 ms；其余情况仍以 `best_lex_cost + 11.5` 兜底召回。
+            let comp_skip = 7.0f32.max(matcher.stroke_arc_len * 0.40);
+            if !(best_lex_cost <= comp_skip) {
                 let comp_t0 = profile_on.then(std::time::Instant::now);
                 let comp_cutoff = if best_lex_cost.is_finite() {
                     best_lex_cost + 11.5

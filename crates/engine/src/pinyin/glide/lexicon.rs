@@ -388,7 +388,7 @@ pub struct GlideMatcher {
     norm_env_min: [(f32, f32); SHAPE_POINTS],
     norm_env_max: [(f32, f32); SHAPE_POINTS],
     shift: (f32, f32),
-    pub(super) stroke_arc_len: f32,
+    pub(crate) stroke_arc_len: f32,
     pub(super) start_point: (f32, f32),
     pub(super) end_point: (f32, f32),
     /// 26×26 键心欧氏距离查找表，供形状通道与双段组合弧长门控零 `sqrt` 查表。
@@ -398,6 +398,10 @@ pub struct GlideMatcher {
     raw_dwell_points: Vec<(f32, f32)>,
     /// 每个字母在整笔中段被直线高速掠过的最小罚分（无速度特征或存在减速/转弯经过点时为 `0.0`）。
     key_min_fast_pass: [f32; 26],
+    /// 每个字母在 `decoder.reach[k]` 内的最小 `align` 代价（无可达点为 `f32::INFINITY`），供 `score_strict_bounded` 做 100% 无损 O(L) 下界预检。
+    key_min_align: [f32; 26],
+    /// 每个字母在 `decoder.reach[k]` 中的首个/末个可达采样索引（空则为 `u16::MAX` / `0`），供单调可达 O(1) 快速淘汰。
+    key_last_reach: [u16; 26],
 }
 
 impl GlideMatcher {
@@ -655,6 +659,23 @@ impl GlideMatcher {
                 }
             }
         }
+        let mut key_min_align = [f32::INFINITY; 26];
+        let mut key_last_reach = [0u16; 26];
+        for letter in 0..26 {
+            let reach = &decoder.reach[letter];
+            if !reach.is_empty() {
+                key_last_reach[letter] = *reach.last().unwrap() as u16;
+                if let Some(align) = decoder.align[letter].as_deref() {
+                    let mut min_a = f32::INFINITY;
+                    for &at in reach {
+                        if align[at] < min_a {
+                            min_a = align[at];
+                        }
+                    }
+                    key_min_align[letter] = min_a;
+                }
+            }
+        }
         let matcher = Self {
             decoder,
             centers,
@@ -679,6 +700,8 @@ impl GlideMatcher {
             pause_anchors,
             raw_dwell_points,
             key_min_fast_pass,
+            key_min_align,
+            key_last_reach,
         };
         Some((matcher, reused))
     }
@@ -853,6 +876,7 @@ impl GlideMatcher {
         } else {
             HashMap::new()
         };
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
         let mut buckets_visited = 0usize;
         for (pair_idx, &(first, last, d_pair_sq)) in bucket_pairs.iter().enumerate() {
             if timed_out {
@@ -883,7 +907,8 @@ impl GlideMatcher {
                         timed_out = true;
                         return false;
                     }
-                    let score_opt = self.score_pinyin_dual_bounded(letters, mode, cutoff);
+                    let score_opt =
+                        self.score_pinyin_dual_bounded_with_buf(letters, mode, cutoff, &mut dp_rows);
                     if cache_bucket_for_long && letters.len() >= 9 {
                         match score_opt {
                             Some(cost) if cost < cutoff => {
@@ -947,9 +972,10 @@ impl GlideMatcher {
                 .iter()
                 .map(|h| h.1)
                 .fold(f32::INFINITY, f32::min);
-            // 词典重排中 3–5 字词相对 1–2 字词的音节与词频增益上限不超过 ~10 几何单位，留足 12.5 余量确保长词召回零损失。
+            // 词典重排中 3–5 字词相对 1–2 字词的音节与词频增益上限不超过 ~10 几何单位；
+            // Tier 1 桶内已按有效权重降序排列，仅扫描最近 2 个主桶、每桶前 600 条长词即可兼顾召回与真机长尾延迟。
             let mut long_cutoff = if best_reg_cost.is_finite() {
-                best_reg_cost + 12.5
+                best_reg_cost + 10.0
             } else {
                 f32::INFINITY
             };
@@ -960,7 +986,7 @@ impl GlideMatcher {
             };
             let mut long_eval = 0usize;
             let mut long_timed_out = false;
-            for &(first, last, d_pair_sq) in bucket_pairs.iter().take(4) {
+            for &(first, last, d_pair_sq) in bucket_pairs.iter().take(2) {
                 if long_timed_out {
                     break;
                 }
@@ -984,7 +1010,7 @@ impl GlideMatcher {
                     3,
                     9,
                     &mut long_max_len,
-                    0,
+                    600,
                     |letters, live_max_len| {
                         long_eval += 1;
                         if long_eval & 31 == 0
@@ -1000,7 +1026,12 @@ impl GlideMatcher {
                             }
                             cached.is_finite().then_some(cached)
                         } else {
-                            self.score_pinyin_dual_bounded(letters, mode, long_cutoff)
+                            self.score_pinyin_dual_bounded_with_buf(
+                                letters,
+                                mode,
+                                long_cutoff,
+                                &mut dp_rows,
+                            )
                         };
                         let Some(cost) = cost_opt else {
                             return true;
@@ -1189,6 +1220,17 @@ impl GlideMatcher {
         mode: GlideDecodeMode,
         max_cost: f32,
     ) -> Option<f32> {
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        self.score_pinyin_dual_bounded_with_buf(word, mode, max_cost, &mut dp_rows)
+    }
+
+    pub(crate) fn score_pinyin_dual_bounded_with_buf(
+        &self,
+        word: &str,
+        mode: GlideDecodeMode,
+        max_cost: f32,
+        dp_rows: &mut [[f32; MAX_SAMPLES]; 2],
+    ) -> Option<f32> {
         let bytes = word.as_bytes();
         let mut unique_len = 0usize;
         let mut prev_b = 0u8;
@@ -1204,7 +1246,7 @@ impl GlideMatcher {
         // 仅当 `max_cost` 低于 `shape_floor`、或已达 `unique_len * 1.45`、或长词（>= 5）时才允许位置 DP 提前超界返回 `AboveBound`。
         let allow_early_prune =
             unique_len >= 5 || max_cost <= shape_floor || max_cost >= unique_len as f32 * 1.45;
-        match self.score_strict_bounded(word, max_cost, repeat_cost, allow_early_prune) {
+        match self.score_strict_bounded(word, max_cost, repeat_cost, allow_early_prune, dp_rows) {
             BoundedTightScore::Within(t) => {
                 // 形状通道代价数学下界为 `SHAPE_BASE_BIAS + unique_len * SHAPE_LETTER_SCALE`，严格位置 DP 已低于下界时必胜，直接短路省去模板重采样与 DTW。
                 if t <= shape_floor {
@@ -1215,7 +1257,13 @@ impl GlideMatcher {
                     return Some(t);
                 }
                 let shape_cap = max_cost.min(t);
-                if let Some(s) = self.score_shape_channel_bounded(word, mode, true, shape_cap) {
+                if let Some(s) = self.score_shape_channel_bounded(
+                    word,
+                    mode,
+                    true,
+                    Some(repeat_cost),
+                    shape_cap,
+                ) {
                     return Some(t.min(s));
                 }
                 Some(t)
@@ -1224,7 +1272,7 @@ impl GlideMatcher {
                 if max_cost <= shape_floor {
                     return None;
                 }
-                self.score_shape_channel_bounded(word, mode, true, max_cost)
+                self.score_shape_channel_bounded(word, mode, true, Some(repeat_cost), max_cost)
             }
             BoundedTightScore::OutOfReach => {
                 if unique_len == 2 {
@@ -1236,7 +1284,7 @@ impl GlideMatcher {
                 if shape_cap <= shape_floor {
                     return None;
                 }
-                self.score_shape_channel_bounded(word, mode, true, shape_cap)
+                self.score_shape_channel_bounded(word, mode, true, Some(repeat_cost), shape_cap)
                     .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
             }
         }
@@ -1326,7 +1374,8 @@ impl GlideMatcher {
         let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE;
         let allow_early_prune =
             unique_len >= 5 || max_cost <= shape_floor || max_cost >= unique_len as f32 * 1.45;
-        match self.score_strict_bounded(word, max_cost, 0.0, allow_early_prune) {
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        match self.score_strict_bounded(word, max_cost, 0.0, allow_early_prune, &mut dp_rows) {
             BoundedTightScore::Within(t) => {
                 if t <= shape_floor {
                     return Some(t);
@@ -1335,7 +1384,9 @@ impl GlideMatcher {
                     return Some(t);
                 }
                 let shape_cap = max_cost.min(t);
-                if let Some(s) = self.score_shape_channel_bounded(word, mode, false, shape_cap) {
+                if let Some(s) =
+                    self.score_shape_channel_bounded(word, mode, false, Some(0.0), shape_cap)
+                {
                     return Some(t.min(s));
                 }
                 Some(t)
@@ -1344,14 +1395,14 @@ impl GlideMatcher {
                 if max_cost <= shape_floor {
                     return None;
                 }
-                self.score_shape_channel_bounded(word, mode, false, max_cost)
+                self.score_shape_channel_bounded(word, mode, false, Some(0.0), max_cost)
             }
             BoundedTightScore::OutOfReach => {
                 let shape_cap = max_cost - SHAPE_OUT_OF_REACH_PENALTY;
                 if shape_cap <= shape_floor {
                     return None;
                 }
-                self.score_shape_channel_bounded(word, mode, false, shape_cap)
+                self.score_shape_channel_bounded(word, mode, false, Some(0.0), shape_cap)
                     .map(|s| s + SHAPE_OUT_OF_REACH_PENALTY)
             }
         }
@@ -1526,6 +1577,7 @@ impl GlideMatcher {
         word: &str,
         mode: GlideDecodeMode,
         charge_repeats: bool,
+        precomputed_repeat: Option<f32>,
         max_cost: f32,
     ) -> Option<f32> {
         let bytes = word.as_bytes();
@@ -1581,7 +1633,7 @@ impl GlideMatcher {
             return None;
         }
         let repeat_cost = if charge_repeats {
-            self.chinese_repeat_cost(word)
+            precomputed_repeat.unwrap_or_else(|| self.chinese_repeat_cost(word))
         } else {
             0.0
         };
@@ -1776,7 +1828,8 @@ impl GlideMatcher {
 
     #[allow(dead_code)]
     pub fn score(&self, word: &str) -> Option<f32> {
-        match self.score_strict_bounded(word, f32::INFINITY, 0.0, false) {
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        match self.score_strict_bounded(word, f32::INFINITY, 0.0, false, &mut dp_rows) {
             BoundedTightScore::Within(cost) => Some(cost),
             BoundedTightScore::AboveBound | BoundedTightScore::OutOfReach => None,
         }
@@ -1791,6 +1844,7 @@ impl GlideMatcher {
         max_cost: f32,
         extra_cost: f32,
         allow_early_prune: bool,
+        rows: &mut [[f32; MAX_SAMPLES]; 2],
     ) -> BoundedTightScore {
         let bytes = word.as_bytes();
         if !(2..=MAX_GLIDE_LETTERS).contains(&bytes.len()) {
@@ -1825,9 +1879,12 @@ impl GlideMatcher {
         if len < 2 {
             return BoundedTightScore::OutOfReach;
         }
-        // 单调可达预检：若 `letters[1..]` 在各键可达点中无法形成严格递增链，数学上必然不可达，跳过 1KB DP 行初始化。
+        // 单调可达预检：先用 `key_last_reach` O(1) 快速淘汰，再在需要时推进严格递增链。
         let mut min_idx = 0usize;
         for &to in &letters[1..len] {
+            if usize::from(self.key_last_reach[to]) <= min_idx {
+                return BoundedTightScore::OutOfReach;
+            }
             let Some(next_min) = self.decoder.reach[to].iter().copied().find(|&idx| idx > min_idx)
             else {
                 return BoundedTightScore::OutOfReach;
@@ -1842,15 +1899,23 @@ impl GlideMatcher {
             return BoundedTightScore::OutOfReach;
         };
         let last_align_end = last_align[count - 1];
-        // 在初始化 1KB DP 行之前先做 O(1) 严格可容许下界预检。
-        let base_lb = first_align[0] + last_align_end + (len as f32) * LETTER_COST + extra_cost;
-        if allow_early_prune && base_lb >= max_cost {
+        // 预计算各步内部字母的最小 align 后缀和（因 line 单调非负，数学上 100% 可容许且无损）。
+        let mut rem_align_lb = [0.0f32; MAX_GLIDE_LETTERS];
+        if len > 2 {
+            for idx in (1..(len - 1)).rev() {
+                rem_align_lb[idx - 1] = rem_align_lb[idx] + self.key_min_align[letters[idx]];
+            }
+        }
+        let base_lb =
+            first_align[0] + last_align_end + rem_align_lb[0] + (len as f32) * LETTER_COST + extra_cost;
+        if allow_early_prune && base_lb >= max_cost + 1e-4 {
             return BoundedTightScore::AboveBound;
         }
-        // 上一层只有可达点可能有有限代价。按原来的采样顺序扫描这些点即可，
-        // 当前层的可达点每次都写入（包括无穷大），其余位置不会被下一层读取。
-        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        // 仅清零起点字母可达槽并写入 `costs[0]`，复用调用方传入的 2 行栈缓冲，免去每词 1KB 无效清零。
         let [mut costs, mut next] = rows.each_mut();
+        for &at in &self.decoder.reach[first] {
+            costs[at] = f32::INFINITY;
+        }
         costs[0] = first_align[0] + LETTER_COST;
         let mut from = first;
         for (step_idx, &to) in letters[1..len].iter().enumerate() {
@@ -1888,8 +1953,12 @@ impl GlideMatcher {
             let remaining = len - 2 - step_idx;
             if allow_early_prune
                 && remaining > 0
-                && row_min + (remaining as f32) * LETTER_COST + last_align_end + extra_cost
-                    >= max_cost
+                && row_min
+                    + (remaining as f32) * LETTER_COST
+                    + rem_align_lb[step_idx + 1]
+                    + last_align_end
+                    + extra_cost
+                    >= max_cost + 1e-4
             {
                 return BoundedTightScore::AboveBound;
             }
