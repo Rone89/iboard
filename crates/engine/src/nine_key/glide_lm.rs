@@ -151,7 +151,8 @@ fn select_neural_pool(
         }
     }
 
-    // 2b) 其余前缀各最多补至 2 槽，仍遵守后缀上限。
+    // 2b) 其余前缀补槽（大池 `limit >= 16` 允许至 3 槽，使第 4–6 主前缀如「找我们」能带入第 3 尾词「老师」），仍遵守后缀上限。
+    let other_prefix_cap = if limit >= 16 { 3 } else { 2 };
     for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
         if picked.len() >= limit {
             break;
@@ -162,7 +163,7 @@ fn select_neural_pool(
         let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
         let n_chars = candidates[*idx].word.chars().count();
         let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
-        if p_cnt < 2 && s_ok {
+        if p_cnt < other_prefix_cap && s_ok {
             *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
             if n_chars >= 4 {
                 *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
@@ -563,6 +564,44 @@ mod tests {
         assert!(
             picked_words.contains(&"找我们老师"),
             "主前缀第 4 尾词「找我们老师」必须进入 20 槽池: {picked_words:?}"
+        );
+    }
+
+    #[test]
+    fn multi_stroke_pool_allows_fourth_prefix_third_tail_when_limit_at_least_16() {
+        let mut list = Vec::new();
+        for (i, pref) in ["一般我们", "小我们", "先我们"].iter().enumerate() {
+            for (j, tail) in ["考试", "老是", "看似"].iter().enumerate() {
+                list.push(cand(
+                    &format!("{pref}{tail}"),
+                    "prefix'wo'men",
+                    2.0,
+                    -0.8 + (i * 3 + j) as f32 * 0.04,
+                ));
+            }
+        }
+        for (j, tail) in ["考试", "老是", "老师"].iter().enumerate() {
+            list.push(cand(
+                &format!("找我们{tail}"),
+                "zhao'wo'men'lao'shi",
+                2.0,
+                -0.3 + j as f32 * 0.05,
+            ));
+        }
+        for i in 0..10 {
+            list.push(cand(
+                &format!("弱前缀{i}词"),
+                "weak'tail",
+                2.1,
+                -0.25 + i as f32 * 0.03,
+            ));
+        }
+        list.sort_by(|a, b| a.joint_score.total_cmp(&b.joint_score));
+        let pool = select_neural_pool(&list, true, 20);
+        let picked_words: Vec<&str> = pool.iter().map(|&i| list[i].word.as_str()).collect();
+        assert!(
+            picked_words.contains(&"找我们老师"),
+            "20+ 槽多笔池中第 4 前缀第 3 尾词「找我们老师」应入选: {picked_words:?}"
         );
     }
 }

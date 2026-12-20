@@ -478,6 +478,39 @@ impl GlideLexiconBin {
         }
     }
 
+    /// 跳过常规前 `skip_first_matched` 条命中后，按物理停顿键掩码与时序子序列零拷贝补扫大桶深处（`MSGL` v3）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_nine_key_bucket_paths_matching_dwell_seq(
+        &self,
+        first_key: usize,
+        last_key: usize,
+        near_key_mask: u8,
+        dwell_mask: u8,
+        dwell_seq: &[u8],
+        min_collapsed: usize,
+        max_collapsed: usize,
+        skip_first_matched: usize,
+        max_matched: usize,
+        f: impl FnMut(u64, u32, u16, f32) -> bool,
+    ) -> bool {
+        match self.nine_key_index {
+            Some(nk) => nk.for_each_bucket_paths_matching_dwell_seq(
+                &self.bytes,
+                first_key,
+                last_key,
+                near_key_mask,
+                dwell_mask,
+                dwell_seq,
+                min_collapsed,
+                max_collapsed,
+                skip_first_matched,
+                max_matched,
+                f,
+            ),
+            None => true,
+        }
+    }
+
     /// 零拷贝读取某条九键折叠路径下按清洗词频升序代价排列的前 `limit` 条规范全拼词条（`MSGL` v3）。
     pub(crate) fn for_each_nine_key_path_entries<'a>(
         &'a self,
@@ -959,6 +992,32 @@ pub fn build_glide_lexicon_bin(
         }
     }
 
+    // 与 `PinyinDatabase` 对齐：仅在存在 `metadata` 元信息表的真实主词库中并入内置高频补词表，
+    // 使 `si'qing`（司庆）、`ji'jian`（机建）等 19 词的温和权重原生进入 `word_trie`、`nine_key_index` 与 `qp_dedup`，避免干扰微型单测夹具。
+    let has_metadata_table = py_conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if has_metadata_table {
+        for entry in crate::dictionary::supplement::all_entries() {
+            let syl_len = entry.key.bytes().filter(|&b| b == b'\'').count() + 1;
+            if !(1..=5).contains(&syl_len) {
+                continue;
+            }
+            let list = &mut per_len_rows[syl_len];
+            if let Some(existing) = list.iter_mut().find(|(k, _, _)| k == entry.key) {
+                if entry.weight > existing.2 {
+                    existing.2 = entry.weight;
+                }
+            } else {
+                list.push((entry.key.to_owned(), syl_len as u8, entry.weight));
+            }
+        }
+    }
+
     // 量化 421×421 音节 Bigram 表到 u8（1..=255，未出现为 0）。
     let mut raw_scores: Vec<f64> = Vec::new();
     for slot in 0..(syl_count * syl_count) {
@@ -1097,6 +1156,25 @@ pub fn build_glide_lexicon_bin(
                 *trie_entry = *weight;
             }
             taken += 1;
+        }
+    }
+    // 仅向 `trie_dedup`（供 `word_trie` 与九键 `MSGL v3` 折叠路径索引使用）追加 3 音节扩展层（上限 15 万），
+    // 覆盖 `威化饼`（#108,011）、`野菊花`（#91,181）等常用三字词，不写入 `qp_dedup` Tier 0，零扰动 26 键桶前段排序。
+    const TRIE_AND_NK_3SYL_CAP: usize = 150_000;
+    {
+        let mut taken_3 = 0usize;
+        for (key, _, weight) in per_len_rows[3].iter() {
+            if taken_3 >= TRIE_AND_NK_3SYL_CAP {
+                break;
+            }
+            if extract_valid_letters(key).is_none() {
+                continue;
+            }
+            let trie_entry = trie_dedup.entry(key.clone()).or_insert(*weight);
+            if *weight > *trie_entry {
+                *trie_entry = *weight;
+            }
+            taken_3 += 1;
         }
     }
     // 扩展 26 键长词直扫层（Tier 1，不写入 `trie_dedup`，且排在每个桶的核心层之后，常规/九键遍历遇标记即早退）；
@@ -1514,6 +1592,51 @@ mod tests {
         assert_eq!(
             reloaded_a.word_trie_phrase_bonus(&[ni, hao], true).to_bits(),
             a_score.to_bits()
+        );
+    }
+
+    #[test]
+    fn build_glide_bin_merges_supplement_entries_only_when_metadata_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tiny_db = dir.path().join("tiny.db");
+        let tiny_bin_path = dir.path().join("tiny.bin");
+        {
+            let conn = Connection::open(&tiny_db).expect("open tiny");
+            conn.execute_batch(
+                "CREATE TABLE tbl_2_s(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 INSERT INTO tbl_2_s VALUES('shi''qing','sq','事情',180000);\
+                 INSERT INTO tbl_2_s VALUES('si''qing','sq','私情',4618);",
+            )
+            .expect("seed tiny");
+        }
+        build_glide_lexicon_bin(&tiny_db, None, &tiny_bin_path).expect("build tiny");
+        let tiny_bin = GlideLexiconBin::load(&tiny_bin_path).expect("load tiny");
+        assert!(tiny_bin.word_trie_reading_cost("ji'jian").is_none());
+
+        let real_db = dir.path().join("real.db");
+        let real_bin_path = dir.path().join("real.bin");
+        {
+            let conn = Connection::open(&real_db).expect("open real");
+            conn.execute_batch(
+                "CREATE TABLE metadata(name TEXT, value TEXT);\
+                 CREATE TABLE tbl_2_s(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 INSERT INTO tbl_2_s VALUES('shi''qing','sq','事情',180000);\
+                 INSERT INTO tbl_2_s VALUES('si''qing','sq','私情',4618);",
+            )
+            .expect("seed real");
+        }
+        build_glide_lexicon_bin(&real_db, None, &real_bin_path).expect("build real");
+        let real_bin = GlideLexiconBin::load(&real_bin_path).expect("load real");
+        assert!(real_bin.word_trie_reading_cost("ji'jian").is_some());
+        let old_cost = tiny_bin
+            .word_trie_reading_cost("si'qing")
+            .expect("tiny si'qing");
+        let new_cost = real_bin
+            .word_trie_reading_cost("si'qing")
+            .expect("real si'qing");
+        assert!(
+            new_cost < old_cost,
+            "并入补词表 14_000 权重后 si'qing 的 word_trie 代价应低于旧权重 4_618: new={new_cost}, old={old_cost}"
         );
     }
 }

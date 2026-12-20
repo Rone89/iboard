@@ -2657,7 +2657,8 @@ impl NineKeySession {
             let in_alt_same_path = hyp.score <= best_score + ALT_SPELLING_MARGIN
                 && super::glide_lexicon::collapsed_digits_eq(&hyp.digits, &best.digits);
             for (key, _, reading_geom) in &hyp.top_full_keys {
-                let is_user_key = self.glide_user_words.contains_key(key);
+                let is_user_key = self.glide_user_words.contains_key(key)
+                    || crate::dictionary::supplement::contains_key(key);
                 if !in_secondary && !in_alt_same_path && !is_user_key {
                     continue;
                 }
@@ -3555,6 +3556,7 @@ impl NineKeySession {
             glide_bin.as_deref(),
             &rescoring_context,
             cal_ref,
+            Some(&self.glide_user_words),
             &self.rejected_glide.words,
             &self.rejected_glide.readings,
             lm_backend,

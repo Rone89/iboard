@@ -13,10 +13,10 @@ use crate::pinyin::syllables::canonical_lattice_syllable;
 /// 补词表统一默认权重：温和提升到常见双字词前排，但不压制高频主词（如 `事情`、`基建`）。
 pub(super) const SUPPLEMENT_WEIGHT: i64 = 14_000;
 
-pub(super) struct SupplementEntry {
-    pub key: &'static str,
-    pub value: &'static str,
-    pub weight: i64,
+pub(crate) struct SupplementEntry {
+    pub(crate) key: &'static str,
+    pub(crate) value: &'static str,
+    pub(crate) weight: i64,
 }
 
 /// 经核对 `dict-v2.1.2` `msime-pinyin.db` 确实缺失的 19 个高频现代/职场双字词。
@@ -133,6 +133,21 @@ fn index_by_key() -> &'static HashMap<&'static str, Vec<&'static SupplementEntry
 #[inline]
 pub(super) fn entries_for_key(key: &str) -> &'static [&'static SupplementEntry] {
     index_by_key().get(key).map_or(&[], Vec::as_slice)
+}
+
+#[inline]
+pub(crate) fn contains_key(key: &str) -> bool {
+    index_by_key().contains_key(key)
+}
+
+#[inline]
+pub(crate) fn contains_word(key: &str, word: &str) -> bool {
+    entries_for_key(key).iter().any(|entry| entry.value == word)
+}
+
+#[inline]
+pub(crate) fn all_entries() -> &'static [SupplementEntry] {
+    SUPPLEMENT_ENTRIES
 }
 
 /// 将精确拼音键命中的补词去重插入 `rows` 并按权重降序截断至 `limit`。
@@ -301,5 +316,14 @@ mod tests {
         assert_eq!(max_w.get("ji'jian").copied(), Some(SUPPLEMENT_WEIGHT));
         let span = real_db.query_lattice_span(&["si".to_owned(), "qing".to_owned()], 5);
         assert_eq!(span[0].value, "司庆");
+    }
+
+    #[test]
+    fn lookup_helpers_report_supplement_keys_and_words() {
+        assert!(contains_key("si'qing"));
+        assert!(contains_word("si'qing", "司庆"));
+        assert!(!contains_word("si'qing", "私情"));
+        assert!(!contains_key("wei'hua'bing"));
+        assert_eq!(all_entries().len(), SUPPLEMENT_ENTRIES.len());
     }
 }
