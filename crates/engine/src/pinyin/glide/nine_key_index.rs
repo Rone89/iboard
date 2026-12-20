@@ -332,6 +332,65 @@ impl NineKeyIndexLayout {
         true
     }
 
+    /// 跳过常规前 `skip_first_matched` 条命中后，零拷贝补扫大桶深处满足物理停顿键掩码与时序子序列 `dwell_seq` 的折叠路径。
+    /// 回调签名同 `for_each_bucket_paths`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_each_bucket_paths_matching_dwell_seq(
+        &self,
+        bytes: &[u8],
+        first_key: usize,
+        last_key: usize,
+        near_key_mask: u8,
+        dwell_mask: u8,
+        dwell_seq: &[u8],
+        min_collapsed: usize,
+        max_collapsed: usize,
+        skip_first_matched: usize,
+        max_matched: usize,
+        mut f: impl FnMut(u64, u32, u16, f32) -> bool,
+    ) -> bool {
+        if first_key >= 8 || last_key >= 8 || self.path_count == 0 || dwell_seq.is_empty() {
+            return true;
+        }
+        let bucket = first_key * 8 + last_key;
+        let b_off = self.buckets_offset + bucket * 4;
+        let start = read_u32(bytes, b_off) as usize;
+        let end = read_u32(bytes, b_off + 4) as usize;
+        let mut seen_normal = 0usize;
+        let mut matched = 0usize;
+        for idx in start..end {
+            let p_off = self.paths_offset + idx * NK_PATH_BYTES;
+            let mask = bytes[p_off + 14];
+            if (mask & !near_key_mask) != 0 {
+                continue;
+            }
+            let packed = read_u64(bytes, p_off);
+            let clen = (packed >> 48) as usize;
+            if clen < min_collapsed || clen > max_collapsed {
+                continue;
+            }
+            seen_normal += 1;
+            if seen_normal <= skip_first_matched {
+                continue;
+            }
+            if (mask & dwell_mask) != dwell_mask || !packed_contains_subseq(packed, clen, dwell_seq)
+            {
+                continue;
+            }
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+            matched += 1;
+            let entry_start = read_u32(bytes, p_off + 8);
+            let entry_count = read_u16(bytes, p_off + 12);
+            let best_cost = f32::from(bytes[p_off + 15]) * 0.025;
+            if !f(packed, entry_start, entry_count, best_cost) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// 零拷贝遍历一条唯一折叠路径挂接的前 `limit` 条规范全拼词条（已按清洗词频升序代价排列）。
     pub(crate) fn for_each_path_entries<'a>(
         &self,
@@ -366,6 +425,23 @@ impl NineKeyIndexLayout {
             });
         }
     }
+}
+
+/// 判断打包后的九键折叠序列（低 48 位按 3-bit 顺序存放）是否按时序包含 `subseq`。
+#[inline]
+fn packed_contains_subseq(packed: u64, clen: usize, subseq: &[u8]) -> bool {
+    let mut si = 0usize;
+    let take = clen.min(16);
+    for i in 0..take {
+        let key = ((packed >> (i * 3)) & 7) as u8;
+        if key == subseq[si] {
+            si += 1;
+            if si == subseq.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -460,5 +536,57 @@ mod tests {
 
         // 截断字节应被 `verify` 拒绝
         assert!(!layout.verify(&bytes[..bytes.len() - 1]));
+    }
+
+    #[test]
+    fn dwell_seq_backfill_skips_head_and_matches_ordered_subseq_only() {
+        let built = build_nine_key_index(&[
+            ("zhe'ge'guo'cheng".to_string(), 300_000),
+            ("wei'qu'ai'ni".to_string(), 200_000),
+            ("wei'hua'bing".to_string(), 635), // 93482464 -> [7,1,2,6,0,2,4,2]
+        ]);
+        let (bytes, layout) = serialize_index(&built);
+        let full_mask = 0xffu8;
+        let dwell_seq = [1u8, 2, 6, 0, 2, 4];
+        let dwell_mask = (1u8 << 1) | (1u8 << 2) | (1u8 << 6) | (1u8 << 0) | (1u8 << 4);
+        let mut hits = Vec::new();
+        layout.for_each_bucket_paths_matching_dwell_seq(
+            &bytes,
+            7,
+            2,
+            full_mask,
+            dwell_mask,
+            &dwell_seq,
+            6,
+            16,
+            2,
+            16,
+            |_, estart, ecount, _| {
+                layout.for_each_path_entries(&bytes, estart, ecount, 4, |e| {
+                    hits.push(e.pinyin_key.to_owned());
+                });
+                true
+            },
+        );
+        assert_eq!(hits, vec!["wei'hua'bing"]);
+        let bad_seq = [1u8, 6, 2, 0, 4];
+        let mut bad_hits = 0usize;
+        layout.for_each_bucket_paths_matching_dwell_seq(
+            &bytes,
+            7,
+            2,
+            full_mask,
+            dwell_mask,
+            &bad_seq,
+            6,
+            16,
+            2,
+            16,
+            |_, _, _, _| {
+                bad_hits += 1;
+                true
+            },
+        );
+        assert_eq!(bad_hits, 0);
     }
 }

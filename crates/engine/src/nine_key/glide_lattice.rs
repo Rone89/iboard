@@ -29,6 +29,10 @@ const LATTICE_BEAM_WIDTH: usize = 32;
 const CROSS_SPAN_WHOLE_BONUS: f32 = 0.82;
 /// 跨段整词权重归一化的绝对封顶参考（再与构成单笔段最小 `max_w` 取 min，兼顾真实大库与微型单测的尺度不变性）。
 const CROSS_SPAN_WEIGHT_FLOOR: f64 = 220_000.0;
+/// `1+1` 跨 2 笔纯单字合双字词（如 `内+屏 -> 内屏`、`威+化 -> 威化`）的温和下界，避免误伤中低频日常双字词，同时不放开 `1+2`/`2+1` 偶合词。
+const CROSS_SPAN_2SYL_WEIGHT_FLOOR: f64 = 45_000.0;
+/// `1+1+1` 跨 3 笔纯单字合三字整词（如 `威+化+饼 -> 威化饼`、`野+菊+花 -> 野菊花`）的温和下界。
+const CROSS_SPAN_3SYL_WEIGHT_FLOOR: f64 = 12_000.0;
 /// 多词段拆分的边界代价（第 2 段起每多拆一个独立词段施加轻度代价，使真实跨笔整词稳定胜过同音单字拼接）。
 const SPAN_BREAK_COST: f32 = 0.42;
 /// 单笔内同折叠路径借助隐藏重键把单字硬拆成双/多音节词时的几何护栏罚分：
@@ -171,6 +175,7 @@ pub(super) fn decode_multi_stroke_lattice(
     glide_bin: Option<&GlideLexiconBin>,
     rescoring_context: &str,
     calibrator: Option<&NineKeyGlideCalibrator>,
+    user_words_cache: Option<&super::glide_user_words::NineKeyUserGlideCache>,
     rejected_words: &[String],
     rejected_readings: &[String],
     mut lm_backend: Option<GlideLmBackend<'_>>,
@@ -210,24 +215,30 @@ pub(super) fn decode_multi_stroke_lattice(
         if i + 2 <= m {
             let cap0 = segments[i].options.len().min(7);
             let cap1 = segments[i + 1].options.len().min(7);
-            for o0 in &segments[i].options[..cap0] {
+            for (i0, o0) in segments[i].options[..cap0].iter().enumerate() {
                 let s0 = o0.reading.bytes().filter(|&b| b == b'\'').count() + 1;
                 if s0 >= 4 {
                     continue;
                 }
-                for o1 in &segments[i + 1].options[..cap1] {
+                for (i1, o1) in segments[i + 1].options[..cap1].iter().enumerate() {
                     let s1 = o1.reading.bytes().filter(|&b| b == b'\'').count() + 1;
                     if s0 + s1 > 4 {
                         continue;
                     }
                     let combined = format!("{}'{}", o0.reading, o1.reading);
-                    if has_trie
-                        && glide_bin
+                    let in_trie = !has_trie
+                        || glide_bin
                             .expect("checked has_word_trie")
                             .word_trie_reading_cost(&combined)
-                            .is_none()
-                    {
-                        continue;
+                            .is_some();
+                    if !in_trie {
+                        let is_top_pair = i0 < 2 && i1 < 2;
+                        let is_user_or_supp =
+                            user_words_cache.is_some_and(|u| u.contains_key(&combined))
+                                || crate::dictionary::supplement::contains_key(&combined);
+                        if !is_top_pair && !is_user_or_supp {
+                            continue;
+                        }
                     }
                     push_query(&combined);
                     edges_by_start[i].push(SpanEdgeSpec {
@@ -247,29 +258,35 @@ pub(super) fn decode_multi_stroke_lattice(
             let cap0 = segments[i].options.len().min(if has_trie { 5 } else { 4 });
             let cap1 = segments[i + 1].options.len().min(if has_trie { 5 } else { 4 });
             let cap2 = segments[i + 2].options.len().min(if has_trie { 5 } else { 3 });
-            for o0 in &segments[i].options[..cap0] {
+            for (i0, o0) in segments[i].options[..cap0].iter().enumerate() {
                 let s0 = o0.reading.bytes().filter(|&b| b == b'\'').count() + 1;
                 if s0 >= 3 {
                     continue;
                 }
-                for o1 in &segments[i + 1].options[..cap1] {
+                for (i1, o1) in segments[i + 1].options[..cap1].iter().enumerate() {
                     let s1 = o1.reading.bytes().filter(|&b| b == b'\'').count() + 1;
                     if s0 + s1 >= 4 {
                         continue;
                     }
-                    for o2 in &segments[i + 2].options[..cap2] {
+                    for (i2, o2) in segments[i + 2].options[..cap2].iter().enumerate() {
                         let s2 = o2.reading.bytes().filter(|&b| b == b'\'').count() + 1;
                         if s0 + s1 + s2 > 4 {
                             continue;
                         }
                         let combined = format!("{}'{}'{}", o0.reading, o1.reading, o2.reading);
-                        if has_trie
-                            && glide_bin
+                        let in_trie = !has_trie
+                            || glide_bin
                                 .expect("checked has_word_trie")
                                 .word_trie_reading_cost(&combined)
-                                .is_none()
-                        {
-                            continue;
+                                .is_some();
+                        if !in_trie {
+                            let is_top_triple = i0 < 2 && i1 < 2 && i2 < 2;
+                            let is_user_or_supp =
+                                user_words_cache.is_some_and(|u| u.contains_key(&combined))
+                                    || crate::dictionary::supplement::contains_key(&combined);
+                            if !is_top_triple && !is_user_or_supp {
+                                continue;
+                            }
                         }
                         push_query(&combined);
                         edges_by_start[i].push(SpanEdgeSpec {
@@ -298,10 +315,13 @@ pub(super) fn decode_multi_stroke_lattice(
     let exact_map = dictionary.exact_rows_for_keys(&query_keys, 6);
 
     // 预计算每个跨度 `(start, end)` 的最大权重与最小 `word_trie` 代价；
-    // 对 `span_len >= 2` 的跨段整词层，用构成单笔段的参考下界锚定归一化基线，
-    // 防止仅含低频偶合词（如 `普遍是`/`卖水果`/`点阵`/`打底子`）的跨段自归一化为满分 `rel_freq = 0.0`。
+    // 对 `span_len >= 2` 的跨段整词层，保留原始层最大值与单笔段参考下界（`min_seg_w` / `avg_seg_tc`），
+    // 在评分阶段按 `(span_len, syl_n)` 分层锚定（`1+1` 用 `45_000`、`1+1+1` 用 `25_000`、`1+2`/`2+1` 仍保持 `220_000`），
+    // 既让 `内屏`/`威化`/`威化饼`/`野菊花` 不被压死，又继续拦住低频偶合词（如 `普遍是`/`卖水果`）。
     let mut layer_max_weight: HashMap<(usize, usize), f64> = HashMap::new();
     let mut layer_min_trie: HashMap<(usize, usize), f32> = HashMap::new();
+    let mut span_min_seg_w: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut span_avg_seg_tc: HashMap<(usize, usize), f32> = HashMap::new();
     for i in 0..m {
         for edge in &edges_by_start[i] {
             if let Some(rows) = exact_map.get(&edge.reading) {
@@ -346,20 +366,10 @@ pub(super) fn decode_multi_stroke_lattice(
             }
         }
         if min_seg_w.is_finite() {
-            let floor_w = min_seg_w.min(CROSS_SPAN_WEIGHT_FLOOR);
-            if let Some(entry) = layer_max_weight.get_mut(&(start, end)) {
-                if floor_w > *entry {
-                    *entry = floor_w;
-                }
-            }
+            span_min_seg_w.insert((start, end), min_seg_w);
         }
         if cnt_seg_tc > 0 {
-            let ref_tc = sum_seg_tc / cnt_seg_tc as f32 + 0.38;
-            if let Some(entry) = layer_min_trie.get_mut(&(start, end)) {
-                if ref_tc < *entry {
-                    *entry = ref_tc;
-                }
-            }
+            span_avg_seg_tc.insert((start, end), sum_seg_tc / cnt_seg_tc as f32);
         }
     }
 
@@ -408,8 +418,27 @@ pub(super) fn decode_multi_stroke_lattice(
             };
             let span_len = edge.end - edge.start;
             let key = (edge.start, edge.end);
-            let max_w = layer_max_weight.get(&key).copied().unwrap_or(1.0).max(1.0);
-            let min_tc = layer_min_trie.get(&key).copied();
+            let edge_syl_n = edge.reading.bytes().filter(|&b| b == b'\'').count() + 1;
+            let (eff_floor, trie_offset) = cross_span_floor_and_trie_offset(span_len, edge_syl_n);
+            let raw_max_w = layer_max_weight.get(&key).copied().unwrap_or(1.0).max(1.0);
+            let max_w = if span_len >= 2 {
+                span_min_seg_w
+                    .get(&key)
+                    .copied()
+                    .map_or(raw_max_w, |sw| raw_max_w.max(sw.min(eff_floor)))
+            } else {
+                raw_max_w
+            };
+            let min_tc = layer_min_trie.get(&key).copied().map(|layer_tc| {
+                if span_len >= 2 {
+                    span_avg_seg_tc
+                        .get(&key)
+                        .copied()
+                        .map_or(layer_tc, |avg_tc| layer_tc.min(avg_tc + trie_offset))
+                } else {
+                    layer_tc
+                }
+            });
             let reading_max = rows.first().map_or(1, |r| r.weight.max(1)) as f64;
             let trie_cost = if has_trie {
                 glide_bin
@@ -424,15 +453,28 @@ pub(super) fn decode_multi_stroke_lattice(
                 0.0
             };
             for row in rows {
+                let is_user_word = user_words_cache
+                    .is_some_and(|u| u.contains_word(&row.key, &row.value));
+                let is_supplement_word =
+                    crate::dictionary::supplement::contains_word(&row.key, &row.value);
                 let sqlite_rel =
                     ((max_w / row.weight.max(1) as f64).ln() as f32 * 0.42).clamp(0.0, 3.8);
-                let rel_freq = if let Some(min_t) = min_tc {
+                let rel_freq = if is_user_word {
+                    sqlite_rel.min(1.15)
+                } else if is_supplement_word {
+                    sqlite_rel
+                } else if let Some(min_t) = min_tc {
                     if let Some(tc) = trie_cost {
                         let within_rel = ((reading_max / row.weight.max(1) as f64).ln() as f32
                             * 0.42)
                             .clamp(0.0, 3.8);
-                        let trie_rel =
+                        let raw_trie_rel =
                             ((tc - min_t) * (0.42 / 0.22) + within_rel).clamp(0.0, 3.8);
+                        let trie_rel = if span_len == 3 && edge_syl_n == 3 {
+                            raw_trie_rel.min(sqlite_rel)
+                        } else {
+                            raw_trie_rel
+                        };
                         sqlite_rel * 0.25 + trie_rel * 0.75
                     } else {
                         (sqlite_rel + 0.65).clamp(0.0, 3.8)
@@ -454,9 +496,9 @@ pub(super) fn decode_multi_stroke_lattice(
                 let collapsed = super::glide_prune::collapsed_digits(&edge.digits);
                 let personal_bonus = calibrator.map_or(0.0, |c| {
                     let base = c.word_bonus_for_path(&collapsed, &row.value);
-                    if span_len >= 2 && base > 0.0 && (row.weight as f64) < CROSS_SPAN_WEIGHT_FLOOR {
+                    if span_len >= 2 && base > 0.0 && (row.weight as f64) < eff_floor {
                         // 个人已确认的低频跨笔整词（如定制人名/专名）在跨段权重下界抬高基线时给予温和封顶补偿（<= 0.65），不放开未学过的低频偶合词。
-                        let gap = ((CROSS_SPAN_WEIGHT_FLOOR / row.weight.max(1) as f64).ln() as f32 * 0.25)
+                        let gap = ((eff_floor / row.weight.max(1) as f64).ln() as f32 * 0.25)
                             .clamp(0.0, 0.65);
                         base + gap
                     } else {
@@ -552,8 +594,8 @@ pub(super) fn decode_multi_stroke_lattice(
     if finals.is_empty() {
         return Vec::new();
     }
-    // 终层保留更多同尾词席位（8），避免高优共享末词句（如「去超市买水果」）被过窄尾词上限提前挤出。
-    prune_lattice_beam_with_tail_cap(&mut finals, final_width.max(48), 8);
+    // 终层放宽同一尾词上限至 16（与 `final_width / 3` 对齐），避免高频尾词（如 `老师`）被多个弱前缀占满后挤掉「找我们老师」。
+    prune_lattice_beam_with_tail_cap(&mut finals, final_width.max(48), 16);
 
     // 4) 转为联合候选结构，应用误滑拒绝罚分，并用键盘神经 LM 做整句终审重排。
     let mut meta_by_word: HashMap<String, (String, Vec<usize>, bool)> =
@@ -621,6 +663,20 @@ pub(super) fn decode_multi_stroke_lattice(
         .collect()
 }
 
+/// 按跨段数与总音节数返回 `(权重归一化下界, word_trie 平均代价放宽偏移)`：
+/// - `1+1` 双字整词与 `1+1+1` 三字整词采用温和下界以保留中低频日常词（如 `内屏`/`威化`/`威化饼`/`野菊花`）；
+/// - `1+2`/`2+1` 等跨段长合并仍保留 `220_000.0` 严格下界防偶合词误并（如 `去+超市 -> 普遍是`）。
+#[inline]
+fn cross_span_floor_and_trie_offset(span_len: usize, syl_n: usize) -> (f64, f32) {
+    if span_len == 2 && syl_n == 2 {
+        (CROSS_SPAN_2SYL_WEIGHT_FLOOR, 0.55)
+    } else if span_len == 3 && syl_n == 3 {
+        (CROSS_SPAN_3SYL_WEIGHT_FLOOR, 1.25)
+    } else {
+        (CROSS_SPAN_WEIGHT_FLOOR, 0.38)
+    }
+}
+
 /// 计算单笔段内多音节边的 `(phrase_bonus, hidden_repeat_over_split_pen)`：
 /// - 若该单笔内已有等长/更长合法单音节且纯几何领先 `> 0.15`（`single_geom_dominant`），取消多音节结构加分；
 /// - 若该多音节边还借助隐藏重键（`collapsed_len < raw_digit_len`）把同一单字折叠路径拆长，再施加 `HIDDEN_REPEAT_OVER_SPLIT_PENALTY`；
@@ -639,11 +695,17 @@ fn single_stroke_phrase_terms(
         && collapsed_len >= 6
         && seg_best_single_from_len[5].is_finite()
         && edge_geom > seg_best_single_geom + 0.10;
+    let span_margin =
+        if syl_n == 2 && collapsed_len == 4 && seg_best_single_from_len[3].is_finite() {
+            0.16
+        } else {
+            0.45
+        };
     let single_span_exceeds = span_len == 1
         && !long_single_competing
         && collapsed_len >= 4
         && edge_geom + 0.05 < seg_best_single_from_len[collapsed_len.min(16)]
-        && edge_geom <= seg_best_single_geom + 0.45;
+        && edge_geom <= seg_best_single_geom + span_margin;
     let single_geom_dominant = span_len == 1
         && syl_n >= 2
         && !single_span_exceeds
@@ -783,14 +845,18 @@ mod tests {
         assert_eq!(bonus_hr, 0.0);
         assert!((pen_hr - HIDDEN_REPEAT_OVER_SPLIT_PENALTY).abs() < 1e-5);
 
-        // 2) 无隐藏重键、真实跨越更长折叠路径的双字词（如 `wo'men 9636` 对 3 键单字 `wen 936`）：保留高加分且零罚分。
+        // 2) 无隐藏重键、真实跨越更长折叠路径的双字词（如 `wo'men 9636` 对 3 键单字 `wen 936`）：
+        //    几何差在 `<= 0.16` 内保留高加分且零罚分；过路偏航 `> 0.16` 时不再授予 `+0.78` 劫持奖励。
         let mut from_len_3 = [f32::INFINITY; 17];
         for slot in from_len_3.iter_mut().take(4) {
             *slot = 0.50;
         }
-        let (bonus_span, pen_span) = single_stroke_phrase_terms(1, 2, 4, 4, 0.70, 0.50, &from_len_3);
+        let (bonus_span, pen_span) = single_stroke_phrase_terms(1, 2, 4, 4, 0.64, 0.50, &from_len_3);
         assert_eq!(bonus_span, 0.78);
         assert_eq!(pen_span, 0.0);
+        let (bonus_pass, pen_pass) = single_stroke_phrase_terms(1, 2, 4, 4, 0.72, 0.50, &from_len_3);
+        assert_eq!(bonus_pass, 0.0);
+        assert_eq!(pen_pass, 0.0);
 
         // 3) 跨段整词边（span_len >= 2）不受单笔隐藏重键护栏影响。
         let (bonus_cross, pen_cross) = single_stroke_phrase_terms(2, 2, 4, 5, 0.72, 0.40, &from_len);
@@ -884,5 +950,141 @@ mod tests {
                 seg.options.iter().map(|o| &o.reading).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn cross_span_floor_distinguishes_single_char_merges_from_mixed_merges() {
+        assert_eq!(
+            cross_span_floor_and_trie_offset(2, 2),
+            (CROSS_SPAN_2SYL_WEIGHT_FLOOR, 0.55)
+        );
+        assert_eq!(
+            cross_span_floor_and_trie_offset(3, 3),
+            (CROSS_SPAN_3SYL_WEIGHT_FLOOR, 1.25)
+        );
+        assert_eq!(
+            cross_span_floor_and_trie_offset(2, 3),
+            (CROSS_SPAN_WEIGHT_FLOOR, 0.38)
+        );
+    }
+
+    #[test]
+    fn lattice_tail_cap_16_keeps_target_behind_ten_shared_tail_prefixes() {
+        // 模拟 10 个高频弱前缀都接同一尾词 `老师` 排在前面，第 11 条 `找我们老师` 仍应被终层 `per_tail_cap = 16` 保留。
+        let mut finals = Vec::new();
+        for idx in 0..10 {
+            finals.push(BeamPath {
+                word: format!("前缀{idx}老师"),
+                canonical_pinyin: "zhao'wo'men'lao'shi".to_string(),
+                digits: "942696636526744".to_string(),
+                split_offsets: vec![4, 9],
+                last_word: "老师".to_string(),
+                geom_cost: 1.8,
+                score: -0.2 + idx as f32 * 0.03,
+                min_weight: 200_000,
+                span_count: 3,
+            });
+        }
+        finals.push(BeamPath {
+            word: "找我们老师".to_string(),
+            canonical_pinyin: "zhao'wo'men'lao'shi".to_string(),
+            digits: "942696636526744".to_string(),
+            split_offsets: vec![4, 9],
+            last_word: "老师".to_string(),
+            geom_cost: 1.9,
+            score: 0.30,
+            min_weight: 99_000,
+            span_count: 3,
+        });
+        prune_lattice_beam_with_tail_cap(&mut finals, 48, 16);
+        assert!(finals.iter().any(|p| p.word == "找我们老师"));
+    }
+
+    #[test]
+    fn decode_multi_stroke_lattice_keeps_top_pair_and_triple_missing_from_word_trie() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(crate::assets::MAIN_DICTIONARY);
+        let bin_path = dir.path().join("glide.bin");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE metadata(name TEXT, value TEXT);\
+                 CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_1_h(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_1_b(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_2_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_3_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 INSERT INTO tbl_1_w VALUES('wei','w','为',900000);\
+                 INSERT INTO tbl_1_h VALUES('hua','h','话',800000);\
+                 INSERT INTO tbl_1_b VALUES('bing','b','并',700000);\
+                 INSERT INTO tbl_2_z VALUES('zi''zhuang','zz','自装',500000);\
+                 INSERT INTO tbl_3_w VALUES('wei''hua''bing','whb','威化饼',1200);",
+            )
+            .expect("seed db");
+        }
+        // 生成不含 `wei'hua'bing` 的旧版结构 `.bin`（仅含 `zi'zhuang`），验证格网仍保留 top 2×2×2 组合而不硬剪死。
+        let tiny_db = dir.path().join("tiny.db");
+        {
+            let conn = rusqlite::Connection::open(&tiny_db).expect("open tiny");
+            conn.execute_batch(
+                "CREATE TABLE tbl_2_z(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 INSERT INTO tbl_2_z VALUES('zi''zhuang','zz','自装',500000);",
+            )
+            .expect("seed tiny");
+        }
+        crate::pinyin::glide::build_glide_lexicon_bin(&tiny_db, None, &bin_path)
+            .expect("build bin");
+        let bin = GlideLexiconBin::load(&bin_path).expect("load bin");
+        assert!(bin.word_trie_reading_cost("wei'hua'bing").is_none());
+
+        let runtime_paths = crate::paths::RuntimePaths {
+            resources: dir.path().to_path_buf(),
+            user_data: dir.path().to_path_buf(),
+            cache: dir.path().to_path_buf(),
+            dictionaries: dir.path().to_path_buf(),
+        };
+        let dict = QuanpinDictionary::new(&runtime_paths);
+        let segs = vec![
+            GlideStrokeSegment {
+                options: vec![GlideStrokeOption {
+                    reading: "wei".to_string(),
+                    digits: "934".to_string(),
+                    geom_cost: 0.30,
+                }],
+            },
+            GlideStrokeSegment {
+                options: vec![GlideStrokeOption {
+                    reading: "hua".to_string(),
+                    digits: "482".to_string(),
+                    geom_cost: 0.30,
+                }],
+            },
+            GlideStrokeSegment {
+                options: vec![GlideStrokeOption {
+                    reading: "bing".to_string(),
+                    digits: "2464".to_string(),
+                    geom_cost: 0.30,
+                }],
+            },
+        ];
+        let mut cache = HashMap::new();
+        let results = decode_multi_stroke_lattice(
+            &segs,
+            &dict,
+            Some(&bin),
+            "",
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &mut cache,
+            10,
+        );
+        assert!(
+            results.iter().any(|r| r.candidate.word == "威化饼"),
+            "即使旧 `.bin` 缺失 `wei'hua'bing`，top 2×2×2 组合仍应召回「威化饼」，实际={:?}",
+            results.iter().map(|r| &r.candidate.word).collect::<Vec<_>>()
+        );
     }
 }

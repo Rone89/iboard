@@ -810,6 +810,43 @@ pub(super) fn score_nine_key_binary_lexicon(
 
 /// `MSGL` v3 九键专属 8×8 折叠路径零拷贝直评：直接遍历起止九键桶内的唯一折叠轨迹，
 /// 每条物理轨迹仅算一次 DP/DTW，再用 O(1) 区间指针直接取出按清洗词频排好序的带 `'` 全拼词条。
+/// 提取按时间顺序排列且相邻去重的物理停顿键序列（仅采样 `s.dwell == true` 且距键心各向同性半径 `<= 0.55` 的键位）。
+fn extract_ordered_dwell_keys(
+    samples: &[super::glide::Sample],
+    cell_centers: &[(f32, f32); 8],
+) -> ([u8; 16], usize, u8) {
+    let mut seq = [0u8; 16];
+    let mut len = 0usize;
+    let mut mask = 0u8;
+    const MAX_DWELL_R_SQ: f32 = 0.55 * 0.55;
+    for s in samples {
+        if !s.dwell {
+            continue;
+        }
+        let mut best_k = None;
+        let mut best_d2 = MAX_DWELL_R_SQ;
+        for (k, &(cx, cy)) in cell_centers.iter().enumerate() {
+            let d2 = (s.x - cx).powi(2) + (s.y - cy).powi(2);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_k = Some(k as u8);
+            }
+        }
+        let Some(k) = best_k else {
+            continue;
+        };
+        if len == 0 || seq[len - 1] != k {
+            if len >= 16 {
+                break;
+            }
+            seq[len] = k;
+            len += 1;
+            mask |= 1u8 << k;
+        }
+    }
+    (seq, len, mask)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_nine_key_v3_index(
     bin: &GlideLexiconBin,
@@ -936,6 +973,86 @@ fn score_nine_key_v3_index(
         );
         if !keep_going {
             break;
+        }
+    }
+
+    // 对长轨迹且带 >=3 处物理停顿（>=115ms）的慢滑，利用零拷贝停顿键时序子序列补扫大桶深处，
+    // 让低频但轨迹清晰的长词（如 `(9,4)` 桶内排 #15,993 的 `wei'hua'bing`）在 `<1ms` 内进入竞争池；快滑零触发。
+    if !is_preview && decoder.arc_length > 11.0 {
+        let (dwell_seq, dwell_len, dwell_mask) =
+            extract_ordered_dwell_keys(&decoder.samples[..decoder.count], &shape_ctx.cell_centers);
+        if dwell_len >= 3 {
+            let backfill_budget = budget + Duration::from_millis(4 * debug_scale);
+            let mut backfill_eval = 0usize;
+            let mut backfill_timed_out = false;
+            for &(sk, ek, _) in bucket_pairs.iter().take(2) {
+                if backfill_timed_out {
+                    break;
+                }
+                let keep = bin.for_each_nine_key_bucket_paths_matching_dwell_seq(
+                    sk,
+                    ek,
+                    lex_present_mask,
+                    dwell_mask,
+                    &dwell_seq[..dwell_len],
+                    min_collapsed,
+                    max_collapsed,
+                    per_bucket_paths,
+                    600,
+                    |packed, entry_start, entry_count, _best_word_cost| {
+                        backfill_eval += 1;
+                        if backfill_eval & 31 == 0
+                            && !best_paths.is_empty()
+                            && started.elapsed() >= backfill_budget
+                        {
+                            backfill_timed_out = true;
+                            return false;
+                        }
+                        let klen = (packed >> 48) as usize;
+                        if !(2..=16).contains(&klen) {
+                            return true;
+                        }
+                        let mut keys = [0u8; 16];
+                        for (i, slot) in keys.iter_mut().take(klen).enumerate() {
+                            *slot = ((packed >> (i * 3)) & 7) as u8;
+                        }
+                        let Some(cost) = score_collapsed_path_dual(
+                            &keys[..klen],
+                            decoder,
+                            &shape_ctx,
+                            &mut dp_buf,
+                            &mut next_dp_buf,
+                            is_preview,
+                            path_cutoff + bonus_margin,
+                        ) else {
+                            return true;
+                        };
+                        if cost >= path_cutoff + bonus_margin {
+                            return true;
+                        }
+                        best_paths.push((packed, entry_start, entry_count, cost));
+                        if best_paths.len() > path_pool_cap {
+                            let mut worst_idx = 0usize;
+                            let mut worst_cost = best_paths[0].3;
+                            for (idx, item) in best_paths.iter().enumerate().skip(1) {
+                                if item.3 > worst_cost {
+                                    worst_cost = item.3;
+                                    worst_idx = idx;
+                                }
+                            }
+                            best_paths.swap_remove(worst_idx);
+                            path_cutoff = best_paths
+                                .iter()
+                                .map(|item| item.3)
+                                .fold(f32::NEG_INFINITY, f32::max);
+                        }
+                        true
+                    },
+                );
+                if !keep {
+                    break;
+                }
+            }
         }
     }
 
@@ -2006,10 +2123,16 @@ pub(super) fn nine_key_phrase_bonus(
     if long_single_competing {
         return 0.0;
     }
-    // 放宽至 3 个折叠键（如 `963` 对 `93`），仅在无等长 3+ 键单音节竞争时恢复多音节补偿。
+    // 放宽至 3 个折叠键（如 `963` 对 `93`），仅在无等长 3+ 键单音节竞争时恢复多音节补偿；
+    // 当已有 3 键单音节（如 `wei 934`、`duo 386`）竞争时，对顺路掠过第 4 键的双字词（如 `业绩 9354`、`我没 96634`、`俄军 3586`）收紧几何容差至 `+0.16`。
+    let span_margin = if syl_n == 2 && collapsed_len == 4 && best_single_from_len[3].is_finite() {
+        0.16
+    } else {
+        0.45
+    };
     let exceeds_single_span = collapsed_len >= 3
         && item_geom + 0.05 < best_single_from_len[collapsed_len.min(16)]
-        && item_geom <= best_single_geom + 0.45;
+        && item_geom <= best_single_geom + span_margin;
     if exceeds_single_span {
         return if for_joint {
             match syl_n {
@@ -2139,13 +2262,17 @@ pub(super) fn rank_joint_nine_key_candidates(
             ((max_weight / item.weight.max(1) as f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
         let is_combo = extras.combo_stitches.get(idx).copied().unwrap_or(false);
         let is_user_word = extras.user_words.get(idx).copied().unwrap_or(false);
+        let is_supplement_word =
+            crate::dictionary::supplement::contains_word(item.canonical_pinyin, item.word);
         let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
         // 有清洗词前缀树读音代价时，按同读音组内 SQLite 相对词频还原出「读音先验 + 组内词频」再与原始权重混合，
         // 让锁定旧库里的生僻读音（如 `zhang'liao` 张辽）不压倒高频日常词（如 `xiang'jiao` 香蕉），同时保留同音选词排序与个人学习权重。
         // 缺失清洗词前缀树条目的多字母/生僻读音（如 `zi'zhuang` 自装）不能反超树内高频词（如 `xi'zhuang` 西装）；
-        // 但用户自造词与已有个人学习加分的词豁免静态前缀树惩罚，避免手动造词后仍被静态低频先验压死。
+        // 但用户自造词与已有个人学习加分的词豁免静态前缀树惩罚，内置补词表则直接按 SQLite 权重参与排序（不吃旧 `.bin` 的陈旧低频或树外惩罚）。
         let rel_freq = if is_user_word {
             sqlite_rel.min(1.15)
+        } else if is_supplement_word {
+            sqlite_rel
         } else if let Some(min_trie) = min_trie_cost {
             if let Some(Some(trie_cost)) = extras.glide_trie_costs.get(idx).copied() {
                 let reading_max = reading_max_weights
@@ -2653,11 +2780,22 @@ mod tests {
                 < 1e-5
         );
 
-        // 2) 短轨迹无 5–6 键单音节竞争（如 `2634` 双字词对 `234` 切角单字）时，即便双字词几何略高 0.25 仍保留跨长加分。
+        // 2) 短轨迹无 5–6 键单音节竞争且无 3 键单音节时（或几何差 <= 0.16），双字词保留跨长加分；
+        //    当 3 键单音节（如 `wei 934`、`duo 386`）与几何偏弱 0.25 的过路 4 键双字词竞争时，不再授予 `+1.22` 跨长劫持奖励。
         let mut from_len_short = [f32::INFINITY; 17];
         from_len_short[..=3].fill(1.10);
         assert!(
-            (nine_key_phrase_bonus(2, 4, 1.35, 1.10, &from_len_short, true, true) - 1.22).abs()
+            (nine_key_phrase_bonus(2, 4, 1.24, 1.10, &from_len_short, true, true) - 1.22).abs()
+                < 1e-5
+        );
+        assert!(
+            (nine_key_phrase_bonus(2, 4, 1.35, 1.10, &from_len_short, true, true) - 0.18).abs()
+                < 1e-5
+        );
+        let mut from_len_two_only = [f32::INFINITY; 17];
+        from_len_two_only[..=2].fill(1.10);
+        assert!(
+            (nine_key_phrase_bonus(2, 4, 1.35, 1.10, &from_len_two_only, true, true) - 1.22).abs()
                 < 1e-5
         );
 
@@ -2703,6 +2841,88 @@ mod tests {
             (nine_key_phrase_bonus(2, 3, 0.42, 0.40, &from_len_three, true, true) - 0.10).abs()
                 < 1e-5
         );
+    }
+
+    #[test]
+    fn rank_joint_exempts_supplement_words_from_stale_trie_penalty() {
+        let inputs = [
+            JointCandidateInput {
+                word: "事情",
+                canonical_pinyin: "shi'qing",
+                digits: "7447464",
+                weight: 180_000,
+                geom_cost: 0.50,
+            },
+            JointCandidateInput {
+                word: "司庆",
+                canonical_pinyin: "si'qing",
+                digits: "747464",
+                weight: 14_000,
+                geom_cost: 0.50,
+            },
+            JointCandidateInput {
+                word: "私情",
+                canonical_pinyin: "si'qing",
+                digits: "747464",
+                weight: 4_618,
+                geom_cost: 0.50,
+            },
+        ];
+        // 模拟旧 `msime-glide.bin` 中 `si'qing` 仍携带高惩罚（`trie_cost = 1.65` 对 `shi'qing = 0.40`）。
+        let trie_costs = [Some(0.40), Some(1.65), Some(1.65)];
+        let extras = JointRankingExtras {
+            glide_trie_costs: &trie_costs,
+            ..JointRankingExtras::default()
+        };
+        let ranked = rank_joint_nine_key_candidates(&inputs, &[], &extras, 3);
+        let sq = ranked.iter().find(|c| c.word == "司庆").expect("司庆");
+        let sq_old = ranked.iter().find(|c| c.word == "私情").expect("私情");
+        // 无上文时 `事情` 仍自然领先 `司庆`；但 `司庆` 豁免陈旧 `trie_cost` 后不再被拉到尾部，显著领先未豁免路径。
+        assert_eq!(ranked[0].word, "事情");
+        let expected_sq_rel = ((180_000.0f64 / 14_000.0f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
+        // 竞争池无单音节时 6 键双字词触发 `exceeds_single_span = 1.22`；与 `事情` 同几何、同 `phrase_bonus`，仅按 SQLite 相对词频拉开差距。
+        assert!(
+            (sq.joint_score - (0.50 + expected_sq_rel - 1.22)).abs() < 0.05,
+            "司庆应按 SQLite 权重计算而非陈旧 trie_cost: score={}",
+            sq.joint_score
+        );
+        assert!(sq.joint_score + 0.80 < sq_old.joint_score);
+    }
+
+    #[test]
+    fn extract_ordered_dwell_keys_dedupes_adjacent_and_ignores_fast_points() {
+        let cell_centers: [(f32, f32); 8] = [
+            (1.0, 0.0), // 2 (0)
+            (2.0, 0.0), // 3 (1)
+            (0.0, 1.0), // 4 (2)
+            (1.0, 1.0), // 5 (3)
+            (2.0, 1.0), // 6 (4)
+            (0.0, 2.0), // 7 (5)
+            (1.0, 2.0), // 8 (6)
+            (2.0, 2.0), // 9 (7)
+        ];
+        let mk = |x: f32, y: f32, dwell: bool| super::super::glide::Sample {
+            x,
+            y,
+            slow: dwell,
+            dwell,
+            corner: false,
+            turn: 0.0,
+            rel_speed: 1.0,
+            slow_valley: 0.0,
+        };
+        let pts = [
+            mk(2.0, 2.0, true),   // 9 (7)
+            mk(2.02, 1.98, true), // 相邻重复 9 应去重
+            mk(2.0, 0.0, true),   // 3 (1)
+            mk(1.0, 1.0, false),  // 过路 5 非停顿应忽略
+            mk(0.0, 1.0, true),   // 4 (2)
+            mk(1.0, 2.0, true),   // 8 (6)
+            mk(1.0, 0.0, true),   // 2 (0)
+        ];
+        let (seq, len, mask) = extract_ordered_dwell_keys(&pts, &cell_centers);
+        assert_eq!(&seq[..len], &[7, 1, 2, 6, 0]);
+        assert_eq!(mask, (1 << 7) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 0));
     }
 
     #[test]
