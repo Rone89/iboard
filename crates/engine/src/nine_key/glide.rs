@@ -143,6 +143,8 @@ const ALT_SPELLING_LIMIT: usize = 10;
 pub(super) const START_REPEAT_LOOP_BONUS: f32 = 0.90;
 /// 末键上出现明显原地回环/折返（如刻意滑 `2→4` 后在 `4` 上画小环打 `chi = 244`，或 `7→4` 尾环打 `shi = 744`）时，给尾键重复音节的几何加权。
 pub(super) const END_REPEAT_LOOP_BONUS: f32 = 0.95;
+/// 中段真实停留或蓄意减速谷对同键重键音节/边界重键的温和几何奖励。
+pub(super) const MID_REPEAT_DWELL_BONUS: f32 = 0.28;
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
@@ -173,6 +175,8 @@ struct DigitSyllable {
     starts_with_repeat: bool,
     /// 末两位是否同键（如 `shi = 744`、`chi = 244`、`zhi = 944`、`de = 33`）。
     ends_with_repeat: bool,
+    /// 音节内部出现相邻同键重复的键位掩码（bit `k` 对应数字 `2 + k`）。
+    repeat_key_mask: u8,
     /// 该数字串对应的按频度降序排列的前若干个合法全拼读音（用于词库查权）。
     readings: Vec<&'static str>,
     /// 与 `readings` 一一对应的 `intact_pinyin_list` 音节下标，供零拷贝词前缀树 O(log deg) 步进。
@@ -242,6 +246,7 @@ fn build_syllable_table() -> DigitSyllableTable {
         let mut keys = Vec::with_capacity(digits.len());
         let mut key_mask = 0u8;
         let mut tail_key_mask = 0u8;
+        let mut repeat_key_mask = 0u8;
         for &d in &digits {
             let k = d - b'2';
             if keys.last() != Some(&k) {
@@ -250,6 +255,8 @@ fn build_syllable_table() -> DigitSyllableTable {
                 }
                 keys.push(k);
                 key_mask |= 1u8 << k;
+            } else {
+                repeat_key_mask |= 1u8 << k;
             }
         }
         let has_repeat = digits.len() > keys.len();
@@ -274,6 +281,7 @@ fn build_syllable_table() -> DigitSyllableTable {
             has_repeat,
             starts_with_repeat,
             ends_with_repeat,
+            repeat_key_mask,
             readings: top_readings,
             reading_syl_ids,
             prior_penalty,
@@ -745,6 +753,8 @@ pub(super) struct NineKeyDecoder {
     /// 中段采样点在某键中心附近（`cell_d <= 0.58`）出现真实停留或减速谷（`dwell / slow_valley / slow`）的键位掩码，
     /// 供 O(1) 区分「在中键 `5` 蓄意停顿分音节」与「沿 `6↔4`/`8↔2`/`7↔3` 共线无停顿直掠穿过中键 `5`」。
     pub(super) key_paused_mask: u8,
+    /// 各键在中段采样点上的连续驻留/减速谷重键证据（`0.0..=1.0`，无时间戳匀速轨迹严格为 `0.0`）。
+    pub(super) key_mid_repeat_evidence: [f32; 8],
     /// 起手键上检测到主动回环/折返手势时为真，偏好首两位同键音节（如 `224`/`226`/`334`）。
     pub(super) has_start_repeat: bool,
     /// 末键上检测到主动回环/折返手势时为真，偏好末两位同键音节（如 `244`/`744`/`944`/`33`）。
@@ -763,7 +773,8 @@ pub(super) struct NineKeyDecoder {
 
 impl NineKeyDecoder {
     fn new(
-        centers: [(f32, f32); 8],
+        endpoint_centers: [(f32, f32); 8],
+        mid_centers: [(f32, f32); 8],
         samples: Vec<Sample>,
         iso_x: f32,
         iso_y: f32,
@@ -781,7 +792,7 @@ impl NineKeyDecoder {
             let nearest_delta = |pt: &Sample| -> (f32, f32) {
                 let mut best_d2 = f32::INFINITY;
                 let mut best = (0.0f32, 0.0f32);
-                for &(cx, cy) in &centers {
+                for &(cx, cy) in &endpoint_centers {
                     let dx = pt.x - cx;
                     let dy = pt.y - cy;
                     let d2 = dx * dx + dy * dy;
@@ -811,7 +822,7 @@ impl NineKeyDecoder {
                 }
             }
         }
-        let iso_centers = centers.map(|(x, y)| (x * iso_x, y * iso_y));
+        let iso_centers = mid_centers.map(|(x, y)| (x * iso_x, y * iso_y));
         let iso_samples: Vec<(f32, f32)> = samples
             .iter()
             .map(|s| (s.x * iso_x, s.y * iso_y))
@@ -826,20 +837,40 @@ impl NineKeyDecoder {
         let mut start_mask = 0u8;
         let mut end_mask = 0u8;
         let mut key_paused_mask = 0u8;
+        let mut key_mid_repeat_evidence = [0.0f32; 8];
         for k in 0..8 {
-            let (cx, cy) = centers[k];
+            let (ep_cx, ep_cy) = endpoint_centers[k];
+            let (mid_cx, mid_cy) = mid_centers[k];
             let mut a = Vec::with_capacity(count);
             let mut r = Vec::new();
+            let mut mid_ev = 0.0f32;
             for (i, s) in samples.iter().enumerate() {
+                let (cx, cy) = if i == 0 || i == last {
+                    (ep_cx, ep_cy)
+                } else {
+                    (mid_cx, mid_cy)
+                };
                 let dx = s.x - cx;
                 let dy = s.y - cy;
                 let cell_d = dx.hypot(dy);
-                if i > 1
-                    && i + 2 < count
-                    && cell_d <= 0.58
-                    && (s.dwell || s.slow_valley > 0.15 || s.slow)
-                {
-                    key_paused_mask |= 1u8 << k;
+                if i > 1 && i + 2 < count {
+                    if cell_d <= 0.58 && (s.dwell || s.slow_valley > 0.15 || s.slow) {
+                        key_paused_mask |= 1u8 << k;
+                    }
+                    // 仅响应真实物理停留（`s.dwell`，>= 115ms）或深度急减速（`s.slow`，<= 30% 中位速度且 55..115ms），
+                    // 避免宽扁九键（`80×49pt`）下短边与长对角线的自然速度比（0.48–0.55）误触发重键幻觉。
+                    if cell_d <= 0.45 {
+                        if s.dwell {
+                            mid_ev = mid_ev.max(1.0);
+                        } else if s.slow {
+                            let ev = if s.slow_valley > 0.0 {
+                                (0.75 + 0.15 * s.slow_valley.clamp(0.0, 1.0)).min(0.90)
+                            } else {
+                                0.75
+                            };
+                            mid_ev = mid_ev.max(ev);
+                        }
+                    }
                 }
                 let align_d_sq = if cell_d > 0.65 {
                     cell_d * cell_d
@@ -884,6 +915,7 @@ impl NineKeyDecoder {
                     end_mask |= 1u8 << k;
                 }
             }
+            key_mid_repeat_evidence[k] = mid_ev.clamp(0.0, 1.0);
             if let Some(&last_t) = r.last() {
                 max_reach[k] = Some(last_t);
                 present_mask |= 1u8 << k;
@@ -938,8 +970,8 @@ impl NineKeyDecoder {
                 if from == to || reach[to].is_empty() {
                     continue;
                 }
-                let (ax, ay) = centers[from];
-                let (bx, by) = centers[to];
+                let (ax, ay) = mid_centers[from];
+                let (bx, by) = mid_centers[to];
                 let dx = (bx - ax) * iso_x;
                 let dy = (by - ay) * iso_y;
                 let len_sq = (dx * dx + dy * dy).max(1e-6);
@@ -1001,6 +1033,7 @@ impl NineKeyDecoder {
             start_mask,
             end_mask,
             key_paused_mask,
+            key_mid_repeat_evidence,
             has_start_repeat,
             has_end_repeat,
             arc_length,
@@ -1053,19 +1086,42 @@ impl NineKeyDecoder {
     ) -> ([(usize, f32); 3], usize) {
         let mut kept = [(0usize, 0.0f32); 3];
         let first_key = usize::from(syl.keys[0]);
-        let dp_ceiling = if max_delta.is_finite() {
-            let bonus_slack = if prev_key.is_none()
-                && self.has_start_repeat
-                && syl.starts_with_repeat
-            {
+        let start_repeat_bonus =
+            if prev_key.is_none() && self.has_start_repeat && syl.starts_with_repeat {
                 START_REPEAT_LOOP_BONUS
             } else {
                 0.0
-            } + if self.has_end_repeat && syl.ends_with_repeat {
+            };
+        let boundary_mid_ev =
+            if prev_key == Some(first_key) && start_at > 1 && start_at + 2 < self.count {
+                self.key_mid_repeat_evidence[first_key]
+            } else {
+                0.0
+            };
+        let boundary_repeat_bonus = boundary_mid_ev * MID_REPEAT_DWELL_BONUS;
+        let intra_mid_repeat_ev = if syl.has_repeat {
+            let mut best = 0.0f32;
+            for k in 0..8 {
+                if (syl.repeat_key_mask & (1u8 << k)) != 0
+                    && !(start_repeat_bonus > 0.0 && k == first_key)
+                {
+                    best = best.max(self.key_mid_repeat_evidence[k]);
+                }
+            }
+            best
+        } else {
+            0.0
+        };
+        let intra_mid_repeat_bonus = intra_mid_repeat_ev * MID_REPEAT_DWELL_BONUS;
+        let dp_ceiling = if max_delta.is_finite() {
+            let end_repeat_slack = if self.has_end_repeat && syl.ends_with_repeat {
                 END_REPEAT_LOOP_BONUS
             } else {
                 0.0
             };
+            let bonus_slack = start_repeat_bonus
+                + boundary_repeat_bonus
+                + end_repeat_slack.max(intra_mid_repeat_bonus);
             let c = max_delta + bonus_slack - SYLLABLE_COST;
             if c <= 0.0 {
                 return (kept, 0);
@@ -1091,10 +1147,10 @@ impl NineKeyDecoder {
             }
             Some(pk) if pk == first_key => {
                 // 音节边界同键连字（如 `ni|hao = 64|426`）：允许停在同一采样点零位移续接。
-                let repeat_cost = if self.samples[start_at].dwell {
+                let repeat_cost = if self.samples[start_at].dwell || boundary_mid_ev >= 0.45 {
                     0.0
                 } else {
-                    BOUNDARY_REPEAT_COST
+                    BOUNDARY_REPEAT_COST * (1.0 - boundary_mid_ev)
                 };
                 if repeat_cost >= dp_ceiling {
                     return (kept, 0);
@@ -1204,7 +1260,7 @@ impl NineKeyDecoder {
                 .active
                 .iter()
                 .any(|&t| self.samples[t].dwell || self.samples[t].slow);
-            if had_dwell {
+            if had_dwell || intra_mid_repeat_ev >= 0.35 {
                 0.0
             } else {
                 INTRA_REPEAT_COST
@@ -1212,18 +1268,12 @@ impl NineKeyDecoder {
         } else {
             0.0
         };
-        let start_repeat_bonus =
-            if prev_key.is_none() && self.has_start_repeat && syl.starts_with_repeat {
-                START_REPEAT_LOOP_BONUS
-            } else {
-                0.0
-            };
         let allow_end_repeat_bonus = self.has_end_repeat
             && syl.ends_with_repeat
             && !(prev_key.is_none() && syl.keys.len() == 1 && self.has_start_repeat);
         // 音节频率先验 `syl.prior_penalty` 仅用于 `prune_beam` 剪枝排序，不写入纯几何代价 `delta`，
         // 彻底消除与词典整词权重双重计权（防止高频 `de(33)` 让「道德感」「得给」在几何阶段反超「饭店」「弟弟」）。
-        let extra = SYLLABLE_COST + repeat_penalty - start_repeat_bonus;
+        let extra = SYLLABLE_COST + repeat_penalty - start_repeat_bonus - boundary_repeat_bonus;
 
         let last_sample = self.count - 1;
         scratch.results.clear();
@@ -1236,7 +1286,13 @@ impl NineKeyDecoder {
                 } else {
                     0.0
                 };
-                let final_cost = c + extra - end_bonus;
+                // 尾键主动回环奖励与中段驻留重键奖励严格互斥，防止双重加分。
+                let eff_intra_bonus = if end_bonus > 0.0 {
+                    0.0
+                } else {
+                    intra_mid_repeat_bonus
+                };
+                let final_cost = c + extra - end_bonus - eff_intra_bonus;
                 if final_cost < max_delta {
                     scratch.results.push((t, final_cost));
                 }
@@ -1392,10 +1448,12 @@ fn build_nine_key_decoder(
         return None;
     }
     let raw_centers = extract_nine_key_centers(keyboard)?;
-    let centers = calibrator
-        .map_or(raw_centers, |cal| {
-            cal.apply_centers_for_posture(raw_centers, keyboard.resolved_posture())
-        });
+    let (endpoint_centers, mid_centers) = calibrator.map_or((raw_centers, raw_centers), |cal| {
+        cal.apply_role_centers_for_posture(raw_centers, keyboard.resolved_posture())
+    });
+    let centers = calibrator.map_or(raw_centers, |cal| {
+        cal.apply_centers_for_posture(raw_centers, keyboard.resolved_posture())
+    });
     let (iso_x, iso_y) = iso_scales(keyboard);
     let normalized_points: Vec<GlidePoint> = points
         .iter()
@@ -1408,7 +1466,7 @@ fn build_nine_key_decoder(
     // 先在未裁回勾的轨迹上识别末键主动回环（避免 `trim_liftoff_hook` 把回环收口误当离屏回勾裁掉）；
     // 确认无末键回环后再做离屏回勾裁剪。
     let tail_pt = normalized_points[normalized_points.len() - 1];
-    let end_center = centers
+    let end_center = endpoint_centers
         .iter()
         .copied()
         .min_by(|a, b| {
@@ -1434,7 +1492,8 @@ fn build_nine_key_decoder(
         samples.iter().map(|s| (s.x, s.y)).collect()
     };
     let decoder = NineKeyDecoder::new(
-        centers,
+        endpoint_centers,
+        mid_centers,
         samples,
         iso_x,
         iso_y,
@@ -2676,7 +2735,8 @@ impl NineKeySession {
                 owned_rows
                     .iter()
                     .map(|r| {
-                        let b = cal.word_bonus(&r.0);
+                        let collapsed = super::glide_prune::collapsed_digits(&r.2);
+                        let b = cal.word_bonus_for_path(&collapsed, &r.0);
                         if has_context {
                             (b * 0.30).min(0.45)
                         } else {
@@ -3030,7 +3090,12 @@ impl NineKeySession {
             if let Some(cal) = self.glide_calibrator.as_ref() {
                 all_owned
                     .iter()
-                    .map(|r| cal.word_bonus(&r.0).max(cal.word_bonus(&r.8)))
+                    .map(|r| {
+                        let collapsed = super::glide_prune::collapsed_digits(&r.3);
+                        let whole_collapsed = super::glide_prune::collapsed_digits(&r.2);
+                        cal.word_bonus_for_path(&whole_collapsed, &r.0)
+                            .max(cal.word_bonus_for_path(&collapsed, &r.8))
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -3320,7 +3385,13 @@ impl NineKeySession {
                     };
                     let personal_bonuses: Vec<f32> = if self.learning {
                         if let Some(cal) = self.glide_calibrator.as_ref() {
-                            owned_rows.iter().map(|r| cal.word_bonus(&r.0)).collect()
+                            owned_rows
+                                .iter()
+                                .map(|r| {
+                                    let collapsed = super::glide_prune::collapsed_digits(&r.2);
+                                    cal.word_bonus_for_path(&collapsed, &r.0)
+                                })
+                                .collect()
                         } else {
                             Vec::new()
                         }
@@ -6360,6 +6431,139 @@ pub(super) mod tests {
             after.editing_text.starts_with("224") && after.editing_text.ends_with("64426"),
             "点选首笔跨码拼音 cai 后应将首笔换为 224 并完整保留后续笔段 64426，实际={}",
             after.editing_text
+        );
+    }
+
+    #[test]
+    fn mid_stroke_repeat_dwell_evidence_boosts_repeat_and_stays_zero_for_uniform_trace() {
+        let kb = nine_key_keyboard();
+        // 1) 无时间戳的均匀轨迹（`7 -> 4 -> 2`），中段重键证据必须严格全零。
+        let uniform_pts: Vec<GlidePoint> = stroke_digits(&kb, "742")
+            .into_iter()
+            .map(|p| GlidePoint { time_ms: None, ..p })
+            .collect();
+        let uniform_prep = build_nine_key_decoder(&kb, &uniform_pts, false, None).unwrap();
+        assert_eq!(uniform_prep.decoder.key_mid_repeat_evidence, [0.0; 8]);
+
+        // 2) 中段键 `4`（下标 2）上加入明显驻留（150ms），再继续滑向 `2`（下标 0）。
+        let p7 = kb.centers[DIGIT_REP_INDICES[usize::from(b'7' - b'2')]];
+        let p4 = kb.centers[DIGIT_REP_INDICES[usize::from(b'4' - b'2')]];
+        let p2 = kb.centers[DIGIT_REP_INDICES[usize::from(b'2' - b'2')]];
+        let mut dwell_pts = Vec::new();
+        let mut t_ms = 0u32;
+        for step in 0..=8 {
+            let t = step as f32 / 8.0;
+            dwell_pts.push(GlidePoint {
+                x: p7.0 + (p4.0 - p7.0) * t,
+                y: p7.1 + (p4.1 - p7.1) * t,
+                time_ms: Some(t_ms),
+            });
+            t_ms += 18;
+        }
+        // 在键 `4` 中心停留 150ms（超过 DWELL_MS=115）。
+        for _ in 0..3 {
+            t_ms += 50;
+            dwell_pts.push(GlidePoint {
+                x: p4.0,
+                y: p4.1,
+                time_ms: Some(t_ms),
+            });
+        }
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            dwell_pts.push(GlidePoint {
+                x: p4.0 + (p2.0 - p4.0) * t,
+                y: p4.1 + (p2.1 - p4.1) * t,
+                time_ms: Some(t_ms),
+            });
+            t_ms += 18;
+        }
+        let dwell_prep = build_nine_key_decoder(&kb, &dwell_pts, false, None).unwrap();
+        let k4 = usize::from(b'4' - b'2');
+        assert!(
+            dwell_prep.decoder.key_mid_repeat_evidence[k4] > 0.5,
+            "中段键 `4` 驻留 150ms 后应产生强重键证据，实际={:?}",
+            dwell_prep.decoder.key_mid_repeat_evidence
+        );
+
+        let table = syllable_table();
+        let syl_744 = table
+            .syllables
+            .iter()
+            .find(|s| s.digits == b"744")
+            .expect("应存在 744(shi) 音节");
+        assert_ne!(syl_744.repeat_key_mask & (1u8 << k4), 0);
+
+        let mut scratch = MatchScratch::new();
+        let (u_res, u_len) = uniform_prep
+            .decoder
+            .match_syllable(syl_744, None, 0, f32::INFINITY, &mut scratch);
+        let (d_res, d_len) = dwell_prep
+            .decoder
+            .match_syllable(syl_744, None, 0, f32::INFINITY, &mut scratch);
+        let u_best = u_res[..u_len]
+            .iter()
+            .map(|&(_, c)| c)
+            .fold(f32::INFINITY, f32::min);
+        let d_best = d_res[..d_len]
+            .iter()
+            .map(|&(_, c)| c)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            d_best + 0.10 < u_best,
+            "中段驻留重键证据应显著降低 744(shi) 代价: dwell={d_best:.3}, uniform={u_best:.3}"
+        );
+
+        // 3) 音节边界同键续接（`prev_key = 4`, 接 `42(ga/ha)`，轨迹真实经过 `4 -> 2`）也应获得更低代价。
+        let start_at = dwell_prep
+            .decoder
+            .samples
+            .iter()
+            .position(|s| s.dwell)
+            .expect("应存在驻留采样点");
+        let p4_norm = (p4.0 / kb.key_width, p4.1 / kb.key_height);
+        let u_start_at = uniform_prep
+            .decoder
+            .samples
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.x - p4_norm.0).hypot(a.y - p4_norm.1);
+                let db = (b.x - p4_norm.0).hypot(b.y - p4_norm.1);
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i)
+            .expect("应存在距键 4 最近的采样点");
+        let syl_42 = table
+            .syllables
+            .iter()
+            .find(|s| s.digits == b"42")
+            .expect("应存在 42(ga/ha) 音节");
+        let (ub_res, ub_len) = uniform_prep.decoder.match_syllable(
+            syl_42,
+            Some(k4),
+            u_start_at,
+            f32::INFINITY,
+            &mut scratch,
+        );
+        let (db_res, db_len) = dwell_prep.decoder.match_syllable(
+            syl_42,
+            Some(k4),
+            start_at,
+            f32::INFINITY,
+            &mut scratch,
+        );
+        let ub_best = ub_res[..ub_len]
+            .iter()
+            .map(|&(_, c)| c)
+            .fold(f32::INFINITY, f32::min);
+        let db_best = db_res[..db_len]
+            .iter()
+            .map(|&(_, c)| c)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            db_best.is_finite() && ub_best.is_finite() && db_best + 0.10 < ub_best,
+            "中段驻留应降低边界重键续接代价: dwell={db_best:.3}, uniform={ub_best:.3}"
         );
     }
 }
