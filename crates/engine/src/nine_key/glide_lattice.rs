@@ -20,7 +20,9 @@ use crate::quanpin::dictionary::QuanpinDictionary;
 /// 多笔词网格最多保留的连续笔段数（覆盖 6 笔长句，兼顾延迟与内存）。
 pub(super) const MAX_LATTICE_STROKES: usize = 6;
 /// 每笔保留的最多备选读音条数。
-const MAX_OPTIONS_PER_STROKE: usize = 12;
+const MAX_OPTIONS_PER_STROKE: usize = 14;
+/// 同一首音节在第一轮入网中的最大槽数，防高频首音节长变体挤掉其他首音节读音。
+const MAX_OPTIONS_PER_FIRST_SYLLABLE: usize = 3;
 /// 词网格每层 Viterbi 束宽。
 const LATTICE_BEAM_WIDTH: usize = 32;
 /// 单次跨 2–3 笔合词奖励系数（配合跨段归一化下界锚定，既保住高频/中频真实跨笔整词，又防止低频偶合词碾压高频多段短语）。
@@ -63,7 +65,7 @@ pub(super) struct MultiStrokeLatticeResult {
     pub is_single_whole_word: bool,
 }
 
-/// 从单笔排序结果构造紧凑的 `GlideStrokeSegment`（按几何与词典综合优先级保留至多 12 条去重读音）。
+/// 从单笔排序结果构造紧凑的 `GlideStrokeSegment`（按几何与词典综合优先级保留至多 14 条去重读音）。
 pub(super) fn build_stroke_segment(
     candidates: impl IntoIterator<Item = (String, String, f32, f32)>,
 ) -> GlideStrokeSegment {
@@ -91,16 +93,30 @@ pub(super) fn build_stroke_segment(
         .map(|(r, (d, g, s))| (r, d, g, s))
         .collect();
     list.sort_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.2.total_cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
-    // 第一轮对 3+ 音节组合选项设 4 槽上限，防止生僻多音节垃圾挤掉单字与双字词选项；不足 12 槽时由延后池补齐。
+    // 第一轮对 3+ 音节组合选项设 4 槽上限，并对同层级同一首音节设 3 槽上限，防止生僻多音节或单一高频首音节长变体挤掉其他读音；不足 14 槽时由延后池补齐。
     let mut kept: Vec<(String, String, f32, f32)> = Vec::with_capacity(MAX_OPTIONS_PER_STROKE);
     let mut deferred: Vec<(String, String, f32, f32)> = Vec::new();
     let mut long_syl_count = 0usize;
+    let mut short_first_syl_counts: HashMap<String, usize> = HashMap::new();
+    let mut long_first_syl_counts: HashMap<String, usize> = HashMap::new();
     for item in list {
         let syl_n = item.0.bytes().filter(|&b| b == b'\'').count() + 1;
-        if kept.len() < MAX_OPTIONS_PER_STROKE && (syl_n <= 2 || long_syl_count < 4) {
-            if syl_n >= 3 {
+        let is_long = syl_n >= 3;
+        let first_syl = item.0.split('\'').next().unwrap_or(&item.0);
+        let first_counts = if is_long {
+            &mut long_first_syl_counts
+        } else {
+            &mut short_first_syl_counts
+        };
+        let first_count = first_counts.get(first_syl).copied().unwrap_or(0);
+        if kept.len() < MAX_OPTIONS_PER_STROKE
+            && (!is_long || long_syl_count < 4)
+            && first_count < MAX_OPTIONS_PER_FIRST_SYLLABLE
+        {
+            if is_long {
                 long_syl_count += 1;
             }
+            *first_counts.entry(first_syl.to_owned()).or_insert(0) += 1;
             kept.push(item);
         } else {
             deferred.push(item);
@@ -435,7 +451,18 @@ pub(super) fn decode_multi_stroke_lattice(
                     seg_best_single_geom,
                     &seg_best_single_from_len,
                 );
-                let personal_bonus = calibrator.map_or(0.0, |c| c.word_bonus(&row.value));
+                let collapsed = super::glide_prune::collapsed_digits(&edge.digits);
+                let personal_bonus = calibrator.map_or(0.0, |c| {
+                    let base = c.word_bonus_for_path(&collapsed, &row.value);
+                    if span_len >= 2 && base > 0.0 && (row.weight as f64) < CROSS_SPAN_WEIGHT_FLOOR {
+                        // 个人已确认的低频跨笔整词（如定制人名/专名）在跨段权重下界抬高基线时给予温和封顶补偿（<= 0.65），不放开未学过的低频偶合词。
+                        let gap = ((CROSS_SPAN_WEIGHT_FLOOR / row.weight.max(1) as f64).ln() as f32 * 0.25)
+                            .clamp(0.0, 0.65);
+                        base + gap
+                    } else {
+                        base
+                    }
+                });
                 let edge_base = edge.geom_cost
                     + rel_freq
                     + hidden_repeat_over_split_pen
@@ -811,5 +838,50 @@ mod tests {
             finals.iter().any(|p| p.word == "找我们老师"),
             "终态剪枝不应让 3 个尾词占满槽位并饿死第 4 个尾词「找我们老师」"
         );
+    }
+
+    #[test]
+    fn build_stroke_segment_protects_first_syllable_diversity() {
+        let mut items = vec![
+            ("wo".to_string(), "96".to_string(), 0.20, 0.20),
+            ("wo'men".to_string(), "96636".to_string(), 0.22, 0.22),
+            ("wo'de".to_string(), "9633".to_string(), 0.24, 0.24),
+            ("wo'yao".to_string(), "96926".to_string(), 0.26, 0.26),
+            ("wo'qu".to_string(), "9678".to_string(), 0.28, 0.28),
+            ("wo'lai".to_string(), "96524".to_string(), 0.30, 0.30),
+        ];
+        // 填充 9 个不同首音节候选，确保第一轮能占满 14 槽中的剩余 11 槽并把多余的 `wo'*` 延后。
+        for (i, reading) in [
+            "zhen", "zhao", "yi'fen", "ni", "hao", "ta", "zhi", "shi", "kan", "qu", "lai",
+        ]
+        .iter()
+        .enumerate()
+        {
+            items.push((
+                (*reading).to_string(),
+                format!("2{}", i % 8 + 2),
+                0.40 + i as f32 * 0.02,
+                0.40 + i as f32 * 0.02,
+            ));
+        }
+        let seg = build_stroke_segment(items);
+        assert_eq!(seg.options.len(), MAX_OPTIONS_PER_STROKE);
+        let wo_count = seg
+            .options
+            .iter()
+            .filter(|o| o.reading.split('\'').next() == Some("wo"))
+            .count();
+        assert_eq!(
+            wo_count, MAX_OPTIONS_PER_FIRST_SYLLABLE,
+            "第一轮入网应将同一首音节 `wo` 限制为 {MAX_OPTIONS_PER_FIRST_SYLLABLE} 槽，实际={:?}",
+            seg.options.iter().map(|o| &o.reading).collect::<Vec<_>>()
+        );
+        for required in ["zhen", "zhao", "yi'fen", "kan", "qu", "lai"] {
+            assert!(
+                seg.options.iter().any(|o| o.reading == required),
+                "不同首音节候选 `{required}` 不应被 `wo` 变体挤出，实际={:?}",
+                seg.options.iter().map(|o| &o.reading).collect::<Vec<_>>()
+            );
+        }
     }
 }
