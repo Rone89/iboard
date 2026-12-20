@@ -9,6 +9,7 @@ mod glide_english;
 mod glide_lattice;
 mod glide_lexicon;
 mod glide_lm;
+mod glide_oov;
 mod glide_prune;
 mod glide_stream;
 mod glide_undo;
@@ -1437,40 +1438,65 @@ impl NineKeySession {
             }
         }
         let confirmed_glide_stroke = self.active_glide_stroke.take();
-        let mut glide_undo = None;
         self.consume(selected_pinyin_length);
-        if self.learning {
-            if let Some(ref stroke) = confirmed_glide_stroke {
-                if stroke.digits_offset == 0
-                    && !stroke.sample_points.is_empty()
+        // 部分选字（如滑行 `747464` → 选 `si` → 点「司」剩 `7464`）保留 `active_glide_stroke`，
+        // 直到整词拼完时以合成词与读音补写强纠错校准，避免拆选造词完全丢失滑行学习。
+        let keep_glide_for_split = self.active()
+            && self.learning
+            && self.phrase_storable
+            && !selected_canonical_pinyin.is_empty()
+            && (selected_source.is_dictionary() || selected_source.is_sentence_learning())
+            && confirmed_glide_stroke
+                .as_ref()
+                .is_some_and(|s| s.digits_offset == 0 && !s.sample_points.is_empty());
+        if keep_glide_for_split {
+            self.active_glide_stroke = confirmed_glide_stroke.clone();
+        }
+        let mut glide_undo = None;
+        let mut last_committed_glide = None;
+        if !self.active() {
+            self.rejected_glide.clear();
+            if let Some(stroke) = confirmed_glide_stroke {
+                let (cal_word, cal_pinyin, was_split_compose) = if !self.phrase_word.is_empty()
+                    && self.phrase_storable
                     && !selected_canonical_pinyin.is_empty()
-                    && !self.active()
+                {
+                    (
+                        format!("{}{}", self.phrase_word, selected_word),
+                        format!("{}'{}", self.phrase_pinyin, selected_canonical_pinyin),
+                        true,
+                    )
+                } else {
+                    (
+                        selected_word.to_string(),
+                        selected_canonical_pinyin.to_string(),
+                        false,
+                    )
+                };
+                if self.learning
+                    && stroke.digits_offset == 0
+                    && !stroke.sample_points.is_empty()
+                    && !cal_pinyin.is_empty()
                 {
                     let cal_path = self.paths.user("nine_key_glide_calibration.json");
                     let cal = self.glide_calibrator.get_or_insert_with(|| {
                         glide_adapt::NineKeyGlideCalibrator::load_or_default(&cal_path)
                     });
-                    glide_undo = cal.observe_confirmed_stroke(
-                        stroke,
-                        &selected_word,
-                        &selected_canonical_pinyin,
-                    ).map(Box::new);
-                    if cal.should_flush() {
+                    glide_undo = cal
+                        .observe_confirmed_stroke(&stroke, &cal_word, &cal_pinyin)
+                        .map(Box::new);
+                    if was_split_compose || cal.should_flush() {
                         cal.save_if_dirty(&cal_path);
                     }
                 }
+                last_committed_glide = Some(glide_adapt::CommittedGlide {
+                    word: cal_word,
+                    reading: cal_pinyin,
+                    undo: glide_undo,
+                });
             }
         }
-        if !self.active() {
-            self.rejected_glide.clear();
-            self.last_committed_glide = confirmed_glide_stroke.map(|_| glide_adapt::CommittedGlide {
-                word: selected_word.to_string(),
-                reading: selected_canonical_pinyin.to_string(),
-                undo: glide_undo,
-            });
-        } else {
-            self.last_committed_glide = None;
-        }
+        self.last_committed_glide = last_committed_glide;
         let mut personal_transitions = Vec::new();
         let mut inserted_words = Vec::new();
         if self.learning {
@@ -2584,6 +2610,61 @@ impl NineKeySession {
             );
         }
         self.rerank_sentences(&mut candidates);
+        // 锁首音节且剩余数字恰为单个合法尾音节时，尝试用神经 LM 在已有整词之后、单字之前补入双字 OOV 词。
+        if self.locked.len() == 1
+            && !filtering
+            && initial.is_none()
+            && unlocked_digit_count > 0
+            && (self.sentence_scorer.0.is_some() || self.sentence_association.neural_keyboard)
+        {
+            if let Some(tail_syl) = alternatives
+                .iter()
+                .find(|p| p.len() == 1 && grid.syllable_code_len(&p[0]) == unlocked_digit_count)
+                .map(|p| p[0].clone())
+            {
+                let first_syl = self.locked[0].clone();
+                let full_digits = self.digits.clone();
+                let ctx = self.rescoring_context.clone();
+                let options = self.dictionary_options();
+                let paths = &self.paths;
+                let dictionary = self
+                    .dictionary
+                    .get_or_insert_with(|| open_dictionary(paths, options));
+                if let Some(scorer) = self.sentence_scorer.0.as_deref() {
+                    let mut backend = crate::glide_lm::GlideLmBackend::Scorer(scorer);
+                    glide_oov::synthesize_oov_for_locked_spelling(
+                        &first_syl,
+                        &tail_syl,
+                        &full_digits,
+                        &mut candidates,
+                        dictionary,
+                        &ctx,
+                        &mut backend,
+                        &mut self.glide_lm_uncond_cache,
+                    );
+                } else {
+                    let keyboard = self.keyboard.get_or_insert_with(|| {
+                        shared_sentence_model(&paths.resource(assets::NEURAL_MODEL_KEYBOARD))
+                            .map(|model| {
+                                NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+                            })
+                    });
+                    if let Some(reranker) = keyboard.as_mut() {
+                        let mut backend = crate::glide_lm::GlideLmBackend::Reranker(reranker);
+                        glide_oov::synthesize_oov_for_locked_spelling(
+                            &first_syl,
+                            &tail_syl,
+                            &full_digits,
+                            &mut candidates,
+                            dictionary,
+                            &ctx,
+                            &mut backend,
+                            &mut self.glide_lm_uncond_cache,
+                        );
+                    }
+                }
+            }
+        }
         if constrained {
             self.settle_grid_helpcode(candidates, alternatives);
             return;

@@ -48,6 +48,8 @@ pub struct PinyinDatabase {
     data_version: Option<i64>,
     /// 同连接写入版本号（`insert_word` 等写操作后递增）；与 `PRAGMA data_version` 组合判定只读行缓存是否失效。
     local_write_epoch: std::cell::Cell<u64>,
+    /// 仅当打开真实主词库（存在 `metadata` 表）时启用内置高频补词表，避免干扰微型单元测试夹具。
+    pub(crate) supplement_enabled: bool,
 }
 
 /// 仅当连接处于自动提交模式时开启只读事务，避免一次批量查库反复加锁、检查热日志与解锁；若外部已开 `RowCacheBatch` 则保持空操作。
@@ -74,10 +76,20 @@ impl Drop for AutocommitReadGuard<'_> {
 impl PinyinDatabase {
     /// READWRITE without CREATE, busy timeout 250 ms (QD:239-246). A missing file leaves the database closed and every query empty.
     pub fn open(path: &Path) -> Self {
+        let connection = open_connection(path);
+        let supplement_enabled = connection.as_ref().is_some_and(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+        });
         let mut database = Self {
-            connection: open_connection(path),
+            connection,
             data_version: None,
             local_write_epoch: std::cell::Cell::new(0),
+            supplement_enabled,
         };
         // The reference constructor records the version, so the first poll after opening already compares (QD:268).
         database.database_changed();
@@ -172,6 +184,9 @@ impl PinyinDatabase {
         }
         let mut rows = self.query_single_cut_keyed(segments, limit, source);
         super::colloquial::append_single_cut_rows(self, segments, limit, &mut rows);
+        if self.supplement_enabled {
+            super::supplement::append_rows_for_segments(segments, &mut rows, limit);
+        }
         finish_flat_rows(rows, limit)
     }
 
@@ -186,6 +201,9 @@ impl PinyinDatabase {
         }
         let mut rows = self.query_fixed_tail_single_cut_keyed(segments, limit);
         super::colloquial::append_single_cut_rows(self, segments, limit, &mut rows);
+        if self.supplement_enabled {
+            super::supplement::append_rows_for_segments(segments, &mut rows, limit);
+        }
         finish_flat_rows(rows, limit)
     }
 
@@ -614,6 +632,9 @@ impl PinyinDatabase {
                 }
             }
         }
+        if self.supplement_enabled {
+            super::supplement::merge_max_weights(keys, &mut result);
+        }
         result
     }
 
@@ -766,6 +787,9 @@ impl PinyinDatabase {
                 slot.truncate(per_key_limit);
             }
         }
+        if self.supplement_enabled {
+            super::supplement::merge_top_rows_per_key(keys, per_key_limit, &mut result);
+        }
         result
     }
 
@@ -828,6 +852,9 @@ impl PinyinDatabase {
                     result.insert(key, slot);
                 }
             }
+        }
+        if self.supplement_enabled {
+            super::supplement::merge_top_rows_per_key(keys, per_key_limit, &mut result);
         }
         result
     }
@@ -927,6 +954,9 @@ impl PinyinDatabase {
         // 唯一跨度没有分组与去重需求，直接接管 SQL 页，避免复制同一份行存储。
         let mut rows = self.batch_rows(&table, &[key.as_str()], span_limit);
         super::colloquial::append_span_rows(self, &table, span, span_limit, &mut rows);
+        if self.supplement_enabled {
+            super::supplement::append_span_rows(span, span_limit, &mut rows);
+        }
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
         rows
     }

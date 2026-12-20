@@ -93,6 +93,7 @@ fn fixture(per_length: usize) -> PinyinDatabase {
         connection: Some(connection),
         data_version: None,
         local_write_epoch: std::cell::Cell::new(0),
+        supplement_enabled: false,
     }
 }
 

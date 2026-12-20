@@ -2640,31 +2640,46 @@ impl NineKeySession {
         &mut self,
         batch: &ScoredGlideBatch,
         limit: usize,
+        allow_oov_synthesis: bool,
     ) -> Vec<JointNineKeyCandidate> {
         let Some(best) = batch.scored.first() else {
             return Vec::new();
         };
         let best_score = best.score;
         // value: `(digits, geom_cost, is_fuzzy)`
-        let mut key_meta: HashMap<String, (String, f32, bool)> = HashMap::with_capacity(48);
-        let mut query_keys: Vec<String> = Vec::with_capacity(48);
+        let mut key_meta: HashMap<String, (String, f32, bool)> = HashMap::with_capacity(60);
+        let mut query_keys: Vec<String> = Vec::with_capacity(60);
         for (rank, hyp) in batch.scored.iter().enumerate() {
-            if rank > 0 && hyp.score > best_score + SECONDARY_SCORE_MARGIN {
+            if rank > 0 && hyp.score > best_score + 3.5 {
                 break;
             }
+            let in_secondary = rank == 0 || hyp.score <= best_score + SECONDARY_SCORE_MARGIN;
+            let in_alt_same_path = hyp.score <= best_score + ALT_SPELLING_MARGIN
+                && super::glide_lexicon::collapsed_digits_eq(&hyp.digits, &best.digits);
             for (key, _, reading_geom) in &hyp.top_full_keys {
+                let is_user_key = self.glide_user_words.contains_key(key);
+                if !in_secondary && !in_alt_same_path && !is_user_key {
+                    continue;
+                }
+                let cap = if is_user_key {
+                    60
+                } else if in_secondary {
+                    48
+                } else {
+                    56
+                };
                 if let Some(existing) = key_meta.get_mut(key) {
                     if *reading_geom < existing.1 {
                         existing.0 = hyp.digits.clone();
                         existing.1 = *reading_geom;
                         existing.2 = false;
                     }
-                } else if query_keys.len() < 48 {
+                } else if query_keys.len() < cap {
                     key_meta.insert(key.clone(), (hyp.digits.clone(), *reading_geom, false));
                     query_keys.push(key.clone());
                 }
             }
-            if query_keys.len() >= 48 {
+            if query_keys.len() >= 60 {
                 break;
             }
         }
@@ -2753,6 +2768,10 @@ impl NineKeySession {
         let glide_trie_costs =
             self.word_trie_reading_costs(owned_rows.iter().map(|r| r.1.as_str()));
         let fuzzy_flags: Vec<bool> = owned_rows.iter().map(|r| r.5).collect();
+        let user_words: Vec<bool> = owned_rows
+            .iter()
+            .map(|r| self.glide_user_words.contains_word(&r.1, &r.0))
+            .collect();
         let inputs: Vec<JointCandidateInput<'_>> = owned_rows
             .iter()
             .map(|(word, canonical, digits, weight, geom_cost, _)| JointCandidateInput {
@@ -2774,6 +2793,7 @@ impl NineKeySession {
             glide_trie_costs: &glide_trie_costs,
             combo_stitches: &[],
             fuzzy_flags: &fuzzy_flags,
+            user_words: &user_words,
             lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
@@ -2808,6 +2828,15 @@ impl NineKeySession {
                 combined_ctx.push_str(extra);
             }
             if !combined_ctx.trim().is_empty() {
+                let oov_seeds: Vec<(String, String, f32)> = if allow_oov_synthesis {
+                    key_meta
+                        .iter()
+                        .filter(|(_, (_, _, is_fuzzy))| !*is_fuzzy)
+                        .map(|(py, (digits, geom, _))| (py.clone(), digits.clone(), *geom))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 if let Some(scorer) = self.sentence_scorer.0.as_deref() {
                     let mut backend = GlideLmBackend::Scorer(scorer);
                     rerank_joint_candidates_with_neural_lm(
@@ -2817,6 +2846,18 @@ impl NineKeySession {
                         &mut backend,
                         &mut self.glide_lm_uncond_cache,
                     );
+                    if allow_oov_synthesis && !oov_seeds.is_empty() {
+                        if let Some(dict) = self.dictionary.as_ref() {
+                            super::glide_oov::synthesize_contextual_oov_for_glide(
+                                &mut ranked,
+                                &oov_seeds,
+                                dict,
+                                &combined_ctx,
+                                &mut backend,
+                                &mut self.glide_lm_uncond_cache,
+                            );
+                        }
+                    }
                 } else {
                     let paths = &self.paths;
                     let keyboard = self.keyboard.get_or_insert_with(|| {
@@ -2836,6 +2877,18 @@ impl NineKeySession {
                             &mut backend,
                             &mut self.glide_lm_uncond_cache,
                         );
+                        if allow_oov_synthesis && !oov_seeds.is_empty() {
+                            if let Some(dict) = self.dictionary.as_ref() {
+                                super::glide_oov::synthesize_contextual_oov_for_glide(
+                                    &mut ranked,
+                                    &oov_seeds,
+                                    dict,
+                                    &combined_ctx,
+                                    &mut backend,
+                                    &mut self.glide_lm_uncond_cache,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3152,6 +3205,10 @@ impl NineKeySession {
             .glide_calibrator
             .as_ref()
             .map_or(1.0, |c| c.adaptive_lm_scale_for_posture(batch.posture));
+        let user_words: Vec<bool> = all_owned
+            .iter()
+            .map(|r| self.glide_user_words.contains_word(&r.1, &r.0))
+            .collect();
         let extras = JointRankingExtras {
             rejected_words: &self.rejected_glide.words,
             rejected_readings: &self.rejected_glide.readings,
@@ -3159,6 +3216,7 @@ impl NineKeySession {
             glide_trie_costs: &glide_trie_costs,
             combo_stitches: &combo_stitches,
             fuzzy_flags: &[],
+            user_words: &user_words,
             lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
@@ -3410,6 +3468,10 @@ impl NineKeySession {
                             geom_cost: *g,
                         })
                         .collect();
+                    let user_words: Vec<bool> = owned_rows
+                        .iter()
+                        .map(|r| self.glide_user_words.contains_word(&r.1, &r.0))
+                        .collect();
                     let extras = JointRankingExtras {
                         rejected_words: &[],
                         rejected_readings: &[],
@@ -3417,6 +3479,7 @@ impl NineKeySession {
                         glide_trie_costs: &glide_trie_costs,
                         combo_stitches: &[],
                         fuzzy_flags: &[],
+                        user_words: &user_words,
                         lm_scale: 1.0,
                     };
                     let ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, 24);
@@ -3765,7 +3828,7 @@ impl NineKeySession {
                 return Some((reading, words));
             }
         } else {
-            let joint = self.build_joint_candidates_for_batch(&batch, PREVIEW_LIMIT);
+            let joint = self.build_joint_candidates_for_batch(&batch, PREVIEW_LIMIT, false);
             if let Some(best_en) = batch.english_hits.first() {
                 let best_cn_geom = joint.first().map(|c| c.geom_cost);
                 if english_should_lead_mixed(best_en, best_cn_geom, !joint.is_empty(), bilingual) {
@@ -4086,7 +4149,7 @@ impl NineKeySession {
         let mut joint_stroke_digits: Option<String> = None;
         let mut next_prefix_alts: Vec<(String, String)> = Vec::new();
         let joint_candidates: Vec<(JointNineKeyCandidate, bool)> = if !had_composition {
-            self.build_joint_candidates_for_batch(&batch, 32)
+            self.build_joint_candidates_for_batch(&batch, 32, true)
                 .into_iter()
                 .map(|c| (c, true))
                 .collect()
@@ -4297,7 +4360,9 @@ impl NineKeySession {
                             canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
                             word: SharedString::from(cand.word.as_str()),
                             weight: cand.weight,
-                            source: if is_dict_word {
+                            source: if cand.is_oov_synthesized {
+                                CandidateSource::NeuralKeyboard
+                            } else if is_dict_word {
                                 CandidateSource::Database
                             } else {
                                 CandidateSource::Generated
@@ -4517,7 +4582,9 @@ impl NineKeySession {
                 canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
                 word: SharedString::from(cand.word.as_str()),
                 weight: cand.weight,
-                source: if is_dict_word {
+                source: if cand.is_oov_synthesized {
+                    CandidateSource::NeuralKeyboard
+                } else if is_dict_word {
                     CandidateSource::Database
                 } else {
                     CandidateSource::Generated
@@ -4716,7 +4783,9 @@ impl NineKeySession {
                 canonical_pinyin: SharedString::from(cand.canonical_pinyin.as_str()),
                 word: SharedString::from(cand.word.as_str()),
                 weight: cand.weight,
-                source: if is_dict_word {
+                source: if cand.is_oov_synthesized {
+                    CandidateSource::NeuralKeyboard
+                } else if is_dict_word {
                     CandidateSource::Database
                 } else {
                     CandidateSource::Generated
@@ -6564,6 +6633,94 @@ pub(super) mod tests {
         assert!(
             db_best.is_finite() && ub_best.is_finite() && db_best + 0.10 < ub_best,
             "中段驻留应降低边界重键续接代价: dwell={db_best:.3}, uniform={ub_best:.3}"
+        );
+    }
+
+    #[test]
+    fn glide_747464_split_select_si_qing_learns_and_recalls_on_next_glide() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_s VALUES('si','s','四',669216),('si','s','司',31359);\
+             CREATE TABLE tbl_1_q(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_q VALUES('qing','q','请',1153281),('qing','q','庆',15232);\
+             CREATE TABLE tbl_2_s(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_s VALUES('shi''qing','sq','事情',563371),('si''qing','sq','私情',4618);",
+        );
+        harness.session.learning = true;
+        let kb = nine_key_keyboard();
+        let stroke = stroke_digits(&kb, "747464");
+
+        // 1) 首次滑行 747464：库中无「司庆」
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        let init_snap = harness.session.snapshot();
+        assert!(
+            !init_snap.candidates.iter().any(|c| c.word == "司庆"),
+            "微型测试库不含 metadata 表时初始不得出现「司庆」"
+        );
+
+        // 2) 选择候选拼音 `si`，手动拆选「司」+「庆」合成「司庆」上屏
+        let si_idx = harness
+            .session
+            .snapshot()
+            .nine_key_spellings
+            .iter()
+            .position(|s| s == "si")
+            .expect("747464 候选拼音应包含 si");
+        assert!(harness.session.choose_spelling(si_idx).handled);
+        let si_char_idx = harness
+            .session
+            .snapshot()
+            .candidates
+            .iter()
+            .position(|c| c.word == "司")
+            .expect("锁 si 后应能找到单字「司」");
+        assert!(harness.session.select(si_char_idx).handled);
+        assert!(harness.session.active(), "选首字「司」后应仍保留剩余数字 7464");
+        assert!(
+            harness.session.active_glide_stroke.is_some(),
+            "拆选首字期间应保留 active_glide_stroke 直到整词拼完"
+        );
+        let qing_idx = harness
+            .session
+            .snapshot()
+            .candidates
+            .iter()
+            .position(|c| c.word == "庆")
+            .expect("剩余 7464 应能找到单字「庆」");
+        let commit = harness.session.select(qing_idx);
+        assert_eq!(commit.commit.as_deref(), Some("庆"));
+
+        // 3) 验证校准器立即落盘并学到强纠错 `747464:司庆`
+        let cal_path = harness.session.paths.user("nine_key_glide_calibration.json");
+        assert!(cal_path.exists(), "拆选造词完成后应立即落盘校准文件");
+        let cal = harness
+            .session
+            .glide_calibrator
+            .as_ref()
+            .expect("应已初始化 glide_calibrator");
+        assert!(
+            cal.word_bonus_for_path("747464", "司庆") > 0.4,
+            "拆选合成「司庆」应以强纠错写入同轨迹定向偏好"
+        );
+
+        // 4) 再次滑行 747464：「司庆」应直接进入前 2 名
+        assert!(harness.session.glide(&kb, &stroke).handled);
+        let after_snap = harness.session.snapshot();
+        let top2: Vec<&str> = after_snap
+            .candidates
+            .iter()
+            .take(2)
+            .map(|c| c.word.as_str())
+            .collect();
+        assert!(
+            top2.contains(&"司庆"),
+            "拆选造词 1 次后再次滑行 747464 应在前 2 槽直接看到「司庆」，实际前 5={:?}",
+            after_snap
+                .candidates
+                .iter()
+                .take(5)
+                .map(|c| &c.word)
+                .collect::<Vec<_>>()
         );
     }
 }
