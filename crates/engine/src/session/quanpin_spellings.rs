@@ -44,6 +44,18 @@ struct QuanpinChoice {
     kind: QuanpinChoiceKind,
 }
 
+/// 26 键点按态原地浏览候选拼音的快照：保留锁定前缀、原始尾段与备选列表，
+/// 允许左右滑/单击循环在原列表内往返预览而不提前锁段；任意打字、退格或直接点选自动清除。
+#[derive(Debug, Clone)]
+pub(super) struct QuanpinBrowseState {
+    locked_prefix: String,
+    base_tail: String,
+    primary_first_len: usize,
+    choices: Vec<QuanpinChoice>,
+    active_index: usize,
+    expected_raw: String,
+}
+
 /// 将单笔滑行拼写格式化为带 `'` 分词的可读形式（如 `xuanyuan` → `xuan'yuan`）。
 fn format_glide_spelling(raw: &str) -> String {
     if raw.contains('\'') {
@@ -349,6 +361,11 @@ impl InputSession {
         if !self.quanpin_spelling_picker_active() {
             return Vec::new();
         }
+        if let Some(state) = self.quanpin_browse.as_ref() {
+            if state.expected_raw == self.raw_with_cases() {
+                return state.choices.clone();
+            }
+        }
         // 分支 1：滑行态（末尾分段为 Stroke 且存在 >= 2 条备选读音）。
         if let Some(lattice) = self.glide_lattice.as_deref() {
             if let Some(GlideSegment::Stroke { node, .. }) = lattice.segments.last() {
@@ -441,8 +458,124 @@ impl InputSession {
             .collect()
     }
 
-    /// 选中第 `index` 条 26 键候选拼音：滑行态原地切换并保留备选列表；点按态插入 `'` 或替换首音节。
+    /// 构造或复用点按态原地浏览状态。
+    fn prepare_quanpin_browse_state(&self) -> Option<QuanpinBrowseState> {
+        if let Some(state) = self.quanpin_browse.as_ref() {
+            if state.expected_raw == self.raw_with_cases() {
+                return Some(state.clone());
+            }
+        }
+        let choices = self.build_quanpin_choices();
+        if choices.len() < 2 {
+            return None;
+        }
+        let raw = self.raw_with_cases();
+        let (locked_prefix, base_tail) = match raw.rfind('\'') {
+            Some(pos) => (raw[..=pos].to_owned(), raw[pos + 1..].to_owned()),
+            None => (String::new(), raw.to_owned()),
+        };
+        let engine_seg = self.engine.request().normalized_segmentation.as_str();
+        let primary_first = resolve_primary_first(&base_tail, engine_seg)?;
+        Some(QuanpinBrowseState {
+            locked_prefix,
+            primary_first_len: primary_first.len(),
+            base_tail,
+            choices,
+            active_index: 0,
+            expected_raw: raw.to_owned(),
+        })
+    }
+
+    /// 26 键原地浏览第 `index` 条候选拼音（滑行态与点按态均保留备选列表供左右滑往返切换）。
+    pub fn browse_quanpin_spelling(&mut self, index: usize) -> KeyResult {
+        if !self.quanpin_spelling_picker_active() {
+            return KeyResult::unhandled();
+        }
+        // 滑行态本身就保留完整 `glide_lattice` 与 `alternatives`，直接原地切换读音即可。
+        if self.quanpin_browse.is_none() {
+            if let Some(GlideSegment::Stroke { node, .. }) =
+                self.glide_lattice.as_deref().and_then(|l| l.segments.last())
+            {
+                if node.alternatives.len() >= 2 {
+                    return self.choose_quanpin_spelling(index);
+                }
+            }
+        }
+        let Some(mut state) = self.prepare_quanpin_browse_state() else {
+            return KeyResult::unhandled();
+        };
+        let Some(choice) = state.choices.get(index) else {
+            return KeyResult::unhandled();
+        };
+        let updated = match &choice.kind {
+            QuanpinChoiceKind::GlideAlt(_) => return self.choose_quanpin_spelling(index),
+            QuanpinChoiceKind::SplitPrefix(_) if index == 0 => {
+                format!("{}{}", state.locked_prefix, state.base_tail)
+            }
+            QuanpinChoiceKind::SplitPrefix(prefix) => {
+                let Some(rest) = state.base_tail.strip_prefix(prefix.as_str()) else {
+                    return KeyResult::unhandled();
+                };
+                if rest.is_empty() {
+                    format!("{}{prefix}", state.locked_prefix)
+                } else {
+                    format!("{}{prefix}'{rest}", state.locked_prefix)
+                }
+            }
+            QuanpinChoiceKind::ReplaceFirst(replacement) => {
+                let rest = &state.base_tail[state.primary_first_len..];
+                if rest.is_empty() {
+                    format!("{}{replacement}", state.locked_prefix)
+                } else {
+                    format!("{}{replacement}'{rest}", state.locked_prefix)
+                }
+            }
+        };
+        self.glide_lattice = None;
+        self.clear_glide_candidates();
+        let res = self.replace_editing_text(&updated, updated.len());
+        state.active_index = index;
+        state.expected_raw = updated;
+        self.quanpin_browse = Some(state);
+        res
+    }
+
+    /// 选中第 `index` 条 26 键候选拼音：滑行态原地切换并保留备选列表；点按态插入 `'` 或替换首音节并退出浏览态。
     pub fn choose_quanpin_spelling(&mut self, index: usize) -> KeyResult {
+        if let Some(state) = self.quanpin_browse.take() {
+            if state.expected_raw == self.raw_with_cases() {
+                let Some(choice) = state.choices.get(index) else {
+                    return KeyResult::unhandled();
+                };
+                let updated = match &choice.kind {
+                    QuanpinChoiceKind::GlideAlt(_) => {
+                        self.quanpin_browse = Some(state);
+                        return KeyResult::unhandled();
+                    }
+                    QuanpinChoiceKind::SplitPrefix(prefix) => {
+                        let Some(rest) = state.base_tail.strip_prefix(prefix.as_str()) else {
+                            return KeyResult::unhandled();
+                        };
+                        if rest.is_empty() {
+                            format!("{}{prefix}", state.locked_prefix)
+                        } else {
+                            format!("{}{prefix}'{rest}", state.locked_prefix)
+                        }
+                    }
+                    QuanpinChoiceKind::ReplaceFirst(replacement) => {
+                        let rest = &state.base_tail[state.primary_first_len..];
+                        if rest.is_empty() {
+                            format!("{}{replacement}", state.locked_prefix)
+                        } else {
+                            format!("{}{replacement}'{rest}", state.locked_prefix)
+                        }
+                    }
+                };
+                self.glide_lattice = None;
+                self.clear_glide_candidates();
+                return self.replace_editing_text(&updated, updated.len());
+            }
+        }
         let choices = self.build_quanpin_choices();
         let Some(choice) = choices.get(index) else {
             return KeyResult::unhandled();

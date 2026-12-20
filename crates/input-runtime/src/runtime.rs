@@ -4062,8 +4062,7 @@ impl<E: InputEngine> Runtime<E> {
             }
         }
         if let Action::ChooseNineKeySpelling(id) | Action::BrowseNineKeySpelling(id) = &action {
-            let allows_non_grid = matches!(action, Action::ChooseNineKeySpelling(_))
-                && !self.cached.nine_key_spellings.is_empty();
+            let allows_non_grid = !self.cached.nine_key_spellings.is_empty();
             if id.session != self.session
                 || id.generation != self.generation
                 // 九键、14/18 键以及提供 `nine_key_spellings` 的 26 键全拼共用这一列拼写。

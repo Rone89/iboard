@@ -902,7 +902,7 @@ extension KeyboardViewController {
 
   func makeNineKeyPanelColumns() -> KeyboardNineKeyPanelColumns {
     let columns = KeyboardNineKeyPanelColumns(
-      cyclesSpellings: inputScheme.isMandarinNineKey,
+      cyclesSpellings: inputScheme.isMandarinNineKey || inputScheme == .quanpin,
       makeKey: { [unowned self] title, label, action in
         makeKey(title: title, accessibilityLabel: label, function: true, action: action)
       })
@@ -1025,10 +1025,19 @@ extension KeyboardViewController {
         let items = currentNineKeySpellings.enumerated().map {
           NineKeySpellingCyclePolicy.DisplayedItem(title: $0.element, raw: $0.element, engineIndex: $0.offset)
         }
+        // 首项不单独显示已选中态；仅当用户主动滑选/循环浏览到第 2 项及之后时高亮当前浏览项。
+        let browsingSelected: Int? = {
+          guard let last = lastChosenNineKeySpelling,
+                last.isBrowsing,
+                last.spellings == currentNineKeySpellings,
+                let idx = currentNineKeySpellings.firstIndex(of: last.spelling),
+                idx > 0 else { return nil }
+          return idx
+        }()
         nativeNineKeyTopSpellingBar.showPreviewReadingWithChoices(
           reading: topBarComposingReading,
           items: items,
-          selectedIndex: nil,
+          selectedIndex: browsingSelected,
           skin: skin,
           palette: candidatePalette,
           canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
@@ -1140,6 +1149,22 @@ extension KeyboardViewController {
     chooseVisibleNineKeySpelling(at: UInt(target.engineIndex))
   }
 
+  /// 26 键全拼展开面板点击「选拼音」：原地循环浏览下一个候选拼音（不提前锁段）。
+  func cycleQuanpinSpellingInPlace() {
+    guard hasComposition, currentNineKeySpellings.count >= 2 else { return }
+    let displayedItems = visibleTopBarNineKeySpellings
+    guard displayedItems.count >= 2 else { return }
+    let currentIndex: Int = {
+      guard let last = lastChosenNineKeySpelling,
+            last.isBrowsing,
+            last.spellings == currentNineKeySpellings,
+            let idx = displayedItems.firstIndex(where: { $0.raw == last.spelling }) else { return 0 }
+      return idx
+    }()
+    let nextIndex = (currentIndex + 1) % displayedItems.count
+    _ = browseVisibleNineKeySpelling(at: UInt(displayedItems[nextIndex].engineIndex))
+  }
+
   /// 九键面板两栏里的按键。选拼音、退格、筛选都会让 Engine 换一代候选，`refreshCandidatePanelAnnotations` 按新的一代重建面板，面板不关。
   func handleNineKeyPanelAction(_ action: KeyboardNineKeyPanelColumns.Action) {
     switch action {
@@ -1163,7 +1188,11 @@ extension KeyboardViewController {
         }
         return
       }
-      confirmMultiSyllableNineKeySpelling()
+      if inputScheme == .quanpin {
+        cycleQuanpinSpellingInPlace()
+      } else {
+        confirmMultiSyllableNineKeySpelling()
+      }
     case .delete:
       // 笔画模式下先删笔画，删完了才删拼音。
       if nineKeyPanelStrokeMode && !currentNineKeyStrokes.isEmpty {
