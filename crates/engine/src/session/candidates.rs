@@ -902,6 +902,7 @@ impl InputSession {
             crate::quanpin::inline_english::insert_synthesized(raw, inline_english, &mut mixed);
         }
         self.insert_multilingual_row(&mut mixed);
+        self.apply_panel_filter_to_rows(&mut mixed);
         mixed
     }
 

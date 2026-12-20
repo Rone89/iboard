@@ -403,26 +403,30 @@ extension KeyboardViewController {
       snapshot = session.chooseNineKeySpelling(at: index)
     }
     if snapshot.isHandled {
-      if let strokeId = activeNineKeyTraceStrokeId {
-        NineKeyGlideTraceRecorder.shared.recordOutcome(
-          strokeId: strokeId, action: "spelling", index: idx, spelling: chosen, preedit: snapshot.preedit)
-      }
-      let hasUnlockedDigits = snapshot.preedit.utf8.contains { (48...57).contains($0) }
-      let firstDigitPartStartsWithChosen: Bool = {
-        let lowered = chosen.lowercased()
-        if snapshot.editingText.count == 1 && snapshot.preedit == lowered { return true }
-        let firstDigitPart = snapshot.preedit
-          .split(separator: "'")
-          .first { $0.utf8.contains { (48...57).contains($0) } }
-        return firstDigitPart?.hasPrefix(lowered) == true
-      }()
-      if snapshot.nineKeySpellings == previousSpellings
-           || (NineKeySpellingCyclePolicy.isLetter(chosen)
-             && snapshot.nineKeySpellings.contains(chosen)
-             && (!hasUnlockedDigits || firstDigitPartStartsWithChosen)) {
-        lastChosenNineKeySpelling = (chosen, snapshot.nineKeySpellings, snapshot.preedit, false, wasSingleDigit)
-      } else {
+      if inputScheme == .quanpin {
         lastChosenNineKeySpelling = nil
+      } else {
+        if let strokeId = activeNineKeyTraceStrokeId {
+          NineKeyGlideTraceRecorder.shared.recordOutcome(
+            strokeId: strokeId, action: "spelling", index: idx, spelling: chosen, preedit: snapshot.preedit)
+        }
+        let hasUnlockedDigits = snapshot.preedit.utf8.contains { (48...57).contains($0) }
+        let firstDigitPartStartsWithChosen: Bool = {
+          let lowered = chosen.lowercased()
+          if snapshot.editingText.count == 1 && snapshot.preedit == lowered { return true }
+          let firstDigitPart = snapshot.preedit
+            .split(separator: "'")
+            .first { $0.utf8.contains { (48...57).contains($0) } }
+          return firstDigitPart?.hasPrefix(lowered) == true
+        }()
+        if snapshot.nineKeySpellings == previousSpellings
+             || (NineKeySpellingCyclePolicy.isLetter(chosen)
+               && snapshot.nineKeySpellings.contains(chosen)
+               && (!hasUnlockedDigits || firstDigitPartStartsWithChosen)) {
+          lastChosenNineKeySpelling = (chosen, snapshot.nineKeySpellings, snapshot.preedit, false, wasSingleDigit)
+        } else {
+          lastChosenNineKeySpelling = nil
+        }
       }
     }
     render(snapshot)

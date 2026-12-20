@@ -22,6 +22,7 @@ mod online;
 pub mod options;
 mod plugin_commands;
 mod prediction;
+mod quanpin_spellings;
 mod raw_commit;
 #[cfg(test)]
 mod tests;
@@ -535,12 +536,15 @@ impl Session {
         code.is_some_and(|code| self.nine_key.limit_pick_ready(code))
     }
 
-    /// 九宫格会话活跃时选它的拼写；否则在注音里钉目标音节的读音。
+    /// 九宫格会话活跃时选它的拼写；注音时钉目标音节读音；26 键全拼时切换滑行备选读音或切分/替换点按首音节。
     pub fn choose_nine_key_spelling(&mut self, index: usize) -> KeyResult {
         self.candidates_may_change();
         self.input.pending_touch = None;
-        if !self.nine_key.active() && self.input.zhuyin_rules_apply() {
-            return self.input.choose_zhuyin_spelling(index);
+        if !self.nine_key.active() {
+            if self.input.zhuyin_rules_apply() {
+                return self.input.choose_zhuyin_spelling(index);
+            }
+            return self.input.choose_quanpin_spelling(index);
         }
         let result = self.nine_key.choose_spelling(index);
         self.after_nine_key(result)
@@ -557,12 +561,12 @@ impl Session {
         self.after_nine_key(result)
     }
 
-    /// 九宫格组字时按单字、按笔画筛选候选（`NineKeySession::set_filter`）；没有九宫格组字时不处理。
+    /// 九宫格或 26 键全拼展开面板组字时按单字、按笔画筛选候选；其他方案或无组字时不处理。
     pub fn set_nine_key_filter(&mut self, single_character: bool, strokes: &str) -> KeyResult {
         self.candidates_may_change();
         self.input.pending_touch = None;
         if !self.nine_key.active() {
-            return KeyResult::unhandled();
+            return self.input.set_panel_filter(single_character, strokes);
         }
         self.nine_key.set_filter(single_character, strokes)
     }
@@ -1250,7 +1254,11 @@ impl Session {
             editing_text: input.editing_text(),
             caret_position: input.caret_position(),
             helpcode_trigger,
-            nine_key_spellings: input.zhuyin_spellings(),
+            nine_key_spellings: if input.zhuyin_rules_apply() {
+                input.zhuyin_spellings()
+            } else {
+                input.quanpin_spellings()
+            },
             // 五笔 14 键的读音行显示首选的编码（就是预编辑），宿主 14 键的读音行照常读这一项。
             nine_key_reading: if input.wubi_grid_composing() {
                 input.preedit()
@@ -1259,8 +1267,8 @@ impl Session {
             },
             nine_key_candidate_readings: Vec::new(),
             nine_key_candidate_spellings: Vec::new(),
-            nine_key_single_character: false,
-            nine_key_strokes: String::new(),
+            nine_key_single_character: input.panel_single_character(),
+            nine_key_strokes: input.panel_strokes().to_owned(),
             grid_helpcode_available: false,
             grid_helpcode_display: String::new(),
             grid_helpcode_constrained: false,

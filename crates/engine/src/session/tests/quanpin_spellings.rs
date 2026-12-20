@@ -1,0 +1,172 @@
+//! 26 键全拼候选拼音选择（滑行备选原地切换 + 点按前缀切分/易混音节替换）与面板临时单字/笔画筛选测试。
+
+use super::*;
+use crate::pinyin::glide::tests::{keyboard, stroke};
+
+fn type_letters(session: &mut Session, letters: &str) {
+    for b in letters.bytes() {
+        assert!(session.character(b, false).handled, "letter {b}");
+    }
+}
+
+#[test]
+fn typed_quanpin_exposes_prefix_splits_and_confusable_variants() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('mei','m','美',9000),('me','m','么',2000);\
+         CREATE TABLE tbl_1_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_n VALUES('nei','n','内',8000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('you','y','有',9000);\
+         CREATE TABLE tbl_1_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_x VALUES('xian','x','先',9000),('xi','x','西',8000);\
+         CREATE TABLE tbl_1_a(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_a VALUES('an','a','安',8000);\
+         CREATE TABLE tbl_2_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_m VALUES('mei''you','my','没有',90000);\
+         CREATE TABLE tbl_2_n(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_n VALUES('nei''you','ny','内有',50000);\
+         CREATE TABLE tbl_2_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_x VALUES('xi''an','xa','西安',95000);",
+    );
+    let mut session = fixture.session();
+
+    type_letters(&mut session, "meiyou");
+    let snap = session.snapshot();
+    assert!(snap.nine_key_spellings.contains(&"mei".to_owned()), "{:?}", snap.nine_key_spellings);
+    assert!(
+        !snap.nine_key_spellings.contains(&"me".to_owned()),
+        "me 后剩余 iyou 非合法音节，不应露出无效切分: {:?}",
+        snap.nine_key_spellings
+    );
+    assert!(snap.nine_key_spellings.contains(&"nei".to_owned()), "{:?}", snap.nine_key_spellings);
+
+    let nei_idx = snap
+        .nine_key_spellings
+        .iter()
+        .position(|s| s == "nei")
+        .expect("nei variant");
+    assert!(session.choose_nine_key_spelling(nei_idx).handled);
+    let switched = session.snapshot();
+    assert_eq!(switched.editing_text, "nei'you");
+    assert!(switched.candidates.iter().any(|w| w.word == "内有"), "{:?}", switched.candidates);
+
+    assert!(session.command(Command::Cancel).handled);
+    type_letters(&mut session, "xian");
+    let xian_snap = session.snapshot();
+    assert!(xian_snap.nine_key_spellings.contains(&"xian".to_owned()), "{:?}", xian_snap.nine_key_spellings);
+    assert!(xian_snap.nine_key_spellings.contains(&"xi".to_owned()), "{:?}", xian_snap.nine_key_spellings);
+    let xi_idx = xian_snap
+        .nine_key_spellings
+        .iter()
+        .position(|s| s == "xi")
+        .expect("xi split");
+    assert!(session.choose_nine_key_spelling(xi_idx).handled);
+    let xi_an = session.snapshot();
+    assert_eq!(xi_an.editing_text, "xi'an");
+    assert!(xi_an.candidates.iter().any(|w| w.word == "西安"), "{:?}", xi_an.candidates);
+}
+
+#[test]
+fn glide_quanpin_switches_between_alt_readings_in_place_and_keeps_list() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_w VALUES('wo','w','我',9000);\
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('men','m','们',3000);\
+         CREATE TABLE tbl_1_r(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_r VALUES('ren','r','人',9000);\
+         CREATE TABLE tbl_2_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',90000),('wo''ren','wr','我人',2000);",
+    );
+    let mut session = fixture.session();
+    let kb = keyboard();
+    assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
+    assert!(session
+        .glide_with_readings(&kb, &stroke("men", 0.0, &[]), &["men".into(), "ren".into()])
+        .handled);
+
+    let before = session.snapshot();
+    assert_eq!(before.editing_text, "wo'men");
+    assert_eq!(before.nine_key_spellings, vec!["men", "ren"]);
+
+    assert!(session.choose_nine_key_spelling(1).handled);
+    let switched = session.snapshot();
+    assert_eq!(switched.editing_text, "wo'ren");
+    assert_eq!(
+        switched.nine_key_spellings,
+        vec!["men", "ren"],
+        "原地切换滑行备选读音后仍须保留原备选列表供反复切换"
+    );
+    assert!(switched.candidates.iter().any(|w| w.word == "我人"), "{:?}", switched.candidates);
+
+    assert!(session.choose_nine_key_spelling(0).handled);
+    assert_eq!(session.snapshot().editing_text, "wo'men");
+}
+
+#[test]
+fn quanpin_panel_filter_toggles_single_char_and_strokes_and_resets_on_cancel() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('mei','m','美',9000),('mei','m','没',8000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('you','y','有',9000);\
+         CREATE TABLE tbl_2_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_m VALUES('mei''you','my','没有',90000);",
+    );
+    let mut session = fixture.session_with(|options| {
+        options.stroke_dictionary = stroke_dictionary(fixture.path());
+    });
+    type_letters(&mut session, "meiyou");
+    let raw = session.snapshot();
+    assert!(raw.candidates.iter().any(|w| w.word == "没有"));
+
+    // 开启临时单字筛选：仅留单字，不改变全局 `single_character_only`。
+    assert!(session.set_nine_key_filter(true, "").handled);
+    let single = session.snapshot();
+    assert!(single.nine_key_single_character);
+    assert_eq!(single.nine_key_strokes, "");
+    assert!(single.candidates.iter().all(|w| w.word.chars().count() == 1), "{:?}", single.candidates);
+
+    // 关闭单字筛选：恢复整词候选。
+    assert!(session.set_nine_key_filter(false, "").handled);
+    let restored = session.snapshot();
+    assert!(!restored.nine_key_single_character);
+    assert!(restored.candidates.iter().any(|w| w.word == "没有"));
+
+    // 组字期间开启后再取消，下一轮组字自动归零。
+    assert!(session.set_nine_key_filter(true, "").handled);
+    assert!(session.command(Command::Cancel).handled);
+    let cleared = session.snapshot();
+    assert!(!cleared.nine_key_single_character);
+    assert_eq!(cleared.nine_key_strokes, "");
+    type_letters(&mut session, "meiyou");
+    assert!(session.snapshot().candidates.iter().any(|w| w.word == "没有"));
+}
+
+#[test]
+fn quanpin_panel_filter_filters_glide_candidates_and_restores_them() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_w VALUES('wo','w','我',9000);\
+         CREATE TABLE tbl_1_m(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_m VALUES('men','m','们',3000);\
+         CREATE TABLE tbl_2_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_w VALUES('wo''men','wm','我们',90000);",
+    );
+    let mut session = fixture.session();
+    let kb = keyboard();
+    assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
+    assert!(session
+        .glide_with_readings(&kb, &stroke("men", 0.0, &[]), &["men".into(), "ren".into()])
+        .handled);
+    assert!(session.snapshot().candidates.iter().any(|w| w.word == "我们"));
+
+    assert!(session.set_nine_key_filter(true, "").handled);
+    let filtered = session.snapshot();
+    assert!(filtered.candidates.iter().all(|w| w.word.chars().count() == 1), "{:?}", filtered.candidates);
+
+    assert!(session.set_nine_key_filter(false, "").handled);
+    let restored = session.snapshot();
+    assert!(restored.candidates.iter().any(|w| w.word == "我们"), "{:?}", restored.candidates);
+}

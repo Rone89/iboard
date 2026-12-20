@@ -25681,3 +25681,48 @@ fn nine_key_word_edge_commits_each_han_without_learning_the_whole_word() {
         }
     }
 }
+
+#[test]
+fn quanpin_spellings_and_panel_filter_cross_the_host_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = test_host(dir.path());
+    read(msime_client_focus(handle, true));
+    let mut last = serde_json::Value::Null;
+    for byte in b"meiyou" {
+        last = read(msime_client_character(handle, *byte, false));
+        assert_eq!(last["value"]["handled"], true);
+    }
+    let view = &last["value"]["view"];
+    let generation = view["generation"].as_u64().unwrap();
+    let spellings = view["nine_key_spellings"].as_array().unwrap();
+    assert!(
+        spellings.iter().any(|v| v == "mei") && spellings.iter().any(|v| v == "nei"),
+        "expected quanpin spelling choices in {spellings:?}"
+    );
+    let filtered =
+        read(unsafe { msime_client_set_nine_key_filter(handle, true, std::ptr::null(), 0) });
+    assert_eq!(filtered["value"]["handled"], true);
+    assert_eq!(filtered["value"]["view"]["nine_key_single_character"], true);
+    let filtered_gen = filtered["value"]["view"]["generation"].as_u64().unwrap();
+    let filtered_spellings = filtered["value"]["view"]["nine_key_spellings"]
+        .as_array()
+        .unwrap();
+    let target_idx = filtered_spellings
+        .iter()
+        .position(|v| v == "nei")
+        .expect("nei variant");
+    let chosen = read(msime_client_choose_nine_key_spelling(
+        handle,
+        filtered_gen,
+        target_idx,
+    ));
+    assert_eq!(chosen["value"]["handled"], true);
+    assert_ne!(filtered_gen, generation - 1);
+    assert_eq!(chosen["value"]["view"]["editing_text"], "nei'you");
+    let cancelled = read(msime_client_command(handle, 3));
+    assert_eq!(
+        cancelled["value"]["view"]["nine_key_single_character"],
+        false
+    );
+    read(msime_client_destroy(handle));
+}
