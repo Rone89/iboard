@@ -361,6 +361,7 @@ pub(super) fn decode_multi_stroke_lattice(
         span_count: 0,
     });
 
+    let final_width = limit.max(LATTICE_BEAM_WIDTH).max(48);
     for pos in 0..m {
         if beams[pos].is_empty() {
             continue;
@@ -511,8 +512,9 @@ pub(super) fn decode_multi_stroke_lattice(
             }
         }
 
-        // 对下一层即时去重剪枝，避免状态数指数爆炸。
-        for target_pos in (pos + 1)..=m {
+        // 仅对中间层即时去重剪枝，避免状态数指数爆炸；终层保留全部可达路径供循环外统一去重与多样性剪枝，
+        // 避免前序跨段边提前挤掉更晚层产出的高优整句（如「去超市买水果」）。
+        for target_pos in (pos + 1)..m {
             if beams[target_pos].len() > LATTICE_BEAM_WIDTH * 2 {
                 prune_lattice_beam(&mut beams[target_pos], LATTICE_BEAM_WIDTH);
             }
@@ -523,8 +525,8 @@ pub(super) fn decode_multi_stroke_lattice(
     if finals.is_empty() {
         return Vec::new();
     }
-    let final_width = limit.max(LATTICE_BEAM_WIDTH).max(48);
-    prune_lattice_beam_with_tail_cap(&mut finals, final_width, 5);
+    // 终层保留更多同尾词席位（8），避免高优共享末词句（如「去超市买水果」）被过窄尾词上限提前挤出。
+    prune_lattice_beam_with_tail_cap(&mut finals, final_width.max(48), 8);
 
     // 4) 转为联合候选结构，应用误滑拒绝罚分，并用键盘神经 LM 做整句终审重排。
     let mut meta_by_word: HashMap<String, (String, Vec<usize>, bool)> =
