@@ -234,6 +234,12 @@ impl Session {
             }
             self.nine_key.pop_last_glide_stroke()?
         } else {
+            if self.input.undo_quanpin_glide_lock_or_browse() {
+                self.candidates_may_change();
+                self.prediction.clear();
+                self.input.pending_touch = None;
+                return Some(KeyResult::handled());
+            }
             self.input.pop_last_glide_stroke()?
         };
         self.candidates_may_change();
@@ -1269,6 +1275,8 @@ impl Session {
             nine_key_candidate_spellings: Vec::new(),
             nine_key_single_character: input.panel_single_character(),
             nine_key_strokes: input.panel_strokes().to_owned(),
+            quanpin_locked_spelling: input.quanpin_locked_spelling(),
+            quanpin_glide_spelling_active: input.quanpin_glide_spelling_active(),
             grid_helpcode_available: false,
             grid_helpcode_display: String::new(),
             grid_helpcode_constrained: false,

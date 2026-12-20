@@ -676,7 +676,8 @@ extension KeyboardViewController {
     if !nineKeyQuickSymbols.isEmpty { return nineKeyQuickSymbols.count >= 2 }
     guard hasComposition, !nineKeyPanelStrokeMode else { return false }
     if inputScheme == .quanpin {
-      return isChineseMode && !isInLocalMode && !showsSymbols && visibleTopBarNineKeySpellings.count >= 2
+      let minCount = currentQuanpinGlideSpellingActive ? 1 : 2
+      return isChineseMode && !isInLocalMode && !showsSymbols && visibleTopBarNineKeySpellings.count >= minCount
     }
     guard inputScheme.isMandarinNineKey else { return false }
     if let native = iosNativeNineKeyView, !native.isHidden, native.isNumericMode { return false }
@@ -895,7 +896,7 @@ extension KeyboardViewController {
          let idx = displayedItems.firstIndex(where: { $0.raw == last.spelling }) {
         currentDisplayed = idx
       } else {
-        currentDisplayed = 0
+        currentDisplayed = currentQuanpinGlideSpellingActive ? nil : 0
       }
     } else {
       let lastChosen = lastChosenNineKeySpelling.map { ($0.spelling, $0.spellings, $0.isBrowsing) }

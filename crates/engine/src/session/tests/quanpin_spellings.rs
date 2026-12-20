@@ -68,7 +68,7 @@ fn typed_quanpin_exposes_prefix_splits_and_confusable_variants() {
 }
 
 #[test]
-fn glide_quanpin_switches_between_alt_readings_in_place_and_keeps_list() {
+fn glide_quanpin_locks_single_syllable_and_undoes_on_backspace() {
     let fixture = Fixture::new(
         "CREATE TABLE tbl_1_w(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
          INSERT INTO tbl_1_w VALUES('wo','w','我',9000);\
@@ -87,21 +87,100 @@ fn glide_quanpin_switches_between_alt_readings_in_place_and_keeps_list() {
         .handled);
 
     let before = session.snapshot();
+    assert!(before.quanpin_glide_spelling_active);
+    assert_eq!(before.quanpin_locked_spelling, "wo");
     assert_eq!(before.editing_text, "wo'men");
-    assert_eq!(before.nine_key_spellings, vec!["men", "ren"]);
-
-    assert!(session.choose_nine_key_spelling(1).handled);
-    let switched = session.snapshot();
-    assert_eq!(switched.editing_text, "wo'ren");
-    assert_eq!(
-        switched.nine_key_spellings,
-        vec!["men", "ren"],
-        "原地切换滑行备选读音后仍须保留原备选列表供反复切换"
+    assert!(
+        before.nine_key_spellings.starts_with(&["men".to_owned(), "ren".to_owned()]),
+        "{:?}",
+        before.nine_key_spellings
     );
-    assert!(switched.candidates.iter().any(|w| w.word == "我人"), "{:?}", switched.candidates);
 
-    assert!(session.choose_nine_key_spelling(0).handled);
-    assert_eq!(session.snapshot().editing_text, "wo'men");
+    // 点选 ren 锁进气泡并清空右侧待选列表。
+    assert!(session.choose_nine_key_spelling(1).handled);
+    let locked = session.snapshot();
+    assert_eq!(locked.editing_text, "wo'ren");
+    assert_eq!(locked.quanpin_locked_spelling, "wo'ren");
+    assert!(locked.nine_key_spellings.is_empty(), "{:?}", locked.nine_key_spellings);
+    assert!(locked.candidates.iter().any(|w| w.word == "我人"), "{:?}", locked.candidates);
+
+    // 按一次退格解锁 ren，气泡退回 wo 并重新展开 men/ren；再退格弹出整笔 men 回到 wo。
+    assert!(session.command(Command::Backspace).handled);
+    let unlocked = session.snapshot();
+    assert_eq!(unlocked.quanpin_locked_spelling, "wo");
+    assert!(unlocked.nine_key_spellings.contains(&"men".to_owned()));
+    assert!(unlocked.nine_key_spellings.contains(&"ren".to_owned()));
+
+    assert!(session.pop_last_glide_stroke().is_some());
+    let popped = session.snapshot();
+    assert_eq!(popped.editing_text, "wo");
+}
+
+#[test]
+fn glide_quanpin_locks_multisyllable_segments_and_backspaces_step_by_step() {
+    let fixture = Fixture::new(
+        "CREATE TABLE tbl_1_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_x VALUES('xuan','x','轩',8000),('xiang','x','相',9000);\
+         CREATE TABLE tbl_1_y(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_y VALUES('yuan','y','辕',8000),('yu','y','于',9000);\
+         CREATE TABLE tbl_1_g(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_1_g VALUES('guan','g','关',9000);\
+         CREATE TABLE tbl_2_x(key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+         INSERT INTO tbl_2_x VALUES('xuan''yuan','xy','轩辕',15000),('xiang''guan','xg','相关',90000);",
+    );
+    let mut session = fixture.session();
+    let kb = keyboard();
+    assert!(session
+        .glide_with_readings(
+            &kb,
+            &stroke("xuanyuan", 0.0, &[]),
+            &["xiangguan".into(), "xuanyuan".into(), "xuanyuyan".into()],
+        )
+        .handled);
+
+    let initial = session.snapshot();
+    assert!(initial.quanpin_glide_spelling_active);
+    assert_eq!(initial.quanpin_locked_spelling, "");
+    assert_eq!(initial.nine_key_spellings[0], "xiang");
+    assert!(initial.nine_key_spellings.contains(&"xuan".to_owned()), "{:?}", initial.nine_key_spellings);
+
+    // 原地浏览切到 xuan：不锁进气泡，列表保持不变。
+    let xuan_idx = initial
+        .nine_key_spellings
+        .iter()
+        .position(|s| s == "xuan")
+        .expect("xuan");
+    assert!(session.browse_nine_key_spelling(xuan_idx).handled);
+    let browsed = session.snapshot();
+    assert_eq!(browsed.quanpin_locked_spelling, "");
+    assert_eq!(browsed.editing_text, "xuan'yuan");
+    assert_eq!(browsed.nine_key_spellings, initial.nine_key_spellings);
+    assert!(browsed.candidates.iter().any(|w| w.word == "轩辕"), "{:?}", browsed.candidates);
+
+    // 确认锁定 xuan：进入左侧气泡，右侧切到第二段音节（yuan / yu）。
+    assert!(session.choose_nine_key_spelling(xuan_idx).handled);
+    let after_xuan = session.snapshot();
+    assert_eq!(after_xuan.quanpin_locked_spelling, "xuan");
+    assert_eq!(after_xuan.editing_text, "xuan'yuan");
+    assert!(after_xuan.nine_key_spellings.contains(&"yuan".to_owned()), "{:?}", after_xuan.nine_key_spellings);
+
+    // 锁定 yuan：合并进气泡 xuan'yuan，右侧清空。
+    let yuan_idx = after_xuan
+        .nine_key_spellings
+        .iter()
+        .position(|s| s == "yuan")
+        .expect("yuan");
+    assert!(session.choose_nine_key_spelling(yuan_idx).handled);
+    let after_yuan = session.snapshot();
+    assert_eq!(after_yuan.quanpin_locked_spelling, "xuan'yuan");
+    assert!(after_yuan.nine_key_spellings.is_empty(), "{:?}", after_yuan.nine_key_spellings);
+
+    // 按两次退格逐段解锁。
+    assert!(session.pop_last_glide_stroke().is_some());
+    assert_eq!(session.snapshot().quanpin_locked_spelling, "xuan");
+    assert!(session.pop_last_glide_stroke().is_some());
+    assert_eq!(session.snapshot().quanpin_locked_spelling, "");
+    assert!(session.snapshot().nine_key_spellings.contains(&"xuan".to_owned()));
 }
 
 #[test]
@@ -231,16 +310,20 @@ fn typed_and_glide_quanpin_browse_spellings_round_trip_without_locking() {
     assert!(session.browse_nine_key_spelling(0).handled);
     assert_eq!(session.snapshot().editing_text, "xian");
 
-    // 滑行态：往返 browse 保留 alternatives 列表。
+    // 滑行态：往返 browse 保留当前段音节列表，不提前锁定进气泡。
     assert!(session.command(Command::Cancel).handled);
     let kb = keyboard();
     assert!(session.glide(&kb, &stroke("wo", 0.0, &[])).handled);
     assert!(session
         .glide_with_readings(&kb, &stroke("men", 0.0, &[]), &["men".into(), "ren".into()])
         .handled);
+    let g_base = session.snapshot();
+    assert_eq!(g_base.quanpin_locked_spelling, "wo");
     assert!(session.browse_nine_key_spelling(1).handled);
     assert_eq!(session.snapshot().editing_text, "wo'ren");
-    assert_eq!(session.snapshot().nine_key_spellings, vec!["men", "ren"]);
+    assert_eq!(session.snapshot().quanpin_locked_spelling, "wo");
+    assert_eq!(session.snapshot().nine_key_spellings, g_base.nine_key_spellings);
     assert!(session.browse_nine_key_spelling(0).handled);
     assert_eq!(session.snapshot().editing_text, "wo'men");
+    assert_eq!(session.snapshot().quanpin_locked_spelling, "wo");
 }

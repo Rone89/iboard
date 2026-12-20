@@ -912,6 +912,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var lastChosenNineKeySpelling: (spelling: String, spellings: [String], preedit: String, isBrowsing: Bool, isSingleDigit: Bool)?
   var currentNineKeySingleCharacter = false
   var currentNineKeyStrokes = ""
+  /// 26 键滑行已逐段锁定的拼音文本（`'` 分隔，未锁定时为空）及是否处于原生九键式候选拼音交互态。
+  var currentQuanpinLockedSpelling = ""
+  var currentQuanpinGlideSpellingActive = false
   struct AppliedLearningState: Equatable {
     var mode: MetasequoiaFrequencyAdjustmentMode
     var triggerCount: Int
@@ -7797,8 +7800,24 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       && (!currentNineKeySpellings.isEmpty || !currentNativeNineKeyLockedBubbleText.isEmpty)
   }
 
+  /// 26 键滑行原生九键式顶栏候选拼音条：去掉左侧重复预览，未锁定直接整行横排拼音，锁定后进左侧气泡、右侧切剩余段。
+  var showsQuanpinGlideTopSpellingBar: Bool {
+    inputScheme == .quanpin
+      && currentQuanpinGlideSpellingActive
+      && stripShowsCandidates
+      && hasComposition
+      && isChineseMode
+      && !showsSymbols
+      && !isInLocalMode
+      && !nineKeyPanelStrokeMode
+      && activeGlidePreviewWords.isEmpty
+      && visibleDiagnostic == nil
+      && nineKeyQuickSymbols.isEmpty
+      && (!currentNineKeySpellings.isEmpty || !currentQuanpinLockedSpelling.isEmpty)
+  }
+
   /// 26 键中文输入（含滑行实时预览）及 iOS 原生九键滑行实时预览态：
-  /// 在候选词上方动态展开 `28pt` 拼音预览行展示当前未确认拼音；九键常规打字使用待选拼音条与已选输入框预编辑，不走纯文本预览行。
+  /// 在候选词上方动态展开 `28pt` 拼音预览行展示当前未确认拼音；九键常规打字与 26 键滑行使用待选拼音条与气泡，不走纯文本预览行。
   var showsTopBarPinyinPreview: Bool {
     guard !separateReadingRow,
           stripShowsCandidates,
@@ -7807,6 +7826,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
           visibleDiagnostic == nil,
           nineKeyQuickSymbols.isEmpty,
           !showsNativeNineKeyTopSpellingBar,
+          !showsQuanpinGlideTopSpellingBar,
           !(inputScheme.isMandarinNineKey && !usesNativeNineKeyTopSpellingRow) else {
       return false
     }
@@ -7837,7 +7857,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
 
   /// 候选词上方独立拼音行当前是否实际需要展示内容（空闲和联想时隐藏内容与分割线，但 `reservesTopPinyinRow` 模式仍保留 `26pt + 6pt` 占位使按键零跳动）。
   var showsNativeNineKeyTopSpellingRow: Bool {
-    showsNativeNineKeyTopSpellingBar || showsTopBarPinyinPreview
+    showsNativeNineKeyTopSpellingBar || showsQuanpinGlideTopSpellingBar || showsTopBarPinyinPreview
   }
 
   var currentTopRowHeight: CGFloat {

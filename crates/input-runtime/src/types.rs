@@ -135,6 +135,12 @@ pub struct View {
     pub nine_key_single_character: bool,
     /// 九宫格候选当前按这几笔的笔顺前缀筛选（`hspnz`），空表示不按笔画。组字结束时清空。
     pub nine_key_strokes: String,
+    /// 26 键滑行已逐段锁定的拼音文本（以 `'` 分隔，未锁定时为空）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quanpin_locked_spelling: String,
+    /// 当前是否处于 26 键滑行原生九键式候选拼音交互态（顶栏直排拼音、无左侧重复预览标签）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quanpin_glide_spelling_active: bool,
     /// 这次组字能用十四／十八键网格辅助码（[`Action::GridHelpcode`]）；宿主据此画「辅」角标、接进入手势。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub grid_helpcode_available: bool,

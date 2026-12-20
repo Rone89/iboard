@@ -25694,6 +25694,8 @@ fn quanpin_spellings_and_panel_filter_cross_the_host_boundary() {
     }
     let view = &last["value"]["view"];
     let generation = view["generation"].as_u64().unwrap();
+    assert!(view.get("quanpin_glide_spelling_active").is_none());
+    assert!(view.get("quanpin_locked_spelling").is_none());
     let spellings = view["nine_key_spellings"].as_array().unwrap();
     assert!(
         spellings.iter().any(|v| v == "mei") && spellings.iter().any(|v| v == "nei"),

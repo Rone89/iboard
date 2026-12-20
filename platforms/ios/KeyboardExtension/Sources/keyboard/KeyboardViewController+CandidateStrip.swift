@@ -144,6 +144,8 @@ extension KeyboardViewController {
     }
     currentNineKeySingleCharacter = snapshot.nineKeySingleCharacter
     currentNineKeyStrokes = snapshot.nineKeyStrokes
+    currentQuanpinLockedSpelling = snapshot.quanpinLockedSpelling
+    currentQuanpinGlideSpellingActive = snapshot.isQuanpinGlideSpellingActive
     updateLetterCaseControls()
     let committingFromGlide = glideUndoTracker.hasActiveGlideComposition && snapshot.commitText != nil
     if snapshot.commitText != nil || appendingLiteral != nil {

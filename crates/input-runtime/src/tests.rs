@@ -1067,6 +1067,8 @@ impl InputEngine for Fixture {
             nine_key_reading: String::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
+            quanpin_locked_spelling: String::new(),
+            quanpin_glide_spelling_active: false,
             grid_helpcode_constrained: self.grid_helpcode_constrained,
             candidate_codes: self.codes.clone(),
             candidate_annotations: self
@@ -2777,6 +2779,8 @@ impl InputEngine for PhraseEngine {
             nine_key_reading: String::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
+            quanpin_locked_spelling: String::new(),
+            quanpin_glide_spelling_active: false,
             candidate_codes: Vec::new(),
             candidate_annotations: vec![String::new(); self.words.len()],
             candidate_sources: vec![0; self.words.len()],
@@ -6681,6 +6685,8 @@ impl InputEngine for DigitCommitsEngine {
             nine_key_reading: String::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
+            quanpin_locked_spelling: String::new(),
+            quanpin_glide_spelling_active: false,
             candidate_codes: vec![self.reading.clone(); count],
             candidate_annotations: vec![String::new(); count],
             candidate_sources: vec![0; count],
@@ -7830,6 +7836,8 @@ impl InputEngine for WubiMixedEngine {
             nine_key_reading: String::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
+            quanpin_locked_spelling: String::new(),
+            quanpin_glide_spelling_active: false,
             candidate_codes: ["dyn", "dynn", "dun"]
                 .into_iter()
                 .take(count)
@@ -8984,6 +8992,8 @@ impl InputEngine for SpellingMarksEngine {
             nine_key_reading: String::new(),
             nine_key_single_character: false,
             nine_key_strokes: String::new(),
+            quanpin_locked_spelling: String::new(),
+            quanpin_glide_spelling_active: false,
             candidate_codes: Vec::new(),
             candidate_annotations: Vec::new(),
             candidate_sources: Vec::new(),

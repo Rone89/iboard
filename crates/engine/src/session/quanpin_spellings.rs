@@ -30,8 +30,8 @@ fn valid_syllables() -> &'static HashSet<&'static str> {
 /// 滑行态备选拼音条目：`(显示带分隔串, 原始拼写)`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QuanpinChoiceKind {
-    /// 滑行备选读音：值为在 `GlideStrokeNode::alternatives` 中的真实下标。
-    GlideAlt(usize),
+    /// 滑行逐段候选音节（对齐原生九键逐段锁定/原地浏览）。
+    GlideSyllable(String),
     /// 点按态前缀切分或确认首音节：在 `prefix_len` 字节后插入 `'`。
     SplitPrefix(String),
     /// 点按态易混/邻键首音节替换：将 `primary_first` 替换为目标音节。
@@ -42,6 +42,21 @@ enum QuanpinChoiceKind {
 struct QuanpinChoice {
     display: String,
     kind: QuanpinChoiceKind,
+}
+
+/// 26 键滑行逐段锁定与原地浏览状态（对齐原生九键气泡、逐段切分与退格解锁逻辑）。
+#[derive(Debug, Clone)]
+pub(super) struct QuanpinGlideLockState {
+    /// 本笔滑行之前的已有拼写前缀（如多笔连滑 `"wo'"` 或 `"wo"`；单笔为空）。
+    prefix_raw: String,
+    /// 末尾滑行节点备选读音拆成音节序列后的去重列表：`(音节列表, 原始 alt_idx)`。
+    alt_syllables: Vec<(Vec<String>, usize)>,
+    /// 当前笔段已逐段锁定的音节列表。
+    locked: Vec<String>,
+    /// 当前通过左右滑/单击「选拼音」原地浏览的未锁定段音节。
+    browsing: Option<String>,
+    /// 对应的 `raw_with_cases()` 快照串，防止与外部编辑错位。
+    expected_raw: String,
 }
 
 /// 26 键点按态原地浏览候选拼音的快照：保留锁定前缀、原始尾段与备选列表，
@@ -56,15 +71,42 @@ pub(super) struct QuanpinBrowseState {
     expected_raw: String,
 }
 
-/// 将单笔滑行拼写格式化为带 `'` 分词的可读形式（如 `xuanyuan` → `xuan'yuan`）。
-fn format_glide_spelling(raw: &str) -> String {
-    if raw.contains('\'') {
-        return raw.to_owned();
+/// 将单笔滑行拼写拆分为音节列表（如 `xuanyuan` → `["xuan", "yuan"]`）。
+fn split_glide_syllables(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
     }
-    quanpin_syllable_keys(raw, 1)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| raw.to_owned())
+    if raw.contains('\'') {
+        return raw
+            .split('\'')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(first_key) = quanpin_syllable_keys(raw, 1).into_iter().next() {
+        let parts: Vec<String> = first_key
+            .split('\'')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parts.is_empty() {
+            return parts;
+        }
+    }
+    vec![raw.to_owned()]
+}
+
+/// 将 `prefix_raw`（前序笔段/点按前缀）按可读音节用 `'` 规范连接。
+fn format_prefix_segments(prefix_raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in prefix_raw.split('\'').filter(|s| !s.is_empty()) {
+        for syl in split_glide_syllables(piece) {
+            if !syl.is_empty() {
+                out.push(syl);
+            }
+        }
+    }
+    out
 }
 
 /// 生成单个拼音音节的常见易混/模糊音/邻键首音节变体（仅返回合法且不同于自身的音节）。
@@ -356,7 +398,178 @@ impl InputSession {
         )
     }
 
-    /// 构造当前 26 键全拼的候选拼音条目（至少 2 项才有效，否则返回空列表）。
+    /// 当前是否处于 26 键滑行原生九键式候选拼音交互态（顶栏直排拼音、无左侧重复预览标签）。
+    pub fn quanpin_glide_spelling_active(&self) -> bool {
+        if !self.quanpin_spelling_picker_active() {
+            return false;
+        }
+        if let Some(state) = self.quanpin_glide_lock.as_ref() {
+            if state.expected_raw == self.raw_with_cases() {
+                return true;
+            }
+        }
+        self.glide_lattice
+            .as_deref()
+            .and_then(|l| l.segments.last())
+            .is_some_and(|seg| matches!(seg, GlideSegment::Stroke { .. }))
+    }
+
+    /// 26 键滑行已逐段锁定的拼音文本（含前序笔段 + 当前已锁音节，以 `'` 分隔，未锁定时为空）。
+    pub fn quanpin_locked_spelling(&self) -> String {
+        if !self.quanpin_glide_spelling_active() {
+            return String::new();
+        }
+        let Some(state) = self.current_glide_lock_state() else {
+            return String::new();
+        };
+        let mut parts = format_prefix_segments(&state.prefix_raw);
+        parts.extend(state.locked.iter().cloned());
+        parts.join("'")
+    }
+
+    /// 获取或从 `glide_lattice` 临时派生当前 26 键滑行逐段锁定状态。
+    fn current_glide_lock_state(&self) -> Option<QuanpinGlideLockState> {
+        if !self.quanpin_spelling_picker_active() {
+            return None;
+        }
+        let raw = self.raw_with_cases();
+        if let Some(state) = self.quanpin_glide_lock.as_ref() {
+            if state.expected_raw == raw {
+                return Some(state.clone());
+            }
+        }
+        let lattice = self.glide_lattice.as_deref()?;
+        let last_idx = lattice.segments.len().checked_sub(1)?;
+        let GlideSegment::Stroke { node, separated } = &lattice.segments[last_idx] else {
+            return None;
+        };
+        let mut prefix_raw = String::new();
+        for (idx, seg) in lattice.segments[..last_idx].iter().enumerate() {
+            if idx > 0 && seg.separated() {
+                prefix_raw.push('\'');
+            }
+            prefix_raw.push_str(seg.spelling());
+        }
+        if last_idx > 0 && *separated {
+            prefix_raw.push('\'');
+        }
+        let mut alt_syllables: Vec<(Vec<String>, usize)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (alt_idx, (sp, _)) in node.alternatives.iter().enumerate() {
+            let syls = split_glide_syllables(sp);
+            if !syls.is_empty() && seen.insert(syls.clone()) {
+                alt_syllables.push((syls, alt_idx));
+            }
+        }
+        if alt_syllables.is_empty() {
+            let fallback = split_glide_syllables(&node.chosen_spelling);
+            if !fallback.is_empty() {
+                alt_syllables.push((fallback, node.chosen_index));
+            }
+        }
+        (!alt_syllables.is_empty()).then(|| QuanpinGlideLockState {
+            prefix_raw,
+            alt_syllables,
+            locked: Vec::new(),
+            browsing: None,
+            expected_raw: raw.to_owned(),
+        })
+    }
+
+    /// 构造基于 `locked_with_current` 的组合读音串及命中的原始 `alt_idx`。
+    fn compose_glide_spelling(
+        state: &QuanpinGlideLockState,
+        locked_with_current: &[String],
+    ) -> (String, String, Option<usize>) {
+        let syls: Vec<String> = if let Some((matched, alt_idx)) = state
+            .alt_syllables
+            .iter()
+            .find(|(alt, _)| {
+                alt.len() >= locked_with_current.len()
+                    && alt[..locked_with_current.len()] == *locked_with_current
+            })
+        {
+            return (
+                format!("{}{}", state.prefix_raw, matched.join("'")),
+                matched.join(""),
+                Some(*alt_idx),
+            );
+        } else {
+            let base_prefix = if locked_with_current.is_empty() {
+                &[][..]
+            } else {
+                &locked_with_current[..locked_with_current.len() - 1]
+            };
+            let template = state
+                .alt_syllables
+                .iter()
+                .find(|(alt, _)| {
+                    alt.len() >= base_prefix.len() && alt[..base_prefix.len()] == *base_prefix
+                })
+                .or_else(|| state.alt_syllables.first());
+            if let Some((tmpl, _)) = template {
+                let mut combined = locked_with_current.to_vec();
+                if tmpl.len() > combined.len() {
+                    combined.extend(tmpl[combined.len()..].iter().cloned());
+                }
+                combined
+            } else {
+                locked_with_current.to_vec()
+            }
+        };
+        (
+            format!("{}{}", state.prefix_raw, syls.join("'")),
+            syls.join(""),
+            None,
+        )
+    }
+
+    /// 将当前 26 键滑行状态应用到 `editing_text` 并同步末尾 `GlideStrokeNode`（保留 `glide_lattice` 不销毁）。
+    fn apply_quanpin_glide_state(
+        &mut self,
+        mut state: QuanpinGlideLockState,
+        locked_with_current: &[String],
+    ) -> KeyResult {
+        let (updated, raw_no_sep, matched_alt_idx) =
+            Self::compose_glide_spelling(&state, locked_with_current);
+        if let Some(lattice) = self.glide_lattice.as_mut() {
+            if let Some(GlideSegment::Stroke { node, .. }) = lattice.segments.last_mut() {
+                if let Some(idx) = matched_alt_idx {
+                    node.chosen_index = idx;
+                }
+                node.chosen_spelling = raw_no_sep;
+            }
+        }
+        self.clear_glide_candidates();
+        let res = self.replace_editing_text(&updated, updated.len());
+        state.expected_raw = updated;
+        self.quanpin_glide_lock = Some(state);
+        res
+    }
+
+    /// 在退格/按笔退格时优先撤回 26 键滑行浏览态或最后一段已锁定音节（供重选）；返回是否已消费本次退格。
+    pub fn undo_quanpin_glide_lock_or_browse(&mut self) -> bool {
+        let Some(mut state) = self.quanpin_glide_lock.clone() else {
+            return false;
+        };
+        if state.expected_raw != self.raw_with_cases() {
+            self.quanpin_glide_lock = None;
+            return false;
+        }
+        if state.browsing.take().is_some() {
+            let locked = state.locked.clone();
+            let _ = self.apply_quanpin_glide_state(state, &locked);
+            return true;
+        }
+        if state.locked.pop().is_some() {
+            let locked = state.locked.clone();
+            let _ = self.apply_quanpin_glide_state(state, &locked);
+            return true;
+        }
+        false
+    }
+
+    /// 构造当前 26 键全拼的候选拼音条目。
     fn build_quanpin_choices(&self) -> Vec<QuanpinChoice> {
         if !self.quanpin_spelling_picker_active() {
             return Vec::new();
@@ -366,31 +579,59 @@ impl InputSession {
                 return state.choices.clone();
             }
         }
-        // 分支 1：滑行态（末尾分段为 Stroke 且存在 >= 2 条备选读音）。
-        if let Some(lattice) = self.glide_lattice.as_deref() {
-            if let Some(GlideSegment::Stroke { node, .. }) = lattice.segments.last() {
-                if node.alternatives.len() >= 2 {
-                    let mut choices = Vec::with_capacity(
-                        node.alternatives.len().min(MAX_QUANPIN_SPELLING_CHOICES),
-                    );
-                    let mut seen = HashSet::new();
-                    for (alt_idx, (sp, _)) in node.alternatives.iter().enumerate() {
-                        let display = format_glide_spelling(sp);
-                        if seen.insert(display.clone()) {
-                            choices.push(QuanpinChoice {
-                                display,
-                                kind: QuanpinChoiceKind::GlideAlt(alt_idx),
-                            });
-                            if choices.len() >= MAX_QUANPIN_SPELLING_CHOICES {
-                                break;
-                            }
-                        }
-                    }
-                    if choices.len() >= 2 {
-                        return choices;
+        // 分支 1：滑行态（对齐原生九键逐段候选音节）。
+        if let Some(state) = self.current_glide_lock_state() {
+            let depth = state.locked.len();
+            let matching: Vec<&(Vec<String>, usize)> = state
+                .alt_syllables
+                .iter()
+                .filter(|(alt, _)| alt.len() > depth && alt[..depth] == state.locked[..])
+                .collect();
+            let pool: Vec<&(Vec<String>, usize)> = if !matching.is_empty() {
+                matching
+            } else {
+                // 若之前因易混音替换导致无完全前缀匹配且仍处于浏览态，回退展示同深度备选。
+                if state.browsing.is_some() {
+                    state
+                        .alt_syllables
+                        .iter()
+                        .filter(|(alt, _)| alt.len() > depth)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            if pool.is_empty() {
+                return Vec::new();
+            }
+            let mut choices = Vec::with_capacity(MAX_QUANPIN_SPELLING_CHOICES);
+            let mut seen = HashSet::new();
+            for (alt, _) in pool {
+                let syl = &alt[depth];
+                if seen.insert(syl.clone()) {
+                    choices.push(QuanpinChoice {
+                        display: syl.clone(),
+                        kind: QuanpinChoiceKind::GlideSyllable(syl.clone()),
+                    });
+                    if choices.len() >= MAX_QUANPIN_SPELLING_CHOICES {
+                        break;
                     }
                 }
             }
+            if let Some(first) = choices.first().map(|c| c.display.clone()) {
+                for variant in confusable_syllable_variants(&first) {
+                    if choices.len() >= MAX_QUANPIN_SPELLING_CHOICES {
+                        break;
+                    }
+                    if seen.insert(variant.clone()) {
+                        choices.push(QuanpinChoice {
+                            display: variant.clone(),
+                            kind: QuanpinChoiceKind::GlideSyllable(variant),
+                        });
+                    }
+                }
+            }
+            return choices;
         }
         // 分支 2：点按全拼未锁定尾段的前缀合法切分 + 易混首音节变体。
         let raw = self.raw_with_cases();
@@ -491,15 +732,23 @@ impl InputSession {
         if !self.quanpin_spelling_picker_active() {
             return KeyResult::unhandled();
         }
-        // 滑行态本身就保留完整 `glide_lattice` 与 `alternatives`，直接原地切换读音即可。
-        if self.quanpin_browse.is_none() {
-            if let Some(GlideSegment::Stroke { node, .. }) =
-                self.glide_lattice.as_deref().and_then(|l| l.segments.last())
-            {
-                if node.alternatives.len() >= 2 {
-                    return self.choose_quanpin_spelling(index);
-                }
-            }
+        // 滑行态：不改动已锁 `state.locked`，仅更新 `state.browsing` 并原地预览组合读音。
+        if self.quanpin_glide_spelling_active() {
+            let choices = self.build_quanpin_choices();
+            let Some(QuanpinChoice {
+                kind: QuanpinChoiceKind::GlideSyllable(target),
+                ..
+            }) = choices.get(index)
+            else {
+                return KeyResult::unhandled();
+            };
+            let Some(mut state) = self.current_glide_lock_state() else {
+                return KeyResult::unhandled();
+            };
+            let mut preview = state.locked.clone();
+            preview.push(target.clone());
+            state.browsing = Some(target.clone());
+            return self.apply_quanpin_glide_state(state, &preview);
         }
         let Some(mut state) = self.prepare_quanpin_browse_state() else {
             return KeyResult::unhandled();
@@ -508,7 +757,7 @@ impl InputSession {
             return KeyResult::unhandled();
         };
         let updated = match &choice.kind {
-            QuanpinChoiceKind::GlideAlt(_) => return self.choose_quanpin_spelling(index),
+            QuanpinChoiceKind::GlideSyllable(_) => return KeyResult::unhandled(),
             QuanpinChoiceKind::SplitPrefix(_) if index == 0 => {
                 format!("{}{}", state.locked_prefix, state.base_tail)
             }
@@ -548,7 +797,7 @@ impl InputSession {
                     return KeyResult::unhandled();
                 };
                 let updated = match &choice.kind {
-                    QuanpinChoiceKind::GlideAlt(_) => {
+                    QuanpinChoiceKind::GlideSyllable(_) => {
                         self.quanpin_browse = Some(state);
                         return KeyResult::unhandled();
                     }
@@ -581,21 +830,14 @@ impl InputSession {
             return KeyResult::unhandled();
         };
         match &choice.kind {
-            QuanpinChoiceKind::GlideAlt(alt_idx) => {
-                let Some(lattice) = self.glide_lattice.as_mut() else {
+            QuanpinChoiceKind::GlideSyllable(target) => {
+                let Some(mut state) = self.current_glide_lock_state() else {
                     return KeyResult::unhandled();
                 };
-                let Some(GlideSegment::Stroke { node, .. }) = lattice.segments.last_mut() else {
-                    return KeyResult::unhandled();
-                };
-                let Some((target_spelling, _)) = node.alternatives.get(*alt_idx).cloned() else {
-                    return KeyResult::unhandled();
-                };
-                node.chosen_index = *alt_idx;
-                node.chosen_spelling = target_spelling;
-                let joined = lattice.joined_raw();
-                self.clear_glide_candidates();
-                self.replace_editing_text(&joined, joined.len())
+                state.locked.push(target.clone());
+                state.browsing = None;
+                let locked = state.locked.clone();
+                self.apply_quanpin_glide_state(state, &locked)
             }
             QuanpinChoiceKind::SplitPrefix(prefix) => {
                 let raw = self.raw_with_cases().to_owned();

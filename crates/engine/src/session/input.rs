@@ -193,6 +193,8 @@ pub(super) struct InputSession {
     pub panel_unfiltered_glide: Option<(String, Vec<WordItem>, std::ops::Range<usize>)>,
     /// 26 键全拼左右滑/单击「选拼音」原地浏览状态（不提前锁段，保留原备选列表供往返切换）。
     pub(super) quanpin_browse: Option<super::quanpin_spellings::QuanpinBrowseState>,
+    /// 26 键滑行逐段锁定与原地浏览状态（对齐原生九键气泡、切段与退格解锁逻辑）。
+    pub(super) quanpin_glide_lock: Option<super::quanpin_spellings::QuanpinGlideLockState>,
     /// Writes phrases under complete quanpin keys whatever the active scheme is, so a shuangpin session never feeds a canonical key back through its profile; opened on first use.
     pub canonical_phrase_engine: Option<QuanpinEngine>,
     /// 整句改字（`conversion`）进行中时的状态；改字期间候选是光标处那一段的字和词。
@@ -339,6 +341,7 @@ impl InputSession {
             panel_stroke_dict: None,
             panel_unfiltered_glide: None,
             quanpin_browse: None,
+            quanpin_glide_lock: None,
             canonical_phrase_engine: None,
             conversion: None,
             pending_touch: None,
@@ -1854,6 +1857,7 @@ impl InputSession {
         self.clear_glide_candidates();
         self.clear_panel_filter();
         self.quanpin_browse = None;
+        self.quanpin_glide_lock = None;
         self.glide_selection_pending = false;
         self.glide_lattice = None;
         self.date_time_menu_page = None;
@@ -2485,6 +2489,9 @@ impl InputSession {
             self.invalidate_online_requests();
             self.local_preedit.pop();
             return KeyResult::handled().with_diagnostic(self.update_local_candidates());
+        }
+        if self.undo_quanpin_glide_lock_or_browse() {
+            return KeyResult::handled();
         }
         let strip_auto_glide_sep = self.has_single_typed_after_glide_separator();
         self.engine.handle_key(SchemeKey::Backspace);

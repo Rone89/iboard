@@ -50,6 +50,8 @@ fn frozen_snapshot(session: &Session) -> Result<EngineSnapshot> {
         },
         nine_key_single_character: value.nine_key_single_character,
         nine_key_strokes: value.nine_key_strokes,
+        quanpin_locked_spelling: value.quanpin_locked_spelling,
+        quanpin_glide_spelling_active: value.quanpin_glide_spelling_active,
         grid_helpcode_available: value.grid_helpcode_available,
         grid_helpcode_display: value.grid_helpcode_display,
         grid_helpcode_constrained: value.grid_helpcode_constrained,
