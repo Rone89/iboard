@@ -4062,10 +4062,12 @@ impl<E: InputEngine> Runtime<E> {
             }
         }
         if let Action::ChooseNineKeySpelling(id) | Action::BrowseNineKeySpelling(id) = &action {
+            let allows_non_grid = matches!(action, Action::ChooseNineKeySpelling(_))
+                && !self.cached.nine_key_spellings.is_empty();
             if id.session != self.session
                 || id.generation != self.generation
-                // 九键和 14 键共用这一列拼写。
-                || self.cached.key_grid.is_none()
+                // 九键、14/18 键以及提供 `nine_key_spellings` 的 26 键全拼共用这一列拼写。
+                || (self.cached.key_grid.is_none() && !allows_non_grid)
                 || id.index >= self.cached.nine_key_spellings.len()
             {
                 return Err(RuntimeError::StaleNineKeySpelling);

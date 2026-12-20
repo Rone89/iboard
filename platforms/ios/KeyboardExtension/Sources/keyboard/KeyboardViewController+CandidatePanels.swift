@@ -787,9 +787,9 @@ extension KeyboardViewController {
     }
   }
 
-  /// 全拼九键、拼音的 14 键或 18 键正在组字时，展开的是三栏的九键面板（单字和笔画筛选照常可用）；其他方案、五笔 14 键（引擎不给它拼音选择和筛选）、注音九键和本地模式使用铺满键区的候选网格，由顶部箭头收起。
+  /// 全拼九键、26 键全拼、拼音的 14 键或 18 键正在组字时，展开的是三栏面板（选拼音、单字和笔画筛选照常可用）；其他方案、五笔 14 键（引擎不给它拼音选择和筛选）、注音九键和本地模式使用铺满键区的候选网格，由顶部箭头收起。
   var opensNineKeyPanel: Bool {
-    (inputScheme.isMandarinNineKey || (usesLetterGrid && inputScheme != .wubi))
+    (inputScheme.isMandarinNineKey || inputScheme == .quanpin || (usesLetterGrid && inputScheme != .wubi))
       && isChineseMode && hasComposition && !isInLocalMode
   }
 
@@ -925,7 +925,8 @@ extension KeyboardViewController {
 
   func updateNineKeyPanelColumns() {
     let hidesDuplicateSpellings = nineKeyPanelUsesTopBarSpellings || nativeNineKeyPanelExpanded
-    candidatePanel?.setLeadingColumnHidden(hidesDuplicateSpellings && !nineKeyPanelStrokeMode)
+    let hidesEmptyQuanpinColumn = inputScheme == .quanpin && currentNineKeySpellings.isEmpty
+    candidatePanel?.setLeadingColumnHidden((hidesDuplicateSpellings || hidesEmptyQuanpinColumn) && !nineKeyPanelStrokeMode)
     nineKeyPanelColumns?.update(
       spellings: hidesDuplicateSpellings ? [] : currentNineKeySpellings,
       strokeMode: nineKeyPanelStrokeMode, strokes: currentNineKeyStrokes,
@@ -1004,10 +1005,37 @@ extension KeyboardViewController {
     let showTopBarPinyinPreview = showsTopBarPinyinPreview
     let showNativeTopBar = showNativeTopSpellings || showTopBarPinyinPreview
     if showTopBarPinyinPreview {
-      nativeNineKeyTopSpellingBar.showPreviewReading(
-        topBarComposingReading,
-        skin: skin,
-        palette: candidatePalette)
+      let showQuanpinChoicesInStrip = candidatePanel == nil
+        && activeGlidePreviewWords.isEmpty
+        && QuanpinSpellingPickerPolicy.isActive(
+          scheme: inputScheme,
+          isChineseMode: isChineseMode,
+          hasComposition: hasComposition,
+          isInLocalMode: isInLocalMode,
+          showsSymbols: showsSymbols)
+        && currentNineKeySpellings.count >= 2
+      if showQuanpinChoicesInStrip {
+        let items = currentNineKeySpellings.enumerated().map {
+          NineKeySpellingCyclePolicy.DisplayedItem(title: $0.element, raw: $0.element, engineIndex: $0.offset)
+        }
+        let selected = QuanpinSpellingPickerPolicy.selectedIndex(
+          in: currentNineKeySpellings,
+          preedit: currentNineKeyPreedit,
+          editingText: currentNineKeyEditingText)
+        nativeNineKeyTopSpellingBar.showPreviewReadingWithChoices(
+          reading: topBarComposingReading,
+          items: items,
+          selectedIndex: selected,
+          skin: skin,
+          palette: candidatePalette,
+          canvasLoaded: candidateCanvasSkin?.panelLoaded == true,
+          selectionConfig: effectiveSpellingSelectionConfig)
+      } else {
+        nativeNineKeyTopSpellingBar.showPreviewReading(
+          topBarComposingReading,
+          skin: skin,
+          palette: candidatePalette)
+      }
       let usesDesktopPalette = candidatePalette.map { !$0.usesKeyboardStyle } ?? false
       nativeNineKeyTopSpellingDivider.backgroundColor = usesDesktopPalette
         ? (candidatePalette?.border ?? skin.hairline)

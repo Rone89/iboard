@@ -491,6 +491,9 @@ final class NineKeyStripSpellingBar: UIView {
   private var capsuleAnimationGeneration: UInt64 = 0
   private var scrollLeadingToEdgeConstraint: NSLayoutConstraint?
   private var scrollLeadingAfterPrefixConstraint: NSLayoutConstraint?
+  private var prefixDividerLeadingConstraint: NSLayoutConstraint?
+  private var previewDividerLeadingConstraint: NSLayoutConstraint?
+  private var previewMaxWidthWithItemsConstraint: NSLayoutConstraint?
   private var prefixMaxWidthWithItemsConstraint: NSLayoutConstraint?
   private var prefixMaxWidthFullConstraint: NSLayoutConstraint?
 
@@ -581,9 +584,16 @@ final class NineKeyStripSpellingBar: UIView {
     scrollLeadingToEdgeConstraint = leadingEdge
     scrollLeadingAfterPrefixConstraint = leadingAfterPrefix
 
+    let dividerLeadingFromPrefix = readingPrefixDivider.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: 6)
+    let dividerLeadingFromPreview = readingPrefixDivider.leadingAnchor.constraint(equalTo: previewLabel.trailingAnchor, constant: 6)
+    prefixDividerLeadingConstraint = dividerLeadingFromPrefix
+    previewDividerLeadingConstraint = dividerLeadingFromPreview
     let dividerWidth = readingPrefixDivider.widthAnchor.constraint(equalToConstant: 1.0 / max(UIScreen.main.scale, 2.0))
     let dividerHeight = readingPrefixDivider.heightAnchor.constraint(equalToConstant: showsSeparators ? 13 : 14)
     dividerHeight.priority = .defaultHigh
+    let previewMaxWidthWithItems = previewLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
+    previewMaxWidthWithItems.priority = UILayoutPriority(751)
+    previewMaxWidthWithItemsConstraint = previewMaxWidthWithItems
     let prefixMaxWidthWithItems = lockedPrefixBubbleView.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.48)
     prefixMaxWidthWithItems.priority = .defaultHigh
     let prefixMaxWidthFull = lockedPrefixBubbleView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8)
@@ -610,7 +620,7 @@ final class NineKeyStripSpellingBar: UIView {
       readingPrefixLabel.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.leadingAnchor, constant: 10),
       readingPrefixLabel.trailingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: -10),
       readingPrefixLabel.centerYAnchor.constraint(equalTo: lockedPrefixBubbleView.centerYAnchor),
-      readingPrefixDivider.leadingAnchor.constraint(equalTo: lockedPrefixBubbleView.trailingAnchor, constant: 6),
+      dividerLeadingFromPrefix,
       readingPrefixDivider.centerYAnchor.constraint(equalTo: centerYAnchor),
       dividerWidth,
       dividerHeight,
@@ -640,6 +650,7 @@ final class NineKeyStripSpellingBar: UIView {
       && isUserInteractionEnabled
       && !scrollView.isHidden
       && lockedPrefixBubbleView.isHidden
+      && previewLabel.isHidden
       && scrollView.contentOffset.x <= -scrollView.adjustedContentInset.left + 1.0
   }
 
@@ -914,18 +925,22 @@ final class NineKeyStripSpellingBar: UIView {
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   /// 切换九键最左侧已选拼音合并选中气泡与分割线的显示状态及约束。
-  private func setReadingPrefixVisible(_ visible: Bool, hasItems: Bool) {
+  private func setReadingPrefixVisible(_ visible: Bool, hasItems: Bool, anchoredToPreview: Bool = false) {
     if lockedPrefixBubbleView.isHidden == visible { lockedPrefixBubbleView.isHidden = !visible }
     if readingPrefixLabel.isHidden == visible { readingPrefixLabel.isHidden = !visible }
-    let showDivider = visible && hasItems
+    let showDivider = (visible || anchoredToPreview) && hasItems
     if readingPrefixDivider.isHidden == showDivider { readingPrefixDivider.isHidden = !showDivider }
     func setActive(_ constraint: NSLayoutConstraint?, _ active: Bool) {
       if let constraint, constraint.isActive != active {
         constraint.isActive = active
       }
     }
-    setActive(scrollLeadingToEdgeConstraint, !visible)
-    setActive(scrollLeadingAfterPrefixConstraint, visible)
+    let usesDivider = visible || (anchoredToPreview && hasItems)
+    setActive(prefixDividerLeadingConstraint, !anchoredToPreview)
+    setActive(previewDividerLeadingConstraint, anchoredToPreview)
+    setActive(previewMaxWidthWithItemsConstraint, anchoredToPreview && hasItems)
+    setActive(scrollLeadingToEdgeConstraint, !usesDivider)
+    setActive(scrollLeadingAfterPrefixConstraint, usesDivider)
     setActive(prefixMaxWidthWithItemsConstraint, visible && hasItems)
     setActive(prefixMaxWidthFullConstraint, visible && !hasItems)
   }
@@ -948,6 +963,28 @@ final class NineKeyStripSpellingBar: UIView {
       : skin.keyForeground
     if previewLabel.isHidden { previewLabel.isHidden = false }
     if !scrollView.isHidden { scrollView.isHidden = true }
+  }
+
+  /// 26 键全拼收起态：左侧保留 `previewLabel` 展示完整未确认读音，右侧紧接淡竖线与原生九键同款横向可点选候选拼音条。
+  func showPreviewReadingWithChoices(
+    reading: String,
+    items: [NineKeySpellingCyclePolicy.DisplayedItem],
+    selectedIndex: Int? = nil,
+    skin: KeyboardTheme,
+    palette: CandidatePalette?,
+    canvasLoaded: Bool,
+    selectionConfig: CandidateSelectionConfiguration = .default
+  ) {
+    update(
+      items: items,
+      selectedIndex: selectedIndex,
+      readingPrefix: nil,
+      skin: skin,
+      palette: palette,
+      canvasLoaded: canvasLoaded,
+      selectionConfig: selectionConfig,
+      previewReading: reading
+    )
   }
 
   /// 退出滑行实时预览与 26 键未确认拼音展示：隐藏并清空文本，恢复常规候选拼音滚动条并归零滚动偏移。
@@ -987,14 +1024,16 @@ final class NineKeyStripSpellingBar: UIView {
     skin: KeyboardTheme,
     palette: CandidatePalette?,
     canvasLoaded: Bool,
-    selectionConfig: CandidateSelectionConfiguration = .default
+    selectionConfig: CandidateSelectionConfiguration = .default,
+    previewReading: String? = nil
   ) {
     let usesDesktopPalette = palette.map { !$0.usesKeyboardStyle } ?? false
     let separatorColor: UIColor = usesDesktopPalette
       ? (palette?.border ?? skin.hairline)
       : skin.keyForeground.withAlphaComponent(0.20)
     let regularTextColor: UIColor = usesDesktopPalette ? (palette?.text ?? skin.keyForeground) : skin.keyForeground
-    let normalizedPrefix = (readingPrefix?.isEmpty == false) ? readingPrefix : nil
+    let normalizedPreview = (previewReading?.isEmpty == false) ? previewReading : nil
+    let normalizedPrefix = normalizedPreview == nil ? ((readingPrefix?.isEmpty == false) ? readingPrefix : nil) : nil
     let validSelected = selectedIndex.flatMap { items.indices.contains($0) ? $0 : nil }
     let fontSize = itemFontSize
     let style = resolvedSelectedStyle(
@@ -1004,7 +1043,8 @@ final class NineKeyStripSpellingBar: UIView {
       fontSize: fontSize
     )
     if hasAppliedUpdate
-      && previewLabel.isHidden
+      && previewLabel.isHidden == (normalizedPreview == nil)
+      && previewLabel.text == normalizedPreview
       && !scrollView.isHidden
       && appliedItems == items
       && appliedSelectedIndex == validSelected
@@ -1014,7 +1054,13 @@ final class NineKeyStripSpellingBar: UIView {
       && appliedRegularTextColor == regularTextColor {
       return
     }
-    if !previewLabel.isHidden { previewLabel.isHidden = true }
+    if let normalizedPreview {
+      previewLabel.text = normalizedPreview
+      previewLabel.textColor = regularTextColor
+      if previewLabel.isHidden { previewLabel.isHidden = false }
+    } else if !previewLabel.isHidden {
+      previewLabel.isHidden = true
+    }
     if scrollView.isHidden { scrollView.isHidden = false }
     let previousPrefix = appliedReadingPrefix
     let prefixChanged = previousPrefix != normalizedPrefix
@@ -1064,6 +1110,19 @@ final class NineKeyStripSpellingBar: UIView {
       } else {
         lockedPrefixBubbleView.alpha = 1
         lockedPrefixBubbleView.transform = .identity
+      }
+    } else if let normalizedPreview {
+      lockedPrefixBubbleView.layer.removeAllAnimations()
+      lockedPrefixBubbleView.alpha = 1
+      lockedPrefixBubbleView.transform = .identity
+      if !lockedPrefixUnderlineView.isHidden { lockedPrefixUnderlineView.isHidden = true }
+      if readingPrefixLabel.text != nil { readingPrefixLabel.text = nil }
+      readingPrefixDivider.backgroundColor = separatorColor
+      setReadingPrefixVisible(false, hasItems: !items.isEmpty, anchoredToPreview: true)
+      if prefixChanged || previewLabel.text != normalizedPreview {
+        UIView.performWithoutAnimation {
+          self.layoutIfNeeded()
+        }
       }
     } else {
       lockedPrefixBubbleView.layer.removeAllAnimations()

@@ -182,6 +182,15 @@ pub(super) struct InputSession {
     pub caret_edit: CaretEdit,
     pub shuangpin_preedit_uses_raw: bool,
     pub single_character_only: bool,
+    /// 26 键展开面板临时单字筛选（独立于全局 `single_character_only`，随组字结束自动归零）。
+    pub panel_single_character: bool,
+    /// 26 键展开面板临时笔顺前缀（`hspnz`）。
+    pub panel_strokes: String,
+    pub panel_stroke_texts: std::collections::HashSet<char>,
+    pub panel_stroke_dictionary: PathBuf,
+    pub panel_stroke_dict: Option<crate::language_dictionary::LanguageDictionary>,
+    /// 开启面板筛选前的完整滑行候选备份，供关闭筛选时无损恢复并精确重算 `glide_complete_range`。
+    pub panel_unfiltered_glide: Option<(String, Vec<WordItem>, std::ops::Range<usize>)>,
     /// Writes phrases under complete quanpin keys whatever the active scheme is, so a shuangpin session never feeds a canonical key back through its profile; opened on first use.
     pub canonical_phrase_engine: Option<QuanpinEngine>,
     /// 整句改字（`conversion`）进行中时的状态；改字期间候选是光标处那一段的字和词。
@@ -321,6 +330,12 @@ impl InputSession {
             caret_edit: CaretEdit::default(),
             shuangpin_preedit_uses_raw: true,
             single_character_only: options.single_character_only,
+            panel_single_character: false,
+            panel_strokes: String::new(),
+            panel_stroke_texts: std::collections::HashSet::new(),
+            panel_stroke_dictionary: options.stroke_dictionary.clone(),
+            panel_stroke_dict: None,
+            panel_unfiltered_glide: None,
             canonical_phrase_engine: None,
             conversion: None,
             pending_touch: None,
@@ -1817,18 +1832,24 @@ impl InputSession {
         rows: Vec<WordItem>,
         complete_range: std::ops::Range<usize>,
     ) {
+        self.panel_unfiltered_glide = Some((spelling.clone(), rows.clone(), complete_range.clone()));
         self.glide_candidates = Some((spelling, rows));
         self.glide_complete_range = complete_range;
+        if self.panel_filter_active() {
+            self.rebuild_filtered_glide_candidates();
+        }
     }
 
     pub(super) fn clear_glide_candidates(&mut self) {
         self.glide_candidates = None;
         self.glide_complete_range = 0..0;
+        self.panel_unfiltered_glide = None;
     }
 
     /// Clears caret, phrase progress, pending sequence, local mode, dedicated preedit and caches; returns from temporary Japanese.
     pub fn reset_composition(&mut self) {
         self.clear_glide_candidates();
+        self.clear_panel_filter();
         self.glide_selection_pending = false;
         self.glide_lattice = None;
         self.date_time_menu_page = None;
