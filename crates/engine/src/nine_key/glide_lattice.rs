@@ -585,6 +585,7 @@ pub(super) fn decode_multi_stroke_lattice(
             geom_cost: path.geom_cost,
             joint_score: final_score,
             fuzzy: false,
+            is_oov_synthesized: false,
         });
     }
     joint_list.sort_by(|a, b| {

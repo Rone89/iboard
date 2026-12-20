@@ -1227,6 +1227,7 @@ mod tests {
             geom_cost: 0.0,
             joint_score: 0.0,
             fuzzy,
+            is_oov_synthesized: false,
         }
     }
 

@@ -394,6 +394,7 @@ mod tests {
             geom_cost: geom,
             joint_score: score,
             fuzzy: false,
+            is_oov_synthesized: false,
         }
     }
 

@@ -1938,6 +1938,8 @@ pub(super) struct JointNineKeyCandidate {
     pub geom_cost: f32,
     pub joint_score: f32,
     pub fuzzy: bool,
+    /// `true` 表示由语境感知 OOV 神经拼词合成（应赋予 `CandidateSource::NeuralKeyboard`，点击即自动入库学习）。
+    pub is_oov_synthesized: bool,
 }
 
 /// 联合重排输入的原始候选条目。
@@ -1960,6 +1962,8 @@ pub(super) struct JointRankingExtras<'a> {
     pub combo_stitches: &'a [bool],
     /// 与 `inputs` 同长的模糊音标记：`true` 表示由模糊音规则展开的候选。
     pub fuzzy_flags: &'a [bool],
+    /// 与 `inputs` 同长的个人自造词标记：`true` 时豁免静态 `word_trie` 低频/缺失惩罚。
+    pub user_words: &'a [bool],
     /// 自适应语言模型倍率（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
     pub lm_scale: f32,
 }
@@ -1973,6 +1977,7 @@ impl Default for JointRankingExtras<'static> {
             glide_trie_costs: &[],
             combo_stitches: &[],
             fuzzy_flags: &[],
+            user_words: &[],
             lm_scale: 1.0,
         }
     }
@@ -2133,10 +2138,15 @@ pub(super) fn rank_joint_nine_key_candidates(
         let sqlite_rel =
             ((max_weight / item.weight.max(1) as f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
         let is_combo = extras.combo_stitches.get(idx).copied().unwrap_or(false);
+        let is_user_word = extras.user_words.get(idx).copied().unwrap_or(false);
+        let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
         // 有清洗词前缀树读音代价时，按同读音组内 SQLite 相对词频还原出「读音先验 + 组内词频」再与原始权重混合，
         // 让锁定旧库里的生僻读音（如 `zhang'liao` 张辽）不压倒高频日常词（如 `xiang'jiao` 香蕉），同时保留同音选词排序与个人学习权重。
-        // 缺失清洗词前缀树条目的多字母/生僻读音（如 `zi'zhuang` 自装）不能反超树内高频词（如 `xi'zhuang` 西装）。
-        let rel_freq = if let Some(min_trie) = min_trie_cost {
+        // 缺失清洗词前缀树条目的多字母/生僻读音（如 `zi'zhuang` 自装）不能反超树内高频词（如 `xi'zhuang` 西装）；
+        // 但用户自造词与已有个人学习加分的词豁免静态前缀树惩罚，避免手动造词后仍被静态低频先验压死。
+        let rel_freq = if is_user_word {
+            sqlite_rel.min(1.15)
+        } else if let Some(min_trie) = min_trie_cost {
             if let Some(Some(trie_cost)) = extras.glide_trie_costs.get(idx).copied() {
                 let reading_max = reading_max_weights
                     .get(item.canonical_pinyin)
@@ -2149,7 +2159,7 @@ pub(super) fn rank_joint_nine_key_candidates(
                 let trie_rel =
                     ((trie_cost - min_trie) * (0.45 / 0.22) + within_rel).clamp(0.0, 4.0);
                 sqlite_rel * 0.25 + trie_rel * 0.75
-            } else if !is_combo && item.canonical_pinyin.len() >= 2 {
+            } else if !is_combo && item.canonical_pinyin.len() >= 2 && personal_bonus <= 0.0 {
                 (sqlite_rel + 0.80).clamp(0.0, 4.0)
             } else {
                 sqlite_rel
@@ -2173,7 +2183,6 @@ pub(super) fn rank_joint_nine_key_candidates(
             )
         };
         let ctx_bonus = context_bonuses.get(idx).copied().unwrap_or(0.0) * 0.85;
-        let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
         let rejected_pen = if extras.rejected_words.iter().any(|w| w == item.word)
             || extras
                 .rejected_readings
@@ -2225,6 +2234,7 @@ pub(super) fn rank_joint_nine_key_candidates(
                     geom_cost: item.geom_cost,
                     joint_score,
                     fuzzy: is_fuzzy,
+                    is_oov_synthesized: false,
                 },
             );
         }

@@ -44,14 +44,35 @@ pub(super) struct NineKeyUserGlideCache {
     /// 上次同步时 `user_dictionary_operations` 的最大 `rowid`（`0` 表示尚未同步或空表）。
     last_rowid: i64,
     entries: Vec<NineKeyUserGlideEntry>,
+    /// 当前存活的个人词规范拼音键集合（O(1) 判定是否为用户词读音）。
+    active_keys: HashSet<String>,
+    /// 当前存活的个人词 `(pinyin_key, word)` 集合（O(1) 豁免静态 `word_trie` 惩罚）。
+    active_pairs: HashSet<(String, String)>,
 }
 
 impl NineKeyUserGlideCache {
+    /// O(1) 判断给定规范拼音键是否包含存活的个人自造词。
+    #[inline]
+    pub(super) fn contains_key(&self, pinyin_key: &str) -> bool {
+        !self.active_keys.is_empty() && self.active_keys.contains(pinyin_key)
+    }
+
+    /// O(1) 判断 `(pinyin_key, word)` 是否为当前存活的个人自造词。
+    #[inline]
+    pub(super) fn contains_word(&self, pinyin_key: &str, word: &str) -> bool {
+        !self.active_pairs.is_empty()
+            && self
+                .active_pairs
+                .contains(&(pinyin_key.to_owned(), word.to_owned()))
+    }
+
     /// 当用户日志 `MAX(rowid)` 变化时增量刷新个人词九键折叠路径表；无写入时 O(1) 跳过。
     fn sync(&mut self, journal_path: &Path) {
         if journal_path.as_os_str().is_empty() || !journal_path.exists() {
             self.last_rowid = 0;
             self.entries.clear();
+            self.active_keys.clear();
+            self.active_pairs.clear();
             return;
         }
         let Ok(conn) = open_journal(journal_path) else {
@@ -69,13 +90,15 @@ impl NineKeyUserGlideCache {
         }
         self.last_rowid = current_rowid;
         self.entries.clear();
+        self.active_keys.clear();
+        self.active_pairs.clear();
         if current_rowid == 0 {
             return;
         }
 
-        // 按最新写入倒序读取，支持对已删除（`operation == 'delete'`）条目的墓碑屏蔽。
+        // 按最新写入倒序读取，支持对已删除（`operation == 'delete'`）条目的墓碑屏蔽，同时记录存活的 `(pinyin_key, value)`。
         let Ok(mut stmt) = conn.prepare(
-            "SELECT key, operation FROM user_dictionary_operations \
+            "SELECT key, value, operation FROM user_dictionary_operations \
              WHERE dictionary = 'pinyin' \
              ORDER BY rowid DESC LIMIT 2048",
         ) else {
@@ -84,26 +107,31 @@ impl NineKeyUserGlideCache {
         let Ok(mut rows) = stmt.query([]) else {
             return;
         };
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+        let mut seen_entry_keys: HashSet<String> = HashSet::new();
         while let Ok(Some(row)) = rows.next() {
-            let (Ok(raw_key), Ok(op)) = (row.get::<_, String>(0), row.get::<_, String>(1)) else {
+            let (Ok(raw_key), Ok(value), Ok(op)) = (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            ) else {
                 continue;
             };
             let Some(pinyin_key) = normalize_pinyin_key(&raw_key) else {
                 continue;
             };
-            if !seen.insert(pinyin_key.clone()) {
+            if !seen_pairs.insert((pinyin_key.clone(), value.clone())) {
                 continue;
             }
             if op == "delete" {
                 continue;
             }
-            let Some(entry) = build_entry(pinyin_key) else {
-                continue;
-            };
-            self.entries.push(entry);
-            if self.entries.len() >= MAX_USER_GLIDE_ENTRIES {
-                break;
+            self.active_keys.insert(pinyin_key.clone());
+            self.active_pairs.insert((pinyin_key.clone(), value));
+            if self.entries.len() < MAX_USER_GLIDE_ENTRIES && seen_entry_keys.insert(pinyin_key.clone()) {
+                if let Some(entry) = build_entry(pinyin_key) {
+                    self.entries.push(entry);
+                }
             }
         }
     }
