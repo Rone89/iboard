@@ -1149,7 +1149,16 @@ impl InputSession {
             // 按首尾距键心平方和升序扫描英文双端分桶，动态维护无损上界 `best_en_geom + 12.5`
             //（下游 `ceiling = best + 10.0`，留足 2.5 频度归一化余量），跳过大量远离落点的 DTW 计算。
             let mut best_en_geom = f32::INFINITY;
-            for (first, last) in matcher.english_bucket_pairs_sorted() {
+            let mut dp_rows = [[f32::INFINITY; 128]; 2];
+            for (first, last, d_pair_sq) in matcher.english_bucket_pairs_sorted_with_dist() {
+                let bucket_cap = if best_en_geom.is_finite() {
+                    best_en_geom + 12.5
+                } else {
+                    f32::INFINITY
+                };
+                if !matcher.english_bucket_can_beat(first, last, d_pair_sq, bucket_cap) {
+                    continue;
+                }
                 let mut last_word = String::new();
                 let mut last_cost: Option<f32> = None;
                 bin_ref.for_each_english_bucket(first, last, |word, display, weight, mask, entry_last| {
@@ -1166,7 +1175,8 @@ impl InputSession {
                         } else {
                             f32::INFINITY
                         };
-                        last_cost = matcher.score_english_dual_bounded(word, mode, cap);
+                        last_cost =
+                            matcher.score_english_dual_bounded_with_buf(word, mode, cap, &mut dp_rows);
                         if let Some(c) = last_cost {
                             best_en_geom = best_en_geom.min(c);
                         }
@@ -1442,10 +1452,35 @@ impl InputSession {
         let best_cn_cost = selected_cn
             .first()
             .map_or(f32::INFINITY, |h| h.cost);
+        // 先执行极轻量的英文解码（通常 < 1 ms）并确定语言偏好折扣：
+        // 若英文已拿到紧致低代价真词，则在下游 `ceiling = best + 10.0` 下数学上绝对不可能入榜的伪中文拼音
+        // 可直接跳过昂贵的 `query_raw_candidates`（消除英文混滑 10–60 ms 的无效查表，与原序比特级等价）。
+        let mut english = self.decode_english_words(&matcher, GlideDecodeMode::Final);
+        let preference = self
+            .candidates()
+            .first()
+            .filter(|_| self.has_composition())
+            .and_then(|row| ranking::english_ending(&row.word))
+            .or(self.glide_prefers_english);
+        let cn_pref_discount = if preference == Some(false) { 0.5 } else { 0.0 };
+        if preference == Some(true) {
+            for (_, _, cost) in &mut english {
+                *cost -= 0.5;
+            }
+        }
+        let min_en_cost = english
+            .iter()
+            .map(|(_, _, cost)| *cost)
+            .fold(f32::INFINITY, f32::min);
+        let cn_ceiling = if min_en_cost.is_finite() {
+            min_en_cost + 10.0 + cn_pref_discount
+        } else {
+            f32::INFINITY
+        };
         let mut chinese = Vec::new();
         for (hyp_index, hypothesis) in selected_cn
             .into_iter()
-            .filter(|h| h.cost <= best_cn_cost + 5.0)
+            .filter(|h| h.cost <= best_cn_cost + 5.0 && h.cost <= cn_ceiling)
             .take(6)
             .enumerate()
         {
@@ -1478,25 +1513,9 @@ impl InputSession {
                 // 保留原始来源（词典词不被改写为 `Generated`），免得下游句子重排器把滑行词典首选当成词网格读法误重排。
                 let cost = hypothesis.cost
                     + homophone_penalty
-                    + if row.source.is_dictionary() { 0.0 } else { 2.0 };
+                    + if row.source.is_dictionary() { 0.0 } else { 2.0 }
+                    - cn_pref_discount;
                 chinese.push((hypothesis.letters.clone(), row, cost));
-            }
-        }
-        let mut english = self.decode_english_words(&matcher, GlideDecodeMode::Final);
-        let preference = self
-            .candidates()
-            .first()
-            .filter(|_| self.has_composition())
-            .and_then(|row| ranking::english_ending(&row.word))
-            .or(self.glide_prefers_english);
-        if let Some(prefer_english) = preference {
-            let preferred = if prefer_english {
-                &mut english
-            } else {
-                &mut chinese
-            };
-            for (_, _, cost) in preferred {
-                *cost -= 0.5;
             }
         }
         chinese.extend(english);

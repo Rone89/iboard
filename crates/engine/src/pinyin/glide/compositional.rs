@@ -24,8 +24,9 @@ const PRIMARY_BUCKET_CAP: usize = 260;
 const SECONDARY_BUCKET_CAP: usize = 64;
 /// 最终送入整笔 `score_pinyin_dual_bounded` 复评的最大拼接候选数。
 const MAX_JOINED_CANDIDATES: usize = 32;
-/// 组合桥接的总时间预算（毫秒，release 模式），避免长笔画抬手卡顿。
-const COMPOSITIONAL_BUDGET_MS: u64 = 5;
+/// 次级起止锚点（`anchor_rank > 0`）的单侧确定性评估上限：主锚点（`anchor_rank == 0`）完整扫完所有可达桶，
+/// 彻底消除旧版 `5 / 2 = 2 ms` 墙钟早退导致的非确定性波动与按字母序歧视 `w/x/y/z` 词的问题。
+const SECONDARY_SIDE_EVAL_CAP: usize = 5200;
 /// 允许至多 2 个极端大角度切弯（如 30% 圆角）内侧字母脱出 `reach` 时的发现期松弛罚分（复评仍走严格整笔双通道）。
 const RELAXED_SKIP_PENALTY: f32 = 1.65;
 /// 前/后缀发现阶段过滤极生僻 1–2 字杂词的量化词频下限（`weight >= ~760`），避免生僻杂词挤掉常用半词。
@@ -93,9 +94,6 @@ impl GlideMatcher {
         let mut left_zones: [Vec<HalfMatch<'_>>; SPLIT_ZONES] = std::array::from_fn(|_| Vec::new());
         let mut right_zones: [Vec<HalfMatch<'_>>; SPLIT_ZONES] = std::array::from_fn(|_| Vec::new());
         let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
-        let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
-        let half_budget = std::time::Duration::from_millis((COMPOSITIONAL_BUDGET_MS / 2) * debug_scale);
-        let started_left = std::time::Instant::now();
 
         // 1. 前半词分带检索：`first` 贴近起点，`end_letter` 贴近中段切分区。
         let start_letters: Vec<(usize, f32)> = self.sorted_mask_letters(self.lex_start_mask, self.start_point);
@@ -118,9 +116,7 @@ impl GlideMatcher {
                 else {
                     continue;
                 };
-                if (anchor_rank > 0 || left_evals >= 1024)
-                    && started_left.elapsed() >= half_budget
-                {
+                if anchor_rank > 0 && left_evals >= SECONDARY_SIDE_EVAL_CAP {
                     break 'left_scan;
                 }
                 bin.for_each_quanpin_bucket_by_syms(
@@ -164,7 +160,6 @@ impl GlideMatcher {
         }
 
         // 2. 后半词分带检索：`last_letter` 贴近终点，`start_letter` 贴近中段切分区。
-        let started_right = std::time::Instant::now();
         let end_letters: Vec<(usize, f32)> = self.sorted_mask_letters(self.lex_end_mask, self.end_point);
         let mut right_evals = 0usize;
         'right_scan: for (anchor_rank, &(last_letter, _)) in end_letters.iter().take(3).enumerate() {
@@ -183,9 +178,7 @@ impl GlideMatcher {
                 else {
                     continue;
                 };
-                if (anchor_rank > 0 || right_evals >= 1024)
-                    && started_right.elapsed() >= half_budget
-                {
+                if anchor_rank > 0 && right_evals >= SECONDARY_SIDE_EVAL_CAP {
                     break 'right_scan;
                 }
                 bin.for_each_quanpin_bucket_by_syms(

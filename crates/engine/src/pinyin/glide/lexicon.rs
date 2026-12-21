@@ -1363,6 +1363,18 @@ impl GlideMatcher {
         mode: GlideDecodeMode,
         max_cost: f32,
     ) -> Option<f32> {
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        self.score_english_dual_bounded_with_buf(word, mode, max_cost, &mut dp_rows)
+    }
+
+    /// 复用调用方 `dp_rows` 缓冲的英文双通道计分，避免在高频分桶扫描中重复零初始化栈数组。
+    pub(crate) fn score_english_dual_bounded_with_buf(
+        &self,
+        word: &str,
+        mode: GlideDecodeMode,
+        max_cost: f32,
+        dp_rows: &mut [[f32; MAX_SAMPLES]; 2],
+    ) -> Option<f32> {
         let bytes = word.as_bytes();
         let mut unique_len = 0usize;
         let mut prev_b = 0u8;
@@ -1375,8 +1387,7 @@ impl GlideMatcher {
         let shape_floor = SHAPE_BASE_BIAS + unique_len as f32 * SHAPE_LETTER_SCALE;
         let allow_early_prune =
             unique_len >= 5 || max_cost <= shape_floor || max_cost >= unique_len as f32 * 1.45;
-        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
-        match self.score_strict_bounded(word, max_cost, 0.0, allow_early_prune, &mut dp_rows) {
+        match self.score_strict_bounded(word, max_cost, 0.0, allow_early_prune, dp_rows) {
             BoundedTightScore::Within(t) => {
                 if t <= shape_floor {
                     return Some(t);
@@ -1409,8 +1420,9 @@ impl GlideMatcher {
         }
     }
 
-    /// 返回按首尾距键心平方和升序排列的 `(first, last)` 合法双端桶，供英文滑行优先扫描最近桶并尽早收紧分支定界上界。
-    pub(crate) fn english_bucket_pairs_sorted(&self) -> Vec<(usize, usize)> {
+    /// 返回按首尾距键心平方和升序排列的 `(first, last, d_pair_sq)` 合法双端桶，
+    /// 供英文滑行优先扫描最近桶并配合 [`Self::english_bucket_can_beat`] 整桶无损剪枝。
+    pub(crate) fn english_bucket_pairs_sorted_with_dist(&self) -> Vec<(usize, usize, f32)> {
         let mut pairs: Vec<(usize, usize, f32)> = Vec::with_capacity(32);
         for first in 0..26usize {
             if (self.lex_start_mask & (1u32 << first)) == 0 {
@@ -1428,7 +1440,29 @@ impl GlideMatcher {
             }
         }
         pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
-        pairs.into_iter().map(|(f, l, _)| (f, l)).collect()
+        pairs
+    }
+
+    /// 整桶无损下界校验：若 `(first, last)` 不在严格起止掩码内，且仅端点代价 + 形状基础下界已不低于 `max_cost`，则整桶不可能胜出。
+    #[inline]
+    pub(crate) fn english_bucket_can_beat(
+        &self,
+        first: usize,
+        last: usize,
+        d_pair_sq: f32,
+        max_cost: f32,
+    ) -> bool {
+        if !max_cost.is_finite() {
+            return true;
+        }
+        let in_strict_ends = (self.start_mask & (1u32 << first)) != 0
+            && (self.end_mask & (1u32 << last)) != 0;
+        if in_strict_ends {
+            return true;
+        }
+        let endpoint_lb = (d_pair_sq / ALIGN_SCALE) * ENDPOINT_ALIGN_WEIGHT;
+        SHAPE_BASE_BIAS + SHAPE_OUT_OF_REACH_PENALTY + endpoint_lb + 2.0 * SHAPE_LETTER_SCALE
+            < max_cost
     }
 
     /// O(1) 宽松双通道位掩码预检，供 26×26 双端分桶内的英文词条剪枝。
@@ -1548,7 +1582,12 @@ impl GlideMatcher {
             peak_loc_d2 = peak_loc_d2.max(best_d2);
         }
         let peak_excess = (peak_loc_d2 - 0.50).max(0.0);
-        // 仅对通过所有前置 DTW 与峰值校验的极少数词条延迟计算切向夹角误差。
+        let rem_after_peak = rem_after_loc - peak_excess * LOC_PEAK_SCALE;
+        if rem_after_peak <= 0.0 {
+            return None;
+        }
+        // 仅对通过所有前置 DTW 与峰值校验的极少数词条延迟计算切向夹角误差，并在超界时无损早退。
+        let dir_step_limit = rem_after_peak * (SHAPE_POINTS - 1) as f32 / SHAPE_DIR_SCALE;
         let mut dir_mismatch = 0.0f32;
         for k in 0..(SHAPE_POINTS - 1) {
             let dx = word_raw[k + 1].0 - word_raw[k].0;
@@ -1561,6 +1600,9 @@ impl GlideMatcher {
             };
             let dot = self.stroke_dirs[k].0 * wx + self.stroke_dirs[k].1 * wy;
             dir_mismatch += (1.0 - dot).max(0.0);
+            if dir_mismatch >= dir_step_limit {
+                return None;
+            }
         }
         let dir_mean = dir_mismatch / (SHAPE_POINTS - 1) as f32;
 
