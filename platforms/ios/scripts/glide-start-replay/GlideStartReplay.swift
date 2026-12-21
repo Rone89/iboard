@@ -224,11 +224,16 @@ enum GlideStartReplay {
     var moveOriginTime: TimeInterval = 0
     var lastEventLocation = first.point
     var lastEventTime = first.milliseconds / 1000
+    var lastEventMs = first.milliseconds
+    var gboardSlideUpGuardCleared = false
+    let isNineKey = GlideTyping.isNineKeyFrames(touch.frames)
+    let commonWidth = GlideTyping.mostCommonKeyWidth(in: touch.frames)
+    let gboardKeyWidth = commonWidth > 0 ? commonWidth : downRect.width
     for (index, event) in touch.events.enumerated() where index > 0 {
       let time = event.milliseconds / 1000
       let current = event.point
       // 时长闸策略：相邻两次移动事件间一旦开始移动，就把移动前的参照点锁存为原点；没动则把参照点前移。
-      if curve == .gatedDecay, moveOrigin == nil {
+      if curve == .gatedDecay, !isNineKey, moveOrigin == nil {
         if GlideTyping.beginsMoving(from: lastEventLocation, to: current, deltaTime: time - lastEventTime,
                                     keySpan: downRect.width) {
           moveOrigin = lastEventLocation
@@ -236,6 +241,28 @@ enum GlideStartReplay {
         } else {
           lastEventLocation = current
           lastEventTime = time
+        }
+      } else if curve == .gboardSpec, !isNineKey {
+        // SPEC 第 4.4 节：首次检出快速移动时锁存当前点 `p_last` 与时刻，此后不再覆盖。
+        if moveOrigin == nil {
+          if GlideTyping.gboardDetectsFastMovement(
+            from: lastEventLocation,
+            prevMs: lastEventMs,
+            to: current,
+            currentMs: event.milliseconds,
+            keyWidth: gboardKeyWidth
+          ) {
+            moveOrigin = current
+            moveOriginTime = time
+          } else {
+            lastEventLocation = current
+            lastEventTime = time
+            lastEventMs = event.milliseconds
+          }
+        }
+        if let origin = moveOrigin, !event.allowVertical,
+           (current.y < touch.down.y && current.y > origin.y) || (current.y > touch.down.y && current.y < origin.y) {
+          gboardSlideUpGuardCleared = true
         }
       }
       let elapsed = time
@@ -252,10 +279,12 @@ enum GlideStartReplay {
                                  elapsedSinceDown: elapsed,
                                  thresholdCurve: curve,
                                  moveOrigin: moveOrigin,
-                                 elapsedSinceMove: moveOrigin == nil ? nil : time - moveOriginTime) {
+                                 elapsedSinceMove: moveOrigin == nil ? nil : time - moveOriginTime,
+                                 slideUpGuardCleared: gboardSlideUpGuardCleared) {
         let distance = hypot(current.x - touch.down.x, current.y - touch.down.y)
+        let normWidth = curve == .gboardSpec && !isNineKey ? gboardKeyWidth : downRect.width
         return Start(index: index, milliseconds: event.milliseconds,
-                     distance: downRect.width > 0 ? Double(distance / downRect.width) : 0)
+                     distance: normWidth > 0 ? Double(distance / normWidth) : 0)
       }
     }
     return nil

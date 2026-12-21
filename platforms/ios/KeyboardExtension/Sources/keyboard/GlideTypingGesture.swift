@@ -52,11 +52,13 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var startedInGap = false
   private var rapidTypingAtDown = false
   private var timeSinceLastTapAtDown: TimeInterval?
-  /// 手开始移动前最后一帧的位置与时刻（仅 `.gatedDecay` 使用）：跨过速度门槛后锁存为起滑距离与回落时间的原点，之前为 nil。
+  /// 手开始移动前最后一帧的位置与时刻（`.gatedDecay` 用移动前参照点，`.gboardSpec` 用首次触发快速移动的当前点 `p_last`）。
   private var moveOrigin: CGPoint?
   private var moveOriginTime: TimeInterval = 0
   private var lastEventLocation = CGPoint.zero
   private var lastEventTime: TimeInterval = 0
+  /// `.gboardSpec` 上滑保护在触点回落越过 `fastMoveDetectedY` 后永久解除（SPEC 第 4.5 节）。
+  private var gboardSlideUpGuardCleared = false
   /// 起滑 A/B 的触摸记录（只在 `GlideStartTouchRecorder` 打开时非 nil）：按下时建立，结束时写出。
   private var touchRecord: GlideStartTouchRecorder.Touch?
   private var frames: [CGRect] = []
@@ -148,6 +150,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     moveOrigin = nil
     lastEventLocation = location
     lastEventTime = touch.timestamp
+    gboardSlideUpGuardCleared = false
     self.frames = frames
     self.semicolon = semicolonFrame()
     cumulativePathLength = 0
@@ -199,8 +202,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       let velocity: CGFloat = elapsed >= 0.014
         ? hypot(current.x - downLocation.x, current.y - downLocation.y) / CGFloat(elapsed)
         : 0
+      let isNineKey = GlideTyping.isNineKeyFrames(frames)
       // 时长闸策略：相邻两次移动事件间一旦开始移动，就把移动前的参照点锁存为原点，保留首步真实位移与耗时；没动则把参照点前移。
-      if startThresholdCurve == .gatedDecay, moveOrigin == nil {
+      if startThresholdCurve == .gatedDecay, !isNineKey, moveOrigin == nil {
         if GlideTyping.beginsMoving(from: lastEventLocation, to: current, deltaTime: touch.timestamp - lastEventTime,
                                     keySpan: frames[downKey].width) {
           moveOrigin = lastEventLocation
@@ -208,6 +212,29 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         } else {
           lastEventLocation = current
           lastEventTime = touch.timestamp
+        }
+      } else if startThresholdCurve == .gboardSpec, !isNineKey {
+        // SPEC 第 4.4 节：首次检出快速移动时锁存当前点 `p_last` 与时刻，此后不再覆盖。
+        if moveOrigin == nil {
+          let commonWidth = GlideTyping.mostCommonKeyWidth(in: frames)
+          let keyWidth = commonWidth > 0 ? commonWidth : frames[downKey].width
+          if GlideTyping.gboardDetectsFastMovement(
+            from: lastEventLocation,
+            prevMs: (lastEventTime - downTime) * 1000,
+            to: current,
+            currentMs: (touch.timestamp - downTime) * 1000,
+            keyWidth: keyWidth
+          ) {
+            moveOrigin = current
+            moveOriginTime = touch.timestamp
+          } else {
+            lastEventLocation = current
+            lastEventTime = touch.timestamp
+          }
+        }
+        if let origin = moveOrigin, !allowVertical,
+           (current.y < downLocation.y && current.y > origin.y) || (current.y > downLocation.y && current.y < origin.y) {
+          gboardSlideUpGuardCleared = true
         }
       }
       if GlideTyping.startsGlide(downKey: downKey, down: downLocation, current: current, frames: frames,
@@ -220,7 +247,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
                                  elapsedSinceDown: elapsed,
                                  thresholdCurve: startThresholdCurve,
                                  moveOrigin: moveOrigin,
-                                 elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime) {
+                                 elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime,
+                                 slideUpGuardCleared: gboardSlideUpGuardCleared) {
         guard canBeginFromDown() else {
           finishTouchRecord("aborted")
           state = .failed
@@ -326,6 +354,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     startedInGap = false
     rapidTypingAtDown = false
     moveOrigin = nil
+    gboardSlideUpGuardCleared = false
     frames = []
     semicolon = nil
     samples = []

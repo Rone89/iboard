@@ -3,17 +3,17 @@ import Foundation
 
 func usage() -> Never {
   FileHandle.standardError.write(Data("""
-  用法：glide-start-replay <touches.jsonl> [更多文件 …] [--curves smoothDecay,gatedDecay,discrete] [--csv <路径>]
+  用法：glide-start-replay <touches.jsonl> [更多文件 …] [--curves smoothDecay,gatedDecay,discrete,gboardSpec] [--csv <路径>]
 
   读键盘「录制滑行起滑触摸」导出的 JSONL，把每一笔按各条起滑曲线重放，输出对比表（Markdown）。
-  曲线按给定的顺序各出一行；默认三条都有。--csv 另存逐笔结果。
+  曲线按给定的顺序各出一行；默认四条都有。--csv 另存逐笔结果。
 
   """.utf8))
   exit(2)
 }
 
 var files: [String] = []
-var curveNames = ["smoothDecay", "gatedDecay", "discrete"]
+var curveNames = ["smoothDecay", "gatedDecay", "discrete", "gboardSpec"]
 var csvPath: String?
 var arguments = Array(CommandLine.arguments.dropFirst())
 while !arguments.isEmpty {
@@ -66,7 +66,7 @@ for (source, path) in files.enumerated() {
   }
 }
 
-let recordedOrder = ["smoothDecay", "gatedDecay", "discrete"]
+let recordedOrder = ["smoothDecay", "gatedDecay", "discrete", "gboardSpec"]
 var recorded: [GlideTyping.StartThresholdCurve: Int] = [:]
 for entry in entries { recorded[entry.touch.curve, default: 0] += 1 }
 // 录制时用的那条曲线排第一，其余照给定顺序。

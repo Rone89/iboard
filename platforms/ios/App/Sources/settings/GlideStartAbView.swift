@@ -19,6 +19,7 @@ struct GlideStartAbView: View {
           Text("出厂默认").tag("")
           Text("阶跃（discrete）").tag("discrete")
           Text("时长闸（gatedDecay）").tag("gatedDecay")
+          Text("研究规格（gboardSpec）").tag("gboardSpec")
         }
         .accessibilityIdentifier("glideStartCurve")
       } footer: {

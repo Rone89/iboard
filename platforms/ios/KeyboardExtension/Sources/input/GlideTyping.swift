@@ -118,6 +118,18 @@ enum GlideTyping {
   static let gatedDecaySteadyStartThreshold: CGFloat = 0.45
   /// 相邻两次移动事件间的速度超过它（键宽/秒）即认为手开始移动。门槛很低，作用是找到移动的起点，不是筛速度。
   static let gatedDecayFastMoveRate: CGFloat = 1.5
+  /// Gboard 研究规格曲线（`.gboardSpec`，见 SPEC 第 4 节）的独立常数：仅作用于 26 键，默认不启用。
+  static let gboardDecayWindowMs: Int64 = 350
+  static let gboardAfterTapWindowMs: Double = 250.0
+  static let gboardPeakMinElapsedMs: Int64 = 250
+  static let gboardFloorMinElapsedMs: Int64 = 20
+  static let gboardPeakStartThreshold: CGFloat = 5.0
+  static let gboardSteadyStartThreshold: CGFloat = 0.35
+  /// 快速移动速度阈值（最常见键宽 W 的倍数 / ms）：`1.5 * W / 1000.0`。
+  static let gboardFastMoveSpeedPerMs: CGFloat = 1.5 / 1000.0
+  /// 上滑保护时的横向最大容差（W 倍数）与纵向最小阈值（pt）。
+  static let gboardSlideUpMaxDistanceX: CGFloat = 2.0
+  static let gboardSlideUpMinDistanceY: CGFloat = 20.0
 
   /// 点按后的起滑阈值曲线策略。接口参数默认 `.discrete`，键盘实际用哪条只在 `installGlideTyping` 里指定一处。
   enum StartThresholdCurve: String, Equatable, CaseIterable {
@@ -128,6 +140,10 @@ enum GlideTyping {
     /// 时长闸策略：最短按住时长与起滑距离联立，都从手开始移动起线性回落；点按后 2 秒内的每一笔都从峰值起算。
     /// 仅作用于 26 键，九键沿用 `.smoothDecay`。
     case gatedDecay
+    /// Gboard 研究规格实验策略（SPEC 第 4 节）：点按后 250ms 窗内，自首次快速移动检测点 `p_last` 起
+    /// 在 350ms 内线性回落（`5.0W → 0.35W`、`250ms → 20ms`），时间和距离均采用严格大于 `>`。
+    /// 仅作用于 26 键，九键沿用 `.smoothDecay`。
+    case gboardSpec
   }
 
   /// 单次触摸移动时评估出的起滑阈值规格（纯值类型，便于单测和 A/B 对比）。
@@ -152,8 +168,8 @@ enum GlideTyping {
     elapsedSinceDown: TimeInterval? = nil,
     elapsedSinceMove: TimeInterval? = nil
   ) -> StartThresholdSpec {
-    // 九键靠短距跨排起滑（如 7→4），不套时长闸。
-    let selected: StartThresholdCurve = curve == .gatedDecay && isNineKey ? .smoothDecay : curve
+    // 九键靠短距跨排起滑（如 7→4），不套时长闸或研究规格曲线。
+    let selected: StartThresholdCurve = (curve == .gatedDecay || curve == .gboardSpec) && isNineKey ? .smoothDecay : curve
     let normalRatio = isNineKey ? horizontalThreshold : twentySixKeyStartThreshold
     let rapidRatio = isNineKey ? nineKeyRapidTypingThreshold : twentySixKeyRapidTypingThreshold
     let gapRatio = isNineKey ? nineKeyGapStartThreshold : twentySixKeyGapStartThreshold
@@ -224,7 +240,93 @@ enum GlideTyping {
         fastDeliberateSwipe: false,
         exemptsFarMovesFromMinimumElapsed: false
       )
+
+    case .gboardSpec:
+      let rawElapsedMs = (elapsedSinceMove ?? elapsedSinceDown).map { $0.isFinite ? gboardTruncatedMs($0 * 1000) : 0 } ?? 0
+      let afterTap = gboardIsAfterTapping(timeSinceLastTap: timeSinceLastTap, rapidTyping: rapidTyping)
+      let ratio = gboardDynamicDistanceRatio(elapsedMs: rawElapsedMs, afterTap: afterTap)
+      let timeThMs = gboardDynamicTimeThresholdMs(elapsedMs: rawElapsedMs, afterTap: afterTap)
+      return StartThresholdSpec(
+        distanceRatio: ratio,
+        minimumElapsed: TimeInterval(timeThMs) / 1000.0,
+        fastDeliberateSwipe: false,
+        exemptsFarMovesFromMinimumElapsed: false
+      )
     }
+  }
+
+  /// 计算布局中最常见的正有限键宽 `W`（按 `0.01` 分桶计数，同频取更小宽度），避免 `l` 等加宽键拉偏阈值。
+  static func mostCommonKeyWidth(in frames: [CGRect]) -> CGFloat {
+    var counts: [Int: (count: Int, width: CGFloat)] = [:]
+    for frame in frames where !frame.isEmpty && frame.width.isFinite && frame.width > 0 {
+      let bucket = Int((frame.width * 100).rounded())
+      if var existing = counts[bucket] {
+        existing.count += 1
+        counts[bucket] = existing
+      } else {
+        counts[bucket] = (1, frame.width)
+      }
+    }
+    guard let best = counts.max(by: { lhs, rhs in
+      if lhs.value.count != rhs.value.count { return lhs.value.count < rhs.value.count }
+      return lhs.key > rhs.key
+    }) else {
+      return 0
+    }
+    return best.value.width
+  }
+
+  /// 将毫秒数按整数截断（向零取整），并为非负数补偿 `1e-9` 浮点相减误差（如 `349.99999999999994 → 350`）。
+  static func gboardTruncatedMs(_ milliseconds: Double) -> Int64 {
+    guard milliseconds.isFinite else { return -1 }
+    if milliseconds < -1e-9 {
+      return Int64(milliseconds.rounded(.towardZero))
+    }
+    let adjusted = milliseconds < 0 ? 0 : milliseconds + 1e-9
+    return Int64(adjusted.rounded(.towardZero))
+  }
+
+  /// SPEC 第 4.5.1 节：按下距上次点按严格小于 250 ms 视为点按后输入；未传时间间隔时回退 `rapidTyping`。
+  static func gboardIsAfterTapping(timeSinceLastTap: TimeInterval?, rapidTyping: Bool) -> Bool {
+    if let elapsed = timeSinceLastTap, elapsed.isFinite, elapsed >= 0 {
+      return elapsed * 1000.0 + 1e-9 < gboardAfterTapWindowMs
+    }
+    return rapidTyping
+  }
+
+  /// SPEC 第 4.2 节动态距离阈值比例：`elapsedMs > 349` 或非点按后时返回稳态 `0.35`，否则在 350 ms 窗内自 `5.0` 线性回落。
+  static func gboardDynamicDistanceRatio(elapsedMs: Int64, afterTap: Bool) -> CGFloat {
+    guard afterTap, elapsedMs <= gboardDecayWindowMs - 1 else {
+      return gboardSteadyStartThreshold
+    }
+    let clamped = max(0, elapsedMs)
+    let t = CGFloat(clamped) / -CGFloat(gboardDecayWindowMs)
+    return gboardPeakStartThreshold + t * (gboardPeakStartThreshold - gboardSteadyStartThreshold)
+  }
+
+  /// SPEC 第 4.3 节动态时间阈值（ms）：`elapsedMs <= 349` 且为点按后时按 `trunc((elapsedMs / -350) * 230 + 250)` 计算，否则返回 `20`。
+  static func gboardDynamicTimeThresholdMs(elapsedMs: Int64, afterTap: Bool) -> Int64 {
+    guard afterTap, elapsedMs <= gboardDecayWindowMs - 1 else {
+      return gboardFloorMinElapsedMs
+    }
+    let clamped = max(0, elapsedMs)
+    let raw = (Double(clamped) / -Double(gboardDecayWindowMs)) * 230.0 + Double(gboardPeakMinElapsedMs)
+    return Int64(raw.rounded(.towardZero))
+  }
+
+  /// SPEC 第 4.4 节快速移动检测：整数毫秒差 `dt >= 1` 且步长严格大于 `1.5 * W / 1000 * dt` 时返回 true。
+  static func gboardDetectsFastMovement(
+    from previous: CGPoint,
+    prevMs: Double,
+    to current: CGPoint,
+    currentMs: Double,
+    keyWidth: CGFloat
+  ) -> Bool {
+    guard keyWidth.isFinite, keyWidth > 0, prevMs.isFinite, currentMs.isFinite else { return false }
+    let dtMs = gboardTruncatedMs(currentMs) - gboardTruncatedMs(prevMs)
+    guard dtMs >= 1 else { return false }
+    let dist = hypot(current.x - previous.x, current.y - previous.y)
+    return dist > gboardFastMoveSpeedPerMs * keyWidth * CGFloat(dtMs)
   }
 
   /// 时长闸曲线的回落进度（0 为刚起手，1 为衰减完毕）：没有可用的时间信息时按刚起手算。
@@ -382,7 +484,8 @@ enum GlideTyping {
                           elapsedSinceDown: TimeInterval? = nil,
                           thresholdCurve: StartThresholdCurve = .discrete,
                           moveOrigin: CGPoint? = nil,
-                          elapsedSinceMove: TimeInterval? = nil) -> Bool {
+                          elapsedSinceMove: TimeInterval? = nil,
+                          slideUpGuardCleared: Bool = false) -> Bool {
     guard frames.indices.contains(downKey), !frames[downKey].isEmpty else { return false }
     let rect = frames[downKey]
     let nineKey = isNineKeyFrames(frames)
@@ -403,6 +506,33 @@ enum GlideTyping {
       escapedViaGap = true
     } else {
       return false
+    }
+    // `.gboardSpec` 仅作用于 26 键，严格按 SPEC 第 4.1–4.5 节判定，不叠加 16% 目标键内缩与 0.85W 键缝下限。
+    if thresholdCurve == .gboardSpec && !nineKey {
+      guard let origin = moveOrigin, let elapsedSinceMove, elapsedSinceMove.isFinite else {
+        return false
+      }
+      let elapsedMs = gboardTruncatedMs(elapsedSinceMove * 1000.0)
+      guard elapsedMs >= 0 else { return false }
+      let commonWidth = mostCommonKeyWidth(in: frames)
+      let keyWidth = commonWidth > 0 ? commonWidth : rect.width
+      guard keyWidth.isFinite, keyWidth > 0 else { return false }
+      let afterTap = gboardIsAfterTapping(timeSinceLastTap: timeSinceLastTap, rapidTyping: rapidTyping)
+      let distRatio = gboardDynamicDistanceRatio(elapsedMs: elapsedMs, afterTap: afterTap)
+      let timeThMs = gboardDynamicTimeThresholdMs(elapsedMs: elapsedMs, afterTap: afterTap)
+      guard elapsedMs > timeThMs else { return false }
+      if !allowsVerticalGlide && !slideUpGuardCleared {
+        let movingBack = (current.y < down.y && current.y > origin.y) || (current.y > down.y && current.y < origin.y)
+        if !movingBack {
+          let dxDown = abs(current.x - down.x)
+          let dyDown = abs(current.y - down.y)
+          if dxDown < dyDown && (dyDown <= gboardSlideUpMinDistanceY || dxDown <= gboardSlideUpMaxDistanceX * keyWidth) {
+            return false
+          }
+        }
+      }
+      let distFromOrigin = hypot(current.x - origin.x, current.y - origin.y)
+      return distFromOrigin > distRatio * keyWidth
     }
     // 时长闸只作用于 26 键：九键沿用 `.smoothDecay`，距离与时间照旧从按下点算。
     let gated = thresholdCurve == .gatedDecay && !nineKey
