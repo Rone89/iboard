@@ -738,10 +738,13 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let postDecodeMs: Double
 
     init?(json: [String: Any]) {
-      // 只接受单层信封：`value` 必须直接是样本字段（若 FFI 再自包一层 `ok`/`value`，
-      // 这里整个解析返回 nil，绝不静默读成全零）。
-      guard let value = json["value"] as? [String: Any],
-            value["ok"] == nil, value["value"] == nil else { return nil }
+      // 两种合法输入：`decodeResponse` 已解掉 `{"ok","value"}` 信封的裸样本（真实 FFI 路径），
+      // 或仍带一层信封的字典（旧测试构造）。历史双信封（value 里还有 `ok`）整体拒绝，绝不静默读零。
+      var value = json
+      if let inner = json["value"] as? [String: Any], inner["ok"] == nil, inner["value"] == nil {
+        value = inner
+      }
+      guard value["ok"] == nil, value["value"] == nil, !value.isEmpty else { return nil }
       func ms(_ key: String) -> Double { (value[key] as? Double) ?? 0 }
       func count(_ key: String) -> Int { (value[key] as? Int) ?? 0 }
       func flag(_ key: String) -> Bool { (value[key] as? Bool) ?? false }
@@ -1841,6 +1844,26 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   func setGlideProfileSampleEnabled(_ enabled: Bool) {
     guard handle != 0 else { return }
     _ = try? Self.decode(msimeClientSetGlideProfile(handle, enabled))
+  }
+
+  /// P0 真机自诊断探针用（临时）：真实调用一次 `msime_client_take_glide_profile`，
+  /// 返回顶层键集、`value` 子键集与 `GlideStageProfile` 能否解析——把“FFI 返回 → Swift 解析”的
+  /// 断点从猜测变成观测。注意这会取走并清零当前输入线程的累计，只在键盘出现的配置时机调用。
+  func debugTakeGlideProfileRaw() -> [String: Any] {
+    guard handle != 0 else { return ["error": "no session handle"] }
+    let raw = msimeClientTakeGlideProfile(handle)
+    guard let value = try? Self.decode(raw), let dict = value as? [String: Any] else {
+      return ["error": "decode failed or not a dictionary"]
+    }
+    var out: [String: Any] = [
+      "top_keys": dict.keys.sorted(),
+      "parsed_stage": MetasequoiaInputSessionBridge.GlideStageProfile(json: dict) != nil,
+    ]
+    if let inner = dict["value"] as? [String: Any] {
+      out["value_keys"] = inner.keys.sorted()
+      out["lex_regular_evals"] = inner["lex_regular_evals"] ?? -1
+    }
+    return out
   }
 
   func handlePunctuation(_ character: String) -> MetasequoiaInputSnapshot {

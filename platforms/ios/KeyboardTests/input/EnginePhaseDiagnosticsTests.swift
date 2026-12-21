@@ -114,6 +114,16 @@ final class EnginePhaseDiagnosticsTests: XCTestCase {
       "value": ["ok": true, "value": ["matcher_ms": 1.5]],
     ]
     XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: doubleWrapped))
+
+    // `decodeResponse` 已解掉信封的真实 FFI 路径传入裸样本：必须直接解析出指标。
+    let bare: [String: Any] = ["matcher_ms": 1.5, "lex_regular_evals": 5060, "dict_rank_ms": 2.0]
+    let bareProfile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: bare))
+    XCTAssertEqual(bareProfile.matcherMs, 1.5)
+    XCTAssertEqual(bareProfile.lexRegularEvals, 5060)
+    XCTAssertEqual(bareProfile.dictRankMs, 2.0)
+
+    // 空字典（无任何样本字段）不可解析。
+    XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: [:]))
   }
 
   func testRecorderWritesNonOverlappingRequestSegments() throws {
