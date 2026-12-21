@@ -71,10 +71,10 @@ pub fn glide_profile_enabled() -> bool {
     GLIDE_PROFILE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 无条件清零当前输入线程的累计样本：不依赖开关状态，避免“关→再开”的循环把旧计数带进新样本。
+/// 每个滑行请求（预览/同步提交/异步提交）入口都必须调用一次，保证请求之间互不污染。
 pub fn reset_glide_profile() {
-    if glide_profile_enabled() {
-        GLIDE_PROFILE.with(|p| *p.borrow_mut() = GlideProfileSample::default());
-    }
+    GLIDE_PROFILE.with(|p| *p.borrow_mut() = GlideProfileSample::default());
 }
 
 pub fn with_glide_profile_mut(f: impl FnOnce(&mut GlideProfileSample)) {

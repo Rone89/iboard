@@ -921,6 +921,10 @@ pub unsafe extern "C" fn msime_client_glide(
     request: *const u8,
     length: usize,
 ) -> *mut c_char {
+    // 本请求开始前先清零同一线程的逐笔阶段计时：预览、同步提交、异步提交、解析失败
+    // 与诊断开关切换各算各的，前一笔（尤其是预览）的累计不会混进本请求的样本。
+    // 读取仍由宿主在本请求结束后经 `msime_client_take_glide_profile` 完成。
+    msime_engine::reset_glide_profile();
     if request.is_null() || length == 0 || length > GLIDE_REQUEST_LIMIT {
         return response(|| Err("invalid glide request".into()));
     }
@@ -1006,7 +1010,8 @@ pub unsafe extern "C" fn msime_client_set_glide_profile(handle: u64, enabled: bo
     response(|| {
         with_session(handle, |_session| {
             msime_engine::set_glide_profile_enabled(enabled);
-            Ok(serde_json::json!({ "ok": true, "value": enabled }))
+            // `response` 已包 `{"ok":true,"value":…}`，这里只给载荷，避免双重嵌套。
+            Ok(serde_json::Value::Bool(enabled))
         })
     })
 }
@@ -1018,7 +1023,8 @@ pub unsafe extern "C" fn msime_client_take_glide_profile(handle: u64) -> *mut c_
     response(|| {
         with_session(handle, |_session| {
             let sample = msime_engine::take_glide_profile();
-            Ok(serde_json::json!({ "ok": true, "value": sample }))
+            // `response` 已包 `{"ok":true,"value":…}`，这里只给样本载荷，避免双重嵌套。
+            serde_json::to_value(sample).map_err(|error| error.to_string())
         })
     })
 }
