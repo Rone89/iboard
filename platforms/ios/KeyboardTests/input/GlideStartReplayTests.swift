@@ -72,8 +72,26 @@ final class GlideStartReplayTests: XCTestCase {
     for curve in GlideTyping.StartThresholdCurve.allCases {
       for sinceTap in [TimeInterval(0.02), 5] {
         let touch = recorded(events, downKey: downKey, curve: curve, sinceTap: sinceTap)
-        // 这一笔第一帧就在动，移动原点是移动前的参照点（按下那一帧）。
-        let expected = directDecision(touch, curve: curve, from: 1, origin: events[0])
+        // `smoothDecay`/`discrete`/`gatedDecay` 在第一帧即起动时以按下帧为原点；
+        // `gboardSpec` 按 SPEC 第 4.4 节在首次检出快速移动时锁存当前点 `p_last`，自下一帧起判定。
+        let (first, origin): (Int, Event?) = {
+          guard curve == .gboardSpec else { return (1, events[0]) }
+          let commonWidth = GlideTyping.mostCommonKeyWidth(in: touch.frames)
+          let keyWidth = commonWidth > 0 ? commonWidth : touch.frames[touch.downKey].width
+          for index in 1..<events.count {
+            if GlideTyping.gboardDetectsFastMovement(
+              from: events[index - 1].point,
+              prevMs: events[index - 1].milliseconds,
+              to: events[index].point,
+              currentMs: events[index].milliseconds,
+              keyWidth: keyWidth
+            ) {
+              return (index + 1, events[index])
+            }
+          }
+          return (events.count, nil)
+        }()
+        let expected = directDecision(touch, curve: curve, from: first, origin: origin)
         XCTAssertEqual(GlideStartReplay.start(of: touch, curve: curve), expected, "\(curve.rawValue)，距上次点按 \(sinceTap)s")
         XCTAssertEqual(touch.began, expected?.index)
         XCTAssertTrue(GlideStartReplay.isFaithful(touch))
