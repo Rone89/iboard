@@ -108,16 +108,38 @@ struct RenderPhaseTimeline {
   /// 最近一次 `render()` 留下的结果；读取即清空，避免读到上一笔的旧值。
   static var pendingRecord: RenderPhaseRecord?
 
-  /// 正在计时中的那一次 `render()` 的计时器，供 `render()` 调用的函数继续细分。
-  ///
-  /// 结构体是值类型，复制一份出来再 `begin` 会丢数据，因此这里是唯一存放处；
-  /// 嵌套 `render()` 时保存并恢复上一层的值。
-  static var current: RenderPhaseTimeline?
+  /// 产生 `pendingRecord` 的那次 `render()` 调用令牌；始终与 `pendingRecord` 同步写入。
+  static var pendingRecordToken: UInt64 = 0
+
+  /// 每次进入 `render()` 递增的调用序号。手势记录方在抬手前取一次快照，
+  /// 交付时用它筛选“本笔渲染”的子阶段，未渲染的笔不得消费残留记录。
+  static private(set) var callToken: UInt64 = 0
+
+  /// 进入一次 `render()`：递增并返回本次调用的令牌。
+  static func beginCall() -> UInt64 {
+    callToken &+= 1
+    return callToken
+  }
+
+  /// 记录一次 `render()` 的结果及其调用令牌；`record` 为 `nil` 时同时清掉残留，
+  /// 与旧写法一致：关闭采样时也不把上一笔结果留给下一笔。
+  static func setPendingRecord(_ record: RenderPhaseRecord?, token: UInt64) {
+    pendingRecordToken = token
+    pendingRecord = record
+  }
 
   /// 取走并清空 `pendingRecord`。
   static func takePendingRecord() -> RenderPhaseRecord? {
     defer { pendingRecord = nil }
     return pendingRecord
+  }
+
+  /// 仅当记录来自 `token` 之后开始的 `render()`（即本次手势交付期间发生的渲染）才取走；
+  /// 否则保留现场返回 `nil`。跳过渲染的笔因此拿到 `nil`，不再混入上一笔或普通打字的子阶段。
+  static func takePendingRecord(onOrAfter token: UInt64) -> RenderPhaseRecord? {
+    guard let record = pendingRecord, pendingRecordToken > token else { return nil }
+    pendingRecord = nil
+    return record
   }
 
   private(set) var isRecording: Bool

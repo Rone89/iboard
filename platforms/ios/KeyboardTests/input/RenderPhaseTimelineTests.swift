@@ -250,6 +250,68 @@ final class RenderPhaseTimelineTests: XCTestCase {
     XCTAssertNil(RenderPhaseTimeline.takePendingRecord())
   }
 
+  // MARK: - 渲染子阶段与手势笔次绑定
+
+  private func makePhaseRecord(candidateStripMs: Double) -> RenderPhaseRecord {
+    RenderPhaseRecord(
+      stateUpdateMs: 0, candidateMergeMs: 0, candidateStripMs: candidateStripMs,
+      panelAnnotationsMs: 0, spellingStripMs: 0, glossesMs: 0,
+      onlineCandidatesMs: 0, tailMs: 0, otherMs: 0)
+  }
+
+  func testTakePendingRecordOnOrAfterKeepsStaleRecordInPlace() {
+    // 上一笔（或普通打字）残留：令牌等于当前序号，对本笔而言是旧记录。
+    let stale = makePhaseRecord(candidateStripMs: 4.59)
+    let staleToken = RenderPhaseTimeline.callToken
+    RenderPhaseTimeline.setPendingRecord(stale, token: staleToken)
+    // 未渲染的笔取快照后按令牌筛选：不得取走、也不得清掉无关残留。
+    XCTAssertNil(RenderPhaseTimeline.takePendingRecord(onOrAfter: staleToken))
+    XCTAssertEqual(RenderPhaseTimeline.pendingRecord, stale)
+    // 快照之后发生的渲染（令牌必然更大）才允许取走。
+    let fresh = makePhaseRecord(candidateStripMs: 8.94)
+    RenderPhaseTimeline.setPendingRecord(fresh, token: staleToken + 1)
+    XCTAssertEqual(RenderPhaseTimeline.takePendingRecord(onOrAfter: staleToken), fresh)
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord)
+  }
+
+  /// 复现真机性能 ID 23 / 61 的串笔序列：正常渲染 → 预览（不渲染）→ 未处理 → 正常渲染。
+  func testUnhandledStrokeBetweenRendersCarriesNoSubphases() {
+    defer { RenderPhaseTimeline.setPendingRecord(nil, token: 0) }
+    // 第 1 笔：抬手前取快照，随后正常渲染（令牌 > 快照），正常笔消费自己的子阶段。
+    let mark1 = RenderPhaseTimeline.callToken
+    let t1 = RenderPhaseTimeline.beginCall()
+    RenderPhaseTimeline.setPendingRecord(makePhaseRecord(candidateStripMs: 5.73), token: t1)
+    let first = RenderPhaseTimeline.takePendingRecord(onOrAfter: mark1)
+    XCTAssertNotNil(first, "正常笔应取得本笔渲染子阶段")
+    XCTAssertEqual(first?.candidateStripMs ?? -1, 5.73, accuracy: 1e-6)
+
+    // 第 2 笔：预览路径不调用 render()，槽位保持为空。
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord)
+
+    // 第 3 笔：未处理请求跳过渲染——不得消费任何记录，槽位保持为空。
+    let markUnhandled = RenderPhaseTimeline.callToken
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord)
+    XCTAssertNil(RenderPhaseTimeline.takePendingRecord(onOrAfter: markUnhandled))
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord, "未处理笔不得消费、也不得清掉无关残留")
+
+    // 第 4 笔：正常渲染，令牌在未处理笔快照之后，正常笔拿到完整子阶段。
+    let t4 = RenderPhaseTimeline.beginCall()
+    XCTAssertGreaterThan(t4, markUnhandled)
+    RenderPhaseTimeline.setPendingRecord(makePhaseRecord(candidateStripMs: 8.85), token: t4)
+    let fourth = RenderPhaseTimeline.takePendingRecord(onOrAfter: markUnhandled)
+    XCTAssertEqual(fourth?.candidateStripMs ?? -1, 8.85, accuracy: 1e-6)
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord)
+  }
+
+  func testSetPendingRecordNilClearsSlotAndToken() {
+    RenderPhaseTimeline.setPendingRecord(makePhaseRecord(candidateStripMs: 1.0), token: 99)
+    XCTAssertNotNil(RenderPhaseTimeline.pendingRecord)
+    // 与旧写法一致：关闭采样（record=nil）时清掉残留，避免留给下一笔。
+    RenderPhaseTimeline.setPendingRecord(nil, token: 100)
+    XCTAssertNil(RenderPhaseTimeline.pendingRecord)
+    XCTAssertNil(RenderPhaseTimeline.takePendingRecord(onOrAfter: 99))
+  }
+
   // MARK: - 轨迹长度分档
 
   func testSampleCountBucketBoundaries() {

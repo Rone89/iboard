@@ -1,0 +1,154 @@
+import Foundation
+import XCTest
+
+/// P0 可追溯性：触摸日志与性能时间线共用会话内匿名笔号与环境字段。
+/// 取消 / 异步乱序 / 切输入框只会让某一侧缺行，两份日志按 `stroke_id` 直接配对，不再依赖时间就近匹配。
+final class GlideDiagnosticStrokeIdsTests: XCTestCase {
+  private var state: URL!
+  private let touchRecorder = GlideStartTouchRecorder()
+  private let perfRecorder = GlidePerformanceTimelineRecorder()
+
+  override func setUp() {
+    super.setUp()
+    state = FileManager.default.temporaryDirectory
+      .appendingPathComponent("msime-glide-diag-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+  }
+
+  override func tearDown() {
+    try? FileManager.default.removeItem(at: state)
+    super.tearDown()
+  }
+
+  private var touchFile: URL { state.appendingPathComponent(GlideStartTouchRecorder.fileName) }
+  private var perfFile: URL { state.appendingPathComponent(GlidePerformanceTimelineRecorder.fileName) }
+
+  private func readLines(_ url: URL) throws -> [[String: Any]] {
+    let data = try Data(contentsOf: url)
+    return data.split(separator: UInt8(ascii: 0x0A)).compactMap {
+      try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
+    }
+  }
+
+  private func touchFrames() -> [CGRect] {
+    let rows: [(String, CGFloat)] = [("qwertyuiop", 0), ("asdfghjkl", 0.5), ("zxcvbnm", 1.5)]
+    var frames = [CGRect](repeating: .null, count: 26)
+    for (row, (letters, indent)) in rows.enumerated() {
+      for (column, letter) in letters.unicodeScalars.enumerated() {
+        frames[Int(letter.value - UnicodeScalar("a").value)] =
+          CGRect(x: (CGFloat(column) + indent) * 36, y: CGFloat(row) * 48, width: 30, height: 40)
+      }
+    }
+    return frames
+  }
+
+  func testAllocatesMonotonicUniqueIdsAcrossThreads() {
+    let allocator = GlideDiagnosticStrokeIds()
+    let sequential = (0..<64).map { _ in allocator.allocate() }
+    XCTAssertEqual(sequential.count, Set(sequential).count, "串行分配不得重复")
+    XCTAssertEqual(sequential, sequential.sorted(), "串行分配必须单调递增")
+
+    let concurrent = DispatchQueue.concurrentPerform(iterations: 200) { _ in allocator.allocate() }
+    XCTAssertEqual(concurrent.count, Set(concurrent).count, "并发分配不得重复")
+    XCTAssertTrue(concurrent.allSatisfy { $0 > sequential.last! }, "并发分配必须延续既有序号")
+  }
+
+  func testPerformanceRecorderStrokeIdsShareTheSameAllocator() {
+    let first = GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
+    let second = GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
+    let direct = GlideDiagnosticStrokeIds.shared.allocate()
+    XCTAssertEqual(second, first + 1, "性能记录器必须走共享分配器")
+    XCTAssertEqual(direct, second + 1, "触摸侧与性能侧取到的是同一个序列")
+  }
+
+  /// 同一笔：触摸行与性能行写同一个 `stroke_id`，性能行带环境字段与拒绝原因。
+  func testTouchAndPerformanceRowsJoinOnStrokeId() throws {
+    touchRecorder.configure(directory: state.path, enabled: true)
+    perfRecorder.configure(directory: state.path, enabled: true)
+
+    let strokeId = GlideDiagnosticStrokeIds.shared.allocate()
+    var touch = GlideStartTouchRecorder.Touch(
+      curve: "smoothDecay", strokeId: strokeId, grid: 26, downKey: 6,
+      down: CGPoint(x: 177, y: 68), sinceTap: 20, rapidTyping: true,
+      startedInGap: false, frames: touchFrames(), semicolon: nil)
+    touch.addEvent(x: 214, y: 68, milliseconds: 33.3333, allowVertical: false)
+    touch.markBegan()
+    touch.outcome = "glide"
+    touch.end = [240, 68, 120]
+    touch.path = 63.5
+    touchRecorder.record(touch)
+
+    // 未处理笔：handled=false 时拒绝原因必须落盘，且不得带渲染子阶段。
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: strokeId, grid: 26, deliveryPath: "sync", handled: false,
+        liftToEnqueueMs: 0, queueWaitMs: 0, engineMs: 1.5, mainHopMs: 0,
+        renderMs: 0, firstFrameProxyMs: nil, totalToRenderMs: 1.5,
+        enginePath: "builtin", rejectReason: "engine_unhandled",
+        build: GlideDiagnosticMeta.build, scheme: "quanpin", curve: "smoothDecay"),
+      isSensitiveContext: false)
+
+    let touchRows = try readLines(touchFile)
+    XCTAssertEqual(touchRows.count, 1)
+    XCTAssertEqual(touchRows[0]["stroke_id"] as? UInt64, strokeId, "触摸行必须携带共享笔号")
+    XCTAssertNotNil(touchRows[0]["build"], "触摸行必须带构建号")
+    XCTAssertEqual(touchRows[0]["out"] as? String, "glide")
+
+    let perfRows = try readLines(perfFile)
+    XCTAssertEqual(perfRows.count, 1)
+    XCTAssertEqual(perfRows[0]["stroke_id"] as? UInt64, strokeId, "性能行与触摸行同号才能配对")
+    XCTAssertEqual(perfRows[0]["reject_reason"] as? String, "engine_unhandled")
+    XCTAssertEqual(perfRows[0]["engine_path"] as? String, "builtin")
+    XCTAssertEqual(perfRows[0]["scheme"] as? String, "quanpin")
+    XCTAssertEqual(perfRows[0]["curve"] as? String, "smoothDecay")
+    XCTAssertEqual(perfRows[0]["build"] as? String, GlideDiagnosticMeta.build)
+    XCTAssertNil(perfRows[0]["render_phase_candidate_strip_ms"], "未处理笔不得携带渲染子阶段")
+
+    // 另一笔正常交付：同号写入两侧，配对后各得一行。
+    let nextId = GlideDiagnosticStrokeIds.shared.allocate()
+    var secondTouch = GlideStartTouchRecorder.Touch(
+      curve: "gboardSpec", strokeId: nextId, grid: 26, downKey: 9,
+      down: CGPoint(x: 250, y: 68), sinceTap: nil, rapidTyping: false,
+      startedInGap: false, frames: touchFrames(), semicolon: nil)
+    secondTouch.outcome = "glide"
+    touchRecorder.record(secondTouch)
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: nextId, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 26, mainHopMs: 0.03,
+        renderMs: 6.8, firstFrameProxyMs: 38, totalToRenderMs: 34,
+        enginePath: "builtin", rejectReason: nil,
+        build: GlideDiagnosticMeta.build, scheme: "quanpin", curve: "smoothDecay"),
+      isSensitiveContext: false)
+
+    let joinedPerf = try readLines(perfFile)
+    XCTAssertEqual(joinedPerf.count, 2)
+    XCTAssertNil(joinedPerf[1]["reject_reason"], "正常交付不带拒绝原因")
+    XCTAssertEqual(Set(joinedPerf.compactMap { $0["stroke_id"] as? UInt64 }), [strokeId, nextId])
+  }
+
+  /// 单独开关任一侧日志：关闭的一侧不写文件，开着的一侧照常按共享笔号记录。
+  func testEnablingOneLogOnlyDoesNotBreakTheOther() throws {
+    touchRecorder.configure(directory: state.path, enabled: true)
+    perfRecorder.configure(directory: state.path, enabled: false)
+    let strokeId = GlideDiagnosticStrokeIds.shared.allocate()
+    var touch = GlideStartTouchRecorder.Touch(
+      curve: "smoothDecay", strokeId: strokeId, grid: 9, downKey: 3,
+      down: CGPoint(x: 90, y: 40), sinceTap: nil, rapidTyping: false,
+      startedInGap: false, frames: touchFrames(), semicolon: nil)
+    touch.outcome = "cancelled"
+    touchRecorder.record(touch)
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: strokeId, grid: 9, deliveryPath: "sync", handled: false,
+        liftToEnqueueMs: 0, queueWaitMs: 0, engineMs: 0, mainHopMs: 0,
+        renderMs: 0, firstFrameProxyMs: nil, totalToRenderMs: 0,
+        rejectReason: "not_armed"),
+      isSensitiveContext: false)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: touchFile.path), "开着的触摸日志照常落盘")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: perfFile.path), "关着的性能日志不落盘")
+    let rows = try readLines(touchFile)
+    XCTAssertEqual(rows[0]["out"] as? String, "cancelled", "取消笔也要留痕且带笔号")
+    XCTAssertEqual(rows[0]["stroke_id"] as? UInt64, strokeId)
+  }
+}

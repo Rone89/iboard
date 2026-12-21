@@ -30,6 +30,18 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let enginePhaseDecodeMs: Double?
     let enginePhaseSnapshotMs: Double?
     let enginePageFaults: Int?
+    /// 实际走的解码引擎路径（`builtin` / `glidebeam_sync` / `glidebeam_async`），与 Swift 侧投递路径分开。
+    let enginePath: String?
+    /// 未处理或被丢弃的原因（`engine_unhandled` / `superseded_by_newer_gesture` / `stale_epoch` /
+    /// `scheme_changed` / `mode_changed` / `credential_field` / `document_changed` / `not_armed` /
+    /// `request_build_failed`）；正常交付为 nil。
+    let rejectReason: String?
+    /// 键盘扩展构建号（匿名环境字段，跨轮次区分录制来源）。
+    let build: String?
+    /// 输入方案（`ChineseInputScheme.rawValue`）。
+    let scheme: String?
+    /// 起滑曲线名。
+    let curve: String?
 
     init(
       strokeId: UInt64,
@@ -52,7 +64,12 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       enginePhaseFFIMs: Double? = nil,
       enginePhaseDecodeMs: Double? = nil,
       enginePhaseSnapshotMs: Double? = nil,
-      enginePageFaults: Int? = nil
+      enginePageFaults: Int? = nil,
+      enginePath: String? = nil,
+      rejectReason: String? = nil,
+      build: String? = nil,
+      scheme: String? = nil,
+      curve: String? = nil
     ) {
       self.strokeId = strokeId
       self.grid = grid
@@ -75,6 +92,11 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.enginePhaseDecodeMs = enginePhaseDecodeMs
       self.enginePhaseSnapshotMs = enginePhaseSnapshotMs
       self.enginePageFaults = enginePageFaults
+      self.enginePath = enginePath
+      self.rejectReason = rejectReason
+      self.build = build
+      self.scheme = scheme
+      self.curve = curve
     }
   }
 
@@ -118,7 +140,6 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
 
   private let lock = NSLock()
   private var file: URL?
-  private var nextStrokeId: UInt64 = 1
   private var strokeSequence = StrokeSequence()
 
   static var isPreferenceEnabled: Bool {
@@ -161,11 +182,8 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
   }
 
   func allocateStrokeId() -> UInt64 {
-    lock.lock()
-    defer { lock.unlock() }
-    let current = nextStrokeId
-    nextStrokeId &+= 1
-    return current
+    // 与触摸记录共用同一会话内匿名笔号，保证两份日志能按笔配对（此前两表各自计数、只能靠时间就近匹配）。
+    GlideDiagnosticStrokeIds.shared.allocate()
   }
 
   /// 推进进程内笔序与距切换网格的笔数；只在采样开启且非敏感上下文时调用。
@@ -247,6 +265,21 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     if let pageFaults = entry.enginePageFaults {
       object["engine_page_faults"] = pageFaults
+    }
+    if let enginePath = entry.enginePath {
+      object["engine_path"] = enginePath
+    }
+    if let reason = entry.rejectReason {
+      object["reject_reason"] = reason
+    }
+    if let build = entry.build {
+      object["build"] = build
+    }
+    if let scheme = entry.scheme {
+      object["scheme"] = scheme
+    }
+    if let curve = entry.curve {
+      object["curve"] = curve
     }
     appendJSONLine(object)
   }

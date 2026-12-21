@@ -767,7 +767,8 @@ extension KeyboardViewController {
           samples,
           frames: frames,
           readings: scored.map(\.reading),
-          readingScores: scored.map(\.score))
+          readingScores: scored.map(\.score),
+          enginePath: "glidebeam_sync")
         return
       }
       GlideBeamEngine.shared.prepare()
@@ -780,24 +781,12 @@ extension KeyboardViewController {
     _ samples: [GlideTyping.Sample],
     frames: [CGRect],
     readings: [String] = [],
-    readingScores: [Double] = []
+    readingScores: [Double] = [],
+    enginePath: String = "builtin"
   ) {
     // 120Hz/240Hz 高密轨迹先经保形保时序降采样再序列化过 FFI，原始采样仍完整交给下方轨迹录制。
     let wireSamples = GlideTyping.downsampledPreservingGeometry(samples, frames: frames)
     let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
-    guard glideTypingArmed,
-          let request = GlideTyping.request(
-            frames: frames,
-            samples: wireSamples,
-            bilingual: (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters) && bilingualGlideEnabled,
-            readings: readings,
-            readingScores: readingScores,
-            semicolon: semicolonFrame,
-            landscape: isLandscape,
-            posture: currentTouchPosture) else {
-      stopGlideLivePreview()
-      return
-    }
     let digitsBefore = inputScheme == .nineKey ? currentNineKeyEditingText : ""
     let traceLandscape = isLandscape
     let perfDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
@@ -806,8 +795,12 @@ extension KeyboardViewController {
       ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
       : nil
     let traceStartedAt = CACurrentMediaTime()
+    // 与触摸日志共用的会话内匿名笔号：识别器按下时分配，这里直接沿用，保证两份日志按笔配对。
+    let diagStrokeId = glideGesture.strokeId ?? GlideDiagnosticStrokeIds.shared.allocate()
+    let diagCurve = glideGesture.startThresholdCurve.rawValue
+    let diagScheme = inputScheme.rawValue
     let perfStrokeId: UInt64? = (GlidePerformanceTimelineRecorder.shared.isEnabled && !perfSensitive)
-      ? GlidePerformanceTimelineRecorder.shared.allocateStrokeId()
+      ? diagStrokeId
       : nil
     let perfGrid = inputScheme == .nineKey ? 9 : 26
     let perfSampleBucket = perfStrokeId != nil ? GlidePerformanceTimelineRecorder.sampleCountBucket(wireSamples.count) : nil
@@ -815,10 +808,15 @@ extension KeyboardViewController {
       ? GlidePerformanceTimelineRecorder.shared.advanceStrokeSequence(grid: perfGrid)
       : nil
     let perfLiftAt = traceStartedAt
+    // 本笔开始前的渲染调用令牌：交付期间发生的 render() 令牌必然更大，
+    // 跳过渲染的笔（handled=false）因此不消费上一笔或普通打字残留的子阶段。
+    let glideRenderTokenMark = RenderPhaseTimeline.callToken
     var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
-    let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt in
+    let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, String?) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt, rejectReason in
       guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
-      let renderPhases = RenderPhaseTimeline.takePendingRecord()
+      let renderPhases = handled
+        ? RenderPhaseTimeline.takePendingRecord(onOrAfter: glideRenderTokenMark)
+        : nil
       let entry = GlidePerformanceTimelineRecorder.Entry(
         strokeId: perfStrokeId,
         grid: perfGrid,
@@ -838,7 +836,12 @@ extension KeyboardViewController {
         enginePhaseFFIMs: asyncTiming?.phases?.ffiMs,
         enginePhaseDecodeMs: asyncTiming?.phases?.decodeMs,
         enginePhaseSnapshotMs: asyncTiming?.phases?.snapshotMs,
-        enginePageFaults: asyncTiming?.phases?.pageFaults
+        enginePageFaults: asyncTiming?.phases?.pageFaults,
+        enginePath: enginePath,
+        rejectReason: rejectReason,
+        build: GlideDiagnosticMeta.build,
+        scheme: diagScheme,
+        curve: diagCurve
       )
       CATransaction.begin()
       CATransaction.setCompletionBlock {
@@ -866,12 +869,40 @@ extension KeyboardViewController {
             enginePhaseFFIMs: entry.enginePhaseFFIMs,
             enginePhaseDecodeMs: entry.enginePhaseDecodeMs,
             enginePhaseSnapshotMs: entry.enginePhaseSnapshotMs,
-            enginePageFaults: entry.enginePageFaults
+            enginePageFaults: entry.enginePageFaults,
+            enginePath: entry.enginePath,
+            rejectReason: entry.rejectReason,
+            build: entry.build,
+            scheme: entry.scheme,
+            curve: entry.curve
           ),
           isSensitiveContext: perfSensitive
         )
       }
       CATransaction.commit()
+    }
+    // 交付前的本地拒绝（未就绪 / 请求构建失败）：没有引擎计时，四个时刻取当前时刻，段耗时全为 0。
+    let recordRejectedTimeline: (String) -> Void = { reason in
+      let now = CACurrentMediaTime()
+      recordPerformanceTimeline("sync", false, now, now, now, now, now, reason)
+    }
+    guard glideTypingArmed else {
+      recordRejectedTimeline("not_armed")
+      stopGlideLivePreview()
+      return
+    }
+    guard let request = GlideTyping.request(
+      frames: frames,
+      samples: wireSamples,
+      bilingual: (inputScheme == .quanpin || inputScheme == .nineKey || typesShuangpinLetters) && bilingualGlideEnabled,
+      readings: readings,
+      readingScores: readingScores,
+      semicolon: semicolonFrame,
+      landscape: isLandscape,
+      posture: currentTouchPosture) else {
+      recordRejectedTimeline("request_build_failed")
+      stopGlideLivePreview()
+      return
     }
     let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot, NineKeyGlideTraceRecorder.StageTiming?) -> Void = { [weak self] snapshot, stageTiming in
       guard let self else { return }
@@ -920,13 +951,27 @@ extension KeyboardViewController {
             renderMs: max(0, (finishedAt - deliveredAt) * 1_000)
           )
         }
-        guard self.glideDecodeGeneration == generation else { return }
+        guard self.glideDecodeGeneration == generation else {
+          // 新手势已取代本笔：补一行带原因的时间线，让异步乱序在日志里可配对。
+          if let t = asyncTiming {
+            recordPerformanceTimeline("async", false, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, deliveredAt, "superseded_by_newer_gesture")
+          }
+          return
+        }
         let current = KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy)
         guard self.inputDeliveryEpoch == expectedEpoch,
               self.inputScheme == expectedScheme,
               self.isChineseMode == expectedChinese,
               self.isCredentialField == expectedCredential,
               current == expectedDocument else {
+          let reason = self.inputDeliveryEpoch != expectedEpoch ? "stale_epoch"
+            : self.inputScheme != expectedScheme ? "scheme_changed"
+            : self.isChineseMode != expectedChinese ? "mode_changed"
+            : self.isCredentialField != expectedCredential ? "credential_field"
+            : "document_changed"
+          if let t = asyncTiming {
+            recordPerformanceTimeline("async", false, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, deliveredAt, reason)
+          }
           if scopeNineKey {
             self.discardNineKeyCompositionFromAnotherEditor(document: current)
           } else {
@@ -942,7 +987,7 @@ extension KeyboardViewController {
             digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
             stageTiming: makeStageTiming(deliveredAt))
           if let t = asyncTiming {
-            recordPerformanceTimeline("async", false, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, deliveredAt)
+            recordPerformanceTimeline("async", false, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, deliveredAt, "engine_unhandled")
           }
           if ownsPreview { self.stopGlideLivePreview() }
           return
@@ -953,7 +998,7 @@ extension KeyboardViewController {
         let renderFinishedAt = CACurrentMediaTime()
         recordNineKeyGlideUndo(snapshot, makeStageTiming(renderFinishedAt))
         if let t = asyncTiming {
-          recordPerformanceTimeline("async", true, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, renderFinishedAt)
+          recordPerformanceTimeline("async", true, t.enqueuedAt, t.engineStartedAt, t.engineFinishedAt, deliveredAt, renderFinishedAt, nil)
         }
       }
       if accepted { return }
@@ -972,7 +1017,7 @@ extension KeyboardViewController {
         strokeId: traceStrokeId, frames: frames, samples: samples, landscape: traceLandscape,
         digitsBefore: digitsBefore, snapshot: snapshot, startedAt: traceStartedAt,
         stageTiming: stageTiming)
-      recordPerformanceTimeline("sync", false, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncEngineFinishedAt)
+      recordPerformanceTimeline("sync", false, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncEngineFinishedAt, "engine_unhandled")
       stopGlideLivePreview()
       return
     }
@@ -987,7 +1032,7 @@ extension KeyboardViewController {
       renderMs: max(0, (syncRenderFinishedAt - syncEngineFinishedAt) * 1_000)
     )
     recordNineKeyGlideUndo(snapshot, syncStageTiming)
-    recordPerformanceTimeline("sync", true, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncRenderFinishedAt)
+    recordPerformanceTimeline("sync", true, syncEngineStartedAt, syncEngineStartedAt, syncEngineFinishedAt, syncEngineFinishedAt, syncRenderFinishedAt, nil)
   }
 
   /// 纯英文 26 键滑行抬手解码：只读请求 Rust 676 桶双通道英文引擎，支持上文二元/三元语境重排、智能前置空格、句首/Shift 大小写、滑后一键退格整词撤销与候选栏备选词替换。
@@ -1165,7 +1210,8 @@ extension KeyboardViewController {
         samples,
         frames: frames,
         readings: scored.map(\.reading),
-        readingScores: scored.map(\.score))
+        readingScores: scored.map(\.score),
+        enginePath: "glidebeam_async")
     }
   }
   #endif

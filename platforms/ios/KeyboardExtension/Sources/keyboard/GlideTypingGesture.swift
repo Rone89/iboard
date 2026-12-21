@@ -61,6 +61,9 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   private var gboardSlideUpGuardCleared = false
   /// 起滑 A/B 的触摸记录（只在 `GlideStartTouchRecorder` 打开时非 nil）：按下时建立，结束时写出。
   private var touchRecord: GlideStartTouchRecorder.Touch?
+  /// 本次按下分配的会话内匿名笔号（与性能时间线共用）。保留到下一次按下才更新，
+  /// 让抬手后的异步解码交付仍能和触摸日志按同一笔号配对。
+  private(set) var strokeId: UInt64?
   private var frames: [CGRect] = []
   private var semicolon: CGRect?
   private var samples: [GlideTyping.Sample] = []
@@ -155,9 +158,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     self.semicolon = semicolonFrame()
     cumulativePathLength = 0
     samples = [GlideTyping.Sample(x: downLocation.x, y: downLocation.y, milliseconds: 0)]
+    strokeId = GlideDiagnosticStrokeIds.shared.allocate()
     if GlideStartTouchRecorder.shared.isEnabled {
       touchRecord = GlideStartTouchRecorder.Touch(
         curve: startThresholdCurve.rawValue,
+        strokeId: strokeId,
         grid: GlideTyping.isNineKeyFrames(frames) ? 9 : 26,
         downKey: key,
         down: location,

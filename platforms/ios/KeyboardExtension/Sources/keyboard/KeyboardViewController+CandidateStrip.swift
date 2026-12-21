@@ -92,16 +92,13 @@ extension KeyboardViewController {
               glossResponseEpoch: UInt64? = nil,
               whileEditorIsCurrent: (() -> Bool)? = nil) {
     let previousPhaseTimeline = RenderPhaseTimeline.current
+    // 渲染子阶段绑定本次调用：手势记录方按令牌筛选，未渲染的笔不会读到这里的残留。
+    let renderCallToken = RenderPhaseTimeline.beginCall()
     RenderPhaseTimeline.current = GlidePerformanceTimelineRecorder.shared.isEnabled
       ? RenderPhaseTimeline(isRecording: true) : nil
     RenderPhaseTimeline.current?.begin(.stateUpdate)
     defer {
-      if let record = RenderPhaseTimeline.current?.finish() {
-        RenderPhaseTimeline.pendingRecord = record
-      } else {
-        // 与旧写法一致：关闭采样时也清掉可能残留的上一笔结果。
-        RenderPhaseTimeline.pendingRecord = nil
-      }
+      RenderPhaseTimeline.setPendingRecord(RenderPhaseTimeline.current?.finish(), token: renderCallToken)
       RenderPhaseTimeline.current = previousPhaseTimeline
     }
     guard whileEditorIsCurrent?() ?? true else { return }

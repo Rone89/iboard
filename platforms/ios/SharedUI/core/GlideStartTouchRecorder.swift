@@ -18,6 +18,8 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
   /// 被跟踪的一根手指：识别器按下时建立，移动时追加事件，结束时写出。
   struct Touch {
     let curve: String
+    /// 会话内匿名笔号，与性能时间线共用的 `GlideDiagnosticStrokeIds`；同一笔两份日志同号。
+    var strokeId: UInt64?
     /// 26 或 9。
     let grid: Int
     let downKey: Int
@@ -43,9 +45,10 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
     /// 到抬手为止的累计路径长度（pt）。
     var path: Double?
 
-    init(curve: String, grid: Int, downKey: Int, down: CGPoint, sinceTap: Double?, rapidTyping: Bool,
+    init(curve: String, strokeId: UInt64? = nil, grid: Int, downKey: Int, down: CGPoint, sinceTap: Double?, rapidTyping: Bool,
          startedInGap: Bool, frames: [CGRect], semicolon: CGRect?) {
       self.curve = curve
+      self.strokeId = strokeId
       self.grid = grid
       self.downKey = downKey
       self.down = down
@@ -87,7 +90,9 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
         "keys": frames.map { [Self.number($0.minX), Self.number($0.minY), Self.number($0.width), Self.number($0.height)] },
         "ev": events,
         "out": outcome,
+        "build": GlideDiagnosticMeta.build,
       ]
+      if let strokeId { result["stroke_id"] = strokeId }
       if let sinceTap { result["since_tap"] = Self.number(sinceTap, digits: 2) }
       if let semicolon {
         result["semi"] = [Self.number(semicolon.minX), Self.number(semicolon.minY), Self.number(semicolon.width), Self.number(semicolon.height)]
