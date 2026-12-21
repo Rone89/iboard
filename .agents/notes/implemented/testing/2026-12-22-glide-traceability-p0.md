@@ -37,7 +37,9 @@ Status: implemented
   - 笔号贯通：分配器串行/并发唯一且单调、性能记录器与共享分配器同序列（离线 5 项断言全过）；`GlideDiagnosticStrokeIdsTests` 覆盖触摸/性能同号落盘、拒绝原因字段、单侧开关不串笔。
   - 评测自证：S4 开发集上 `4.0`（`exe 6a479c1b77a3`）与 `10.0`（`exe abd82cf876bb`）经 `compare_s4_runs.py` 校验后配对，内置与 ONNX 两路均为 `204 → 206/217`、`+2/-0`（`d26_0167 做的`、`d26_0175 对方`），样本 ID 一致无重复；同权重/同程序比较被明确拒绝（exit 1）。自证在验证过程中就抓到一次真实错标（target 内残留 4.0 二进制被当 10.0 运行，输出首行 `shape_dir_scale=4.0` 暴露）。
   - P0-3：引擎侧 `glide_profile_sample_accumulates_only_when_enabled_and_resets_on_take` 单测（关闭无操作、开启累计、take 清零）通过，`--lib glide` 242 通过 / 0 失败；Swift 侧 `GlideStageProfile` 解析与 `engine_stage_*`/分段落盘字段由 `GlideDiagnosticStrokeIdsTests` 覆盖；改动文件全部通过 iOS 17 simulator SDK 解析检查；`xcodegen generate` 仅新增两条源引用。
-- **待验证 / 边界**：模拟器 XCTest（`RenderPhaseTimelineTests`、`GlideDiagnosticStrokeIdsTests` 与既有键盘回归）与下一轮真机录制仍待执行；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号；同步路径（非异步）不经 FFI，`engine_stage_*` 为 nil——生产键盘默认异步，影响有限；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号。
+- **日志分析跟进**（`daf95b10ce`）：[analyze_ios_glide_device_logs.py](../../../../platforms/ios/scripts/analyze_ios_glide_device_logs.py) 新增“笔号配对（stroke_id）”汇总段——两侧带笔号行数、同号配对数、仅触摸（点按/取消/丢弃）与仅性能计数、`reject_reason` 计数、构建号分布、按下→反馈→抬手→请求分段与 `engine_stage_*` 九段分位数；旧格式日志如实报未配对，不再按时间就近猜测，self-test 通过。
+- **模拟器实测（iPhone Duo，iOS 27.1，`build-for-testing` 后 `-only-testing` 三组 + 回归五组）**：`RenderPhaseTimelineTests` 21/21、`GlideDiagnosticStrokeIdsTests` 7/7、`EnginePhaseDiagnosticsTests` 4/4；`GlideLivePreviewAndUndoTests` 19/19、`GlideStartReplayTests` 10/10、`GlideStartSpecTests` 7/7、`GlideStartTouchRecorderTests` 3/3；`GlideTypingTests` 48 用例 2 条断言失败，失败用例即既有债务 `testGlideIsArmedOnlyOnTheQuanpinLettersWithTheSettingOn` 第 913/914 行（韩文/五笔，精简版 `isOfferedByEdition` 仅开放全拼/九键），无新增回归。跨项目回放 `check_iboard_compat.sh` 224/224、Gboard 原型 94 测试通过。
+- **待验证 / 边界**：下一轮真机录制（验证按 `stroke_id` 配对、`engine_stage_*` 落盘与长短滑分解）仍待执行；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号；同步路径（非异步）不经 FFI，`engine_stage_*` 为 nil——生产键盘默认异步，影响有限；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号。
 
 ## Alternatives considered
 

@@ -361,6 +361,59 @@ def summarize_ms_list(values: list[float]) -> dict[str, float | None]:
     }
 
 
+ENGINE_STAGE_KEYS = [
+    "engine_stage_matcher_ms",
+    "engine_stage_beam_ms",
+    "engine_stage_lex_regular_ms",
+    "engine_stage_lex_long_ms",
+    "engine_stage_compositional_ms",
+    "engine_stage_sqlite_or_fallback_ms",
+    "engine_stage_dict_rank_ms",
+    "engine_stage_rerank_ms",
+    "engine_stage_post_decode_ms",
+]
+DOWN_SEGMENT_KEYS = ["down_to_feedback_ms", "feedback_to_lift_ms", "lift_to_request_ms"]
+
+
+def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
+    """按共享 `stroke_id` 直接配对两份日志（P0 后的新日志）；旧日志无笔号时如实报缺。
+
+    只统计匿名计数与分位数，不读任何输入内容。
+    """
+    touch_rows = read_jsonl_pair(directory, "glide-start-touches.jsonl")
+    perf_rows = read_jsonl_pair(directory, "glide-performance-timeline.jsonl")
+    touch_ids = {r["stroke_id"] for r in touch_rows if isinstance(r.get("stroke_id"), int)}
+    perf_ids = {r["stroke_id"] for r in perf_rows if isinstance(r.get("stroke_id"), int)}
+    reject_reasons: Counter[str] = Counter()
+    for r in perf_rows:
+        if r.get("reject_reason"):
+            reject_reasons[str(r["reject_reason"])] += 1
+    builds = Counter(str(r["build"]) for r in touch_rows if r.get("build"))
+    segments = {
+        key: summarize_ms_list([float(r[key]) for r in perf_rows if isinstance(r.get(key), (int, float))])
+        for key in DOWN_SEGMENT_KEYS
+    }
+    stages = {
+        key: summarize_ms_list([float(r[key]) for r in perf_rows if isinstance(r.get(key), (int, float))])
+        for key in ENGINE_STAGE_KEYS
+    }
+    stage_samples = sum(1 for r in perf_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+    return {
+        "touch_rows": len(touch_rows),
+        "touch_with_id": len(touch_ids),
+        "perf_rows": len(perf_rows),
+        "perf_with_id": len(perf_ids),
+        "joined": len(touch_ids & perf_ids),
+        "touch_only": len(touch_ids - perf_ids),
+        "perf_only": len(perf_ids - touch_ids),
+        "reject_reasons": dict(reject_reasons),
+        "builds": dict(builds),
+        "segments": segments,
+        "stages": stages,
+        "stage_samples": stage_samples,
+    }
+
+
 def analyze_timeline_and_memory(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     rows = read_jsonl_pair(directory, "glide-performance-timeline.jsonl")
     groups: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
@@ -961,6 +1014,31 @@ def analyze_directory(
         f"诊断事件: events={diag['total_events']} pids={diag['unique_pids']} pid_switches={len(diag['pid_switches'])} "
         f"warnings={diag['memory_warnings']} released={diag['memory_released']}"
     )
+
+    stroke_pairing = pair_by_stroke_id(directory)
+    print("=== 笔号配对（stroke_id） ===")
+    print(
+        f"触摸行 {stroke_pairing['touch_rows']}（带笔号 {stroke_pairing['touch_with_id']}）"
+        f" | 性能行 {stroke_pairing['perf_rows']}（带笔号 {stroke_pairing['perf_with_id']}）"
+        f" | 同号配对 {stroke_pairing['joined']}"
+        f" | 仅触摸（点按/取消/丢弃） {stroke_pairing['touch_only']}"
+        f" | 仅性能 {stroke_pairing['perf_only']}"
+    )
+    if stroke_pairing["reject_reasons"]:
+        print(f"拒绝原因: {stroke_pairing['reject_reasons']}")
+    if stroke_pairing["builds"]:
+        print(f"构建号: {stroke_pairing['builds']}")
+    for key in DOWN_SEGMENT_KEYS:
+        stat = stroke_pairing["segments"][key]
+        if stat["p50"] is not None:
+            print(f"  {key}: p50={fmt_num(stat['p50'])} p95={fmt_num(stat['p95'])} max={fmt_num(stat['max'])}")
+    if stroke_pairing["stage_samples"]:
+        parts = []
+        for key in ENGINE_STAGE_KEYS:
+            stat = stroke_pairing["stages"][key]
+            if stat["p50"] is not None:
+                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+        print(f"  引擎逐笔阶段 samples={stroke_pairing['stage_samples']} " + " ".join(parts))
 
     if markdown_path:
         md = render_markdown(directory, touches, timeline, diag)
