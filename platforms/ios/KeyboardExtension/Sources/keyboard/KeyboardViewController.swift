@@ -1727,6 +1727,36 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       directory: directory, enabled: GlidePerformanceTimelineRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
     // 性能时间线开着时同步打开引擎逐笔阶段计时（matcher/beam/词典/组词/重排），关闭时一并关闭。
     session.setGlideProfileSampleEnabled(GlidePerformanceTimelineRecorder.shared.isEnabled)
+    // P0 真机自诊断探针（临时）：每次诊断配置把进程内关键状态写成 JSON，拷到扩展自己沙盒
+    //（Mac 经 devicectl 可拉），定位“开关没读到 / App Group 不对 / 目录不可写”三类问题。
+    let probe: [String: Any] = [
+      "ts": ISO8601DateFormatter().string(from: Date()),
+      "app_group": MSIMEAppEdition.appGroupIdentifier,
+      "state_directory": directory,
+      "session_state_directory": session.stateDirectory ?? "nil",
+      "shared_writable": MetasequoiaInputSessionBridge.sharedStateIsWritable(),
+      "full_access": hasFullAccess,
+      "incognito": incognito,
+      "diagnostic_log_suppressed": diagnosticLogSuppressed,
+      "touch_enabled": GlideStartTouchRecorder.isPreferenceEnabled,
+      "timeline_enabled": GlidePerformanceTimelineRecorder.isPreferenceEnabled,
+      "diagnostic_log_enabled": enabled,
+      "take_probe": session.debugTakeGlideProfileRaw(),
+    ]
+    let probeDirectory = IOSSharedPaths.applicationSupport
+    try? FileManager.default.createDirectory(at: probeDirectory, withIntermediateDirectories: true)
+    if let probeData = try? JSONSerialization.data(withJSONObject: probe, options: [.prettyPrinted, .sortedKeys]) {
+      try? probeData.write(to: probeDirectory.appendingPathComponent("MSIME-debug-probe.json"))
+    }
+    // 把组容器里的两份滑行日志镜像到扩展沙盒（Mac 经 devicectl 可拉；组容器被设备策略挡住拉不了）。
+    let exportDirectory = probeDirectory.appendingPathComponent("MSIME-export", isDirectory: true)
+    try? FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+    for name in [GlideStartTouchRecorder.fileName, GlidePerformanceTimelineRecorder.fileName] {
+      let source = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(name)
+      let destination = exportDirectory.appendingPathComponent(name)
+      try? FileManager.default.removeItem(at: destination)
+      try? FileManager.default.copyItem(at: source, to: destination)
+    }
     glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
     keyGeometryExportDirectory = enabled && directory.hasPrefix("/")
