@@ -2448,3 +2448,29 @@ fn rank_by_dictionary_protects_geom_leader_low_freq_two_syllable_word_without_bo
     });
     assert_eq!(rival_ranked[0].letters, "woye", "非几何冠军梯队的低权词不应被保底反超: {rival_ranked:?}");
 }
+
+#[test]
+fn shape_direction_weight_favors_corner_cut_target_over_shortcut_rival() {
+    let kb = keyboard();
+    // 32% 圆角切弯下的 `duifang` 与少一个拐角的近邻词 `difang` 在 shape_mse/loc_mse 上接近，
+    // 但 `duifang` 切向夹角误差显著更低；提高 `SHAPE_DIR_SCALE` 至 `10.0` 后应拉开几何优势。
+    let pts_df = corner_cut_stroke_with_turn_slowdown("duifang", 0.32);
+    let m_df = GlideMatcher::new(&kb, &pts_df).expect("duifang matcher");
+    let duifang_c = m_df.score_pinyin_dual("duifang").expect("duifang score");
+    let difang_c = m_df.score_pinyin_dual("difang").expect("difang score");
+    assert!(
+        duifang_c < difang_c + 0.35,
+        "32% 切角 duifang ({duifang_c:.2}) 与 difang ({difang_c:.2}) 的几何差距应收紧在词频差内"
+    );
+
+    // 36% 圆角切弯下的 `zuode` 与 3 音节 `zijide`：`zuode` 切向贴合度远优于 `zijide`，
+    // 提高 `SHAPE_DIR_SCALE` 后几何优势应足以抵消 `zijide` 的额外音节奖励与词频差。
+    let pts_zd = corner_cut_stroke_with_turn_slowdown("zuode", 0.36);
+    let m_zd = GlideMatcher::new(&kb, &pts_zd).expect("zuode matcher");
+    let zuode_c = m_zd.score_pinyin_dual("zuode").expect("zuode score");
+    let zijide_c = m_zd.score_pinyin_dual("zijide").expect("zijide score");
+    assert!(
+        zuode_c + 2.1 < zijide_c,
+        "36% 切角 zuode ({zuode_c:.2}) 应领先 zijide ({zijide_c:.2}) 超过 2.1（抵消三音节奖励与词频差）"
+    );
+}

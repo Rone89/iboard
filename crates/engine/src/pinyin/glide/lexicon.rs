@@ -55,7 +55,8 @@ const LEXICON_CORNER_OUTWARD_COS_SQ: f32 = 0.4225;
 const SHAPE_MSE_SCALE: f32 = 34.0;
 const LOC_MSE_SCALE: f32 = 4.2;
 const LOC_PEAK_SCALE: f32 = 2.1;
-const SHAPE_DIR_SCALE: f32 = 4.0;
+/// 切向夹角误差对多拐角切弯真词与少拐角近邻假词具有尺度/偏移无关的强区分度，取 `10.0`（位于 `8.0–12.0` 稳定平台中央）。
+const SHAPE_DIR_SCALE: f32 = 10.0;
 const SHAPE_ARC_RATIO_SCALE: f32 = 5.0;
 pub(super) const SHAPE_BASE_BIAS: f32 = 2.15;
 pub(super) const SHAPE_ROUNDED_BIAS: f32 = 0.25;

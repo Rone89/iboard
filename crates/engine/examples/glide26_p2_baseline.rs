@@ -278,6 +278,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .1
                 .iter()
                 .position(|(r, _)| r == &expected_reading);
+            if std::env::var("VERBOSE").as_deref() == Ok("1") && base_pos != Some(0) {
+                let top_r: Vec<String> = per_alpha[0]
+                    .1
+                    .iter()
+                    .take(5)
+                    .map(|(r, c)| {
+                        let g = raw_pool.iter().find(|(x, _, _)| x == r).map_or(0.0, |v| v.1);
+                        format!("{r}(g={g:.2},r={c:.2})")
+                    })
+                    .collect();
+                let exp_g = raw_pool
+                    .iter()
+                    .find(|(x, _, _)| x == &expected_reading)
+                    .map_or(f32::NAN, |v| v.1);
+                let exp_r = per_alpha[0]
+                    .1
+                    .iter()
+                    .find(|(x, _)| x == &expected_reading)
+                    .map_or(f32::NAN, |v| v.1);
+                println!(
+                    "  READING_MISS {} [{}] exp={expected_reading}(pos={:?},g={exp_g:.2},r={exp_r:.2}) top={}",
+                    item.id,
+                    item.category,
+                    base_pos.map(|p| p + 1),
+                    top_r.join(" ")
+                );
+            }
             let base_t1 = base_pos == Some(0);
             for (ai, (_alpha, ranked)) in per_alpha.iter().enumerate() {
                 let pos = ranked.iter().position(|(r, _)| r == &expected_reading);
@@ -352,6 +379,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "hanzi_missing"
         };
+        if stage != "hit_top1" && std::env::var("VERBOSE").as_deref() == Ok("1") {
+            let top5: Vec<String> = snap.candidates.iter().take(5).cloned().collect();
+            println!(
+                "  MISS {} [{}] stage={} ctx={:?} strokes={:?} expected={} rank={:?} preedit={} top5={:?} profile={}",
+                item.id,
+                item.category,
+                stage,
+                item.context,
+                item.strokes,
+                item.expected,
+                rank,
+                snap.preedit,
+                top5,
+                item.profile.kind
+            );
+        }
         *stages.entry(stage).or_insert(0) += 1;
     }
 
