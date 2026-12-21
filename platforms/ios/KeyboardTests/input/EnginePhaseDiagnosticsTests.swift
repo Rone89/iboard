@@ -84,6 +84,61 @@ final class EnginePhaseDiagnosticsTests: XCTestCase {
     XCTAssertEqual(row["engine_page_faults"] as? Int, 42)
   }
 
+  func testStageProfileParsesTheSingleEnvelopeResponse() throws {
+    // `response()` 已包一层 `{"ok":true,"value":…}`；解析器只展开这一层。
+    // 若 Rust 侧再自包一层（历史缺陷：所有阶段读成 0），本测试会红。
+    let response: [String: Any] = [
+      "ok": true,
+      "value": [
+        "matcher_ms": 1.5, "beam_ms": 2.0, "beam_hit_hurry": true, "beam_hit_hard": false,
+        "lex_regular_ms": 0.4, "lex_buckets": 20, "lex_regular_evals": 3,
+        "lex_long_ms": 0.2, "lex_long_evals": 1, "lex_long_overlap_evals": 0,
+        "compositional_ms": 0.1, "sqlite_or_fallback_ms": 0.0,
+        "dict_rank_ms": 1.1, "rerank_ms": 0.2, "post_decode_ms": 0.3,
+      ],
+    ]
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: response))
+    XCTAssertEqual(profile.matcherMs, 1.5)
+    XCTAssertEqual(profile.beamMs, 2.0)
+    XCTAssertTrue(profile.beamHitHurry)
+    XCTAssertFalse(profile.beamHitHard)
+    XCTAssertEqual(profile.lexBuckets, 20)
+    XCTAssertEqual(profile.lexRegularEvals, 3)
+    XCTAssertEqual(profile.lexLongEvals, 1)
+    XCTAssertEqual(profile.dictRankMs, 1.1)
+    XCTAssertEqual(profile.postDecodeMs, 0.3)
+
+    // 双层信封（内层仍是 {"ok","value"}）读不出指标：解析直接失败而不是静默全零。
+    let doubleWrapped: [String: Any] = [
+      "ok": true,
+      "value": ["ok": true, "value": ["matcher_ms": 1.5]],
+    ]
+    XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: doubleWrapped))
+  }
+
+  func testRecorderWritesNonOverlappingRequestSegments() throws {
+    let dir = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let recorder = GlidePerformanceTimelineRecorder.shared
+    recorder.configure(directory: dir.path, enabled: true)
+    defer { recorder.configure(directory: nil, enabled: false) }
+
+    let entry = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 3, grid: 26, deliveryPath: "async", handled: true,
+      liftToEnqueueMs: 2.0, queueWaitMs: 0.2, engineMs: 6.0, mainHopMs: 0.3,
+      renderMs: 4.0, firstFrameProxyMs: 5.0, totalToRenderMs: 9.0,
+      liftToRequestMs: 2.5,
+      liftToSessionMs: 1.0, requestBuildMs: 1.5, buildToEnqueueMs: -0.5)
+    recorder.record(entry, isSensitiveContext: false)
+
+    let url = try XCTUnwrap(GlidePerformanceTimelineRecorder.url(in: dir.path))
+    let row = try parsedLines(url)[0]
+    XCTAssertEqual(row["lift_to_request_ms"] as? Double, 2.5, "旧字段保留回溯")
+    XCTAssertEqual(row["lift_to_session_ms"] as? Double, 1.0)
+    XCTAssertEqual(row["request_build_ms"] as? Double, 1.5)
+    XCTAssertEqual(row["build_to_enqueue_ms"] as? Double, 0, "负值按 0 落盘")
+  }
+
   func testRecorderOmitsEnginePhaseFieldsWhenEntryHasNone() throws {
     let dir = try makeDirectory()
     defer { try? FileManager.default.removeItem(at: dir) }

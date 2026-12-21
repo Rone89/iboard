@@ -822,6 +822,15 @@ extension KeyboardViewController {
       let renderPhases = handled
         ? RenderPhaseTimeline.takePendingRecord(onOrAfter: glideRenderTokenMark)
         : nil
+      // 无重叠分段：抬手处理 → 会话入口 → 请求就绪 → 入队，与 queue_wait/engine/main_hop/render
+      // 首尾相接铺满“抬手到渲染返回”；旧 `lift_to_request_ms` 恰为前两段之和，仅保留回溯，
+      // 与 `total_to_render_ms`（从会话入口起算）有重叠，不可相加。
+      let liftToSessionMs: Double? = liftProcessedAt > 0
+        ? max(0, (traceStartedAt - liftProcessedAt) * 1_000) : nil
+      let requestBuildMs: Double? = requestReadyAt > 0
+        ? max(0, (requestReadyAt - traceStartedAt) * 1_000) : nil
+      let buildToEnqueueMs: Double? = requestReadyAt > 0
+        ? max(0, (enqueuedAt - requestReadyAt) * 1_000) : nil
       let entry = GlidePerformanceTimelineRecorder.Entry(
         strokeId: perfStrokeId,
         grid: perfGrid,
@@ -851,6 +860,9 @@ extension KeyboardViewController {
         feedbackToLiftMs: feedbackToLiftMs,
         liftToRequestMs: requestReadyAt > 0 && liftProcessedAt > 0
           ? max(0, (requestReadyAt - liftProcessedAt) * 1_000) : nil,
+        liftToSessionMs: liftToSessionMs,
+        requestBuildMs: requestBuildMs,
+        buildToEnqueueMs: buildToEnqueueMs,
         engineStages: asyncTiming?.stageProfile
       )
       CATransaction.begin()
@@ -888,6 +900,9 @@ extension KeyboardViewController {
             downToFeedbackMs: entry.downToFeedbackMs,
             feedbackToLiftMs: entry.feedbackToLiftMs,
             liftToRequestMs: entry.liftToRequestMs,
+            liftToSessionMs: entry.liftToSessionMs,
+            requestBuildMs: entry.requestBuildMs,
+            buildToEnqueueMs: entry.buildToEnqueueMs,
             engineStages: entry.engineStages
           ),
           isSensitiveContext: perfSensitive

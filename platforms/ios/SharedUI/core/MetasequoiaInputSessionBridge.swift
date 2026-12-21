@@ -738,7 +738,10 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let postDecodeMs: Double
 
     init?(json: [String: Any]) {
-      guard let value = json["value"] as? [String: Any] else { return nil }
+      // 只接受单层信封：`value` 必须直接是样本字段（若 FFI 再自包一层 `ok`/`value`，
+      // 这里整个解析返回 nil，绝不静默读成全零）。
+      guard let value = json["value"] as? [String: Any],
+            value["ok"] == nil, value["value"] == nil else { return nil }
       func ms(_ key: String) -> Double { (value[key] as? Double) ?? 0 }
       func count(_ key: String) -> Int { (value[key] as? Int) ?? 0 }
       func flag(_ key: String) -> Bool { (value[key] as? Bool) ?? false }
@@ -1800,6 +1803,11 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           }
         } catch {
           snapshot = MetasequoiaInputSnapshot(diagnosticText: error.localizedDescription)
+          // 失败的请求同样算“已结束”：把本请求残留在输入线程里的阶段计数取走丢弃，
+          // 不让它们留到下一笔（入口虽有清零兜底，这里保持每笔结束即清空的语义）。
+          if GlidePerformanceTimelineRecorder.shared.isEnabled {
+            _ = try? Self.decode(msimeClientTakeGlideProfile(sessionHandle))
+          }
         }
       }
       let engineFinishedAt = CACurrentMediaTime()

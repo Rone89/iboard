@@ -42,12 +42,19 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let scheme: String?
     /// 起滑曲线名。
     let curve: String?
-    /// 按下处理到首次起滑反馈（预览/触感启动）的毫秒；未起滑为 nil。
+    /// 按下处理（进入手势 `touchesBegan` 收尾）到首次起滑反馈（预览/触感启动）的毫秒；未起滑为 nil。
     let downToFeedbackMs: Double?
-    /// 首次起滑反馈到抬手处理的毫秒；未起滑为 nil。
+    /// 首次起滑反馈到抬手处理（手势 `onEnded` 回调内打点）的毫秒；未起滑为 nil。
     let feedbackToLiftMs: Double?
-    /// 抬手处理到请求构建完成的毫秒（降采样+序列化所在段）。
+    /// 【旧字段，保留回溯】抬手处理到请求构建完成（含“抬手→进入请求构建入口”与降采样+序列化两段）。
+    /// 与 `total_to_render_ms`（从请求构建入口起算）存在重叠，两者不可相加；无重叠拆分见下面三个新字段。
     let liftToRequestMs: Double?
+    /// 抬手处理到进入请求构建入口（`fallbackGlideToSession` 开头打点，含降采样）的毫秒；与后续段无重叠。
+    let liftToSessionMs: Double?
+    /// 请求构建入口到请求 JSON 构建完成的毫秒（`GlideTyping.request` 序列化所在段）；与前后段无重叠。
+    let requestBuildMs: Double?
+    /// 请求构建完成到入队（`enqueueGlide` 打点）的毫秒；与前后段无重叠。
+    let buildToEnqueueMs: Double?
     /// 引擎内逐笔阶段耗时（matcher/beam/词典/组词/重排/后处理）；仅异步路径且诊断开关开启时有值。
     let engineStages: MetasequoiaInputSessionBridge.GlideStageProfile?
 
@@ -81,6 +88,9 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       downToFeedbackMs: Double? = nil,
       feedbackToLiftMs: Double? = nil,
       liftToRequestMs: Double? = nil,
+      liftToSessionMs: Double? = nil,
+      requestBuildMs: Double? = nil,
+      buildToEnqueueMs: Double? = nil,
       engineStages: MetasequoiaInputSessionBridge.GlideStageProfile? = nil
     ) {
       self.strokeId = strokeId
@@ -112,6 +122,9 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.downToFeedbackMs = downToFeedbackMs
       self.feedbackToLiftMs = feedbackToLiftMs
       self.liftToRequestMs = liftToRequestMs
+      self.liftToSessionMs = liftToSessionMs
+      self.requestBuildMs = requestBuildMs
+      self.buildToEnqueueMs = buildToEnqueueMs
       self.engineStages = engineStages
     }
   }
@@ -305,6 +318,15 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     if let liftToRequest = entry.liftToRequestMs {
       object["lift_to_request_ms"] = Self.rounded2(max(0, liftToRequest))
+    }
+    if let liftToSession = entry.liftToSessionMs {
+      object["lift_to_session_ms"] = Self.rounded2(max(0, liftToSession))
+    }
+    if let requestBuild = entry.requestBuildMs {
+      object["request_build_ms"] = Self.rounded2(max(0, requestBuild))
+    }
+    if let buildToEnqueue = entry.buildToEnqueueMs {
+      object["build_to_enqueue_ms"] = Self.rounded2(max(0, buildToEnqueue))
     }
     if let stages = entry.engineStages {
       object["engine_stage_matcher_ms"] = Self.rounded2(max(0, stages.matcherMs))
