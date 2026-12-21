@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""对比 S4 盲测基线与候选结果：报告总计与分层 Wilson 95% CI、按来源分组自助法 CI、配对新赢/新输与 McNemar 检验。"""
+"""对比 S4 盲测基线与候选结果：报告总计与分层 Wilson 95% CI、按来源分组自助法 CI、配对新赢/新输与 McNemar 检验。
+
+对照完整性（P0 任务 C）：两侧 attestation 必须齐全且声明行数与实际行数、唯一 ID 数一致；
+默认只接受同一评测程序、同一数据集、共享资源摘要一致的配对，且两侧都带注入的构建提交号。
+跨配置研究（换程序/换数据集/换资源/旧 unknown 提交号）必须用对应 `--allow-*` 开关显式声明，
+报告会标注这些对照变量。
+"""
 
 import json
 import math
@@ -7,6 +13,14 @@ import random
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+# 显式声明的跨配置开关；用到任何一个都会在报告头部标注对应对照变量。
+CROSS_CONFIG_FLAGS = {
+    "--allow-different-programs": "评测程序类型不同",
+    "--allow-different-datasets": "数据集不同",
+    "--allow-different-resources": "共享资源摘要不同",
+    "--allow-unknown-commit": "构建提交号未知",
+}
 
 
 def wilson_95(k: int, n: int) -> tuple[float, float, float]:
@@ -74,10 +88,34 @@ def check_duplicate_ids(rows: list[dict], label: str) -> None:
         raise SystemExit(f"{label}: 存在重复样本 id（{dupes[:5]}），无法配对比较")
 
 
-def check_attestations(base_att: dict | None, cand_att: dict | None, trust_unattested: bool, allow_same_weights: bool) -> None:
+def check_row_counts(att: dict, rows: list[dict], label: str) -> None:
+    """声明行数/唯一 ID 数必须与文件实际内容一致；截断或拼错的归档在这里被拒绝。"""
+    ids = [r["id"] for r in rows]
+    declared_rows = att.get("dataset_rows")
+    declared_unique = att.get("dataset_unique_ids")
+    if not isinstance(declared_rows, int) or not isinstance(declared_unique, int):
+        raise SystemExit(
+            f"{label}: attestation 缺少 dataset_rows/dataset_unique_ids，无法核对文件完整性"
+        )
+    if declared_rows != len(rows):
+        raise SystemExit(
+            f"{label}: 声明 {declared_rows} 条结果，实际只有 {len(rows)} 条——文件可能被截断或拼错"
+        )
+    if declared_unique != len(set(ids)):
+        raise SystemExit(
+            f"{label}: 声明 {declared_unique} 个唯一 ID，实际 {len(set(ids))} 个"
+        )
+
+
+def check_attestations(
+    base_att: dict | None,
+    cand_att: dict | None,
+    overrides: set[str],
+    allow_same_weights: bool,
+) -> None:
     if base_att is None or cand_att is None:
         msg = "缺 attestation 行，无法证明两侧程序版本与权重"
-        if trust_unattested:
+        if "--trust-unattested" in overrides:
             print(f"[warn] {msg}（--trust-unattested 已跳过）")
             return
         raise SystemExit(f"{msg}；如确需比较未带自证的旧归档，加 --trust-unattested")
@@ -95,15 +133,50 @@ def check_attestations(base_att: dict | None, cand_att: dict | None, trust_unatt
             f"两侧权重相同（shape_dir_scale={cand_att['shape_dir_scale']}）：如确需比较同权重两次运行，"
             f"加 --allow-same-weights；否则请检查是否拿错了程序"
         )
-    if base_att["dataset_sha256"] != cand_att["dataset_sha256"]:
-        print(
-            f"[warn] 两侧数据集摘要不同：{base_att['dataset_sha256'][:12]} vs {cand_att['dataset_sha256'][:12]}"
+    if base_att["program"] != cand_att["program"] and "--allow-different-programs" not in overrides:
+        raise SystemExit(
+            f"两侧评测程序不同（{base_att['program']} vs {cand_att['program']}）：内置与 ONNX、"
+            f"不同布局或不同重排配置的结果不可直接配对；如确属跨配置研究，"
+            f"加 --allow-different-programs 并在报告中标注对照变量"
         )
+    if base_att["dataset_sha256"] != cand_att["dataset_sha256"]:
+        if "--allow-different-datasets" not in overrides:
+            raise SystemExit(
+                f"两侧数据集摘要不同（{base_att['dataset_sha256'][:12]} vs {cand_att['dataset_sha256'][:12]}）："
+                f"样本集合可能不一致，配对指标无意义；如确属跨数据集研究，加 --allow-different-datasets"
+            )
+        print(
+            f"[cross-config] 两侧数据集摘要不同（已声明）：{base_att['dataset_sha256'][:12]} vs {cand_att['dataset_sha256'][:12]}"
+        )
+    base_resources = base_att.get("resources") or {}
+    cand_resources = cand_att.get("resources") or {}
+    shared = sorted(set(base_resources) & set(cand_resources))
+    mismatched = [
+        name for name in shared if str(base_resources[name]) != str(cand_resources[name])
+    ]
+    if mismatched:
+        if "--allow-different-resources" not in overrides:
+            raise SystemExit(
+                f"两侧共享资源的摘要不一致（{mismatched}）：词库或模型可能被单侧替换；"
+                f"如确属跨资源研究，加 --allow-different-resources"
+            )
+        print(f"[cross-config] 共享资源摘要不同（已声明）：{mismatched}")
+    for side, att in (("baseline", base_att), ("candidate", cand_att)):
+        commit = att.get("build_commit")
+        if not commit or commit == "unknown":
+            if "--allow-unknown-commit" not in overrides:
+                raise SystemExit(
+                    f"{side} 的 build_commit 为 unknown：请用 `scripts/run_glide_eval.sh` 运行评测"
+                    f"（注入 IBOARD_BUILD_COMMIT）；核对旧归档可加 --allow-unknown-commit"
+                )
+            print(f"[cross-config] {side} 构建提交号 unknown（已声明跳过）")
     print(
         f"[attested] baseline {base_att['program']} scale={base_att['shape_dir_scale']} "
         f"rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
+        f"commit={str(base_att.get('build_commit'))[:12]} "
         f"| candidate {cand_att['program']} scale={cand_att['shape_dir_scale']} "
-        f"rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]}"
+        f"rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]} "
+        f"commit={str(cand_att.get('build_commit'))[:12]}"
     )
 
 
@@ -133,23 +206,37 @@ def summarize_slice(name: str, pairs: list[tuple[dict, dict]]) -> None:
 
 def main() -> int:
     args = sys.argv[1:]
-    trust_unattested = "--trust-unattested" in args
+    overrides = {a for a in args if a.startswith("--")}
     allow_same_weights = "--allow-same-weights" in args
     positional = [a for a in args if not a.startswith("--")]
     if len(positional) != 2:
         print(
-            "用法: compare_s4_runs.py <baseline.jsonl> <candidate.jsonl> [--allow-same-weights] [--trust-unattested]",
+            "用法: compare_s4_runs.py <baseline.jsonl> <candidate.jsonl> [--allow-same-weights] "
+            "[--trust-unattested] [--allow-different-programs] [--allow-different-datasets] "
+            "[--allow-different-resources] [--allow-unknown-commit]",
             file=sys.stderr,
         )
         return 2
+    declared_overrides = [label for flag, label in CROSS_CONFIG_FLAGS.items() if flag in args]
+    if declared_overrides:
+        print(f"[cross-config] 本次比较显式声明：{'；'.join(declared_overrides)}")
     base_att, base_rows = split_attestation(load_jsonl(Path(positional[0])), "baseline")
     cand_att, cand_rows = split_attestation(load_jsonl(Path(positional[1])), "candidate")
     check_duplicate_ids(base_rows, "baseline")
     check_duplicate_ids(cand_rows, "candidate")
-    check_attestations(base_att, cand_att, trust_unattested, allow_same_weights)
+    check_attestations(base_att, cand_att, overrides, allow_same_weights)
+    if base_att is not None:
+        check_row_counts(base_att, base_rows, "baseline")
+    if cand_att is not None:
+        check_row_counts(cand_att, cand_rows, "candidate")
     base = {r["id"]: r for r in base_rows}
     cand = {r["id"]: r for r in cand_rows}
-    assert set(base.keys()) == set(cand.keys()), "两份结果的样例 ID 集合不一致"
+    if set(base.keys()) != set(cand.keys()):
+        only_base = sorted(set(base.keys()) - set(cand.keys()))[:5]
+        only_cand = sorted(set(cand.keys()) - set(base.keys()))[:5]
+        raise SystemExit(
+            f"两份结果的样例 ID 集合不一致：仅 baseline 有 {only_base}，仅 candidate 有 {only_cand}"
+        )
     pairs = [(base[k], cand[k]) for k in sorted(base.keys())]
     summarize_slice("ALL", pairs)
     for cat in sorted({b["category"] for b, _ in pairs}):
