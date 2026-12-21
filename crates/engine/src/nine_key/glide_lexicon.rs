@@ -2124,8 +2124,11 @@ pub(super) fn nine_key_phrase_bonus(
         return 0.0;
     }
     // 放宽至 3 个折叠键（如 `963` 对 `93`），仅在无等长 3+ 键单音节竞争时恢复多音节补偿；
-    // 当已有 3 键单音节（如 `wei 934`、`duo 386`）竞争时，对顺路掠过第 4 键的双字词（如 `业绩 9354`、`我没 96634`、`俄军 3586`）收紧几何容差至 `+0.16`。
-    let span_margin = if syl_n == 2 && collapsed_len == 4 && best_single_from_len[3].is_finite() {
+    // 当已有 3 键单音节（如 `wei 934`、`duo 386`）或 4 键单音节（如 `xiao 9426`）竞争时，
+    // 对顺路多蹭 1 键的双字词（如 `业绩 9354`、`自考 94526`）统一收紧几何容差至 `+0.16`，避免白拿 `+1.22` 跨长劫持奖励。
+    let span_margin = if (syl_n == 2 && collapsed_len == 4 && best_single_from_len[3].is_finite())
+        || (syl_n == 2 && collapsed_len == 5 && best_single_from_len[4].is_finite())
+    {
         0.16
     } else {
         0.45
@@ -2796,6 +2799,17 @@ mod tests {
         from_len_two_only[..=2].fill(1.10);
         assert!(
             (nine_key_phrase_bonus(2, 4, 1.35, 1.10, &from_len_two_only, true, true) - 1.22).abs()
+                < 1e-5
+        );
+        // 4 键单音节（如 `xiao 9426`）竞争时，几何落后 0.25 的 5 键过路双字词（如 `自考 94526`）同样收紧至 0.16 容差。
+        let mut from_len_four = [f32::INFINITY; 17];
+        from_len_four[..=4].fill(1.10);
+        assert!(
+            (nine_key_phrase_bonus(2, 5, 1.24, 1.10, &from_len_four, true, true) - 1.22).abs()
+                < 1e-5
+        );
+        assert!(
+            (nine_key_phrase_bonus(2, 5, 1.35, 1.10, &from_len_four, true, true) - 0.18).abs()
                 < 1e-5
         );
 
