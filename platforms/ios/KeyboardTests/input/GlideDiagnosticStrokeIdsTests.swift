@@ -25,7 +25,7 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
 
   private func readLines(_ url: URL) throws -> [[String: Any]] {
     let data = try Data(contentsOf: url)
-    return data.split(separator: UInt8(ascii: 0x0A)).compactMap {
+    return data.split(separator: UInt8(0x0A)).compactMap {
       try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any]
     }
   }
@@ -48,7 +48,14 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(sequential.count, Set(sequential).count, "串行分配不得重复")
     XCTAssertEqual(sequential, sequential.sorted(), "串行分配必须单调递增")
 
-    let concurrent = DispatchQueue.concurrentPerform(iterations: 200) { _ in allocator.allocate() }
+    let concurrentLock = NSLock()
+    var concurrent: [UInt64] = []
+    DispatchQueue.concurrentPerform(iterations: 200) { _ in
+      let id = allocator.allocate()
+      concurrentLock.lock()
+      concurrent.append(id)
+      concurrentLock.unlock()
+    }
     XCTAssertEqual(concurrent.count, Set(concurrent).count, "并发分配不得重复")
     XCTAssertTrue(concurrent.allSatisfy { $0 > sequential.last! }, "并发分配必须延续既有序号")
   }

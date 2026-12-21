@@ -257,7 +257,7 @@ private func msimeClientGlide(_ session: UInt64, _ request: UnsafePointer<MSIMEB
   MSIMEInputThread.shared.sync { msimeClientGlideRaw(session, request, length) }
 }
 
-private func msimeClientSetGlideProfile(_ session: UInt64, _ enabled: Bool) {
+private func msimeClientSetGlideProfile(_ session: UInt64, _ enabled: Bool) -> UnsafeMutablePointer<CChar>? {
   MSIMEInputThread.shared.sync { msimeClientSetGlideProfileRaw(session, enabled) }
 }
 

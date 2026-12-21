@@ -814,6 +814,7 @@ extension KeyboardViewController {
     // 同一单调时钟（CACurrentMediaTime）的分段：按下 → 首次起滑反馈 → 抬手处理 → 请求就绪。
     let downToFeedbackMs = glideGesture.firstFeedbackAt.map { max(0, ($0 - glideGesture.downProcessedAt) * 1_000) }
     let feedbackToLiftMs = glideGesture.firstFeedbackAt.map { max(0, (glideGesture.liftProcessedAt - $0) * 1_000) }
+    let liftProcessedAt = glideGesture.liftProcessedAt
     var requestReadyAt: CFTimeInterval = 0
     var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
     let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, String?) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt, rejectReason in
@@ -848,8 +849,8 @@ extension KeyboardViewController {
         curve: diagCurve,
         downToFeedbackMs: downToFeedbackMs,
         feedbackToLiftMs: feedbackToLiftMs,
-        liftToRequestMs: requestReadyAt > 0 && glideGesture.liftProcessedAt > 0
-          ? max(0, (requestReadyAt - glideGesture.liftProcessedAt) * 1_000) : nil,
+        liftToRequestMs: requestReadyAt > 0 && liftProcessedAt > 0
+          ? max(0, (requestReadyAt - liftProcessedAt) * 1_000) : nil,
         engineStages: asyncTiming?.stageProfile
       )
       CATransaction.begin()

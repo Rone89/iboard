@@ -108,6 +108,12 @@ struct RenderPhaseTimeline {
   /// 最近一次 `render()` 留下的结果；读取即清空，避免读到上一笔的旧值。
   static var pendingRecord: RenderPhaseRecord?
 
+  /// 正在计时中的那一次 `render()` 的计时器，供 `render()` 调用的函数继续细分。
+  ///
+  /// 结构体是值类型，复制一份出来再 `begin` 会丢数据，因此这里是唯一存放处；
+  /// 嵌套 `render()` 时保存并恢复上一层的值。
+  static var current: RenderPhaseTimeline?
+
   /// 产生 `pendingRecord` 的那次 `render()` 调用令牌；始终与 `pendingRecord` 同步写入。
   static var pendingRecordToken: UInt64 = 0
 
