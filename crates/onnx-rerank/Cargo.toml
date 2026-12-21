@@ -17,6 +17,9 @@ msime-engine = { path = "../engine" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# 评测程序自证行（attestation）需要的可执行文件/资源摘要。
+hex = "0.4"
+sha2.workspace = true
 # ONNX Runtime 的 Rust 绑定（MIT OR Apache-2.0）。只用 CPU、只读 ORT 格式模型，所以关掉默认特性（下载预编译库、ndarray、tracing），API 级别对齐精简构建所用的 ONNX Runtime 1.24。
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24"], optional = true }
 

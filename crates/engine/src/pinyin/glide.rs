@@ -32,7 +32,7 @@ mod beam_storage_tests;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
-pub use lexicon::{GlideLexiconEntry, GlideMatcher};
+pub use lexicon::{compiled_shape_dir_scale, GlideLexiconEntry, GlideMatcher};
 
 #[derive(Debug, Clone, Default)]
 pub struct GlideProfileSample {

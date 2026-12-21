@@ -32,3 +32,10 @@ Status: implemented
   - 评测自证：S4 开发集上 `4.0`（`exe 6a479c1b77a3`）与 `10.0`（`exe abd82cf876bb`）经 `compare_s4_runs.py` 校验后配对，内置与 ONNX 两路均为 `204 → 206/217`、`+2/-0`（`d26_0167 做的`、`d26_0175 对方`），样本 ID 一致无重复；同权重/同程序比较被明确拒绝（exit 1）。自证在验证过程中就抓到一次真实错标（target 内残留 4.0 二进制被当 10.0 运行，输出首行 `shape_dir_scale=4.0` 暴露）。
   - `cargo test --locked --offline -p msime-engine --lib glide` 241 通过 / 0 失败；改动文件全部通过 iOS 17 simulator SDK 解析检查；`xcodegen generate` 仅新增两条源引用。
 - **待验证 / 边界**：模拟器 XCTest（`RenderPhaseTimelineTests`、`GlideDiagnosticStrokeIdsTests` 与既有键盘回归）与下一轮真机录制仍待执行；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号；P0-3（`GlideProfileSample` 逐笔耗时分解）随后续提交单独交付。
+
+## Alternatives considered
+
+- **给 `RenderPhaseRecord` 加代次字段而不是令牌筛选**：需改所有构造点与既有测试的相等断言；令牌只加一个静态筛选函数，`takePendingRecord()` 旧接口原样保留，改动面更小，已采用。
+- **在 `GlideStartTouchRecorder` 内自建笔号而性能侧沿用原计数器**：两表仍无法按笔配对，等于只加字段不解问题，否决。
+- **把拒绝原因写进触摸行 `out` 字段**：`out` 描述手势结局（glide/tap/cancelled），引擎层拒绝发生在抬手之后，写进触摸行会把两套语义混在一列；改在性能行新增 `reject_reason`，两侧各留各的语义。
+- **在 `onnx-rerank` 里手写哈希而避开新增 `sha2`/`hex` 依赖**：自造摘要无法与既有审计记录（SHA-256）对齐，复用工作区已有 `sha2` + `hex = "0.4"`（缓存内离线可解，Cargo.lock 仅 +2 行）。

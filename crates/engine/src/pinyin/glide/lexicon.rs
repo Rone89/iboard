@@ -57,6 +57,11 @@ const LOC_MSE_SCALE: f32 = 4.2;
 const LOC_PEAK_SCALE: f32 = 2.1;
 /// 切向夹角误差对多拐角切弯真词与少拐角近邻假词具有尺度/偏移无关的强区分度，取 `10.0`（位于 `8.0–12.0` 稳定平台中央）。
 const SHAPE_DIR_SCALE: f32 = 10.0;
+
+/// 本构建实际编入的方向权重；离线评测程序读取它写进自证（attestation）行，防止“标签 4.0、二进制 10.0”的错标归档。
+pub fn compiled_shape_dir_scale() -> f32 {
+    SHAPE_DIR_SCALE
+}
 const SHAPE_ARC_RATIO_SCALE: f32 = 5.0;
 pub(super) const SHAPE_BASE_BIAS: f32 = 2.15;
 pub(super) const SHAPE_ROUNDED_BIAS: f32 = 0.25;

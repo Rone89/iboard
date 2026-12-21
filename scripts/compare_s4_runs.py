@@ -59,6 +59,54 @@ def load_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def split_attestation(rows: list[dict], label: str) -> tuple[dict | None, list[dict]]:
+    atts = [r for r in rows if r.get("kind") == "attestation"]
+    results = [r for r in rows if r.get("kind") != "attestation"]
+    if len(atts) > 1:
+        raise SystemExit(f"{label}: attestation 行多于 1 条（{len(atts)}）")
+    return (atts[0] if atts else None), results
+
+
+def check_duplicate_ids(rows: list[dict], label: str) -> None:
+    ids = [r["id"] for r in rows]
+    dupes = sorted({i for i in ids if ids.count(i) > 1})
+    if dupes:
+        raise SystemExit(f"{label}: 存在重复样本 id（{dupes[:5]}），无法配对比较")
+
+
+def check_attestations(base_att: dict | None, cand_att: dict | None, trust_unattested: bool, allow_same_weights: bool) -> None:
+    if base_att is None or cand_att is None:
+        msg = "缺 attestation 行，无法证明两侧程序版本与权重"
+        if trust_unattested:
+            print(f"[warn] {msg}（--trust-unattested 已跳过）")
+            return
+        raise SystemExit(f"{msg}；如确需比较未带自证的旧归档，加 --trust-unattested")
+    for side, att in (("baseline", base_att), ("candidate", cand_att)):
+        for key in ("program", "shape_dir_scale", "exe_sha256", "rerank_enabled", "dataset_sha256"):
+            if key not in att:
+                raise SystemExit(f"{side} attestation 缺少 {key} 字段")
+    if base_att["exe_sha256"] == cand_att["exe_sha256"]:
+        raise SystemExit(
+            f"两次运行的程序完全相同（exe_sha256 相同），不是两个版本的对照；"
+            f"请用不同权重的程序重跑并为不同版本固定独立输出路径"
+        )
+    if base_att["shape_dir_scale"] == cand_att["shape_dir_scale"] and not allow_same_weights:
+        raise SystemExit(
+            f"两侧权重相同（shape_dir_scale={cand_att['shape_dir_scale']}）：如确需比较同权重两次运行，"
+            f"加 --allow-same-weights；否则请检查是否拿错了程序"
+        )
+    if base_att["dataset_sha256"] != cand_att["dataset_sha256"]:
+        print(
+            f"[warn] 两侧数据集摘要不同：{base_att['dataset_sha256'][:12]} vs {cand_att['dataset_sha256'][:12]}"
+        )
+    print(
+        f"[attested] baseline {base_att['program']} scale={base_att['shape_dir_scale']} "
+        f"rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
+        f"| candidate {cand_att['program']} scale={cand_att['shape_dir_scale']} "
+        f"rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]}"
+    )
+
+
 def summarize_slice(name: str, pairs: list[tuple[dict, dict]]) -> None:
     n = len(pairs)
     b1 = sum(1 for b, _ in pairs if b["top1"])
@@ -84,11 +132,23 @@ def summarize_slice(name: str, pairs: list[tuple[dict, dict]]) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("用法: compare_s4_runs.py <baseline.jsonl> <candidate.jsonl>", file=sys.stderr)
+    args = sys.argv[1:]
+    trust_unattested = "--trust-unattested" in args
+    allow_same_weights = "--allow-same-weights" in args
+    positional = [a for a in args if not a.startswith("--")]
+    if len(positional) != 2:
+        print(
+            "用法: compare_s4_runs.py <baseline.jsonl> <candidate.jsonl> [--allow-same-weights] [--trust-unattested]",
+            file=sys.stderr,
+        )
         return 2
-    base = {r["id"]: r for r in load_jsonl(Path(sys.argv[1]))}
-    cand = {r["id"]: r for r in load_jsonl(Path(sys.argv[2]))}
+    base_att, base_rows = split_attestation(load_jsonl(Path(positional[0])), "baseline")
+    cand_att, cand_rows = split_attestation(load_jsonl(Path(positional[1])), "candidate")
+    check_duplicate_ids(base_rows, "baseline")
+    check_duplicate_ids(cand_rows, "candidate")
+    check_attestations(base_att, cand_att, trust_unattested, allow_same_weights)
+    base = {r["id"]: r for r in base_rows}
+    cand = {r["id"]: r for r in cand_rows}
     assert set(base.keys()) == set(cand.keys()), "两份结果的样例 ID 集合不一致"
     pairs = [(base[k], cand[k]) for k in sorted(base.keys())]
     summarize_slice("ALL", pairs)

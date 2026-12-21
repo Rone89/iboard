@@ -6,16 +6,82 @@
 //!    经 `rank_by_dictionary_with_options` 后的读音排名与配对得失（`alpha = 0` 作为对照组）。
 //!
 //! 用法：
-//! `cargo run --release -p msime-engine --example glide26_p2_baseline -- target/p2-eval-resources docs/measurements/2026-12-17-ios-glide/s4-dataset-v1/dev_26key.jsonl`
+//! `cargo run --release -p msime-engine --example glide26_p2_baseline -- target/p2-eval-resources docs/measurements/2026-12-17-ios-glide/s4-dataset-v1/dev_26key.jsonl [alphas] [out-per-sample.jsonl]`
+//!
+//! 第 4 个参数给逐样本 JSONL（首行为 attestation，含实际编入的 `SHAPE_DIR_SCALE`、可执行文件与资源摘要、
+//! 数据集摘要与样本 ID 去重结果），给不同版本固定独立输出路径，供 `scripts/compare_s4_runs.py` 校验后配对。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use msime_engine::host::{prepare_options, Command, Session};
 use msime_engine::{GlideKeyboard, GlidePoint, GlidePosture};
 use serde::Deserialize;
+
+/// 评测程序自证：实际编入的权重、构建提交、可执行文件与资源摘要，杜绝“标签 4.0、二进制 10.0”错标归档。
+mod attest {
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    pub fn file_sha256(path: &Path) -> Option<String> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    pub fn exe_sha256() -> Option<String> {
+        std::env::current_exe().ok().and_then(|p| file_sha256(&p))
+    }
+
+    /// 首行 attestation JSON；`extra` 携带本程序特有的资源/模型摘要。
+    pub fn line(program: &str, rerank_enabled: bool, dataset_path: &Path, extra: &[(String, String)]) -> serde_json::Value {
+        let mut resources = serde_json::Map::new();
+        for (k, v) in extra {
+            resources.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        serde_json::json!({
+            "kind": "attestation",
+            "program": program,
+            "shape_dir_scale": msime_engine::compiled_shape_dir_scale(),
+            "build_commit": option_env!("IBOARD_BUILD_COMMIT").unwrap_or("unknown"),
+            "package_version": env!("CARGO_PKG_VERSION"),
+            "rerank_enabled": rerank_enabled,
+            "exe_sha256": exe_sha256(),
+            "resources": resources,
+            "dataset_path": dataset_path.display().to_string(),
+            "dataset_sha256": file_sha256(dataset_path),
+        })
+    }
+}
+
+/// 预扫数据集：返回样本 ID 列表；出现重复 ID 时明确报错退出。
+fn scan_dataset_ids(dataset_path: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for line in BufReader::new(File::open(dataset_path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item: serde_json::Value = serde_json::from_str(&line)?;
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("样本缺少 id 字段: {line}"))?
+            .to_owned();
+        if !seen.insert(id.clone()) {
+            return Err(format!("数据集存在重复样本 id: {id}（{dataset_path:?}）").into());
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
 
 #[derive(Debug, Deserialize)]
 struct ProfileSpec {
@@ -40,6 +106,14 @@ struct DatasetEntry {
     strokes: Vec<String>,
     expected: String,
     profile: ProfileSpec,
+    #[serde(default)]
+    split: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    source_group: String,
+    #[serde(default)]
+    writer_id: String,
 }
 
 fn qwerty_keyboard() -> GlideKeyboard {
@@ -163,6 +237,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let resources_dir = &args[1];
     let dataset_path = &args[2];
+    // 可选：`alphas` 逗号列表、逐样本 JSONL 输出路径（不同版本固定独立输出路径）。
+    let per_sample_out = args.get(4).map(std::path::PathBuf::from);
+    // 预扫样本 ID：重复即明确报错，保证配对比较两侧样本一一对应。
+    let dataset_ids = scan_dataset_ids(Path::new(dataset_path))?;
+    let mut sample_writer = match &per_sample_out {
+        Some(path) => {
+            let file = File::create(path)?;
+            Some(BufWriter::new(file))
+        }
+        None => None,
+    };
     let state_dir = std::env::temp_dir().join(format!("msime-p2-baseline-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state_dir);
     std::fs::create_dir_all(&state_dir)?;
@@ -191,6 +276,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provenance = session.glide_runtime_provenance();
     println!("provenance: {provenance}");
     println!("dataset: {dataset_path}");
+
+    // 自证：实际编入权重、构建提交、可执行文件与关键资源摘要、样本 ID 数。
+    let rerank_enabled = provenance.contains("external_scorer=true");
+    let resources_dir_path = std::path::Path::new(resources_dir);
+    let mut resource_digests: Vec<(String, String)> = Vec::new();
+    for name in ["msime-glide.bin", "msime-pinyin.db"] {
+        let p = resources_dir_path.join(name);
+        if p.exists() {
+            resource_digests.push((
+                name.to_owned(),
+                attest::file_sha256(&p).unwrap_or_else(|| "unavailable".to_owned()),
+            ));
+        }
+    }
+    let mut attestation = attest::line("glide26_p2_baseline", rerank_enabled, Path::new(dataset_path), &resource_digests);
+    attestation["dataset_rows"] = serde_json::json!(dataset_ids.len());
+    attestation["dataset_unique_ids"] = serde_json::json!(dataset_ids.len());
+    let attestation_line = serde_json::to_string(&attestation)?;
+    println!("attestation: {attestation_line}");
+    if let Some(writer) = sample_writer.as_mut() {
+        writeln!(writer, "{attestation_line}")?;
+    }
 
     let alphas: Vec<f32> = if let Some(raw) = args.get(3) {
         raw.split(',')
@@ -395,7 +502,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 item.profile.kind
             );
         }
+        // 逐样本行与 s4_blind_eval 的 ResultEntry 同构，供 compare_s4_runs.py 直接配对校验。
+        if let (Some(writer), Some(latency)) = (sample_writer.as_mut(), lats.last()) {
+            let row = serde_json::json!({
+                "id": item.id,
+                "split": item.split,
+                "mode": if item.mode.is_empty() { "26key" } else { item.mode.as_str() },
+                "category": item.category,
+                "source_group": item.source_group,
+                "writer_id": item.writer_id,
+                "expected": item.expected,
+                "rank": rank,
+                "top1": rank == Some(1),
+                "top3": rank.is_some_and(|r| r <= 3),
+                "top10": rank.is_some_and(|r| r <= 10),
+                "handled": handled,
+                "preedit": snap.preedit,
+                "top5": snap.candidates.iter().take(5).cloned().collect::<Vec<_>>(),
+                "latency_ms": *latency,
+                "first_failure_stage": stage,
+            });
+            writeln!(writer, "{row}")?;
+        }
         *stages.entry(stage).or_insert(0) += 1;
+    }
+    if let Some(writer) = sample_writer.as_mut() {
+        writer.flush()?;
     }
 
     lats.sort_by(f64::total_cmp);

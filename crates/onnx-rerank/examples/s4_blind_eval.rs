@@ -321,6 +321,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_path = Path::new(&args[3]);
     let out_path = Path::new(&args[4]);
 
+    // 预扫样本 ID：重复即明确报错，保证与另一侧评测程序配对时样本一一对应。
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for line in BufReader::new(File::open(dataset_path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item: serde_json::Value = serde_json::from_str(&line)?;
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("样本缺少 id 字段: {line}"))?
+            .to_owned();
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("数据集存在重复样本 id: {id}（{dataset_path:?}）").into());
+        }
+    }
+
     let read = |name: &str| std::fs::read_to_string(model_path.join(name));
     let raw_scorer = OnnxScorer::load_file(
         &model_path.join("lm_step.ort"),
@@ -368,8 +386,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== S4 盲测评测: mode={} dataset={} ===", args[0], dataset_path.display());
     println!("[provenance] {}", session.glide_runtime_provenance());
 
+    // 自证：实际编入权重、构建提交、可执行文件/资源/模型摘要；写入结果文件首行，杜绝“标签 4.0、二进制 10.0”错标归档。
+    let attest = {
+        use sha2::{Digest, Sha256};
+        fn file_sha256(path: &Path) -> Option<String> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            Some(hex::encode(hasher.finalize()))
+        }
+        let mut resource_digests = serde_json::Map::new();
+        for name in ["msime-glide.bin", "msime-pinyin.db"] {
+            let path = resources.join(name);
+            if path.exists() {
+                resource_digests.insert(
+                    name.to_owned(),
+                    serde_json::Value::String(file_sha256(&path).unwrap_or_else(|| "unavailable".to_owned())),
+                );
+            }
+        }
+        for name in ["lm_step.ort", "model.json", "vocab.json"] {
+            let path = model_path.join(name);
+            if path.exists() {
+                resource_digests.insert(
+                    format!("model/{name}"),
+                    serde_json::Value::String(file_sha256(&path).unwrap_or_else(|| "unavailable".to_owned())),
+                );
+            }
+        }
+        let exe_sha = std::env::current_exe().ok().and_then(|p| file_sha256(&p));
+        let value = serde_json::json!({
+            "kind": "attestation",
+            "program": "s4_blind_eval",
+            "mode": if nine_key { "ninekey" } else { "26key" },
+            "shape_dir_scale": msime_engine::compiled_shape_dir_scale(),
+            "build_commit": option_env!("IBOARD_BUILD_COMMIT").unwrap_or("unknown"),
+            "package_version": env!("CARGO_PKG_VERSION"),
+            "rerank_enabled": true,
+            "exe_sha256": exe_sha,
+            "resources": resource_digests,
+            "dataset_path": dataset_path.display().to_string(),
+            "dataset_sha256": file_sha256(dataset_path),
+            "dataset_rows": seen_ids.len(),
+            "dataset_unique_ids": seen_ids.len(),
+        });
+        value
+    };
+    let attestation_line = serde_json::to_string(&attest)?;
+    println!("attestation: {attestation_line}");
+
     let reader = BufReader::new(File::open(dataset_path)?);
     let mut out_writer = BufWriter::new(File::create(out_path)?);
+    out_writer.write_all(attestation_line.as_bytes())?;
+    out_writer.write_all(b"\n")?;
     let mut results = Vec::new();
 
     for line in reader.lines() {
