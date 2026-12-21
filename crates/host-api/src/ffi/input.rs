@@ -999,6 +999,30 @@ pub unsafe extern "C" fn msime_client_glide(
 ///
 /// # Safety
 /// 当 `out_xy_pairs_52` 非空时，调用方必须保证其指向至少 52 个连续可写的 `f32` 元素。
+/// 打开/关闭滑行逐笔阶段计时（引擎内 `GlideProfileSample`，thread_local 累计）。
+/// 诊断开关：关闭时埋点全部走一次原子读，不分配、不写集合，开销近似为零。
+#[no_mangle]
+pub unsafe extern "C" fn msime_client_set_glide_profile(handle: u64, enabled: bool) -> *mut c_char {
+    response(|| {
+        with_session(handle, |_session| {
+            msime_engine::set_glide_profile_enabled(enabled);
+            Ok(serde_json::json!({ "ok": true, "value": enabled }))
+        })
+    })
+}
+
+/// 取走并清零当前输入线程累计的滑行阶段耗时（matcher/beam/词典/组词/重排/后处理）。
+/// 必须在调用滑行的同一线程读取，同一笔清空和读取一一对应；关闭计时后返回全零样本。
+#[no_mangle]
+pub unsafe extern "C" fn msime_client_take_glide_profile(handle: u64) -> *mut c_char {
+    response(|| {
+        with_session(handle, |_session| {
+            let sample = msime_engine::take_glide_profile();
+            Ok(serde_json::json!({ "ok": true, "value": sample }))
+        })
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn msime_client_glide_calibration_offsets(
     handle: u64,

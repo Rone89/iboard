@@ -2474,3 +2474,42 @@ fn shape_direction_weight_favors_corner_cut_target_over_shortcut_rival() {
         "36% 切角 zuode ({zuode_c:.2}) 应领先 zijide ({zijide_c:.2}) 超过 2.1（抵消三音节奖励与词频差）"
     );
 }
+
+#[test]
+fn glide_profile_sample_accumulates_only_when_enabled_and_resets_on_take() {
+    // 关闭时埋点必须是无操作：累计不出数、take 返回零样本。
+    super::set_glide_profile_enabled(false);
+    super::reset_glide_profile();
+    super::with_glide_profile_mut(|p| {
+        p.matcher_ms += 1.0;
+        p.lex_regular_evals += 9;
+    });
+    let off = super::take_glide_profile();
+    assert_eq!(off.matcher_ms, 0.0, "关闭计时时不得累计");
+    assert_eq!(off.lex_regular_evals, 0);
+
+    // 开启后逐笔累计，take 取走并清零；同一输入线程下一笔从零开始。
+    super::set_glide_profile_enabled(true);
+    super::reset_glide_profile();
+    super::with_glide_profile_mut(|p| {
+        p.matcher_ms += 2.5;
+        p.beam_ms += 0.75;
+        p.lex_regular_evals += 3;
+        p.lex_buckets = 12;
+        p.beam_hit_hard = true;
+        p.lex_regular_timed_out = true;
+    });
+    let sample = super::take_glide_profile();
+    assert_eq!(sample.matcher_ms, 2.5);
+    assert_eq!(sample.beam_ms, 0.75);
+    assert_eq!(sample.lex_regular_evals, 3);
+    assert_eq!(sample.lex_buckets, 12);
+    assert!(sample.beam_hit_hard);
+    assert!(sample.lex_regular_timed_out);
+    let cleared = super::take_glide_profile();
+    assert_eq!(cleared.matcher_ms, 0.0);
+    assert_eq!(cleared.lex_regular_evals, 0);
+    assert_eq!(cleared.lex_buckets, 0);
+    assert!(!cleared.beam_hit_hard);
+    super::set_glide_profile_enabled(false);
+}

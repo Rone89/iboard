@@ -24,6 +24,10 @@ private func msimeClientTouchCharacterRaw(
 ) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_glide")
 private func msimeClientGlideRaw(_ session: UInt64, _ request: UnsafePointer<MSIMEByte>?, _ length: UInt) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("msime_client_set_glide_profile")
+private func msimeClientSetGlideProfileRaw(_ session: UInt64, _ enabled: Bool) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("msime_client_take_glide_profile")
+private func msimeClientTakeGlideProfileRaw(_ session: UInt64) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("msime_client_glide_calibration_offsets")
 private func msimeClientGlideCalibrationOffsetsRaw(_ session: UInt64, _ landscape: Bool, _ outXY52: UnsafeMutablePointer<Float>?) -> Bool
 @_silgen_name("msime_client_punctuation")
@@ -251,6 +255,15 @@ private func msimeClientTouchCharacter(
 
 private func msimeClientGlide(_ session: UInt64, _ request: UnsafePointer<MSIMEByte>?, _ length: UInt) -> UnsafeMutablePointer<CChar>? {
   MSIMEInputThread.shared.sync { msimeClientGlideRaw(session, request, length) }
+}
+
+private func msimeClientSetGlideProfile(_ session: UInt64, _ enabled: Bool) {
+  MSIMEInputThread.shared.sync { msimeClientSetGlideProfileRaw(session, enabled) }
+}
+
+/// 取走引擎滑行逐笔阶段耗时；必须在执行滑行的同一线程（`MSIMEInputThread`）调用。
+private func msimeClientTakeGlideProfile(_ session: UInt64) -> UnsafeMutablePointer<CChar>? {
+  MSIMEInputThread.shared.sync { msimeClientTakeGlideProfileRaw(session) }
 }
 
 private func msimeClientPunctuation(_ session: UInt64, _ value: MSIMEByte) -> UnsafeMutablePointer<CChar>? {
@@ -686,6 +699,67 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let engineStartedAt: CFTimeInterval
     let engineFinishedAt: CFTimeInterval
     let phases: GlideEnginePhaseTiming?
+    /// 引擎内逐笔阶段耗时（matcher/beam/词典/组词/重排/后处理）；诊断开关关闭或解析失败时为 nil。
+    let stageProfile: GlideStageProfile?
+
+    init(
+      enqueuedAt: CFTimeInterval,
+      engineStartedAt: CFTimeInterval,
+      engineFinishedAt: CFTimeInterval,
+      phases: GlideEnginePhaseTiming?,
+      stageProfile: GlideStageProfile? = nil
+    ) {
+      self.enqueuedAt = enqueuedAt
+      self.engineStartedAt = engineStartedAt
+      self.engineFinishedAt = engineFinishedAt
+      self.phases = phases
+      self.stageProfile = stageProfile
+    }
+  }
+
+  /// 引擎 `GlideProfileSample` 的 Swift 投影：同一输入线程在滑行调用内逐笔累计的阶段耗时与词典规模。
+  struct GlideStageProfile: Equatable {
+    let matcherMs: Double
+    let beamMs: Double
+    let beamHitHurry: Bool
+    let beamHitHard: Bool
+    let lexRegularMs: Double
+    let lexBuckets: Int
+    let lexRegularEvals: Int
+    let lexRegularTimedOut: Bool
+    let lexLongMs: Double
+    let lexLongEvals: Int
+    let lexLongOverlapEvals: Int
+    let lexLongTimedOut: Bool
+    let compositionalMs: Double
+    let sqliteOrFallbackMs: Double
+    let dictRankMs: Double
+    let rerankMs: Double
+    let postDecodeMs: Double
+
+    init?(json: [String: Any]) {
+      guard let value = json["value"] as? [String: Any] else { return nil }
+      func ms(_ key: String) -> Double { (value[key] as? Double) ?? 0 }
+      func count(_ key: String) -> Int { (value[key] as? Int) ?? 0 }
+      func flag(_ key: String) -> Bool { (value[key] as? Bool) ?? false }
+      matcherMs = ms("matcher_ms")
+      beamMs = ms("beam_ms")
+      beamHitHurry = flag("beam_hit_hurry")
+      beamHitHard = flag("beam_hit_hard")
+      lexRegularMs = ms("lex_regular_ms")
+      lexBuckets = count("lex_buckets")
+      lexRegularEvals = count("lex_regular_evals")
+      lexRegularTimedOut = flag("lex_regular_timed_out")
+      lexLongMs = ms("lex_long_ms")
+      lexLongEvals = count("lex_long_evals")
+      lexLongOverlapEvals = count("lex_long_overlap_evals")
+      lexLongTimedOut = flag("lex_long_timed_out")
+      compositionalMs = ms("compositional_ms")
+      sqliteOrFallbackMs = ms("sqlite_or_fallback_ms")
+      dictRankMs = ms("dict_rank_ms")
+      rerankMs = ms("rerank_ms")
+      postDecodeMs = ms("post_decode_ms")
+    }
   }
 
   private final class PendingCharacter {
@@ -1706,6 +1780,7 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
         ? capturedHandle
         : (resumeEpoch.map { resumeState.liveHandle(for: $0) } ?? 0)
       let snapshot: MetasequoiaInputSnapshot
+      var stageProfile: MetasequoiaInputSessionBridge.GlideStageProfile?
       if sessionHandle == 0 {
         snapshot = MetasequoiaInputSnapshot(diagnosticText: "输入运行时尚未准备完成。")
       } else {
@@ -1718,6 +1793,11 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           else { throw InputBridgeFailure.invalidResponse }
           engineDiagnostics?.markDecodeFinished()
           snapshot = try Self.snapshot(value)
+          // 逐笔阶段耗时在同一输入线程取走并清零，保证与本次滑行一一对应；诊断开关关闭时为 nil。
+          if GlidePerformanceTimelineRecorder.shared.isEnabled,
+             let profileValue = try? Self.decode(msimeClientTakeGlideProfile(sessionHandle)) as? [String: Any] {
+            stageProfile = MetasequoiaInputSessionBridge.GlideStageProfile(json: profileValue)
+          }
         } catch {
           snapshot = MetasequoiaInputSnapshot(diagnosticText: error.localizedDescription)
         }
@@ -1728,7 +1808,8 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
         enqueuedAt: enqueuedAt,
         engineStartedAt: engineStartedAt,
         engineFinishedAt: engineFinishedAt,
-        phases: engineDiagnostics?.timing(engineStartedAt: engineStartedAt)
+        phases: engineDiagnostics?.timing(engineStartedAt: engineStartedAt),
+        stageProfile: stageProfile
       )
       pendingCharactersLock.lock()
       pending.glideTiming = timing
@@ -1745,6 +1826,13 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   func handleCandidateKey(_ character: String) -> MetasequoiaInputSnapshot {
     guard let index = Int(character), (1...9).contains(index) else { return diagnostic("候选编号无效") }
     return selectCandidate(at: UInt(index - 1))
+  }
+
+  /// 打开/关闭引擎滑行逐笔阶段计时（matcher/beam/词典/组词/重排），诊断开关。
+  /// 开启后每次异步滑行都会在同一输入线程逐笔取走 `GlideProfileSample`，随性能时间线落盘。
+  func setGlideProfileSampleEnabled(_ enabled: Bool) {
+    guard handle != 0 else { return }
+    _ = try? Self.decode(msimeClientSetGlideProfile(handle, enabled))
   }
 
   func handlePunctuation(_ character: String) -> MetasequoiaInputSnapshot {

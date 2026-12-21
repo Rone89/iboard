@@ -811,6 +811,10 @@ extension KeyboardViewController {
     // 本笔开始前的渲染调用令牌：交付期间发生的 render() 令牌必然更大，
     // 跳过渲染的笔（handled=false）因此不消费上一笔或普通打字残留的子阶段。
     let glideRenderTokenMark = RenderPhaseTimeline.callToken
+    // 同一单调时钟（CACurrentMediaTime）的分段：按下 → 首次起滑反馈 → 抬手处理 → 请求就绪。
+    let downToFeedbackMs = glideGesture.firstFeedbackAt.map { max(0, ($0 - glideGesture.downProcessedAt) * 1_000) }
+    let feedbackToLiftMs = glideGesture.firstFeedbackAt.map { max(0, (glideGesture.liftProcessedAt - $0) * 1_000) }
+    var requestReadyAt: CFTimeInterval = 0
     var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
     let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, String?) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt, rejectReason in
       guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
@@ -841,7 +845,12 @@ extension KeyboardViewController {
         rejectReason: rejectReason,
         build: GlideDiagnosticMeta.build,
         scheme: diagScheme,
-        curve: diagCurve
+        curve: diagCurve,
+        downToFeedbackMs: downToFeedbackMs,
+        feedbackToLiftMs: feedbackToLiftMs,
+        liftToRequestMs: requestReadyAt > 0 && glideGesture.liftProcessedAt > 0
+          ? max(0, (requestReadyAt - glideGesture.liftProcessedAt) * 1_000) : nil,
+        engineStages: asyncTiming?.stageProfile
       )
       CATransaction.begin()
       CATransaction.setCompletionBlock {
@@ -874,7 +883,11 @@ extension KeyboardViewController {
             rejectReason: entry.rejectReason,
             build: entry.build,
             scheme: entry.scheme,
-            curve: entry.curve
+            curve: entry.curve,
+            downToFeedbackMs: entry.downToFeedbackMs,
+            feedbackToLiftMs: entry.feedbackToLiftMs,
+            liftToRequestMs: entry.liftToRequestMs,
+            engineStages: entry.engineStages
           ),
           isSensitiveContext: perfSensitive
         )
@@ -904,6 +917,7 @@ extension KeyboardViewController {
       stopGlideLivePreview()
       return
     }
+    requestReadyAt = CACurrentMediaTime()
     let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot, NineKeyGlideTraceRecorder.StageTiming?) -> Void = { [weak self] snapshot, stageTiming in
       guard let self else { return }
       if self.inputScheme == .nineKey {

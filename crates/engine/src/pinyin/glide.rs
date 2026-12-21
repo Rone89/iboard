@@ -34,7 +34,7 @@ pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
 pub use lexicon::{compiled_shape_dir_scale, GlideLexiconEntry, GlideMatcher};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GlideProfileSample {
     pub matcher_ms: f64,
     pub beam_ms: f64,

@@ -1,4 +1,4 @@
-# Agent Note: 真机滑行可追溯性 P0（渲染串笔修复、共享匿名笔号与评测程序自证）
+# Agent Note: 真机滑行可追溯性 P0（渲染串笔修复、共享匿名笔号、评测程序自证与逐笔耗时分解）
 
 Status: implemented
 
@@ -8,7 +8,8 @@ Status: implemented
 
 1. **渲染耗时串笔**：性能 ID 23 / 61 两笔 `handled=false` 的滑行跳过了 `render()`，但 `fallbackGlideToSession` 的记录闭包无条件 `RenderPhaseTimeline.takePendingRecord()`，把上一笔（或普通打字）`render()` 留在共享槽里的子阶段（候选栏 4.59 / 8.94 ms）错记到未处理笔上；`render_ms` 为 0 而子阶段非 0 即其症状。
 2. **两份日志没有共享笔号**：`glide-start-touches.jsonl` 与 `glide-performance-timeline.jsonl` 各自计数，分析只能靠"性能记录向前 100 ms 内有且仅有一条触摸"的时间就近匹配，且该匹配依赖本批时间分布；缺构建号、输入方案、起滑曲线、实际引擎路径与拒绝原因。
-3. **评测程序无版本自证**：S5 ONNX 对照曾把 4.0 二进制的输出误标为 10.0 归档（[复核记录](../../../gboard仓/S5_ONNX_AUDIT_2026-12-22.json) 以 S4 开发集首选数校对才纠正，4.0=597 vs 10.0=602/626）；两个评测程序（`glide26_p2_baseline`、`s4_blind_eval`）既不输出实际编入的 `SHAPE_DIR_SCALE`，也不校验数据集样本 ID 重复，`compare_s4_runs.py` 无法发现"同权重自比"或错标程序。
+3. **抬手后耗时无法定位瓶颈**：首轮 75 笔已处理请求中 7 笔渲染返回超过 50 ms 且引擎占其累计耗时 90.2%，但 `engine_phase_ffi_ms` 只有 FFI/解码/快照三段，无法区分匹配、束搜索、词典、组词、重排与序列化各自的成本；两表也没有“按下→首次起滑反馈→真实抬手→请求就绪”的分段。
+4. **评测程序无版本自证**：S5 ONNX 对照曾把 4.0 二进制的输出误标为 10.0 归档（[复核记录](../../../gboard仓/S5_ONNX_AUDIT_2026-12-22.json) 以 S4 开发集首选数校对才纠正，4.0=597 vs 10.0=602/626）；两个评测程序（`glide26_p2_baseline`、`s4_blind_eval`）既不输出实际编入的 `SHAPE_DIR_SCALE`，也不校验数据集样本 ID 重复，`compare_s4_runs.py` 无法发现"同权重自比"或错标程序。
 
 ## Decision
 
@@ -24,14 +25,19 @@ Status: implemented
    - 两个程序预扫数据集，重复样本 ID 直接报错退出；`glide26_p2_baseline` 新增第 4 参数输出与 `ResultEntry` 同构的逐样本 JSONL，供 `compare_s4_runs.py` 直接配对。
    - `compare_s4_runs.py` 校验两侧 attestation：程序哈希相同报错、权重相同报错（`--allow-same-weights` 可豁免）、重复 ID 报错、缺自证行报错（`--trust-unattested` 可豁免旧归档）。
 
+4. **分解耗时**（[engine `GlideProfileSample`](../../../../crates/engine/src/pinyin/glide.rs)、[ffi/input.rs](../../../../crates/host-api/src/ffi/input.rs)、[MetasequoiaInputSessionBridge.swift](../../../../platforms/ios/SharedUI/core/MetasequoiaInputSessionBridge.swift)、[GlideTypingGesture.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/GlideTypingGesture.swift)、[KeyboardViewController+Glide.swift](../../../../platforms/ios/KeyboardExtension/Sources/keyboard/KeyboardViewController+Glide.swift)、[GlidePerformanceTimelineRecorder.swift](../../../../platforms/ios/SharedUI/core/GlidePerformanceTimelineRecorder.swift)）：
+   - 引擎侧复用既有 thread_local `GlideProfileSample`（matcher/beam/词典 regular+long/组词/sqlite 兜底/词典重排/重排/后处理），补 `serde::Serialize` 并新增两个 FFI 导出：`msime_client_set_glide_profile`（诊断开关，关闭时埋点只走一次原子读）与 `msime_client_take_glide_profile`（取走并清零当前输入线程的累计）。
+   - Swift 侧在 `MSIMEInputThread` 同一线程、每次异步滑行解码完成后逐笔 take（与该笔一一对应），解析为 `GlideStageProfile` 随 `GlideExecutionTiming` 交给性能行；性能时间线开关打开时由 `configureDiagnosticLog()` 同步开/关引擎计时。
+   - 同一单调时钟（`CACurrentMediaTime`）分段：`GlideTypingGesture` 在按下处理、首次起滑反馈（`onBegan`，预览/触感启动处）、抬手处理三处打点，`fallbackGlideToSession` 在请求构建完成处打点；性能行新增 `down_to_feedback_ms`、`feedback_to_lift_ms`、`lift_to_request_ms` 与 `engine_stage_*` 九段毫秒/评测数/超时标志，`firstFrameProxyMs` 仍单列为事务回调代理指标。同步路径不经 FFI，`engine_stage_*` 为 nil。
+
 ## Consequences
 
 - **已验证（本机，提交基线 `2c026210b7` + 本轮改动）**：
   - 渲染绑定：`swiftc` 独立编译 `RenderPhaseTimeline.swift` + 15 项断言全过，覆盖"正常渲染 → 预览（不渲染）→ 未处理 → 正常渲染"序列——未处理笔 0 开销、无子阶段、不清残留，前后两笔各取完整子阶段；XCTest 版断言写入 `RenderPhaseTimelineTests`。
   - 笔号贯通：分配器串行/并发唯一且单调、性能记录器与共享分配器同序列（离线 5 项断言全过）；`GlideDiagnosticStrokeIdsTests` 覆盖触摸/性能同号落盘、拒绝原因字段、单侧开关不串笔。
   - 评测自证：S4 开发集上 `4.0`（`exe 6a479c1b77a3`）与 `10.0`（`exe abd82cf876bb`）经 `compare_s4_runs.py` 校验后配对，内置与 ONNX 两路均为 `204 → 206/217`、`+2/-0`（`d26_0167 做的`、`d26_0175 对方`），样本 ID 一致无重复；同权重/同程序比较被明确拒绝（exit 1）。自证在验证过程中就抓到一次真实错标（target 内残留 4.0 二进制被当 10.0 运行，输出首行 `shape_dir_scale=4.0` 暴露）。
-  - `cargo test --locked --offline -p msime-engine --lib glide` 241 通过 / 0 失败；改动文件全部通过 iOS 17 simulator SDK 解析检查；`xcodegen generate` 仅新增两条源引用。
-- **待验证 / 边界**：模拟器 XCTest（`RenderPhaseTimelineTests`、`GlideDiagnosticStrokeIdsTests` 与既有键盘回归）与下一轮真机录制仍待执行；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号；P0-3（`GlideProfileSample` 逐笔耗时分解）随后续提交单独交付。
+  - P0-3：引擎侧 `glide_profile_sample_accumulates_only_when_enabled_and_resets_on_take` 单测（关闭无操作、开启累计、take 清零）通过，`--lib glide` 242 通过 / 0 失败；Swift 侧 `GlideStageProfile` 解析与 `engine_stage_*`/分段落盘字段由 `GlideDiagnosticStrokeIdsTests` 覆盖；改动文件全部通过 iOS 17 simulator SDK 解析检查；`xcodegen generate` 仅新增两条源引用。
+- **待验证 / 边界**：模拟器 XCTest（`RenderPhaseTimelineTests`、`GlideDiagnosticStrokeIdsTests` 与既有键盘回归）与下一轮真机录制仍待执行；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号；同步路径（非异步）不经 FFI，`engine_stage_*` 为 nil——生产键盘默认异步，影响有限；`build_commit` 目前为 `unknown`，需在构建脚本注入 `IBOARD_BUILD_COMMIT` 后才记录提交号。
 
 ## Alternatives considered
 

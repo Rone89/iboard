@@ -1725,6 +1725,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       directory: directory, enabled: GlideStartTouchRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
     GlidePerformanceTimelineRecorder.shared.configure(
       directory: directory, enabled: GlidePerformanceTimelineRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
+    // 性能时间线开着时同步打开引擎逐笔阶段计时（matcher/beam/词典/组词/重排），关闭时一并关闭。
+    session.setGlideProfileSampleEnabled(GlidePerformanceTimelineRecorder.shared.isEnabled)
     glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
     keyGeometryExportDirectory = enabled && directory.hasPrefix("/")

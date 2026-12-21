@@ -1,3 +1,4 @@
+import QuartzCore
 import UIKit
 
 /// 键区上的滑行输入手势（#5347）。挂在 `KeyAreaStackView` 上，看得到键区里每一根手指的整个触摸序列。
@@ -64,6 +65,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   /// 本次按下分配的会话内匿名笔号（与性能时间线共用）。保留到下一次按下才更新，
   /// 让抬手后的异步解码交付仍能和触摸日志按同一笔号配对。
   private(set) var strokeId: UInt64?
+  /// 诊断计时（与性能时间线同一 `CACurrentMediaTime` 时钟）：按下处理时刻、首次起滑反馈时刻、抬手处理时刻。
+  /// 供性能行拆出“按下→首反馈→抬手→请求就绪”分段；未起滑的笔 `firstFeedbackAt` 为 nil。
+  private(set) var downProcessedAt: CFTimeInterval = 0
+  private(set) var firstFeedbackAt: CFTimeInterval?
+  private(set) var liftProcessedAt: CFTimeInterval = 0
   private var frames: [CGRect] = []
   private var semicolon: CGRect?
   private var samples: [GlideTyping.Sample] = []
@@ -159,6 +165,8 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     cumulativePathLength = 0
     samples = [GlideTyping.Sample(x: downLocation.x, y: downLocation.y, milliseconds: 0)]
     strokeId = GlideDiagnosticStrokeIds.shared.allocate()
+    downProcessedAt = CACurrentMediaTime()
+    firstFeedbackAt = nil
     if GlideStartTouchRecorder.shared.isEnabled {
       touchRecord = GlideStartTouchRecorder.Touch(
         curve: startThresholdCurve.rawValue,
@@ -262,6 +270,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         touchRecord?.markBegan(kind: .move)
         state = .began
         unfinished = true
+        firstFeedbackAt = CACurrentMediaTime()
         onBegan()
         onMoved(samples)
       }
@@ -313,6 +322,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
       state = .began
       guard isGliding else { return }
       unfinished = true
+      firstFeedbackAt = CACurrentMediaTime()
       onBegan()
       guard isGliding else { return }
     } else if let view {
@@ -330,6 +340,7 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
     state = .ended
     lastEndedTouchTimestamp = touch.timestamp
     finishTouchRecord("glide", touch: touch, view: view)
+    liftProcessedAt = CACurrentMediaTime()
     onEnded(samples, frames)
   }
 

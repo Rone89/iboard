@@ -151,4 +151,74 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(rows[0]["out"] as? String, "cancelled", "取消笔也要留痕且带笔号")
     XCTAssertEqual(rows[0]["stroke_id"] as? UInt64, strokeId)
   }
+
+  // MARK: - P0-3 逐笔阶段耗时
+
+  private func stageProfileJSON() -> [String: Any] {
+    [
+      "ok": true,
+      "value": [
+        "matcher_ms": 2.5, "beam_ms": 0.75, "beam_hit_hurry": true, "beam_hit_hard": false,
+        "lex_regular_ms": 3.25, "lex_buckets": 12, "lex_regular_evals": 40, "lex_regular_timed_out": true,
+        "lex_long_ms": 1.5, "lex_long_evals": 8, "lex_long_overlap_evals": 4, "lex_long_timed_out": false,
+        "compositional_ms": 0.5, "sqlite_or_fallback_ms": 0.0, "dict_rank_ms": 1.2,
+        "rerank_ms": 0.4, "post_decode_ms": 0.2,
+      ],
+    ]
+  }
+
+  func testStageProfileParsesEngineJSONFields() throws {
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: stageProfileJSON()))
+    XCTAssertEqual(profile.matcherMs, 2.5)
+    XCTAssertEqual(profile.beamMs, 0.75)
+    XCTAssertTrue(profile.beamHitHurry)
+    XCTAssertFalse(profile.beamHitHard)
+    XCTAssertEqual(profile.lexRegularMs, 3.25)
+    XCTAssertEqual(profile.lexBuckets, 12)
+    XCTAssertEqual(profile.lexRegularEvals, 40)
+    XCTAssertTrue(profile.lexRegularTimedOut)
+    XCTAssertEqual(profile.lexLongMs, 1.5)
+    XCTAssertEqual(profile.lexLongEvals, 8)
+    XCTAssertEqual(profile.lexLongOverlapEvals, 4)
+    XCTAssertFalse(profile.lexLongTimedOut)
+    XCTAssertEqual(profile.compositionalMs, 0.5)
+    XCTAssertEqual(profile.sqliteOrFallbackMs, 0.0)
+    XCTAssertEqual(profile.dictRankMs, 1.2)
+    XCTAssertEqual(profile.rerankMs, 0.4)
+    XCTAssertEqual(profile.postDecodeMs, 0.2)
+    XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: ["ok": true]), "缺 value 对象必须返回 nil")
+  }
+
+  /// 性能行按 `engine_stage_*` 落盘逐笔阶段耗时与按下→反馈→抬手→请求分段。
+  func testPerfRowCarriesStageTimingsAndTouchSegments() throws {
+    perfRecorder.configure(directory: state.path, enabled: true)
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: stageProfileJSON()))
+    let strokeId = GlideDiagnosticStrokeIds.shared.allocate()
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: strokeId, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.07, queueWaitMs: 0.05, engineMs: 26.47, mainHopMs: 0.03,
+        renderMs: 6.84, firstFrameProxyMs: 38.91, totalToRenderMs: 34.93,
+        downToFeedbackMs: 66.67, feedbackToLiftMs: 183.3, liftToRequestMs: 1.1,
+        engineStages: profile),
+      isSensitiveContext: false)
+    let rows = try readLines(perfFile)
+    XCTAssertEqual(rows.count, 1)
+    XCTAssertEqual(rows[0]["down_to_feedback_ms"] as? Double, 66.67)
+    XCTAssertEqual(rows[0]["feedback_to_lift_ms"] as? Double, 183.3)
+    XCTAssertEqual(rows[0]["lift_to_request_ms"] as? Double, 1.1)
+    XCTAssertEqual(rows[0]["engine_stage_matcher_ms"] as? Double, 2.5)
+    XCTAssertEqual(rows[0]["engine_stage_beam_ms"] as? Double, 0.75)
+    XCTAssertEqual((rows[0]["engine_stage_beam_hit_hurry"] as? Bool) ?? false, true)
+    XCTAssertEqual(rows[0]["engine_stage_lex_regular_ms"] as? Double, 3.25)
+    XCTAssertEqual(rows[0]["engine_stage_lex_buckets"] as? Int, 12)
+    XCTAssertEqual(rows[0]["engine_stage_lex_regular_evals"] as? Int, 40)
+    XCTAssertEqual((rows[0]["engine_stage_lex_regular_timed_out"] as? Bool) ?? false, true)
+    XCTAssertEqual(rows[0]["engine_stage_lex_long_ms"] as? Double, 1.5)
+    XCTAssertEqual(rows[0]["engine_stage_compositional_ms"] as? Double, 0.5)
+    XCTAssertEqual(rows[0]["engine_stage_dict_rank_ms"] as? Double, 1.2)
+    XCTAssertEqual(rows[0]["engine_stage_rerank_ms"] as? Double, 0.4)
+    XCTAssertEqual(rows[0]["engine_stage_post_decode_ms"] as? Double, 0.2)
+    XCTAssertNil(rows[0]["engine_stage_beam_hit_hard"], "false 标志不落盘，保持行紧凑")
+  }
 }

@@ -42,6 +42,14 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let scheme: String?
     /// 起滑曲线名。
     let curve: String?
+    /// 按下处理到首次起滑反馈（预览/触感启动）的毫秒；未起滑为 nil。
+    let downToFeedbackMs: Double?
+    /// 首次起滑反馈到抬手处理的毫秒；未起滑为 nil。
+    let feedbackToLiftMs: Double?
+    /// 抬手处理到请求构建完成的毫秒（降采样+序列化所在段）。
+    let liftToRequestMs: Double?
+    /// 引擎内逐笔阶段耗时（matcher/beam/词典/组词/重排/后处理）；仅异步路径且诊断开关开启时有值。
+    let engineStages: MetasequoiaInputSessionBridge.GlideStageProfile?
 
     init(
       strokeId: UInt64,
@@ -69,7 +77,11 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       rejectReason: String? = nil,
       build: String? = nil,
       scheme: String? = nil,
-      curve: String? = nil
+      curve: String? = nil,
+      downToFeedbackMs: Double? = nil,
+      feedbackToLiftMs: Double? = nil,
+      liftToRequestMs: Double? = nil,
+      engineStages: MetasequoiaInputSessionBridge.GlideStageProfile? = nil
     ) {
       self.strokeId = strokeId
       self.grid = grid
@@ -97,6 +109,10 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.build = build
       self.scheme = scheme
       self.curve = curve
+      self.downToFeedbackMs = downToFeedbackMs
+      self.feedbackToLiftMs = feedbackToLiftMs
+      self.liftToRequestMs = liftToRequestMs
+      self.engineStages = engineStages
     }
   }
 
@@ -280,6 +296,34 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     if let curve = entry.curve {
       object["curve"] = curve
+    }
+    if let downToFeedback = entry.downToFeedbackMs {
+      object["down_to_feedback_ms"] = Self.rounded2(max(0, downToFeedback))
+    }
+    if let feedbackToLift = entry.feedbackToLiftMs {
+      object["feedback_to_lift_ms"] = Self.rounded2(max(0, feedbackToLift))
+    }
+    if let liftToRequest = entry.liftToRequestMs {
+      object["lift_to_request_ms"] = Self.rounded2(max(0, liftToRequest))
+    }
+    if let stages = entry.engineStages {
+      object["engine_stage_matcher_ms"] = Self.rounded2(max(0, stages.matcherMs))
+      object["engine_stage_beam_ms"] = Self.rounded2(max(0, stages.beamMs))
+      if stages.beamHitHurry { object["engine_stage_beam_hit_hurry"] = true }
+      if stages.beamHitHard { object["engine_stage_beam_hit_hard"] = true }
+      object["engine_stage_lex_regular_ms"] = Self.rounded2(max(0, stages.lexRegularMs))
+      object["engine_stage_lex_buckets"] = stages.lexBuckets
+      object["engine_stage_lex_regular_evals"] = stages.lexRegularEvals
+      if stages.lexRegularTimedOut { object["engine_stage_lex_regular_timed_out"] = true }
+      object["engine_stage_lex_long_ms"] = Self.rounded2(max(0, stages.lexLongMs))
+      object["engine_stage_lex_long_evals"] = stages.lexLongEvals
+      object["engine_stage_lex_long_overlap_evals"] = stages.lexLongOverlapEvals
+      if stages.lexLongTimedOut { object["engine_stage_lex_long_timed_out"] = true }
+      object["engine_stage_compositional_ms"] = Self.rounded2(max(0, stages.compositionalMs))
+      object["engine_stage_sqlite_or_fallback_ms"] = Self.rounded2(max(0, stages.sqliteOrFallbackMs))
+      object["engine_stage_dict_rank_ms"] = Self.rounded2(max(0, stages.dictRankMs))
+      object["engine_stage_rerank_ms"] = Self.rounded2(max(0, stages.rerankMs))
+      object["engine_stage_post_decode_ms"] = Self.rounded2(max(0, stages.postDecodeMs))
     }
     appendJSONLine(object)
   }
