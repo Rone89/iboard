@@ -235,6 +235,7 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       "ts": Self.timestampString(),
       "kind": "glide_timeline",
       "stroke_id": entry.strokeId,
+      "session_id": GlideDiagnosticSessionId.value,
       "grid": entry.grid,
       "delivery_path": entry.deliveryPath,
       "handled": entry.handled,

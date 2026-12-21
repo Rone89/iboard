@@ -68,6 +68,32 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(direct, second + 1, "触摸侧与性能侧取到的是同一个序列")
   }
 
+  /// 两份日志的每一行都带同一进程内随机会话号：笔号跨启动从 1 重新计，配对靠 (session_id, stroke_id)。
+  func testTouchAndPerformanceRowsShareTheProcessSessionId() throws {
+    touchRecorder.configure(directory: state.path, enabled: true)
+    perfRecorder.configure(directory: state.path, enabled: true)
+    var touch = GlideStartTouchRecorder.Touch(
+      curve: "smoothDecay", strokeId: 1, grid: 26, downKey: 6,
+      down: CGPoint(x: 177, y: 68), sinceTap: nil, rapidTyping: false,
+      startedInGap: false, frames: touchFrames(), semicolon: nil)
+    touch.outcome = "glide"
+    touchRecorder.record(touch)
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 1, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 5.0, mainHopMs: 0.1,
+        renderMs: 2.0, firstFrameProxyMs: nil, totalToRenderMs: 7.3),
+      isSensitiveContext: false)
+
+    let touchRows = try readLines(touchFile)
+    let perfRows = try readLines(perfFile)
+    let touchSession = touchRows[0]["session_id"] as? String
+    let perfSession = perfRows[0]["session_id"] as? String
+    XCTAssertEqual(touchSession, perfSession, "两侧必须写同一个进程会话号")
+    XCTAssertEqual(touchSession?.count, 16, "会话号是 16 位十六进制")
+    XCTAssertEqual(touchSession, GlideDiagnosticSessionId.value, "会话号在进程生命周期内稳定")
+  }
+
   /// 同一笔：触摸行与性能行写同一个 `stroke_id`，性能行带环境字段与拒绝原因。
   func testTouchAndPerformanceRowsJoinOnStrokeId() throws {
     touchRecorder.configure(directory: state.path, enabled: true)

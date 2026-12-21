@@ -93,6 +93,7 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
         "build": GlideDiagnosticMeta.build,
       ]
       if let strokeId { result["stroke_id"] = strokeId }
+      result["session_id"] = GlideDiagnosticSessionId.value
       if let sinceTap { result["since_tap"] = Self.number(sinceTap, digits: 2) }
       if let semicolon {
         result["semi"] = [Self.number(semicolon.minX), Self.number(semicolon.minY), Self.number(semicolon.width), Self.number(semicolon.height)]
