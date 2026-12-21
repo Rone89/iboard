@@ -347,7 +347,8 @@ extension KeyboardViewController {
     let keepsGlossRequest = glossResponseEpoch.map {
       $0 == candidateGlossEpoch && candidateGlossRequestedGeneration == snapshot.generation
     } ?? false
-    if !keepsGlossRequest { scheduleCandidateGlosses(panelAlreadyRefreshed: true) }
+    // `snapshot.candidateGlosses` 已与本帧候选对齐，仅作废旧世代请求与旧的附加语言词典缓存。
+    if !keepsGlossRequest { scheduleCandidateGlosses(panelAlreadyRefreshed: true, clearVisibleGlosses: false) }
     RenderPhaseTimeline.current?.begin(.onlineCandidates)
     if onlineCandidatesEnabled {
       onlineCandidates.refresh(allowed: hasFullAccess && hasComposition && !isInLocalMode)
@@ -1209,16 +1210,17 @@ extension KeyboardViewController {
   /// Candidate gloss lookup is session-free disk work. Copy the complete candidate generation on
   /// the keyboard thread, then resolve it off-thread and apply only if the same composition is
   /// still visible. A failed or missing dictionary is intentionally silent.
-  func scheduleCandidateGlosses(panelAlreadyRefreshed: Bool = false) {
-    let hadVisibleGlosses = visibleCandidateGlosses.contains(where: { !$0.isEmpty }) || !candidateTargetGlosses.isEmpty
+  func scheduleCandidateGlosses(panelAlreadyRefreshed: Bool = false, clearVisibleGlosses: Bool = true) {
+    let hadTargetGlosses = !candidateTargetGlosses.isEmpty
+    let hadVisibleGlosses = (clearVisibleGlosses && visibleCandidateGlosses.contains(where: { !$0.isEmpty })) || hadTargetGlosses
     if candidateGlossRequestedGeneration != nil || hadVisibleGlosses {
       candidateGlossEpoch &+= 1
       candidateGlossRequestedGeneration = nil
-      visibleCandidateGlosses = []
+      if clearVisibleGlosses { visibleCandidateGlosses = [] }
       candidateTargetGlosses = [:]
       if hadVisibleGlosses { renderCandidateStrip() }
     }
-    // render 已同步这一代候选；只在清掉可见释义时才补刷面板。
+    // render 已同步这一代候选；只在清掉可见释义或附加语言缓存时才补刷面板。
     if !panelAlreadyRefreshed || hadVisibleGlosses { refreshCandidatePanelAnnotations() }
     candidateGlossTimer?.invalidate()
     candidateGlossTimer = nil
