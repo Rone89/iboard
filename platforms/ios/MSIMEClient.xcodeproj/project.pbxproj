@@ -1284,6 +1284,7 @@
 		E79710D1FE6C484D6E0C2B63 /* VoiceSessionChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0DC4F8D6A0415FE92057C89 /* VoiceSessionChannel.swift */; };
 		E7A616629FA491D6E3C7B980 /* DubeolsikKeyLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B074ACFAB38464164DC139F1 /* DubeolsikKeyLayout.swift */; };
 		E7B90D7921A313C033C52090 /* CommunityUnseenItems.swift in Sources */ = {isa = PBXBuildFile; fileRef = B249F70169DFCEB2B819CCF6 /* CommunityUnseenItems.swift */; };
+		E7CC508ABF6DA20CDD829F46 /* GlideStartSpecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F5077B2CD0A94C6009D36B0 /* GlideStartSpecTests.swift */; };
 		E84C87D05719F5BA554925BC /* IOSSharedPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0504CF247D77C6734DD3AD7 /* IOSSharedPaths.swift */; };
 		E890453D9C5A415D7ABDB2E1 /* ZKS1SoundBank.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6200EC0219C66785E3EBD148 /* ZKS1SoundBank.swift */; };
 		E8DB030EB72D12ECE5E06BB7 /* InputHabitPreferenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27B39F03D4415070F885D938 /* InputHabitPreferenceTests.swift */; };
@@ -1661,6 +1662,7 @@
 		3D764D60307540C5C0D0BB5C /* InputLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputLanguage.swift; sourceTree = "<group>"; };
 		3D8F91A3B4A39D79DF2C843A /* VoiceProviderCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceProviderCatalog.swift; sourceTree = "<group>"; };
 		3DEB5C99AC40F8CE06B47B54 /* EighteenKeyKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EighteenKeyKeyboardTests.swift; sourceTree = "<group>"; };
+		3F5077B2CD0A94C6009D36B0 /* GlideStartSpecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlideStartSpecTests.swift; sourceTree = "<group>"; };
 		3F82A36F9F1E748B88777FA2 /* ReconversionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReconversionPolicy.swift; sourceTree = "<group>"; };
 		40902664791A03428AC92CED /* EnglishTypingAssistTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnglishTypingAssistTests.swift; sourceTree = "<group>"; };
 		40CC09A165A6615AB613AD90 /* KeyboardServiceFallbackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardServiceFallbackTests.swift; sourceTree = "<group>"; };
@@ -2413,6 +2415,15 @@
 			path = App/Services;
 			sourceTree = "<group>";
 		};
+		32951D6F6471B3BAB5BFF0DB /* iboard */ = {
+			isa = PBXGroup;
+			children = (
+				3028E8EB9EC6AFE8F5079BBA /* LICENSE */,
+			);
+			name = iboard;
+			path = ../..;
+			sourceTree = "<group>";
+		};
 		34CBBA590282076F8226ED2F /* account */ = {
 			isa = PBXGroup;
 			children = (
@@ -2754,6 +2765,7 @@
 				358BA9B3079D582A05F39845 /* GlideEngineTests.swift */,
 				E3058D54344487FD32970431 /* GlideLivePreviewAndUndoTests.swift */,
 				53EBAB6C9C9019521FA198AA /* GlideStartReplayTests.swift */,
+				3F5077B2CD0A94C6009D36B0 /* GlideStartSpecTests.swift */,
 				EE76410A7F032110147574C5 /* GlideStartTouchRecorderTests.swift */,
 				1EFA1091F801BE229EF1EC2D /* GlideTypingTests.swift */,
 				C8CEB8B53A49EDD3D2311452 /* HandwritingTests.swift */,
@@ -3272,15 +3284,6 @@
 				67826B857915C6E65F366518 /* TranslationProviderPreference.swift */,
 			);
 			path = candidate;
-			sourceTree = "<group>";
-		};
-		32951D6F6471B3BAB5BFF0DB /* iboard */ = {
-			isa = PBXGroup;
-			children = (
-				3028E8EB9EC6AFE8F5079BBA /* LICENSE */,
-			);
-			name = iboard;
-			path = ../..;
 			sourceTree = "<group>";
 		};
 		C8681C40139ACB776847B056 /* input */ = {
@@ -4065,6 +4068,7 @@
 				58CCFFCFF0CD68ABE16F38B2 /* GlideSpellingRefreshBenchmarkTests.swift in Sources */,
 				5CD863DB6336D2775FC0EAF1 /* GlideStartReplay.swift in Sources */,
 				1E0D292EC9D9EBFB7DC1EAFC /* GlideStartReplayTests.swift in Sources */,
+				E7CC508ABF6DA20CDD829F46 /* GlideStartSpecTests.swift in Sources */,
 				FF65BFCA12A7DAE8C06054E6 /* GlideStartTouchRecorder.swift in Sources */,
 				76F169E6689CAE6642305DFB /* GlideStartTouchRecorderTests.swift in Sources */,
 				7B8D3470C884433C4D457DDD /* GlideTyping.swift in Sources */,
