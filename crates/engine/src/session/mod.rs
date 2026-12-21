@@ -350,6 +350,18 @@ impl Session {
         self.input.glide_calibration_offsets(landscape)
     }
 
+    /// 只读评测辅助：返回全拼滑行有界读音假设 `(读音, 内置几何代价, anchor_dp 分)` 及各 `alpha` 下的读音排序。
+    #[doc(hidden)]
+    pub fn eval_quanpin_anchor_dp_rerank(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        alphas: &[f32],
+    ) -> (Vec<(String, f32, f64)>, Vec<(f32, Vec<(String, f32)>)>) {
+        self.input
+            .eval_quanpin_anchor_dp_rerank(keyboard, points, alphas)
+    }
+
     /// 滑过字母键的一笔：它最可能拼出的拼音字母（全拼、双拼或专用英文）写到光标处，与已有组字之间用 `'` 隔开。
     pub fn glide(&mut self, keyboard: &GlideKeyboard, points: &[GlidePoint]) -> KeyResult {
         self.glide_with_readings_and_scores(keyboard, points, &[], &[])

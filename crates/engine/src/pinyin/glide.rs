@@ -16,6 +16,7 @@ use super::syllables::{
     canonical_lattice_syllable, intact_pinyin_list, is_intact, MAX_SYLLABLE_LENGTH,
 };
 
+pub mod anchor_dp;
 mod binary;
 mod calibration;
 mod compositional;

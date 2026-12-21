@@ -853,6 +853,18 @@ impl Session {
             .map(|(result, restored)| (result_for(result), restored)))
     }
 
+    /// 只读评测辅助：返回全拼滑行有界读音假设与 `anchor_dp` 重排结果（不改动会话状态）。
+    #[doc(hidden)]
+    pub fn eval_quanpin_anchor_dp_rerank(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        alphas: &[f32],
+    ) -> (Vec<(String, f32, f64)>, Vec<(f32, Vec<(String, f32)>)>) {
+        self.inner
+            .eval_quanpin_anchor_dp_rerank(keyboard, points, alphas)
+    }
+
     /// 滑行的一笔，见 [`crate::Session::glide`]。
     pub fn glide(
         &mut self,

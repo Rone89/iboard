@@ -2209,6 +2209,79 @@ impl InputSession {
         Some((reading, words))
     }
 
+    /// 只读评测辅助：用与 `glide` 同源的 `decode_quanpin_merged` 生成有界全拼读音假设，
+    /// 并输出原始假设 `(读音, 几何代价, anchor_dp 分数)` 与按不同 `alpha` 调整 `cost - alpha * anchor_dp`
+    /// 后经 `rank_by_dictionary_with_options` 得到的读音排序；不改变任何组字、上下文或学习状态。
+    pub(crate) fn eval_quanpin_anchor_dp_rerank(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        alphas: &[f32],
+    ) -> (Vec<(String, f32, f64)>, Vec<(f32, Vec<(String, f32)>)>) {
+        let calibrated = self.glide_calibrator.apply(keyboard);
+        let Some(matcher) = GlideMatcher::new(&calibrated, points) else {
+            return (Vec::new(), Vec::new());
+        };
+        let fuzzy = self.engine.fuzzy_pinyin_options();
+        let (extra_context, prefix_syllables) = self.active_glide_context();
+        let has_context =
+            !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
+        let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+        let mut anchor_scorer = crate::pinyin::glide::anchor_dp::AnchorDpScorer::new(
+            &calibrated,
+            points,
+            crate::pinyin::glide::anchor_dp::AnchorDpWeights::default(),
+        );
+        let raw_with_anchor: Vec<(String, f32, f64)> = hypotheses
+            .iter()
+            .map(|h| {
+                let g = anchor_scorer
+                    .as_mut()
+                    .map_or(0.0, |s| s.score_reading(&h.letters));
+                (h.letters.clone(), h.cost, g)
+            })
+            .collect();
+        let mut per_alpha = Vec::with_capacity(alphas.len());
+        for &alpha in alphas {
+            let adjusted: Vec<GlideHypothesis> = raw_with_anchor
+                .iter()
+                .map(|(letters, cost, g)| GlideHypothesis {
+                    letters: letters.clone(),
+                    cost: *cost - alpha * (*g as f32),
+                })
+                .collect();
+            let engine = &self.engine;
+            let calibrator = &self.glide_calibrator;
+            let bonus_fn = |key: &str| {
+                let b = calibrator.word_bonus(key);
+                if has_context {
+                    (b * 0.30).min(0.45)
+                } else {
+                    b
+                }
+            };
+            let opts = GlideRankOptions {
+                prefix_syllables: prefix_syllables.as_deref(),
+                fuzzy,
+                word_bonus: Some(&bonus_fn),
+                source: GlideRankSource::Geometric,
+                lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+                max_splits: 0,
+                collinear_fast_pass_onsets: Some(&|syls| {
+                    matcher.collinear_fast_pass_onset_count(syls)
+                }),
+            };
+            let ranked = rank_by_dictionary_with_options(adjusted, &opts, |keys| {
+                engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+            });
+            per_alpha.push((
+                alpha,
+                ranked.into_iter().map(|h| (h.letters, h.cost)).collect(),
+            ));
+        }
+        (raw_with_anchor, per_alpha)
+    }
+
     #[cfg(test)]
     pub(crate) fn glide_preview_cache_stats(
         &self,
