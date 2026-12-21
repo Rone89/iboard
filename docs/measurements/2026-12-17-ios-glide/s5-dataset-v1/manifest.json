@@ -1,0 +1,60 @@
+{
+  "version": "s5-dataset-v1",
+  "purpose": "SHAPE_DIR_SCALE 等已冻结方案的未调参一次性配对验收；回归仍以 s4-dataset-v1 holdout 为准",
+  "source_db": "target/p2-eval-resources/msime-pinyin.db",
+  "source_db_sha256": "69a09c58978b402399c241a5553ca2beff1b8cb756e3ec635184178ccb1c140d",
+  "zero_leakage": {
+    "vs_s4_dataset_v1": true,
+    "vs_s4_authored_candidates": true,
+    "vs_legacy_fixed_suites": true,
+    "verified": true
+  },
+  "counts": {
+    "dev_26key.jsonl": {
+      "total": 258,
+      "categories": {
+        "daily_common": 92,
+        "low_freq": 47,
+        "person_name": 15,
+        "one_hand_offset": 37,
+        "corner_cut": 42,
+        "context_disambig": 10,
+        "multi_stroke_2_to_6": 15
+      }
+    },
+    "holdout_26key.jsonl": {
+      "total": 626,
+      "categories": {
+        "daily_common": 208,
+        "low_freq": 133,
+        "person_name": 26,
+        "one_hand_offset": 103,
+        "corner_cut": 98,
+        "context_disambig": 28,
+        "multi_stroke_2_to_6": 30
+      }
+    },
+    "dev_ninekey.jsonl": {
+      "total": 185,
+      "categories": {
+        "daily_common": 92,
+        "low_freq": 16,
+        "person_name": 15,
+        "one_hand_offset": 37,
+        "context_disambig": 10,
+        "multi_stroke_2_to_6": 15
+      }
+    },
+    "holdout_ninekey.jsonl": {
+      "total": 427,
+      "categories": {
+        "daily_common": 208,
+        "low_freq": 32,
+        "person_name": 26,
+        "one_hand_offset": 103,
+        "context_disambig": 28,
+        "multi_stroke_2_to_6": 30
+      }
+    }
+  }
+}
