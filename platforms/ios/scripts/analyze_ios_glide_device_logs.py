@@ -375,42 +375,159 @@ ENGINE_STAGE_KEYS = [
 DOWN_SEGMENT_KEYS = ["down_to_feedback_ms", "feedback_to_lift_ms", "lift_to_request_ms"]
 
 
-def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
-    """按共享 `stroke_id` 直接配对两份日志（P0 后的新日志）；旧日志无笔号时如实报缺。
+def _pair_identity(row: dict[str, Any]) -> tuple[str, int] | None:
+    """一行的配对身份 `(session_id, stroke_id)`；缺会话号或缺笔号（旧格式）返回 None。"""
+    stroke = row.get("stroke_id")
+    session = row.get("session_id")
+    if isinstance(stroke, int) and isinstance(session, str) and session:
+        return (session, int(stroke))
+    return None
 
-    只统计匿名计数与分位数，不读任何输入内容。
+
+def stratified_paired_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """主表分层：按布局、引擎路径、起滑曲线、手势是否达到 1 秒分组统计已配对且已处理的请求。
+
+    手势时长取 `down_to_feedback_ms + feedback_to_lift_ms`，两侧齐备才参与 ≥1 s 判定，否则记「未知」。
+    """
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        down = r.get("down_to_feedback_ms")
+        feedback = r.get("feedback_to_lift_ms")
+        if isinstance(down, (int, float)) and isinstance(feedback, (int, float)):
+            gesture = "≥1s" if (float(down) + float(feedback)) >= 1000.0 else "<1s"
+        else:
+            gesture = "未知"
+        key = (
+            int(r.get("grid", 0) or 0),
+            str(r.get("engine_path") or "unknown"),
+            str(r.get("curve") or "unknown"),
+            gesture,
+        )
+        groups[key].append(r)
+    summary: list[dict[str, Any]] = []
+    for key, items in sorted(groups.items(), key=lambda kv: tuple(str(part) for part in kv[0])):
+        metrics = {
+            name: summarize_ms_list(
+                [float(it[name]) for it in items if isinstance(it.get(name), (int, float))]
+            )
+            for name in ("engine_ms", "total_to_render_ms", "first_frame_proxy_ms")
+        }
+        summary.append(
+            {
+                "grid": key[0],
+                "engine_path": key[1],
+                "curve": key[2],
+                "gesture": key[3],
+                "samples": len(items),
+                "metrics": metrics,
+            }
+        )
+    return summary
+
+
+def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
+    """按 `(session_id, stroke_id)` 一对一配对两份日志（本轮之后的新日志）。
+
+    分类计数：已配对且已处理（主表样本）、已配对但被拒绝、点按/取消等非滑行触摸行（不当滑行配对）、
+    仅性能、仅触摸、缺会话号或笔号（旧格式，报歧义不合并）、两侧重复键、配对行构建号或键区不一致。
+    只统计匿名计数与毫秒，不读任何输入内容。
     """
     touch_rows = read_jsonl_pair(directory, "glide-start-touches.jsonl")
     perf_rows = read_jsonl_pair(directory, "glide-performance-timeline.jsonl")
-    touch_ids = {r["stroke_id"] for r in touch_rows if isinstance(r.get("stroke_id"), int)}
-    perf_ids = {r["stroke_id"] for r in perf_rows if isinstance(r.get("stroke_id"), int)}
+
+    touch_by_key: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    perf_by_key: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    touch_missing: list[dict[str, Any]] = []
+    perf_missing: list[dict[str, Any]] = []
+    for row in touch_rows:
+        identity = _pair_identity(row)
+        if identity is None:
+            touch_missing.append(row)
+        else:
+            touch_by_key[identity].append(row)
+    for row in perf_rows:
+        identity = _pair_identity(row)
+        if identity is None:
+            perf_missing.append(row)
+        else:
+            perf_by_key[identity].append(row)
+
+    # 一对一：同一键在两侧都恰好一行才配；任一侧重复即单列，不参与配对。
+    unique_touch_keys = {k for k, rows_ in touch_by_key.items() if len(rows_) == 1}
+    unique_perf_keys = {k for k, rows_ in perf_by_key.items() if len(rows_) == 1}
+    duplicate_touch_keys = {k: len(rows_) for k, rows_ in touch_by_key.items() if len(rows_) > 1}
+    duplicate_perf_keys = {k: len(rows_) for k, rows_ in perf_by_key.items() if len(rows_) > 1}
+
+    paired_handled_rows: list[dict[str, Any]] = []
+    paired_rejected_rows: list[dict[str, Any]] = []
+    non_glide_pairs = 0
+    meta_mismatch_pairs = 0
+    for key in unique_touch_keys & unique_perf_keys:
+        touch_row = touch_by_key[key][0]
+        perf_row = perf_by_key[key][0]
+        # 禁止把点按、取消、丢弃的触摸行当滑行配对。
+        if str(touch_row.get("out") or "") != "glide":
+            non_glide_pairs += 1
+            continue
+        touch_grid = touch_row.get("grid")
+        perf_grid = perf_row.get("grid")
+        meta_consistent = (
+            str(touch_row.get("build") or "") == str(perf_row.get("build") or "")
+            and isinstance(touch_grid, int)
+            and touch_grid == perf_grid
+        )
+        if not meta_consistent:
+            meta_mismatch_pairs += 1
+            continue
+        if perf_row.get("handled") is True and not perf_row.get("reject_reason"):
+            paired_handled_rows.append(perf_row)
+        else:
+            paired_rejected_rows.append(perf_row)
+
     reject_reasons: Counter[str] = Counter()
     for r in perf_rows:
         if r.get("reject_reason"):
             reject_reasons[str(r["reject_reason"])] += 1
+    paired_reject_reasons: Counter[str] = Counter(
+        str(r["reject_reason"]) for r in paired_rejected_rows if r.get("reject_reason")
+    )
     builds = Counter(str(r["build"]) for r in touch_rows if r.get("build"))
+    # 主表分位数只看已配对且已处理的行；全量性能另有附表。
     segments = {
-        key: summarize_ms_list([float(r[key]) for r in perf_rows if isinstance(r.get(key), (int, float))])
+        key: summarize_ms_list(
+            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+        )
         for key in DOWN_SEGMENT_KEYS
     }
     stages = {
-        key: summarize_ms_list([float(r[key]) for r in perf_rows if isinstance(r.get(key), (int, float))])
+        key: summarize_ms_list(
+            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+        )
         for key in ENGINE_STAGE_KEYS
     }
-    stage_samples = sum(1 for r in perf_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+    stage_samples = sum(1 for r in paired_handled_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+    sessions = {k[0] for k in touch_by_key} | {k[0] for k in perf_by_key}
     return {
         "touch_rows": len(touch_rows),
-        "touch_with_id": len(touch_ids),
         "perf_rows": len(perf_rows),
-        "perf_with_id": len(perf_ids),
-        "joined": len(touch_ids & perf_ids),
-        "touch_only": len(touch_ids - perf_ids),
-        "perf_only": len(perf_ids - touch_ids),
+        "touch_missing_id": len(touch_missing),
+        "perf_missing_id": len(perf_missing),
+        "sessions": len(sessions),
+        "paired_handled": len(paired_handled_rows),
+        "paired_rejected": len(paired_rejected_rows),
+        "paired_reject_reasons": dict(paired_reject_reasons),
+        "paired_non_glide": non_glide_pairs,
+        "paired_meta_mismatch": meta_mismatch_pairs,
+        "perf_only": len(unique_perf_keys - unique_touch_keys),
+        "touch_only": len(unique_touch_keys - unique_perf_keys),
+        "duplicate_touch_keys": duplicate_touch_keys,
+        "duplicate_perf_keys": duplicate_perf_keys,
         "reject_reasons": dict(reject_reasons),
         "builds": dict(builds),
         "segments": segments,
         "stages": stages,
         "stage_samples": stage_samples,
+        "stratified": stratified_paired_summary(paired_handled_rows),
     }
 
 
@@ -722,6 +839,7 @@ def render_markdown(
     touches: dict[str, Any],
     timeline: dict[str, Any],
     diag: dict[str, Any],
+    pairing: dict[str, Any],
 ) -> str:
     lines: list[str] = [
         "# iOS 真机 S1.3 / S6 日志分析报告",
@@ -751,6 +869,56 @@ def render_markdown(
         [
             "",
             "## 2. S1.5 真机全链路分段耗时",
+            "",
+            "### 2.0 笔号配对与配对口径主表（已配对且已处理）",
+            "",
+            f"- **配对身份**：`(session_id, stroke_id)` 一对一；触摸行 {pairing['touch_rows']} | 性能行 {pairing['perf_rows']} | 会话数 {pairing['sessions']}",
+            f"- **已配对且已处理（主表样本）**：{pairing['paired_handled']}"
+            f" | **已配对但拒绝**：{pairing['paired_rejected']}"
+            f" | **非滑行触摸行（点按/取消不当滑行）**：{pairing['paired_non_glide']}"
+            f" | **仅性能**：{pairing['perf_only']}"
+            f" | **仅触摸**：{pairing['touch_only']}",
+        ]
+    )
+    anomaly_lines = []
+    if pairing["touch_missing_id"] or pairing["perf_missing_id"]:
+        anomaly_lines.append(
+            f"- **缺会话号/笔号（旧格式，报歧义不合并）**：触摸 {pairing['touch_missing_id']} / 性能 {pairing['perf_missing_id']}"
+        )
+    if pairing["duplicate_touch_keys"]:
+        anomaly_lines.append(f"- **触摸重复键**：{len(pairing['duplicate_touch_keys'])} 个")
+    if pairing["duplicate_perf_keys"]:
+        anomaly_lines.append(f"- **性能重复键**：{len(pairing['duplicate_perf_keys'])} 个")
+    if pairing["paired_meta_mismatch"]:
+        anomaly_lines.append(f"- **配对行构建号/键区不一致**：{pairing['paired_meta_mismatch']}")
+    if pairing["paired_reject_reasons"]:
+        anomaly_lines.append(f"- **已配对拒绝原因**：{pairing['paired_reject_reasons']}")
+    lines.extend(anomaly_lines if anomaly_lines else ["- **配对异常**：无"])
+    lines.extend(
+        [
+            "",
+            "主表按布局、引擎路径、起滑曲线、手势是否达到 1 秒分层（手势时长 = `down_to_feedback_ms + feedback_to_lift_ms`）：",
+            "",
+            "| 键区 | 引擎路径 | 曲线 | 手势时长 | 样本 | 引擎 P50/P95 | 总渲染 P50/P95 | 首帧代理 P50/P95 |",
+            "|---:|---|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    if pairing["stratified"]:
+        for group in pairing["stratified"]:
+            metrics = group["metrics"]
+            lines.append(
+                f"| {group['grid']} | {group['engine_path']} | {group['curve']} | {group['gesture']} | {group['samples']}"
+                f" | {fmt_num(metrics['engine_ms']['p50'])} / {fmt_num(metrics['engine_ms']['p95'])}"
+                f" | {fmt_num(metrics['total_to_render_ms']['p50'])} / {fmt_num(metrics['total_to_render_ms']['p95'])}"
+                f" | {fmt_num(metrics['first_frame_proxy_ms']['p50'])} / {fmt_num(metrics['first_frame_proxy_ms']['p95'])} |"
+            )
+    else:
+        lines.append("| - | - | - | - | 0 | - / - | - / - | - / - |")
+
+    lines.extend(
+        [
+            "",
+            "### 2.0.1 全量性能附表（含拒绝与未配对行，分母与主表不同）",
             "",
             f"- **时间线记录数**：{timeline['total_records']}（跨度约 {fmt_num(timeline['duration_minutes'], 1)} 分钟）",
             "",
@@ -954,6 +1122,7 @@ def analyze_directory(
     print(
         f"性能时间线记录数: {timeline['total_records']} | 跨度: {fmt_num(timeline['duration_minutes'], 1)} min"
     )
+    print("--- 全量性能附表（含拒绝与未配对行，主表见下方笔号配对） ---")
     for g in timeline["groups"]:
         eng = g["stages"]["engine_ms"]
         tot = g["stages"]["total_to_render_ms"]
@@ -1016,32 +1185,65 @@ def analyze_directory(
     )
 
     stroke_pairing = pair_by_stroke_id(directory)
-    print("=== 笔号配对（stroke_id） ===")
+    print("=== 笔号配对（session_id + stroke_id 一对一） ===")
     print(
-        f"触摸行 {stroke_pairing['touch_rows']}（带笔号 {stroke_pairing['touch_with_id']}）"
-        f" | 性能行 {stroke_pairing['perf_rows']}（带笔号 {stroke_pairing['perf_with_id']}）"
-        f" | 同号配对 {stroke_pairing['joined']}"
-        f" | 仅触摸（点按/取消/丢弃） {stroke_pairing['touch_only']}"
+        f"触摸行 {stroke_pairing['touch_rows']} | 性能行 {stroke_pairing['perf_rows']}"
+        f" | 会话数 {stroke_pairing['sessions']}"
+        f" | 已配对且已处理（主表） {stroke_pairing['paired_handled']}"
+        f" | 已配对但拒绝 {stroke_pairing['paired_rejected']}"
+        f" | 非滑行触摸行（点按/取消不当滑行） {stroke_pairing['paired_non_glide']}"
         f" | 仅性能 {stroke_pairing['perf_only']}"
+        f" | 仅触摸 {stroke_pairing['touch_only']}"
     )
+    anomaly_parts = []
+    if stroke_pairing["touch_missing_id"] or stroke_pairing["perf_missing_id"]:
+        anomaly_parts.append(
+            f"缺会话号/笔号（旧格式，报歧义不合并）: 触摸 {stroke_pairing['touch_missing_id']} / 性能 {stroke_pairing['perf_missing_id']}"
+        )
+    if stroke_pairing["duplicate_touch_keys"]:
+        anomaly_parts.append(f"触摸重复键 {len(stroke_pairing['duplicate_touch_keys'])}")
+    if stroke_pairing["duplicate_perf_keys"]:
+        anomaly_parts.append(f"性能重复键 {len(stroke_pairing['duplicate_perf_keys'])}")
+    if stroke_pairing["paired_meta_mismatch"]:
+        anomaly_parts.append(f"配对行构建号/键区不一致 {stroke_pairing['paired_meta_mismatch']}")
+    for part in anomaly_parts:
+        print(f"  异常: {part}")
+    if stroke_pairing["paired_reject_reasons"]:
+        print(f"已配对拒绝原因: {stroke_pairing['paired_reject_reasons']}")
     if stroke_pairing["reject_reasons"]:
-        print(f"拒绝原因: {stroke_pairing['reject_reasons']}")
+        print(f"全量拒绝原因（含未配对行）: {stroke_pairing['reject_reasons']}")
     if stroke_pairing["builds"]:
         print(f"构建号: {stroke_pairing['builds']}")
+    print("--- 主表（已配对且已处理；按布局/引擎/曲线/手势是否达到 1 秒分层） ---")
+    if stroke_pairing["stratified"]:
+        print(
+            "| 布局 | 引擎 | 曲线 | 手势 | 样本 | 引擎 P50/P95 | 总渲染 P50/P95 | 首帧代理 P50/P95 |"
+        )
+        for group in stroke_pairing["stratified"]:
+            metrics = group["metrics"]
+            print(
+                f"| {group['grid']} | {group['engine_path']} | {group['curve']} | {group['gesture']}"
+                f" | {group['samples']}"
+                f" | {fmt_num(metrics['engine_ms']['p50'])} / {fmt_num(metrics['engine_ms']['p95'])}"
+                f" | {fmt_num(metrics['total_to_render_ms']['p50'])} / {fmt_num(metrics['total_to_render_ms']['p95'])}"
+                f" | {fmt_num(metrics['first_frame_proxy_ms']['p50'])} / {fmt_num(metrics['first_frame_proxy_ms']['p95'])} |"
+            )
+    else:
+        print("（无已配对且已处理的样本）")
     for key in DOWN_SEGMENT_KEYS:
         stat = stroke_pairing["segments"][key]
         if stat["p50"] is not None:
-            print(f"  {key}: p50={fmt_num(stat['p50'])} p95={fmt_num(stat['p95'])} max={fmt_num(stat['max'])}")
+            print(f"  主表分段 {key}: p50={fmt_num(stat['p50'])} p95={fmt_num(stat['p95'])} max={fmt_num(stat['max'])}")
     if stroke_pairing["stage_samples"]:
         parts = []
         for key in ENGINE_STAGE_KEYS:
             stat = stroke_pairing["stages"][key]
             if stat["p50"] is not None:
                 parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
-        print(f"  引擎逐笔阶段 samples={stroke_pairing['stage_samples']} " + " ".join(parts))
+        print(f"  主表引擎逐笔阶段 samples={stroke_pairing['stage_samples']} " + " ".join(parts))
 
     if markdown_path:
-        md = render_markdown(directory, touches, timeline, diag)
+        md = render_markdown(directory, touches, timeline, diag, stroke_pairing)
         markdown_path.parent.mkdir(parents=True, exist_ok=True)
         markdown_path.write_text(md, encoding="utf-8")
         print(f"Markdown 报告已写入: {markdown_path}")
@@ -1406,7 +1608,134 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert "| 26 | async | 51-200 | 1 | 4.00 / 4.00 |" in md_text
         assert "| 26 | async | 未知 | 7 |" in md_text
         assert "| 9 | async | 未知 | 4 |" in md_text
-    print("self-test 通过：分位数、内存峰值/漂移、PID 切换与恢复首笔关联、阶段拆解与分组表全部校验正确。")
+        assert "### 2.0 笔号配对与配对口径主表" in md_text
+        assert "### 2.0.1 全量性能附表" in md_text
+
+    with tempfile.TemporaryDirectory(prefix="s1s6-pairing-selftest-") as td:
+        p = Path(td)
+        sid_a = "aaaaaaaaaaaaaaaa"
+        sid_b = "bbbbbbbbbbbbbbbb"
+        base_row = {
+            "kind": "glide_timeline",
+            "delivery_path": "async",
+            "handled": True,
+            "lift_to_enqueue_ms": 0.2,
+            "queue_wait_ms": 0.4,
+            "main_hop_ms": 0.3,
+            "render_ms": 1.1,
+            "engine_path": "builtin",
+            "curve": "smoothDecay",
+            "down_to_feedback_ms": 60.0,
+            "feedback_to_lift_ms": 120.0,
+        }
+        base_touch = {
+            "kind": "touch",
+            "v": 1,
+            "curve": "smoothDecay",
+            "grid": 26,
+            "down_key": 6,
+            "down": [20.0, 120.0],
+            "rapid": False,
+            "gap": False,
+            "keys": [[0, 100, 100, 50]],
+            "ev": [[20.0, 120.0, 0, 1], [60.0, 80.0, 20, 1]],
+            "out": "glide",
+            "build": "1.0(1)",
+        }
+
+        def touch(sid: str | None, stroke: int, out: str = "glide", grid: int = 26) -> dict[str, Any]:
+            row = {**base_touch, "stroke_id": stroke, "out": out, "grid": grid}
+            if sid is None:
+                row.pop("session_id", None)
+            else:
+                row["session_id"] = sid
+            return row
+
+        def perf(
+            sid: str | None,
+            stroke: int,
+            engine_ms: float,
+            handled: bool = True,
+            reject: str | None = None,
+            grid: int = 26,
+            build: str = "1.0(1)",
+        ) -> dict[str, Any]:
+            row = {
+                **base_row,
+                "stroke_id": stroke,
+                "session_id": sid,
+                "grid": grid,
+                "engine_ms": engine_ms,
+                "total_to_render_ms": engine_ms + 2.0,
+                "handled": handled,
+                "build": build,
+            }
+            if reject:
+                row["reject_reason"] = reject
+            return row
+
+        # 会话 A：1 号配对且已处理（20 ms）；2 号取消笔只有触摸行；3 号配对但被拒绝；
+        # 4 号性能重复键；5 号触摸是点按（不当滑行配对）；6 号构建号+键区不一致。
+        # 会话 B：两次启动都从 1 号起算，但只有性能行（单侧开关）→ 未配对。
+        # 旧格式行没有会话号 → 报歧义不合并；部分行放进 `.1` 轮转文件验证轮转读取；写入顺序故意乱序。
+        rows_main_perf = [
+            perf(sid_b, 1, 1.0),  # 会话 B 的 1 号：仅性能行
+            perf(sid_a, 1, 20.0, grid=26),  # 唯一的配对已处理样本
+            perf(sid_a, 3, 5.0, handled=False, reject="engine_unhandled"),
+            perf(sid_a, 4, 2.0),  # 重复键的第一行
+            perf(sid_a, 5, 3.0),
+            perf(sid_a, 6, 4.0, grid=9, build="2.0(9)"),  # 与触摸行 grid/build 不一致
+        ]
+        rows_rotated_perf = [
+            perf(sid_a, 4, 2.5),  # 重复键的第二行（轮转文件里）
+            perf(None, 1, 1.0, grid=26),  # 旧格式：无会话号，报歧义不合并
+        ]
+        rows_touch = [
+            touch(sid_a, 2, out="cancelled"),  # 取消笔：只有触摸行
+            touch(sid_a, 1),
+            touch(sid_a, 3),
+            touch(sid_a, 4),
+            touch(sid_a, 5, out="tap"),
+            touch(sid_a, 6),
+            touch(None, 1),  # 旧格式触摸行
+        ]
+        # 触摸与性能的行序各自打乱，验证配对不依赖文件顺序。
+        (p / "glide-start-touches.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in reversed(rows_touch)) + "\n", encoding="utf-8"
+        )
+        (p / "glide-performance-timeline.jsonl.1").write_text(
+            "\n".join(json.dumps(r) for r in rows_rotated_perf) + "\n", encoding="utf-8"
+        )
+        (p / "glide-performance-timeline.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows_main_perf) + "\n", encoding="utf-8"
+        )
+        pairing = pair_by_stroke_id(p)
+        assert pairing["touch_rows"] == 7 and pairing["perf_rows"] == 8
+        assert pairing["sessions"] == 2, f"两个启动会话: {pairing}"
+        assert pairing["paired_handled"] == 1, f"只有会话 A 的 1 号配对且已处理: {pairing}"
+        assert pairing["paired_rejected"] == 1 and pairing["paired_reject_reasons"] == {
+            "engine_unhandled": 1
+        }
+        assert pairing["paired_non_glide"] == 1, "点按触摸行不得当滑行配对"
+        assert pairing["paired_meta_mismatch"] == 1, "构建号/键区不一致单列"
+        assert pairing["perf_only"] == 1, "会话 B 的 1 号无触摸行，仅性能"
+        assert pairing["touch_only"] == 2, "取消笔与重复键笔都只有触摸行有配对资格"
+        assert pairing["touch_missing_id"] == 1 and pairing["perf_missing_id"] == 1, "旧格式报歧义"
+        assert pairing["duplicate_perf_keys"] == {(sid_a, 4): 2}, "重复键单列且不配对"
+        assert pairing["duplicate_touch_keys"] == {}
+        stratified = pairing["stratified"]
+        assert len(stratified) == 1 and stratified[0]["samples"] == 1
+        assert stratified[0]["gesture"] == "<1s"
+        assert stratified[0]["metrics"]["engine_ms"]["p50"] == 20.0, (
+            "配对统计必须只含已配对且已处理：1 笔、P50 20 ms，未配对的 1 ms 行不得混入"
+        )
+        assert pairing["segments"]["down_to_feedback_ms"]["p50"] == 60.0
+        md_p = p / "pairing-report.md"
+        assert analyze_directory(p, markdown_path=md_p, run_replay=False) == 0
+        pairing_md = md_p.read_text(encoding="utf-8")
+        assert "| 26 | builtin | smoothDecay | <1s | 1 | 20.00 / 20.00 |" in pairing_md
+        assert "旧格式，报歧义不合并" in pairing_md
+    print("self-test 通过：分位数、内存峰值/漂移、PID 切换与恢复首笔关联、阶段拆解与分组表、会话配对分类与主表分母全部校验正确。")
     return 0
 
 
