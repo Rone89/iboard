@@ -815,11 +815,20 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       }
       // 可选读取：缺键或类型不符返回 nil（未采集）；布尔不算数值。
       // 计数（非负整数）拒绝负数、小数与越界值；耗时（非负有限数）拒绝负数/非有限。
+      // H2：`Double(Int.max)` 在 64 位平台会舍入到 2^63，先转 Double 再 `Int(d)` 会越界陷阱；
+      // 改为按 CFNumber 类别走可失败的精确转换：整型 NSNumber 直接取 `int64Value` 并用
+      // `Int(exactly:)` 检查范围（2^53+1、Int.max 精确保留，2^63 及以上拒绝）；
+      // 浮点 NSNumber 先拒绝小数与非有限，再 `Int(exactly: d)`（1.0 可接受为 1，1.5 拒绝）。
       func optInt(_ key: String) -> Int? {
         guard let raw = value[key], let num = rawNumber(raw) else { return nil }
-        let d = num.doubleValue
-        guard d.isFinite, d >= 0, d <= Double(Int.max), d == d.rounded() else { return nil }
-        return Int(d)
+        if CFNumberIsFloatType(num) {
+          let d = num.doubleValue
+          guard d.isFinite, d >= 0, d == d.rounded() else { return nil }
+          return Int(exactly: d)
+        }
+        let i = num.int64Value
+        guard i >= 0 else { return nil }
+        return Int(exactly: i)
       }
       func optMs(_ key: String) -> Double? {
         guard let raw = value[key], let num = rawNumber(raw) else { return nil }

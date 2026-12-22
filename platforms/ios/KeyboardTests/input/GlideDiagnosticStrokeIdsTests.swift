@@ -483,4 +483,34 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertNil(badProfile.beamExpandAttempts, "小数计数应拒绝")
     XCTAssertNil(badProfile.beamPrefixesKept, "null 应拒绝")
   }
+
+  /// 任务 H2：整数解析不得经 `Double(Int.max)` 舍入后强转（会越界陷阱）。
+  /// 0、1、布尔、小数、2^53+1、Int.max、2^63 与越界值。
+  func testIntegerParsingHandlesPrecisionAndBoundsExactly() throws {
+    let json = """
+    {"profile_schema":3,
+     "beam_expand_attempts":0,"beam_trie_filtered":1,
+     "beam_prefixes_kept":9007199254740993,"beam_prefixes_dropped_prior":9223372036854775807,
+     "beam_prefixes_dropped_geometry":9223372036854775808,
+     "beam_positions_lower_filtered":18446744073709551616,
+     "beam_reach_filtered":1.5,"beam_positions_prior_filtered":1.0,
+     "beam_hit_hurry":true,"beam_hit_hard":false}
+    """
+    let dict = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: dict))
+
+    XCTAssertEqual(profile.beamExpandAttempts, 0, "0 应原样保留")
+    XCTAssertEqual(profile.beamTrieFiltered, 1, "1 应原样保留")
+    XCTAssertEqual(profile.beamPrefixesKept, 9_007_199_254_740_993, "2^53+1 必须精确")
+    XCTAssertEqual(profile.beamPrefixesDroppedPrior, Int.max, "Int.max 必须精确")
+    // 2^63 与 2^64 超过 Int.max：拒绝为 nil，不得越界陷阱。
+    XCTAssertNil(profile.beamPrefixesDroppedGeometry, "2^63 越界应拒绝")
+    XCTAssertNil(profile.beamPositionsLowerFiltered, "2^64 越界应拒绝")
+    XCTAssertNil(profile.beamReachFiltered, "小数应拒绝")
+    XCTAssertEqual(profile.beamPositionsPriorFiltered, 1, "1.0 可精确转为整数 1")
+    // 布尔字段仍按布尔解析，不当作数值。
+    XCTAssertTrue(profile.beamHitHurry)
+    XCTAssertFalse(profile.beamHitHard)
+  }
 }
