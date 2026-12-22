@@ -718,7 +718,11 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   }
 
   /// 引擎 `GlideProfileSample` 的 Swift 投影：同一输入线程在滑行调用内逐笔累计的阶段耗时与词典规模。
+  ///
+  /// F1：新增字段用 `Optional` 区分「引擎没采集（旧引擎/旧日志缺键）」与「实测为零」；
+  /// `profileSchema` 标注字段版本，`executed` 标记各段是否实际执行（非适用 ≠ 零）。旧字段保留不变。
   struct GlideStageProfile: Equatable {
+    let profileSchema: Int
     let matcherMs: Double
     let beamMs: Double
     let beamHitHurry: Bool
@@ -727,6 +731,18 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let beamExpansions: Int
     let beamStatesPeak: Int
     let beamPruned: Int
+    // 任务 F2：Beam 精确计数（同单位上下文，旧字段保留）。
+    let beamExpandAttempts: Int?
+    let beamReachFiltered: Int?
+    let beamTrieFiltered: Int?
+    let beamCandidatePrefixes: Int?
+    let beamPositionsLowerFiltered: Int?
+    let beamPositionsPriorFiltered: Int?
+    let beamPrefixesDroppedGeometry: Int?
+    let beamPrefixesDroppedPrior: Int?
+    let beamPrefixesDroppedPrune: Int?
+    let beamPrefixesDroppedCeiling: Int?
+    let beamPrefixesKept: Int?
     let lexRegularMs: Double
     let lexBuckets: Int
     let lexRegularEvals: Int
@@ -736,22 +752,37 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let lexLongOverlapEvals: Int
     let lexLongTimedOut: Bool
     let compositionalMs: Double
-    let compositionalHits: Int
+    let compositionalHits: Int?
     let sqliteOrFallbackMs: Double
     let dictRankMs: Double
     let rerankMs: Double
     let postDecodeMs: Double
     // 任务 E1：候选处理互不重叠拆分（提交路径每段只归属一次，可直接相加）。
-    let postCollectBatchesMs: Double
-    let postFirstRerankMs: Double
-    let postSecondRerankMs: Double
-    let postMergeMs: Double
-    let postCollectReadings: Int
-    let postCollectRows: Int
-    let postFirstRerankCandidates: Int
-    let postSecondRerankCandidates: Int
-    let postMergeCandidates: Int
+    // F1：这组字段可缺（旧引擎），用 Optional 区分缺失；执行标记标明该段是否实际运行。
+    let postPath: String?
+    let postCollectExecuted: Bool?
+    let postFirstRerankExecuted: Bool?
+    let postSecondRerankExecuted: Bool?
+    let postMergeExecuted: Bool?
+    let postCollectBatchesMs: Double?
+    let postFirstRerankMs: Double?
+    let postSecondRerankMs: Double?
+    let postMergeMs: Double?
+    let postCollectReadings: Int?
+    let postCollectRows: Int?
+    let postFirstRerankCandidates: Int?
+    let postSecondRerankCandidates: Int?
+    let postMergeCandidates: Int?
     let postSecondRerank: Bool
+    /// 续滑路径（词网格 / 回溯）耗时与候选数；单笔路径为 nil。
+    let postMultiLatticeMs: Double?
+    let postMultiLatticeCandidates: Int?
+    let postBacktrackMs: Double?
+
+    /// 是否带 E1 候选处理互不重叠拆分字段（任一核心键存在即视为采集）。
+    var hasCandidateProcessingFields: Bool { postFirstRerankMs != nil || postCollectBatchesMs != nil }
+    /// 是否带 E2 Beam 精确计数（F2）。
+    var hasBeamPreciseCounts: Bool { beamExpandAttempts != nil }
 
     init?(json: [String: Any]) {
       // 两种合法输入：`decodeResponse` 已解掉 `{"ok","value"}` 信封的裸样本（真实 FFI 路径），
@@ -764,6 +795,18 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       func ms(_ key: String) -> Double { (value[key] as? Double) ?? 0 }
       func count(_ key: String) -> Int { (value[key] as? Int) ?? 0 }
       func flag(_ key: String) -> Bool { (value[key] as? Bool) ?? false }
+      // 可选读取：缺键返回 nil（未采集），键存在但类型不对也返回 nil；布尔不算数值。
+      func optInt(_ key: String) -> Int? {
+        guard let raw = value[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
+        return num.intValue
+      }
+      func optMs(_ key: String) -> Double? {
+        guard let raw = value[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
+        return num.doubleValue
+      }
+      func optFlag(_ key: String) -> Bool? { value[key] as? Bool }
+      func optString(_ key: String) -> String? { value[key] as? String }
+      profileSchema = count("profile_schema")
       matcherMs = ms("matcher_ms")
       beamMs = ms("beam_ms")
       beamHitHurry = flag("beam_hit_hurry")
@@ -771,6 +814,17 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       beamExpansions = count("beam_expansions")
       beamStatesPeak = count("beam_states_peak")
       beamPruned = count("beam_pruned")
+      beamExpandAttempts = optInt("beam_expand_attempts")
+      beamReachFiltered = optInt("beam_reach_filtered")
+      beamTrieFiltered = optInt("beam_trie_filtered")
+      beamCandidatePrefixes = optInt("beam_candidate_prefixes")
+      beamPositionsLowerFiltered = optInt("beam_positions_lower_filtered")
+      beamPositionsPriorFiltered = optInt("beam_positions_prior_filtered")
+      beamPrefixesDroppedGeometry = optInt("beam_prefixes_dropped_geometry")
+      beamPrefixesDroppedPrior = optInt("beam_prefixes_dropped_prior")
+      beamPrefixesDroppedPrune = optInt("beam_prefixes_dropped_prune")
+      beamPrefixesDroppedCeiling = optInt("beam_prefixes_dropped_ceiling")
+      beamPrefixesKept = optInt("beam_prefixes_kept")
       lexRegularMs = ms("lex_regular_ms")
       lexBuckets = count("lex_buckets")
       lexRegularEvals = count("lex_regular_evals")
@@ -780,21 +834,29 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       lexLongOverlapEvals = count("lex_long_overlap_evals")
       lexLongTimedOut = flag("lex_long_timed_out")
       compositionalMs = ms("compositional_ms")
-      compositionalHits = count("compositional_hits")
+      compositionalHits = optInt("compositional_hits")
       sqliteOrFallbackMs = ms("sqlite_or_fallback_ms")
       dictRankMs = ms("dict_rank_ms")
       rerankMs = ms("rerank_ms")
       postDecodeMs = ms("post_decode_ms")
-      postCollectBatchesMs = ms("post_collect_batches_ms")
-      postFirstRerankMs = ms("post_first_rerank_ms")
-      postSecondRerankMs = ms("post_second_rerank_ms")
-      postMergeMs = ms("post_merge_ms")
-      postCollectReadings = count("post_collect_readings")
-      postCollectRows = count("post_collect_rows")
-      postFirstRerankCandidates = count("post_first_rerank_candidates")
-      postSecondRerankCandidates = count("post_second_rerank_candidates")
-      postMergeCandidates = count("post_merge_candidates")
+      postPath = optString("post_path")
+      postCollectExecuted = optFlag("post_collect_executed")
+      postFirstRerankExecuted = optFlag("post_first_rerank_executed")
+      postSecondRerankExecuted = optFlag("post_second_rerank_executed")
+      postMergeExecuted = optFlag("post_merge_executed")
+      postCollectBatchesMs = optMs("post_collect_batches_ms")
+      postFirstRerankMs = optMs("post_first_rerank_ms")
+      postSecondRerankMs = optMs("post_second_rerank_ms")
+      postMergeMs = optMs("post_merge_ms")
+      postCollectReadings = optInt("post_collect_readings")
+      postCollectRows = optInt("post_collect_rows")
+      postFirstRerankCandidates = optInt("post_first_rerank_candidates")
+      postSecondRerankCandidates = optInt("post_second_rerank_candidates")
+      postMergeCandidates = optInt("post_merge_candidates")
       postSecondRerank = flag("post_second_rerank")
+      postMultiLatticeMs = optMs("post_multi_lattice_ms")
+      postMultiLatticeCandidates = optInt("post_multi_lattice_candidates")
+      postBacktrackMs = optMs("post_backtrack_ms")
     }
   }
 

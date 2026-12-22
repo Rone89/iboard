@@ -191,13 +191,22 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     [
       "ok": true,
       "value": [
+        "profile_schema": 3,
         "matcher_ms": 2.5, "beam_ms": 0.75, "beam_hit_hurry": true, "beam_hit_hard": false,
         "beam_expansions": 120, "beam_states_peak": 48, "beam_pruned": 900,
+        "beam_expand_attempts": 130, "beam_reach_filtered": 5, "beam_trie_filtered": 2,
+        "beam_candidate_prefixes": 123, "beam_positions_lower_filtered": 700,
+        "beam_positions_prior_filtered": 100, "beam_prefixes_dropped_geometry": 3,
+        "beam_prefixes_dropped_prior": 4, "beam_prefixes_dropped_prune": 40,
+        "beam_prefixes_dropped_ceiling": 2, "beam_prefixes_kept": 77,
         "lex_regular_ms": 3.25, "lex_buckets": 12, "lex_regular_evals": 40, "lex_regular_timed_out": true,
         "lex_long_ms": 1.5, "lex_long_evals": 8, "lex_long_overlap_evals": 4, "lex_long_timed_out": false,
         "compositional_ms": 0.5, "compositional_hits": 3,
         "sqlite_or_fallback_ms": 0.0, "dict_rank_ms": 1.2,
         "rerank_ms": 0.4, "post_decode_ms": 0.2,
+        "post_path": "single_stroke",
+        "post_collect_executed": true, "post_first_rerank_executed": true,
+        "post_second_rerank_executed": true, "post_merge_executed": true,
         "post_collect_batches_ms": 0.09, "post_first_rerank_ms": 0.11,
         "post_second_rerank_ms": 0.05, "post_merge_ms": 0.02,
         "post_collect_readings": 2, "post_collect_rows": 5,
@@ -209,6 +218,7 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
 
   func testStageProfileParsesEngineJSONFields() throws {
     let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: stageProfileJSON()))
+    XCTAssertEqual(profile.profileSchema, 3)
     XCTAssertEqual(profile.matcherMs, 2.5)
     XCTAssertEqual(profile.beamMs, 0.75)
     XCTAssertTrue(profile.beamHitHurry)
@@ -216,6 +226,18 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(profile.beamExpansions, 120)
     XCTAssertEqual(profile.beamStatesPeak, 48)
     XCTAssertEqual(profile.beamPruned, 900)
+    // 任务 F2：Beam 精确计数。
+    XCTAssertEqual(profile.beamExpandAttempts, 130)
+    XCTAssertEqual(profile.beamReachFiltered, 5)
+    XCTAssertEqual(profile.beamTrieFiltered, 2)
+    XCTAssertEqual(profile.beamCandidatePrefixes, 123)
+    XCTAssertEqual(profile.beamPositionsLowerFiltered, 700)
+    XCTAssertEqual(profile.beamPositionsPriorFiltered, 100)
+    XCTAssertEqual(profile.beamPrefixesDroppedGeometry, 3)
+    XCTAssertEqual(profile.beamPrefixesDroppedPrior, 4)
+    XCTAssertEqual(profile.beamPrefixesDroppedPrune, 40)
+    XCTAssertEqual(profile.beamPrefixesDroppedCeiling, 2)
+    XCTAssertEqual(profile.beamPrefixesKept, 77)
     XCTAssertEqual(profile.lexRegularMs, 3.25)
     XCTAssertEqual(profile.lexBuckets, 12)
     XCTAssertEqual(profile.lexRegularEvals, 40)
@@ -231,6 +253,11 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(profile.rerankMs, 0.4)
     XCTAssertEqual(profile.postDecodeMs, 0.2)
     // 任务 E1：候选处理互不重叠拆分字段。
+    XCTAssertEqual(profile.postPath, "single_stroke")
+    XCTAssertEqual(profile.postCollectExecuted, true)
+    XCTAssertEqual(profile.postFirstRerankExecuted, true)
+    XCTAssertEqual(profile.postSecondRerankExecuted, true)
+    XCTAssertEqual(profile.postMergeExecuted, true)
     XCTAssertEqual(profile.postCollectBatchesMs, 0.09)
     XCTAssertEqual(profile.postFirstRerankMs, 0.11)
     XCTAssertEqual(profile.postSecondRerankMs, 0.05)
@@ -241,7 +268,55 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(profile.postSecondRerankCandidates, 4)
     XCTAssertEqual(profile.postMergeCandidates, 6)
     XCTAssertTrue(profile.postSecondRerank)
+    XCTAssertTrue(profile.hasCandidateProcessingFields)
+    XCTAssertTrue(profile.hasBeamPreciseCounts)
     XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: ["ok": true]), "缺 value 对象必须返回 nil")
+  }
+
+  /// 任务 F1：旧引擎样本缺 E1/E2 字段时必须保持 nil（未采集），不得读成零；
+  /// 未执行的段（续滑）带 false 标记，与“实测为零”区分。
+  func testLegacyAndNonApplicableEnginesAreDistinguishedFromZero() throws {
+    // 旧引擎：只有旧字段。
+    let legacy: [String: Any] = [
+      "matcher_ms": 1.0, "beam_ms": 2.0, "lex_regular_ms": 3.0,
+      "rerank_ms": 4.0, "post_decode_ms": 5.0,
+    ]
+    let legacyProfile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: legacy))
+    XCTAssertEqual(legacyProfile.profileSchema, 0)
+    XCTAssertNil(legacyProfile.postCollectBatchesMs, "旧引擎缺 E1 字段须为 nil 而非 0")
+    XCTAssertNil(legacyProfile.postFirstRerankMs)
+    XCTAssertNil(legacyProfile.beamExpandAttempts, "旧引擎缺 E2 精确计数须为 nil")
+    XCTAssertNil(legacyProfile.compositionalHits)
+    XCTAssertNil(legacyProfile.postPath)
+    XCTAssertFalse(legacyProfile.hasCandidateProcessingFields)
+    XCTAssertFalse(legacyProfile.hasBeamPreciseCounts)
+
+    // 新版续滑：E1 四段未执行，执行标记为 false，耗时字段存在且为 0（实测值），并有路径与多笔计时。
+    let continuation: [String: Any] = [
+      "profile_schema": 3,
+      "matcher_ms": 1.0, "beam_ms": 2.0,
+      "lex_regular_ms": 3.0, "rerank_ms": 4.0, "post_decode_ms": 5.0,
+      "post_path": "continuation",
+      "post_collect_executed": false, "post_first_rerank_executed": false,
+      "post_second_rerank_executed": false, "post_merge_executed": false,
+      "post_collect_batches_ms": 0.0, "post_first_rerank_ms": 0.0,
+      "post_second_rerank_ms": 0.0, "post_merge_ms": 0.0,
+      "post_multi_lattice_ms": 0.8, "post_multi_lattice_candidates": 12,
+      "post_backtrack_ms": 0.4,
+    ]
+    let contProfile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: continuation))
+    XCTAssertEqual(contProfile.postPath, "continuation")
+    XCTAssertEqual(contProfile.postCollectExecuted, false)
+    XCTAssertEqual(contProfile.postFirstRerankMs, 0.0, "实测为零仍应可读")
+    XCTAssertEqual(contProfile.postMultiLatticeMs, 0.8)
+    XCTAssertEqual(contProfile.postMultiLatticeCandidates, 12)
+    XCTAssertEqual(contProfile.postBacktrackMs, 0.4)
+
+    // 布尔值不能冒充数值：`post_first_rerank_ms: true` 读作 nil。
+    let boolMasquerade: [String: Any] = ["post_first_rerank_ms": true, "beam_prefixes_kept": false]
+    let boolProfile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: boolMasquerade))
+    XCTAssertNil(boolProfile.postFirstRerankMs)
+    XCTAssertNil(boolProfile.beamPrefixesKept)
   }
 
   /// 性能行按 `engine_stage_*` 落盘逐笔阶段耗时与按下→反馈→抬手→请求分段。
@@ -279,6 +354,12 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(rows[0]["engine_stage_post_decode_ms"] as? Double, 0.2)
     // 任务 E1：候选处理互不重叠拆分落盘。
     XCTAssertEqual(rows[0]["engine_stage_compositional_hits"] as? Int, 3)
+    XCTAssertEqual(rows[0]["engine_stage_profile_schema"] as? Int, 3)
+    XCTAssertEqual(rows[0]["engine_stage_post_path"] as? String, "single_stroke")
+    XCTAssertEqual(rows[0]["engine_stage_post_collect_executed"] as? Bool, true)
+    XCTAssertEqual(rows[0]["engine_stage_post_first_rerank_executed"] as? Bool, true)
+    XCTAssertEqual(rows[0]["engine_stage_post_second_rerank_executed"] as? Bool, true)
+    XCTAssertEqual(rows[0]["engine_stage_post_merge_executed"] as? Bool, true)
     XCTAssertEqual(rows[0]["engine_stage_post_collect_batches_ms"] as? Double, 0.09)
     XCTAssertEqual(rows[0]["engine_stage_post_first_rerank_ms"] as? Double, 0.11)
     XCTAssertEqual(rows[0]["engine_stage_post_second_rerank_ms"] as? Double, 0.05)
@@ -289,6 +370,48 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(rows[0]["engine_stage_post_second_rerank_candidates"] as? Int, 4)
     XCTAssertEqual(rows[0]["engine_stage_post_merge_candidates"] as? Int, 6)
     XCTAssertEqual(rows[0]["engine_stage_post_second_rerank"] as? Bool, true)
+    // 任务 F2：Beam 精确计数落盘。
+    XCTAssertEqual(rows[0]["engine_stage_beam_expand_attempts"] as? Int, 130)
+    XCTAssertEqual(rows[0]["engine_stage_beam_reach_filtered"] as? Int, 5)
+    XCTAssertEqual(rows[0]["engine_stage_beam_trie_filtered"] as? Int, 2)
+    XCTAssertEqual(rows[0]["engine_stage_beam_candidate_prefixes"] as? Int, 123)
+    XCTAssertEqual(rows[0]["engine_stage_beam_positions_lower_filtered"] as? Int, 700)
+    XCTAssertEqual(rows[0]["engine_stage_beam_positions_prior_filtered"] as? Int, 100)
+    XCTAssertEqual(rows[0]["engine_stage_beam_prefixes_dropped_geometry"] as? Int, 3)
+    XCTAssertEqual(rows[0]["engine_stage_beam_prefixes_dropped_prior"] as? Int, 4)
+    XCTAssertEqual(rows[0]["engine_stage_beam_prefixes_dropped_prune"] as? Int, 40)
+    XCTAssertEqual(rows[0]["engine_stage_beam_prefixes_dropped_ceiling"] as? Int, 2)
+    XCTAssertEqual(rows[0]["engine_stage_beam_prefixes_kept"] as? Int, 77)
     XCTAssertNil(rows[0]["engine_stage_beam_hit_hard"], "false 标志不落盘，保持行紧凑")
+  }
+
+  /// 任务 F1：旧引擎样本不写伪零；缺失字段不等于 0。
+  func testLegacyEngineRowOmitsNewFieldsInsteadOfWritingZero() throws {
+    perfRecorder.configure(directory: state.path, enabled: true)
+    let legacyJSON: [String: Any] = [
+      "matcher_ms": 1.0, "beam_ms": 2.0, "lex_regular_ms": 3.0,
+      "rerank_ms": 4.0, "post_decode_ms": 5.0,
+    ]
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: legacyJSON))
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 1, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 5.0, mainHopMs: 0.1,
+        renderMs: 2.0, firstFrameProxyMs: nil, totalToRenderMs: 7.3,
+        engineStages: profile),
+      isSensitiveContext: false)
+    let rows = try readLines(perfFile)
+    XCTAssertEqual(rows.count, 1)
+    // 旧字段照常写
+    XCTAssertEqual(rows[0]["engine_stage_matcher_ms"] as? Double, 1.0)
+    // F1：E1/E2 新字段缺键不写（不是 0）
+    for key in [
+      "engine_stage_post_collect_batches_ms", "engine_stage_post_first_rerank_ms",
+      "engine_stage_post_second_rerank_ms", "engine_stage_post_merge_ms",
+      "engine_stage_beam_expand_attempts", "engine_stage_beam_prefixes_kept",
+      "engine_stage_compositional_hits", "engine_stage_post_path",
+    ] {
+      XCTAssertNil(rows[0][key], "旧引擎缺字段时不应写入 \(key)")
+    }
   }
 }

@@ -330,6 +330,7 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["build_to_enqueue_ms"] = Self.rounded2(max(0, buildToEnqueue))
     }
     if let stages = entry.engineStages {
+      object["engine_stage_profile_schema"] = stages.profileSchema
       object["engine_stage_matcher_ms"] = Self.rounded2(max(0, stages.matcherMs))
       object["engine_stage_beam_ms"] = Self.rounded2(max(0, stages.beamMs))
       if stages.beamHitHurry { object["engine_stage_beam_hit_hurry"] = true }
@@ -338,6 +339,19 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["engine_stage_beam_expansions"] = stages.beamExpansions
       object["engine_stage_beam_states_peak"] = stages.beamStatesPeak
       object["engine_stage_beam_pruned"] = stages.beamPruned
+      // 任务 F2：Beam 精确计数——缺键（旧引擎）不写，避免把“未采集”写成 0。
+      // 每条键必须是完整字面量（包检查工具按 `engine_stage_*` 全名字面量核对，动态拼接会漏检）。
+      if let v = stages.beamExpandAttempts { object["engine_stage_beam_expand_attempts"] = v }
+      if let v = stages.beamReachFiltered { object["engine_stage_beam_reach_filtered"] = v }
+      if let v = stages.beamTrieFiltered { object["engine_stage_beam_trie_filtered"] = v }
+      if let v = stages.beamCandidatePrefixes { object["engine_stage_beam_candidate_prefixes"] = v }
+      if let v = stages.beamPositionsLowerFiltered { object["engine_stage_beam_positions_lower_filtered"] = v }
+      if let v = stages.beamPositionsPriorFiltered { object["engine_stage_beam_positions_prior_filtered"] = v }
+      if let v = stages.beamPrefixesDroppedGeometry { object["engine_stage_beam_prefixes_dropped_geometry"] = v }
+      if let v = stages.beamPrefixesDroppedPrior { object["engine_stage_beam_prefixes_dropped_prior"] = v }
+      if let v = stages.beamPrefixesDroppedPrune { object["engine_stage_beam_prefixes_dropped_prune"] = v }
+      if let v = stages.beamPrefixesDroppedCeiling { object["engine_stage_beam_prefixes_dropped_ceiling"] = v }
+      if let v = stages.beamPrefixesKept { object["engine_stage_beam_prefixes_kept"] = v }
       object["engine_stage_lex_regular_ms"] = Self.rounded2(max(0, stages.lexRegularMs))
       object["engine_stage_lex_buckets"] = stages.lexBuckets
       object["engine_stage_lex_regular_evals"] = stages.lexRegularEvals
@@ -347,22 +361,30 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["engine_stage_lex_long_overlap_evals"] = stages.lexLongOverlapEvals
       if stages.lexLongTimedOut { object["engine_stage_lex_long_timed_out"] = true }
       object["engine_stage_compositional_ms"] = Self.rounded2(max(0, stages.compositionalMs))
-      object["engine_stage_compositional_hits"] = stages.compositionalHits
+      if let v = stages.compositionalHits { object["engine_stage_compositional_hits"] = v }
       object["engine_stage_sqlite_or_fallback_ms"] = Self.rounded2(max(0, stages.sqliteOrFallbackMs))
       object["engine_stage_dict_rank_ms"] = Self.rounded2(max(0, stages.dictRankMs))
       object["engine_stage_rerank_ms"] = Self.rounded2(max(0, stages.rerankMs))
       object["engine_stage_post_decode_ms"] = Self.rounded2(max(0, stages.postDecodeMs))
-      // 任务 E1：候选处理互不重叠拆分（可直接相加；与上面的 rerank_ms/post_decode_ms 存在包含关系）。
-      object["engine_stage_post_collect_batches_ms"] = Self.rounded2(max(0, stages.postCollectBatchesMs))
-      object["engine_stage_post_first_rerank_ms"] = Self.rounded2(max(0, stages.postFirstRerankMs))
-      object["engine_stage_post_second_rerank_ms"] = Self.rounded2(max(0, stages.postSecondRerankMs))
-      object["engine_stage_post_merge_ms"] = Self.rounded2(max(0, stages.postMergeMs))
-      object["engine_stage_post_collect_readings"] = stages.postCollectReadings
-      object["engine_stage_post_collect_rows"] = stages.postCollectRows
-      object["engine_stage_post_first_rerank_candidates"] = stages.postFirstRerankCandidates
-      object["engine_stage_post_second_rerank_candidates"] = stages.postSecondRerankCandidates
-      object["engine_stage_post_merge_candidates"] = stages.postMergeCandidates
+      // 任务 E1 / F1：候选处理互不重叠拆分——缺键不写；执行标记只在有值时写。
+      if let path = stages.postPath { object["engine_stage_post_path"] = path }
+      if let v = stages.postCollectExecuted { object["engine_stage_post_collect_executed"] = v }
+      if let v = stages.postFirstRerankExecuted { object["engine_stage_post_first_rerank_executed"] = v }
+      if let v = stages.postSecondRerankExecuted { object["engine_stage_post_second_rerank_executed"] = v }
+      if let v = stages.postMergeExecuted { object["engine_stage_post_merge_executed"] = v }
+      if let v = stages.postCollectBatchesMs { object["engine_stage_post_collect_batches_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postFirstRerankMs { object["engine_stage_post_first_rerank_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postSecondRerankMs { object["engine_stage_post_second_rerank_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postMergeMs { object["engine_stage_post_merge_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postCollectReadings { object["engine_stage_post_collect_readings"] = v }
+      if let v = stages.postCollectRows { object["engine_stage_post_collect_rows"] = v }
+      if let v = stages.postFirstRerankCandidates { object["engine_stage_post_first_rerank_candidates"] = v }
+      if let v = stages.postSecondRerankCandidates { object["engine_stage_post_second_rerank_candidates"] = v }
+      if let v = stages.postMergeCandidates { object["engine_stage_post_merge_candidates"] = v }
       if stages.postSecondRerank { object["engine_stage_post_second_rerank"] = true }
+      if let v = stages.postMultiLatticeMs { object["engine_stage_post_multi_lattice_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postMultiLatticeCandidates { object["engine_stage_post_multi_lattice_candidates"] = v }
+      if let v = stages.postBacktrackMs { object["engine_stage_post_backtrack_ms"] = Self.rounded2(max(0, v)) }
     }
     appendJSONLine(object)
   }
