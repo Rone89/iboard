@@ -52,6 +52,8 @@ Status: implemented
 
 - **任务 E1 候选处理互不重叠拆分（2026-12-22 晚，`82782d9f7c` 引擎 + `ba5b3b7172` 接线）**：`GlideProfileSample` 新增 `post_collect_batches_ms`、`post_first_rerank_ms`、`post_second_rerank_ms`、`post_merge_ms` 与数量字段（读音数/行数/候选数/二次重排标志）、`compositional_hits`；`rerank_ms` 保留为两次重排之和、`post_decode_ms` 为收集+首轮（旧语义不变并注明包含关系，不可与新拆分相加）。`session::tests::glide_profile` 两组用例（无二次重排 / 固定位 `head_changed` 触发二次重排）2/2；`glide_profile_isolation` 3/3；引擎 glide 244 通过（发现并修复全局 `GLIDE_PROFILE_ENABLED` 的测试竞态：加 `GLIDE_PROFILE_TEST_LOCK` 串行化后连跑 6 轮稳定）；模拟器 14/14；脚本 self-test 通过。旧 13 笔九段相加超引擎总耗时的原因（后处理嵌套重排）由新拆分可直接核对，待真机复测。
 
+- **F1/F2/F3 复核修复（2026-12-22 晚，`5924290248`/`f693cc087c`/`34dc1a45c1`/`ba81815e33`）**：复核指出旧引擎字段可能被补零、续滑绕过单笔计时、二次重排分母错位、Beam 剪枝单位混杂。修复：`GlideProfileSample` 加 `profile_schema=3`、`post_path` 与 `post_*_executed` 执行标记、续滑 `post_multi_lattice_ms/candidates`/`post_backtrack_ms`；Swift 字段改 Optional 区分缺失/非适用/实测零（布尔不当数值，缺键不写伪零）；分析器按 missing/partial/complete 分组、分位数只在适用完整行算、触发率同分母、统一公式 `round((n-1)*p)` 并注明与 07:05 报告 `ceil(n*p)-1` 差异；Beam 精确计数按同单位拆分（尝试=可达+字典+进入几何；进入=淘汰+保留），旧 `beam_expansions/beam_pruned` 保留历史语义；Swift 写入改回完整字面量键（包检查工具漏检动态拼接）；F3 重链重打包 `check_iboard_glide_package.py` 两端 5/5+3/3 返回 0，旧 18pm 包返回 1。验证：引擎 `glide` 246 通过 3 忽略、`glide_profile` 5/5、isolation 3/3、模拟器 16/16、self-test 通过。待重新 18pm 签装后小批现场采集验证。
+
 ## Alternatives considered
 
 - **给 `RenderPhaseRecord` 加代次字段而不是令牌筛选**：需改所有构造点与既有测试的相等断言；令牌只加一个静态筛选函数，`takePendingRecord()` 旧接口原样保留，改动面更小，已采用。
