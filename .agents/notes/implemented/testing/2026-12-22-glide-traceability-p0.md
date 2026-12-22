@@ -54,6 +54,8 @@ Status: implemented
 
 - **F1/F2/F3 复核修复（2026-12-22 晚，`5924290248`/`f693cc087c`/`34dc1a45c1`/`ba81815e33`）**：复核指出旧引擎字段可能被补零、续滑绕过单笔计时、二次重排分母错位、Beam 剪枝单位混杂。修复：`GlideProfileSample` 加 `profile_schema=3`、`post_path` 与 `post_*_executed` 执行标记、续滑 `post_multi_lattice_ms/candidates`/`post_backtrack_ms`；Swift 字段改 Optional 区分缺失/非适用/实测零（布尔不当数值，缺键不写伪零）；分析器按 missing/partial/complete 分组、分位数只在适用完整行算、触发率同分母、统一公式 `round((n-1)*p)` 并注明与 07:05 报告 `ceil(n*p)-1` 差异；Beam 精确计数按同单位拆分（尝试=可达+字典+进入几何；进入=淘汰+保留），旧 `beam_expansions/beam_pruned` 保留历史语义；Swift 写入改回完整字面量键（包检查工具漏检动态拼接）；F3 重链重打包 `check_iboard_glide_package.py` 两端 5/5+3/3 返回 0，旧 18pm 包返回 1。验证：引擎 `glide` 246 通过 3 忽略、`glide_profile` 5/5、isolation 3/3、模拟器 16/16、self-test 通过。待重新 18pm 签装后小批现场采集验证。
 
+- **G1/G2/G3 离线验收修复（2026-12-22 深夜，`6c93ab3f6f`/`7a3f94abe7`/`8698c18a4f`）**：复核发现 `JSONSerialization` 的 `NSNumber` 0/1 经 Swift 桥接会被 `is Bool`/`as? Bool` 误判为布尔，旧实现把数值 0/1 丢弃（10 条合成样本完整 Beam 0/10）；改 `CFGetTypeID(num) != CFBooleanGetTypeID()` 判数值、布尔只认 CFBoolean，计数拒负数/小数/越界，补真实 JSON 字节往返测试。分析器改按 `post_path` 区分单笔/续滑词网格/回溯/其他，新增 `post_multi_lattice_executed`/`post_backtrack_executed` 独立执行标记（词网格跑空可转回溯），字段完整性按值/类型判定（null/字符串/布尔不算），续滑不进入单笔分母。`check_pipeline.py` 退出 0（Beam 10/10、单笔 5、续滑 5、二次重排 4/5=0.8）；引擎 `glide` 247 通过、`glide_profile` 6/6、isolation 3/3、模拟器 17/17、self-test 通过。G3 复跑 S4 206/216/217 与存档逐 ID 一致，11 条错例归因：7 读音排序（切角 5 条几何先败、低频 2 条词典压过）+ 4 同音汉字排序（第 2，词频序列）。
+
 ## Alternatives considered
 
 - **给 `RenderPhaseRecord` 加代次字段而不是令牌筛选**：需改所有构造点与既有测试的相等断言；令牌只加一个静态筛选函数，`takePendingRecord()` 旧接口原样保留，改动面更小，已采用。
