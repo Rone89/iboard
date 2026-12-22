@@ -2477,6 +2477,8 @@ fn shape_direction_weight_favors_corner_cut_target_over_shortcut_rival() {
 
 #[test]
 fn glide_profile_sample_accumulates_only_when_enabled_and_resets_on_take() {
+    // 全局开关由进程内多个测试共用：先取锁串行化，避免并发测试互相开关造成采样为零。
+    let _profile_guard = super::lock_glide_profile_for_test();
     // 关闭时埋点必须是无操作：累计不出数、take 返回零样本。
     super::set_glide_profile_enabled(false);
     super::reset_glide_profile();

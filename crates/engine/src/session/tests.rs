@@ -3,6 +3,7 @@
 mod bilingual_glide;
 mod bilingual_glide_quality;
 mod glide_adaptive;
+mod glide_profile;
 mod quanpin_spellings;
 mod sentence_excluded;
 

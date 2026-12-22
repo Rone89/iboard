@@ -49,10 +49,33 @@ pub struct GlideProfileSample {
     pub lex_long_overlap_evals: usize,
     pub lex_long_timed_out: bool,
     pub compositional_ms: f64,
+    /// 组合词搜索（`score_compositional_two_part`）返回的候选条数（数量指标）。
+    pub compositional_hits: usize,
     pub sqlite_or_fallback_ms: f64,
     pub dict_rank_ms: f64,
+    /// 跨拼音重排总耗时（首次 + 二次；包含 `post_first_rerank_ms` 与 `post_second_rerank_ms`，不可与它们相加）。
     pub rerank_ms: f64,
+    /// 候选后处理总耗时（当前等于 `post_collect_batches_ms + post_first_rerank_ms`，包含二者，不可与它们相加）。
     pub post_decode_ms: f64,
+    // 以下为任务 E1 新增的互不重叠拆分：提交路径上每个候选处理段只归属一次，彼此可直接相加。
+    /// `collect_single_stroke_batches`：单笔读音批次收集（读库/遍历候选/构批）耗时。
+    pub post_collect_batches_ms: f64,
+    /// 首轮跨拼音重排（`run_cross_pinyin_rerank` 第一次调用）耗时。
+    pub post_first_rerank_ms: f64,
+    /// `head_changed` 触发的二次重排耗时（不发生时为零）。
+    pub post_second_rerank_ms: f64,
+    /// 落字后候选合并与写入（`set_glide_candidates` 合并路径）耗时。
+    pub post_merge_ms: f64,
+    /// 批次收集到的读音条数与候选总行数。
+    pub post_collect_readings: usize,
+    pub post_collect_rows: usize,
+    /// 首轮/二次重排输入的候选总行数（二次重排不发生时为零）。
+    pub post_first_rerank_candidates: usize,
+    pub post_second_rerank_candidates: usize,
+    /// 合并后的候选总数。
+    pub post_merge_candidates: usize,
+    /// 是否发生二次重排（`head_changed` 为真）。
+    pub post_second_rerank: bool,
 }
 
 std::thread_local! {
@@ -61,6 +84,16 @@ std::thread_local! {
 
 static GLIDE_PROFILE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// 测试隔离：`GLIDE_PROFILE_ENABLED` 是进程级全局开关，多个测试并发开关它会互相踩踏
+/// （A 已打开、B 关掉 → A 采样为零）。所有会切换该开关的测试先取得这把锁，串行执行。
+#[cfg(test)]
+pub(crate) static GLIDE_PROFILE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn lock_glide_profile_for_test() -> std::sync::MutexGuard<'static, ()> {
+    GLIDE_PROFILE_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn set_glide_profile_enabled(enabled: bool) {
     GLIDE_PROFILE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);

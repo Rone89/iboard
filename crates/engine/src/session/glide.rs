@@ -1021,15 +1021,18 @@ impl InputSession {
                 } else {
                     f32::INFINITY
                 };
-                lexicon_hits.extend(matcher.score_compositional_two_part(
+                let composed = matcher.score_compositional_two_part(
                     bin_ref,
                     16,
                     mode,
                     comp_cutoff,
-                ));
+                );
+                let composed_hits = composed.len();
+                lexicon_hits.extend(composed);
                 if let Some(t0) = comp_t0 {
                     crate::pinyin::glide::with_glide_profile_mut(|p| {
                         p.compositional_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        p.compositional_hits += composed_hits;
                     });
                 }
             }
@@ -2536,8 +2539,20 @@ impl InputSession {
         }
         let post_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
         let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
+            // 互不重叠拆分（任务 E1）：批次收集与首轮重排各计一次，段内数量一并记录。
+            let collect_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
             let batches =
                 self.collect_single_stroke_batches(scheme, &ranked, Some(&geom_costs), fuzzy);
+            if let Some(t0) = collect_t0 {
+                let readings = batches.len();
+                let rows: usize = batches.iter().map(|b| b.rows.len()).sum();
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_collect_batches_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    p.post_collect_readings += readings;
+                    p.post_collect_rows += rows;
+                });
+            }
+            let first_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
             let reranked = self.run_cross_pinyin_rerank(
                 scheme,
                 &batches,
@@ -2545,6 +2560,13 @@ impl InputSession {
                 external_scored,
                 true,
             );
+            if let Some(t0) = first_t0 {
+                let candidates: usize = batches.iter().map(|b| b.rows.len()).sum();
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_first_rerank_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    p.post_first_rerank_candidates += candidates;
+                });
+            }
             (batches, reranked)
         } else {
             (Vec::new(), None)
@@ -2706,17 +2728,28 @@ impl InputSession {
                 {
                     batch.rows = authoritative_rows;
                 }
-                self.run_cross_pinyin_rerank(
+                let second_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
+                let reranked = self.run_cross_pinyin_rerank(
                     scheme,
                     &single_stroke_batches,
                     extra_context.as_deref(),
                     external_scored,
                     true,
-                )
+                );
+                if let Some(t0) = second_t0 {
+                    let candidates: usize = single_stroke_batches.iter().map(|b| b.rows.len()).sum();
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.post_second_rerank_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        p.post_second_rerank_candidates += candidates;
+                        p.post_second_rerank = true;
+                    });
+                }
+                reranked
             } else {
                 single_stroke_rerank
             };
             if let Some(reranked) = final_rerank {
+                let merge_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
                 let complete_count = reranked.candidates.len();
                 let mut merged = reranked.candidates;
                 for row in &base_candidates {
@@ -2729,9 +2762,16 @@ impl InputSession {
                     .zip(base_candidates.iter())
                     .take(8)
                     .any(|(a, b)| a.word != b.word);
+                let merged_total = merged.len();
                 if reranked.has_secondary_candidates || reordered_head {
                     // 纯中文滑行保留常规标点顶字与失焦上屏语义，不设置仅限中英混滑使用的 `glide_selection_pending`。
                     self.set_glide_candidates(best.letters, merged, 0..complete_count);
+                }
+                if let Some(t0) = merge_t0 {
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.post_merge_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        p.post_merge_candidates += merged_total;
+                    });
                 }
             }
         } else if had_composition && result.handled {
