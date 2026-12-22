@@ -38,6 +38,24 @@ const DETERMINISTIC_COUNTERS: [&str; 4] = [
     "lex_long_overlap_evals",
 ];
 
+/// 任务 F1c：E1/E2 的确定性计数与标志也属于“同一前缀下应完全一致”的样本内容
+/// （提交样本不得因预览/取消/开关切换而多出批次、候选行或 Beam 计数）。
+const EXTRA_DETERMINISTIC_COUNTERS: [&str; 13] = [
+    "post_collect_readings",
+    "post_collect_rows",
+    "post_first_rerank_candidates",
+    "post_second_rerank_candidates",
+    "post_merge_candidates",
+    "post_second_rerank",
+    "beam_expand_attempts",
+    "beam_reach_filtered",
+    "beam_trie_filtered",
+    "beam_prefixes_dropped_geometry",
+    "beam_prefixes_dropped_prune",
+    "beam_prefixes_kept",
+    "compositional_hits",
+];
+
 fn take_sample(handle: u64) -> Value {
     let mut value = read(unsafe { msime_client_take_glide_profile(handle) });
     assert_eq!(value["ok"], true, "{value}");
@@ -49,6 +67,23 @@ fn counters(sample: &Value) -> Vec<u64> {
         .iter()
         .map(|key| sample[key].as_u64().unwrap_or(0))
         .collect()
+}
+
+/// F1c：同一前缀下，E1/E2 的确定性计数与标志也必须一致（预览/取消/开关切换不得改变它们）。
+/// 用 `as_u64`（布尔 true → 1, false/缺失 → 0），缺失不应被当成 0 以外的东西；
+/// 这里只比较两侧相等，不判断绝对值。
+fn extra_counters(sample: &Value) -> Vec<u64> {
+    EXTRA_DETERMINISTIC_COUNTERS
+        .iter()
+        .map(|key| sample[key].as_u64().unwrap_or(0))
+        .collect()
+}
+
+fn assert_extra_counters_match(raw: &[u64], cleared: &[u64]) {
+    assert_eq!(
+        raw, cleared,
+        "同一前缀下，E1/E2 确定性计数与标志不应因预览/取消/开关切换而不同"
+    );
 }
 
 struct Fixture {
@@ -207,7 +242,8 @@ fn commit(handle: u64, reading: &str) -> Value {
 
 /// 同一前缀跑两遍（各自全新会话）：一遍直接提交，一遍先取走前缀样本再提交。
 /// 两遍提交样本的确定性计数器必须一致——这就是“提交不多算预览评估”的隔离性质。
-fn paired_commit_counters(prefix: impl Fn(u64)) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+/// 返回：(raw_counters, cleared_counters, prefix_counters, raw_extra, cleared_extra)。
+fn paired_commit_counters(prefix: impl Fn(u64)) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
     let raw = Fixture::new();
     let raw_handle = raw.session();
     prefix(raw_handle);
@@ -215,6 +251,7 @@ fn paired_commit_counters(prefix: impl Fn(u64)) -> (Vec<u64>, Vec<u64>, Vec<u64>
     assert_eq!(commit_value["value"]["handled"], true, "{commit_value}");
     let raw_sample = take_sample(raw_handle);
     let raw_counters = counters(&raw_sample);
+    let raw_extra = extra_counters(&raw_sample);
     assert!(raw_counters[0] > 0, "提交样本应有非零词典评估: {raw_sample}");
     unsafe { msime_client_destroy(raw_handle) };
 
@@ -226,8 +263,15 @@ fn paired_commit_counters(prefix: impl Fn(u64)) -> (Vec<u64>, Vec<u64>, Vec<u64>
     assert_eq!(commit_value["value"]["handled"], true, "{commit_value}");
     let cleared_sample = take_sample(cleared_handle);
     let cleared_counters = counters(&cleared_sample);
+    let cleared_extra = extra_counters(&cleared_sample);
     unsafe { msime_client_destroy(cleared_handle) };
-    (raw_counters, cleared_counters, counters(&prefix_sample))
+    (
+        raw_counters,
+        cleared_counters,
+        counters(&prefix_sample),
+        raw_extra,
+        cleared_extra,
+    )
 }
 
 fn assert_commit_counters_match(raw: Vec<u64>, cleared: Vec<u64>) {
@@ -240,12 +284,18 @@ fn assert_commit_counters_match(raw: Vec<u64>, cleared: Vec<u64>) {
 #[test]
 fn commit_sample_excludes_preceding_preview_evaluations() {
     // 前缀为空：两遍都只有提交本身，先验证比较基准非退化。
-    let (raw, cleared, _) = paired_commit_counters(|_| {});
+    let (raw, cleared, _, raw_extra, cleared_extra) = paired_commit_counters(|_| {});
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
+    // 提交样本的 E1/E2 计数应来自真实执行（批次收集/重排/Beam 有非零量），否则隔离断言无意义。
+    assert!(
+        raw_extra[0] > 0 && raw_extra[1] > 0,
+        "提交样本应有非零 E1 收集读数/行数: {raw_extra:?}"
+    );
 
     // 一次预览紧接提交：提交样本必须等于“预览后先取走”的对照，预览自己的评估不得计入。
     // 预览是否给出候选不关键（评估照常发生），污染源性质由下面的非零断言保证。
-    let (raw, cleared, prefix_sample) = paired_commit_counters(|handle| {
+    let (raw, cleared, prefix_sample, raw_extra, cleared_extra) = paired_commit_counters(|handle| {
         preview(handle, "ni");
     });
     assert!(
@@ -253,33 +303,37 @@ fn commit_sample_excludes_preceding_preview_evaluations() {
         "预览本身应产生非零词典评估，否则本测试不构成污染源: {prefix_sample:?}"
     );
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
 
     // 四次不同长度的预览紧接提交。
-    let (raw, cleared, _) = paired_commit_counters(|handle| {
+    let (raw, cleared, _, raw_extra, cleared_extra) = paired_commit_counters(|handle| {
         for reading in ["ni", "hao", "woyao", "nihao"] {
             preview(handle, reading);
         }
     });
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
 
     // 预览与提交之间穿插诊断开关关闭再打开：切换不得残留计数。
-    let (raw, cleared, _) = paired_commit_counters(|handle| {
+    let (raw, cleared, _, raw_extra, cleared_extra) = paired_commit_counters(|handle| {
         preview(handle, "nihao");
         assert_eq!(read(unsafe { msime_client_set_glide_profile(handle, false) })["ok"], true);
         assert_eq!(read(unsafe { msime_client_set_glide_profile(handle, true) })["ok"], true);
     });
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
 }
 
 #[test]
 fn cancel_between_preview_and_commit_keeps_commit_sample_clean() {
     // 预览后取消（宿主抬手前丢弃预览的同款路径，`msime_client_command(3)`）再提交。
-    let (raw, cleared, _) = paired_commit_counters(|handle| {
+    let (raw, cleared, _, raw_extra, cleared_extra) = paired_commit_counters(|handle| {
         preview(handle, "nihao");
         let cancelled = read(msime_client_command(handle, 3));
         assert_eq!(cancelled["ok"], true, "{cancelled}");
     });
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
 }
 
 #[test]
@@ -310,10 +364,11 @@ fn a_failed_glide_request_leaves_no_residue_in_the_next_commit_sample() {
     unsafe { msime_client_destroy(residue_handle) };
 
     // ③ 失败之后的提交样本，与“同前缀先手动清零再提交”完全一致。
-    let (raw, cleared, _) = paired_commit_counters(|handle| {
+    let (raw, cleared, _, raw_extra, cleared_extra) = paired_commit_counters(|handle| {
         preview(handle, "ni");
         let broken = call_glide(handle, b"{\"keys\":[");
         assert_eq!(broken["ok"], false, "坏请求应被拒绝: {broken}");
     });
     assert_commit_counters_match(raw, cleared);
+    assert_extra_counters_match(&raw_extra, &cleared_extra);
 }
