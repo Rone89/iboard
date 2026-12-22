@@ -123,8 +123,14 @@ DIAG_LINE_RE = re.compile(
 MEM_RE = re.compile(r"\bmem=(\d+)\s+avail=(-|\d+)\b")
 
 
+# 分位数公式（复核「分位数需统一」）：本脚本全部用 `round((n - 1) * p)` 下标（索引下取整、
+# 截到 [0, n-1]）。07:05 报告的渲染返回 P50 用另一公式 `ceil(n * p) - 1`（最近秩）会得 34.15 ms，
+# 本脚本得 34.68 ms；两公式不同，跨版本比较必须用同一算法重算该组并写明所用公式。
+PERCENTILE_FORMULA = "round((n - 1) * p)"
+
+
 def percentile_nearest_rank(sorted_values: list[float], p: float) -> float | None:
-    """按计划约定的 round((n - 1) * p) 下标计算分位数。"""
+    """按 `PERCENTILE_FORMULA` = `round((n - 1) * p)` 下标计算分位数。"""
     n = len(sorted_values)
     if n == 0:
         return None
@@ -385,6 +391,45 @@ BEAM_SCALE_KEYS = [
     "engine_stage_beam_states_peak",
     "engine_stage_beam_pruned",
 ]
+# 任务 F2：Beam 精确计数（单位：尝试/位置/前缀；旧字段保留）。
+BEAM_PRECISE_KEYS = [
+    "engine_stage_beam_expand_attempts",
+    "engine_stage_beam_reach_filtered",
+    "engine_stage_beam_trie_filtered",
+    "engine_stage_beam_candidate_prefixes",
+    "engine_stage_beam_positions_lower_filtered",
+    "engine_stage_beam_positions_prior_filtered",
+    "engine_stage_beam_prefixes_dropped_geometry",
+    "engine_stage_beam_prefixes_dropped_prior",
+    "engine_stage_beam_prefixes_dropped_prune",
+    "engine_stage_beam_prefixes_dropped_ceiling",
+    "engine_stage_beam_prefixes_kept",
+]
+# 任务 F1：续滑路径计时（与单笔四段互斥；单笔为 nil/缺键）。
+CONTINUATION_STAGE_KEYS = [
+    "engine_stage_post_multi_lattice_ms",
+    "engine_stage_post_multi_lattice_candidates",
+    "engine_stage_post_backtrack_ms",
+]
+
+
+def _is_number(value: Any) -> bool:
+    """整数/浮点都算数值；布尔值不算（避免 `True` 冒充 1）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _field_presence(rows: list[dict[str, Any]], keys: list[str]) -> dict[str, int]:
+    """按行分组：missing（无任一键）/ partial（部分键）/ complete（全部键）。"""
+    missing = partial = complete = 0
+    for row in rows:
+        present = sum(1 for key in keys if key in row)
+        if present == 0:
+            missing += 1
+        elif present == len(keys):
+            complete += 1
+        else:
+            partial += 1
+    return {"missing": missing, "partial": partial, "complete": complete}
 DOWN_SEGMENT_KEYS = ["down_to_feedback_ms", "feedback_to_lift_ms", "lift_to_request_ms"]
 
 
@@ -514,28 +559,103 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
     }
     stages = {
         key: summarize_ms_list(
-            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+            [float(r[key]) for r in paired_handled_rows if _is_number(r.get(key))]
         )
         for key in ENGINE_STAGE_KEYS
     }
     stage_samples = sum(1 for r in paired_handled_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+    # 任务 F1：按 E1 字段完整性分组（missing / partial / complete），分位数只在完整行上算，
+    # 避免旧引擎缺键被当成 0 参与；「部分字段」单列不混入分位数。
+    e1_fields = _field_presence(paired_handled_rows, CANDIDATE_STAGE_KEYS)
+    e1_complete_rows = [
+        r for r in paired_handled_rows if all(key in r for key in CANDIDATE_STAGE_KEYS)
+    ]
+    # 非适用（续滑路径）单列：E1 四段标记全部为 false 的完整行。
+    e1_non_applicable = sum(
+        1
+        for r in e1_complete_rows
+        if r.get("engine_stage_post_collect_executed") is False
+        and r.get("engine_stage_post_first_rerank_executed") is False
+    )
+    # 单笔四段的耗时与触发率只在**适用行**上算（执行了单笔收集）：续滑行四段为 0 且未执行，
+    # 混入会拉低单笔 P50（复核要求“续滑不可拉低单笔 P50”）。
+    e1_applicable_rows = [
+        r for r in e1_complete_rows
+        if r.get("engine_stage_post_collect_executed") is not False
+        and r.get("engine_stage_post_first_rerank_executed") is not False
+    ]
     candidate_stages = {
         key: summarize_ms_list(
-            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+            [float(r[key]) for r in e1_applicable_rows if _is_number(r.get(key))]
         )
         for key in CANDIDATE_STAGE_KEYS
     }
-    candidate_stage_samples = sum(
-        1 for r in paired_handled_rows if any(key in r for key in CANDIDATE_STAGE_KEYS)
+    candidate_stage_samples = len(e1_applicable_rows)
+    # 触发率与可评估样本用同一分母：适用行里 post_second_rerank 为 true 的比例。
+    second_rerank_count = sum(1 for r in e1_applicable_rows if r.get("engine_stage_post_second_rerank") is True)
+    e1_executed = {
+        "collect": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_collect_executed") is True),
+        "first_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_first_rerank_executed") is True),
+        "second_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_second_rerank_executed") is True),
+        "merge": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_merge_executed") is True),
+    }
+    second_rerank_rate = (
+        round(second_rerank_count / candidate_stage_samples, 4) if candidate_stage_samples else None
     )
-    second_rerank_count = sum(1 for r in paired_handled_rows if r.get("engine_stage_post_second_rerank") is True)
+    # 逐笔求和后再取分位数（四段互不重叠；只对适用行求和）。
+    e1_sums = [
+        sum(float(r[key]) for key in CANDIDATE_STAGE_KEYS) for r in e1_applicable_rows
+    ]
+    e1_sum_summary = summarize_ms_list(e1_sums)
     beam_scale = {
         key: summarize_ms_list(
-            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+            [float(r[key]) for r in paired_handled_rows if _is_number(r.get(key))]
         )
         for key in BEAM_SCALE_KEYS
     }
     beam_scale_samples = sum(1 for r in paired_handled_rows if any(key in r for key in BEAM_SCALE_KEYS))
+    # 任务 F2：Beam 精确计数，按同单位分母；用完整行（全部精确键）算，部分行单列。
+    beam_fields = _field_presence(paired_handled_rows, BEAM_PRECISE_KEYS)
+    beam_complete_rows = [
+        r for r in paired_handled_rows if all(key in r for key in BEAM_PRECISE_KEYS)
+    ]
+    beam_precise = {
+        key: summarize_ms_list(
+            [float(r[key]) for r in beam_complete_rows if _is_number(r.get(key))]
+        )
+        for key in BEAM_PRECISE_KEYS
+    }
+    beam_precise_samples = len(beam_complete_rows)
+    # 同单位分母（完整行里各值之和）：剪枝率 = (reach+trie+geometry+prior+prune+ceiling 淘汰前缀) / 尝试扩展
+    beam_totals = {
+        key: int(sum(float(r[key]) for r in beam_complete_rows if _is_number(r.get(key))))
+        for key in BEAM_PRECISE_KEYS
+    }
+    beam_rate = None
+    if beam_totals.get("engine_stage_beam_expand_attempts", 0) > 0:
+        dropped = sum(
+            beam_totals.get(k, 0)
+            for k in (
+                "engine_stage_beam_reach_filtered",
+                "engine_stage_beam_trie_filtered",
+                "engine_stage_beam_prefixes_dropped_geometry",
+                "engine_stage_beam_prefixes_dropped_prior",
+                "engine_stage_beam_prefixes_dropped_prune",
+                "engine_stage_beam_prefixes_dropped_ceiling",
+            )
+        )
+        beam_rate = round(dropped / beam_totals["engine_stage_beam_expand_attempts"], 4)
+    # 任务 F1 续滑路径：单笔 vs 续滑分组，单列计时（互斥）。
+    continuation = {
+        key: summarize_ms_list(
+            [float(r[key]) for r in paired_handled_rows if _is_number(r.get(key))]
+        )
+        for key in CONTINUATION_STAGE_KEYS
+    }
+    continuation_samples = sum(
+        1 for r in paired_handled_rows if any(key in r for key in CONTINUATION_STAGE_KEYS)
+    )
+    path_groups = Counter(str(r.get("engine_stage_post_path") or "unknown") for r in paired_handled_rows)
     sessions = {k[0] for k in touch_by_key} | {k[0] for k in perf_by_key}
     return {
         "touch_rows": len(touch_rows),
@@ -557,11 +677,25 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         "segments": segments,
         "stages": stages,
         "stage_samples": stage_samples,
+        "e1_field_presence": e1_fields,
         "candidate_stages": candidate_stages,
         "candidate_stage_samples": candidate_stage_samples,
+        "e1_executed": e1_executed,
+        "e1_non_applicable": e1_non_applicable,
+        "e1_applicable_samples": len(e1_applicable_rows),
         "second_rerank_count": second_rerank_count,
+        "second_rerank_rate": second_rerank_rate,
+        "e1_sum_summary": e1_sum_summary,
         "beam_scale": beam_scale,
         "beam_scale_samples": beam_scale_samples,
+        "beam_field_presence": beam_fields,
+        "beam_precise": beam_precise,
+        "beam_precise_samples": beam_precise_samples,
+        "beam_totals": beam_totals,
+        "beam_rate": beam_rate,
+        "continuation": continuation,
+        "continuation_samples": continuation_samples,
+        "path_groups": dict(path_groups),
         "stratified": stratified_paired_summary(paired_handled_rows),
     }
 
@@ -908,6 +1042,7 @@ def render_markdown(
             "### 2.0 笔号配对与配对口径主表（已配对且已处理）",
             "",
             f"- **配对身份**：`(session_id, stroke_id)` 一对一；触摸行 {pairing['touch_rows']} | 性能行 {pairing['perf_rows']} | 会话数 {pairing['sessions']}",
+            f"- **分位数公式**：`{PERCENTILE_FORMULA}`（全脚本统一；与 07:05 报告的 `ceil(n*p)-1` 不同，跨版本比较须用同一算法重算并写明）。",
             f"- **已配对且已处理（主表样本）**：{pairing['paired_handled']}"
             f" | **已配对但拒绝**：{pairing['paired_rejected']}"
             f" | **非滑行触摸行（点按/取消不当滑行）**：{pairing['paired_non_glide']}"
@@ -951,12 +1086,17 @@ def render_markdown(
         lines.append("| - | - | - | - | 0 | - / - | - / - | - / - |")
 
     if pairing["candidate_stage_samples"]:
+        presence = pairing["e1_field_presence"]
+        rate = pairing["second_rerank_rate"]
         lines.extend(
             [
                 "",
                 "### 2.0.0 候选处理互不重叠拆分（任务 E1：收集/首轮重排/二次重排/候选合并，可直接相加）",
                 "",
-                f"- 样本 {pairing['candidate_stage_samples']} 笔；其中触发二次重排（`head_changed`）{pairing['second_rerank_count']} 笔。",
+                f"- 完整行 {pairing['candidate_stage_samples']} 笔（缺失 {presence['missing']} / 部分 {presence['partial']} / 完整 {presence['complete']}；仅完整行参与分位数）。",
+                f"- 触发二次重排 `head_changed` {pairing['second_rerank_count']} 笔，触发率 {fmt_num((rate or 0) * 100, 1)}%（同一分母 = 完整行）。",
+                f"- 非适用行（续滑路径，四段标记为 false）{pairing['e1_non_applicable']} 笔。执行计数：{pairing['e1_executed']}",
+                f"- 四段逐笔和 P50/P95/max = {fmt_num(pairing['e1_sum_summary']['p50'])} / {fmt_num(pairing['e1_sum_summary']['p95'])} / {fmt_num(pairing['e1_sum_summary']['max'])} ms。",
                 "",
                 "| 段 | P50 (ms) | P95 (ms) | 最大 (ms) |",
                 "|---|---:|---:|---:|",
@@ -964,6 +1104,25 @@ def render_markdown(
         )
         for key in CANDIDATE_STAGE_KEYS:
             stat = pairing["candidate_stages"][key]
+            label = key.removeprefix("engine_stage_")
+            lines.append(
+                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+            )
+
+    if pairing["continuation_samples"]:
+        lines.extend(
+            [
+                "",
+                "### 2.0.0.2 续滑路径（非单笔：词网格 / 回溯，与单笔四段互斥）",
+                "",
+                f"- 样本 {pairing['continuation_samples']} 笔；路径分组：{pairing['path_groups']}",
+                "",
+                "| 指标 | P50 | P95 | 最大 |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for key in CONTINUATION_STAGE_KEYS:
+            stat = pairing["continuation"][key]
             label = key.removeprefix("engine_stage_")
             lines.append(
                 f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
@@ -983,6 +1142,29 @@ def render_markdown(
         )
         for key in BEAM_SCALE_KEYS:
             stat = pairing["beam_scale"][key]
+            label = key.removeprefix("engine_stage_")
+            lines.append(
+                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+            )
+
+    if pairing["beam_precise_samples"]:
+        totals = pairing["beam_totals"]
+        lines.extend(
+            [
+                "",
+                "### 2.0.0.3 Beam 精确计数（任务 F2：试探/过滤/位置/整条前缀分单位，同单位分母）",
+                "",
+                f"- 完整行 {pairing['beam_precise_samples']} 笔（缺失 {pairing['beam_field_presence']['missing']} / 部分 {pairing['beam_field_presence']['partial']} / 完整 {pairing['beam_field_presence']['complete']}）。",
+                f"- 全量合计：尝试 {totals['engine_stage_beam_expand_attempts']}；可达滤 {totals['engine_stage_beam_reach_filtered']}；字典滤 {totals['engine_stage_beam_trie_filtered']}；进入几何前缀 {totals['engine_stage_beam_candidate_prefixes']}。",
+                f"- 位置过滤：下界 {totals['engine_stage_beam_positions_lower_filtered']} / 先验 {totals['engine_stage_beam_positions_prior_filtered']}；整条前缀淘汰：几何 {totals['engine_stage_beam_prefixes_dropped_geometry']} / 先验 {totals['engine_stage_beam_prefixes_dropped_prior']} / 剪枝 {totals['engine_stage_beam_prefixes_dropped_prune']} / 上界 {totals['engine_stage_beam_prefixes_dropped_ceiling']}；保留 {totals['engine_stage_beam_prefixes_kept']}。",
+                f"- 淘汰率（同单位分母：被过滤/淘汰之和 ÷ 尝试扩展）= {fmt_num((pairing['beam_rate'] or 0) * 100, 1)}%（旧 `beam_pruned / beam_expansions` 不可相除）。",
+                "",
+                "| 指标 | P50 | P95 | 最大 |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for key in BEAM_PRECISE_KEYS:
+            stat = pairing["beam_precise"][key]
             label = key.removeprefix("engine_stage_")
             lines.append(
                 f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
@@ -1320,10 +1502,25 @@ def analyze_directory(
             stat = stroke_pairing["candidate_stages"][key]
             if stat["p50"] is not None:
                 parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+        presence = stroke_pairing["e1_field_presence"]
         print(
             f"  主表候选处理拆分（互不重叠） samples={stroke_pairing['candidate_stage_samples']}"
-            f" 二次重排={stroke_pairing['second_rerank_count']} " + " ".join(parts)
+            f"（缺失 {presence['missing']} / 部分 {presence['partial']} / 完整 {presence['complete']}）"
+            f" 二次重排={stroke_pairing['second_rerank_count']}"
+            f"（率 {fmt_num((stroke_pairing['second_rerank_rate'] or 0) * 100, 1)}%）"
+            f" 非适用(续滑)={stroke_pairing['e1_non_applicable']} " + " ".join(parts)
         )
+        print(
+            f"  四段逐笔和 P50/P95/max = {fmt_num(stroke_pairing['e1_sum_summary']['p50'])} / "
+            f"{fmt_num(stroke_pairing['e1_sum_summary']['p95'])} / {fmt_num(stroke_pairing['e1_sum_summary']['max'])} ms"
+        )
+    if stroke_pairing["continuation_samples"]:
+        parts = []
+        for key in CONTINUATION_STAGE_KEYS:
+            stat = stroke_pairing["continuation"][key]
+            if stat["p50"] is not None:
+                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+        print(f"  主表续滑路径 samples={stroke_pairing['continuation_samples']} 路径分组={stroke_pairing['path_groups']} " + " ".join(parts))
     if stroke_pairing["beam_scale_samples"]:
         parts = []
         for key in BEAM_SCALE_KEYS:
@@ -1331,6 +1528,19 @@ def analyze_directory(
             if stat["p50"] is not None:
                 parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, max={fmt_num(stat['max'])})")
         print(f"  主表 Beam 搜索规模 samples={stroke_pairing['beam_scale_samples']} " + " ".join(parts))
+    if stroke_pairing["beam_precise_samples"]:
+        totals = stroke_pairing["beam_totals"]
+        print(
+            f"  主表 Beam 精确计数（同单位） samples={stroke_pairing['beam_precise_samples']}"
+            f"（缺失 {stroke_pairing['beam_field_presence']['missing']} / 部分 {stroke_pairing['beam_field_presence']['partial']} / 完整 {stroke_pairing['beam_field_presence']['complete']}）"
+            f" 尝试={totals['engine_stage_beam_expand_attempts']}"
+            f" 可达滤={totals['engine_stage_beam_reach_filtered']} 字典滤={totals['engine_stage_beam_trie_filtered']}"
+            f" 进入几何前缀={totals['engine_stage_beam_candidate_prefixes']}"
+            f" 位置滤(下界/先验)={totals['engine_stage_beam_positions_lower_filtered']}/{totals['engine_stage_beam_positions_prior_filtered']}"
+            f" 整条淘汰(几何/先验/剪枝/上界)={totals['engine_stage_beam_prefixes_dropped_geometry']}/{totals['engine_stage_beam_prefixes_dropped_prior']}/{totals['engine_stage_beam_prefixes_dropped_prune']}/{totals['engine_stage_beam_prefixes_dropped_ceiling']}"
+            f" 保留={totals['engine_stage_beam_prefixes_kept']}"
+            f" 淘汰率={fmt_num((stroke_pairing['beam_rate'] or 0) * 100, 1)}%"
+        )
 
     if markdown_path:
         md = render_markdown(directory, touches, timeline, diag, stroke_pairing)
@@ -1754,6 +1964,126 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert "post_first_rerank_ms | 4.00 |" in md_c_text
         assert "post_second_rerank_ms | 2.50 |" in md_c_text
         assert "post_merge_ms | 0.50 |" in md_c_text
+
+        # 任务 F1：用同一目录改造成「1 条完整行 + 1 条仅有二次重排标志的行」——
+        # 样本数必须只数完整行（1 笔），触发次数也只能来自同一分母（≤ 1），
+        # 对齐复核反例（曾被算成 E1 样本 1 笔、二次重排 2 笔）。
+        complete_row = {**perf_second, "stroke_id": 3}
+        only_flag_row = {
+            "kind": "glide_timeline", "session_id": sid, "grid": 26, "delivery_path": "async",
+            "handled": True, "engine_ms": 30.0, "total_to_render_ms": 40.0,
+            "first_frame_proxy_ms": 45.0, "build": "0.54.0(1)", "engine_path": "builtin",
+            "curve": "smoothDecay", "down_to_feedback_ms": 60.0, "feedback_to_lift_ms": 400.0,
+            "stroke_id": 4, "engine_stage_post_second_rerank": True,
+        }
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 2}) + "\n"
+            + json.dumps({**touch, "stroke_id": 3}) + "\n" + json.dumps({**touch, "stroke_id": 4}) + "\n",
+            encoding="utf-8",
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(
+            json.dumps(perf_first) + "\n" + json.dumps(complete_row) + "\n" + json.dumps(only_flag_row) + "\n",
+            encoding="utf-8",
+        )
+        mixed = pair_by_stroke_id(c)
+        assert mixed["paired_handled"] == 3
+        # 组成：perf_first / complete_row 为完整行，only_flag 为缺失行。
+        assert mixed["e1_field_presence"] == {"missing": 1, "partial": 0, "complete": 2}, mixed["e1_field_presence"]
+        assert mixed["candidate_stage_samples"] == 2
+        assert mixed["second_rerank_count"] == 1
+        assert mixed["second_rerank_rate"] == 0.5
+        # 部分字段行：只给 CANDIDATE_STAGE_KEYS 其中两个，其余缺 → 应落 partial，不进分位数。
+        partial_row = {
+            **{k: v for k, v in base.items()},
+            "stroke_id": 5,
+            "engine_stage_post_collect_batches_ms": 1.0,
+            "engine_stage_post_first_rerank_ms": 2.0,
+        }
+        for k in CANDIDATE_STAGE_KEYS:
+            if k not in ("engine_stage_post_collect_batches_ms", "engine_stage_post_first_rerank_ms"):
+                partial_row.pop(k, None)
+        partial_row["handled"] = True
+        (c / "glide-performance-timeline.jsonl").write_text(
+            json.dumps(perf_first) + "\n" + json.dumps(complete_row) + "\n"
+            + json.dumps(only_flag_row) + "\n" + json.dumps(partial_row) + "\n",
+            encoding="utf-8",
+        )
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 2}) + "\n"
+            + json.dumps({**touch, "stroke_id": 3}) + "\n" + json.dumps({**touch, "stroke_id": 4}) + "\n"
+            + json.dumps({**touch, "stroke_id": 5}) + "\n",
+            encoding="utf-8",
+        )
+        with_partial = pair_by_stroke_id(c)
+        assert with_partial["e1_field_presence"] == {"missing": 1, "partial": 1, "complete": 2}
+        assert with_partial["candidate_stage_samples"] == 2, "部分字段行不得进入 E1 分位数"
+
+        # 非适用（续滑）行：四段标记 False、耗时为 0，路径续滑；不得被算作 E1 完整样本的“零耗时”。
+        cont_row = {
+            **{k: v for k, v in base.items()},
+            "stroke_id": 6,
+            "engine_stage_post_path": "continuation",
+            "engine_stage_post_collect_executed": False,
+            "engine_stage_post_first_rerank_executed": False,
+            "engine_stage_post_second_rerank_executed": False,
+            "engine_stage_post_merge_executed": False,
+            "engine_stage_post_collect_batches_ms": 0.0,
+            "engine_stage_post_first_rerank_ms": 0.0,
+            "engine_stage_post_second_rerank_ms": 0.0,
+            "engine_stage_post_merge_ms": 0.0,
+            "engine_stage_post_multi_lattice_ms": 0.7,
+            "engine_stage_post_multi_lattice_candidates": 9,
+            "engine_stage_post_backtrack_ms": 0.3,
+        }
+        (c / "glide-performance-timeline.jsonl").write_text(
+            json.dumps(perf_first) + "\n" + json.dumps(complete_row) + "\n" + json.dumps(cont_row) + "\n",
+            encoding="utf-8",
+        )
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 2}) + "\n"
+            + json.dumps({**touch, "stroke_id": 3}) + "\n" + json.dumps({**touch, "stroke_id": 6}) + "\n",
+            encoding="utf-8",
+        )
+        cont = pair_by_stroke_id(c)
+        assert cont["e1_non_applicable"] == 1
+        assert cont["continuation_samples"] == 1
+        assert cont["continuation"]["engine_stage_post_multi_lattice_ms"]["p50"] == 0.7
+        assert cont["path_groups"].get("continuation") == 1
+
+        # 布尔值不能冒充数值参与分位数（F1 / 复核“排除布尔型冒充数值”）。
+        bool_row = {**only_flag_row, "stroke_id": 7, "engine_stage_post_first_rerank_ms": True}
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 7}) + "\n", encoding="utf-8"
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(
+            json.dumps(bool_row) + "\n", encoding="utf-8"
+        )
+        bool_pairing = pair_by_stroke_id(c)
+        assert bool_pairing["candidate_stages"]["engine_stage_post_first_rerank_ms"]["p50"] is None
+
+        # F2：Beam 精确计数同单位率（避免旧字段混单位相除）。构造 10 次尝试、3 次过滤 → rate 0.3。
+        beam_row = {
+            **base, "stroke_id": 8,
+            "engine_stage_beam_expand_attempts": 10,
+            "engine_stage_beam_reach_filtered": 1,
+            "engine_stage_beam_trie_filtered": 1,
+            "engine_stage_beam_candidate_prefixes": 8,
+            "engine_stage_beam_positions_lower_filtered": 0,
+            "engine_stage_beam_positions_prior_filtered": 0,
+            "engine_stage_beam_prefixes_dropped_geometry": 1,
+            "engine_stage_beam_prefixes_dropped_prior": 0,
+            "engine_stage_beam_prefixes_dropped_prune": 0,
+            "engine_stage_beam_prefixes_dropped_ceiling": 0,
+            "engine_stage_beam_prefixes_kept": 7,
+        }
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 8}) + "\n", encoding="utf-8"
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(json.dumps(beam_row) + "\n", encoding="utf-8")
+        beam_pairing = pair_by_stroke_id(c)
+        assert beam_pairing["beam_precise_samples"] == 1
+        assert beam_pairing["beam_totals"]["engine_stage_beam_expand_attempts"] == 10
+        assert beam_pairing["beam_rate"] == 0.3, beam_pairing["beam_rate"]
 
     with tempfile.TemporaryDirectory(prefix="s1s6-pairing-selftest-") as td:
         p = Path(td)
