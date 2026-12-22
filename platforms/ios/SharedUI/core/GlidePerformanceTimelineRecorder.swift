@@ -384,7 +384,9 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       if stages.postSecondRerank { object["engine_stage_post_second_rerank"] = true }
       if let v = stages.postMultiLatticeMs { object["engine_stage_post_multi_lattice_ms"] = Self.rounded2(max(0, v)) }
       if let v = stages.postMultiLatticeCandidates { object["engine_stage_post_multi_lattice_candidates"] = v }
+      if let v = stages.postMultiLatticeExecuted { object["engine_stage_post_multi_lattice_executed"] = v }
       if let v = stages.postBacktrackMs { object["engine_stage_post_backtrack_ms"] = Self.rounded2(max(0, v)) }
+      if let v = stages.postBacktrackExecuted { object["engine_stage_post_backtrack_executed"] = v }
     }
     appendJSONLine(object)
   }

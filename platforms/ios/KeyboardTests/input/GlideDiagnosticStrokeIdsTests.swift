@@ -414,4 +414,73 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
       XCTAssertNil(rows[0][key], "旧引擎缺字段时不应写入 \(key)")
     }
   }
+
+  /// 任务 G1：真实 JSON 字节 → JSONSerialization → GlideStageProfile → 落盘 → 读回。
+  /// 覆盖数值 0/1、0.0/1.0、true/false、缺键、null；数值 0/1 不得被 NSNumber 布尔桥接误判。
+  func testRealJSONBytesRoundTripKeepsZeroOneAndBoolsDistinct() throws {
+    let json = """
+    {"profile_schema":3,"beam_trie_filtered":0,"beam_expand_attempts":1,
+     "beam_prefixes_kept":0,"beam_prefixes_dropped_prior":1,
+     "post_collect_executed":true,"post_second_rerank_executed":false,
+     "post_collect_batches_ms":0.0,"post_first_rerank_ms":1.0,
+     "post_second_rerank_ms":0,"post_merge_ms":1,
+     "post_collect_readings":0,"post_first_rerank_candidates":1,
+     "post_path":"single_stroke","post_second_rerank":true,
+     "beam_hit_hurry":false,"beam_hit_hard":true}
+    """
+    let dict = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    let profile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: dict))
+
+    // 数值 0/1 必须保留为数值（关键回归：0 曾被当成 Bool 丢成 nil）。
+    XCTAssertEqual(profile.beamTrieFiltered, 0, "数值 0 不得被误判为布尔丢弃")
+    XCTAssertEqual(profile.beamExpandAttempts, 1, "数值 1 不得被误判为布尔丢弃")
+    XCTAssertEqual(profile.beamPrefixesKept, 0)
+    XCTAssertEqual(profile.beamPrefixesDroppedPrior, 1)
+    XCTAssertEqual(profile.postCollectBatchesMs, 0.0)
+    XCTAssertEqual(profile.postFirstRerankMs, 1.0)
+    XCTAssertEqual(profile.postSecondRerankMs, 0.0)
+    XCTAssertEqual(profile.postMergeMs, 1.0)
+    XCTAssertEqual(profile.postCollectReadings, 0)
+    XCTAssertEqual(profile.postFirstRerankCandidates, 1)
+    // 布尔字段真正按布尔解析。
+    XCTAssertEqual(profile.postCollectExecuted, true)
+    XCTAssertEqual(profile.postSecondRerankExecuted, false)
+    XCTAssertEqual(profile.beamHitHurry, false)
+    XCTAssertEqual(profile.beamHitHard, true)
+    XCTAssertTrue(profile.postSecondRerank)
+
+    // 落盘再读回，值保持一致（0/1 数值、true/false 布尔各归各位）。
+    perfRecorder.configure(directory: state.path, enabled: true)
+    defer { perfRecorder.configure(directory: nil, enabled: false) }
+    perfRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 1, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.1,
+        renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 4.0,
+        engineStages: profile),
+      isSensitiveContext: false)
+    let row = try XCTUnwrap(readLines(perfFile).first)
+    XCTAssertEqual(row["engine_stage_beam_trie_filtered"] as? Int, 0)
+    XCTAssertEqual(row["engine_stage_beam_expand_attempts"] as? Int, 1)
+    XCTAssertEqual(row["engine_stage_beam_prefixes_kept"] as? Int, 0)
+    XCTAssertEqual(row["engine_stage_beam_prefixes_dropped_prior"] as? Int, 1)
+    XCTAssertEqual(row["engine_stage_post_collect_batches_ms"] as? Double, 0.0)
+    XCTAssertEqual(row["engine_stage_post_first_rerank_ms"] as? Double, 1.0)
+    XCTAssertEqual(row["engine_stage_post_collect_executed"] as? Bool, true)
+    XCTAssertEqual(row["engine_stage_post_second_rerank_executed"] as? Bool, false)
+    // false 的 beam_hit_* 不落盘（保持行紧凑），与旧行为一致。
+    XCTAssertNil(row["engine_stage_beam_hit_hurry"], "false 标志不落盘")
+    XCTAssertEqual(row["engine_stage_beam_hit_hard"] as? Bool, true)
+
+    // 负值/小数计数字段被拒绝（不读成 0 以外的错误值）。
+    let bad = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(
+        "{\"beam_trie_filtered\":-1,\"beam_expand_attempts\":1.5,\"beam_prefixes_kept\":null}".utf8
+      )) as? [String: Any])
+    let badProfile = try XCTUnwrap(MetasequoiaInputSessionBridge.GlideStageProfile(json: bad))
+    XCTAssertNil(badProfile.beamTrieFiltered, "负计数应拒绝")
+    XCTAssertNil(badProfile.beamExpandAttempts, "小数计数应拒绝")
+    XCTAssertNil(badProfile.beamPrefixesKept, "null 应拒绝")
+  }
 }

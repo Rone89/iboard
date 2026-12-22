@@ -777,7 +777,9 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     /// 续滑路径（词网格 / 回溯）耗时与候选数；单笔路径为 nil。
     let postMultiLatticeMs: Double?
     let postMultiLatticeCandidates: Int?
+    let postMultiLatticeExecuted: Bool?
     let postBacktrackMs: Double?
+    let postBacktrackExecuted: Bool?
 
     /// 是否带 E1 候选处理互不重叠拆分字段（任一核心键存在即视为采集）。
     var hasCandidateProcessingFields: Bool { postFirstRerankMs != nil || postCollectBatchesMs != nil }
@@ -792,19 +794,43 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
         value = inner
       }
       guard value["ok"] == nil, value["value"] == nil, !value.isEmpty else { return nil }
-      func ms(_ key: String) -> Double { (value[key] as? Double) ?? 0 }
-      func count(_ key: String) -> Int { (value[key] as? Int) ?? 0 }
-      func flag(_ key: String) -> Bool { (value[key] as? Bool) ?? false }
-      // 可选读取：缺键返回 nil（未采集），键存在但类型不对也返回 nil；布尔不算数值。
+      // G1：JSONSerialization 把 0/1 解成 NSNumber，Swift 桥接会把 `0 as? Bool`/`0 is Bool` 也当成布尔
+      // （`__NSCFNumber` 0/1 与 `__NSCFBoolean` 在 `is Bool` 下都返回 true），所以必须用 CFGetTypeID
+      // 区分数值与布尔：`CFBooleanGetTypeID()` 只对真正的 true/false 成立。数值 0/1 不再被误判丢弃。
+      func rawNumber(_ raw: Any) -> NSNumber? {
+        guard let number = raw as? NSNumber else { return nil }
+        return CFGetTypeID(number) == CFBooleanGetTypeID() ? nil : number
+      }
+      func isBoolRaw(_ raw: Any) -> Bool {
+        guard let number = raw as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID()
+      }
+      // 旧字段保持兼容：数值取 number.doubleValue/intValue，布尔字段只认真正的 CFBoolean
+      // （注意取 boolValue 本身，不能拿“是否为布尔”的判定结果当值）。
+      func ms(_ key: String) -> Double { value[key].flatMap(rawNumber)?.doubleValue ?? 0 }
+      func count(_ key: String) -> Int { value[key].flatMap(rawNumber)?.intValue ?? 0 }
+      func flag(_ key: String) -> Bool {
+        guard let num = value[key] as? NSNumber, isBoolRaw(num) else { return false }
+        return num.boolValue
+      }
+      // 可选读取：缺键或类型不符返回 nil（未采集）；布尔不算数值。
+      // 计数（非负整数）拒绝负数、小数与越界值；耗时（非负有限数）拒绝负数/非有限。
       func optInt(_ key: String) -> Int? {
-        guard let raw = value[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
-        return num.intValue
+        guard let raw = value[key], let num = rawNumber(raw) else { return nil }
+        let d = num.doubleValue
+        guard d.isFinite, d >= 0, d <= Double(Int.max), d == d.rounded() else { return nil }
+        return Int(d)
       }
       func optMs(_ key: String) -> Double? {
-        guard let raw = value[key], !(raw is Bool), let num = raw as? NSNumber else { return nil }
-        return num.doubleValue
+        guard let raw = value[key], let num = rawNumber(raw) else { return nil }
+        let d = num.doubleValue
+        guard d.isFinite, d >= 0 else { return nil }
+        return d
       }
-      func optFlag(_ key: String) -> Bool? { value[key] as? Bool }
+      func optFlag(_ key: String) -> Bool? {
+        guard let raw = value[key], isBoolRaw(raw) else { return nil }
+        return (raw as? NSNumber)?.boolValue ?? false
+      }
       func optString(_ key: String) -> String? { value[key] as? String }
       profileSchema = count("profile_schema")
       matcherMs = ms("matcher_ms")
@@ -856,7 +882,9 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       postSecondRerank = flag("post_second_rerank")
       postMultiLatticeMs = optMs("post_multi_lattice_ms")
       postMultiLatticeCandidates = optInt("post_multi_lattice_candidates")
+      postMultiLatticeExecuted = optFlag("post_multi_lattice_executed")
       postBacktrackMs = optMs("post_backtrack_ms")
+      postBacktrackExecuted = optFlag("post_backtrack_executed")
     }
   }
 
