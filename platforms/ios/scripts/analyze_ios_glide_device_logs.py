@@ -372,6 +372,13 @@ ENGINE_STAGE_KEYS = [
     "engine_stage_rerank_ms",
     "engine_stage_post_decode_ms",
 ]
+# 任务 E1：候选处理互不重叠拆分（提交路径每段只归属一次，可直接相加）。
+CANDIDATE_STAGE_KEYS = [
+    "engine_stage_post_collect_batches_ms",
+    "engine_stage_post_first_rerank_ms",
+    "engine_stage_post_second_rerank_ms",
+    "engine_stage_post_merge_ms",
+]
 DOWN_SEGMENT_KEYS = ["down_to_feedback_ms", "feedback_to_lift_ms", "lift_to_request_ms"]
 
 
@@ -506,6 +513,16 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         for key in ENGINE_STAGE_KEYS
     }
     stage_samples = sum(1 for r in paired_handled_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+    candidate_stages = {
+        key: summarize_ms_list(
+            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+        )
+        for key in CANDIDATE_STAGE_KEYS
+    }
+    candidate_stage_samples = sum(
+        1 for r in paired_handled_rows if any(key in r for key in CANDIDATE_STAGE_KEYS)
+    )
+    second_rerank_count = sum(1 for r in paired_handled_rows if r.get("engine_stage_post_second_rerank") is True)
     sessions = {k[0] for k in touch_by_key} | {k[0] for k in perf_by_key}
     return {
         "touch_rows": len(touch_rows),
@@ -527,6 +544,9 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         "segments": segments,
         "stages": stages,
         "stage_samples": stage_samples,
+        "candidate_stages": candidate_stages,
+        "candidate_stage_samples": candidate_stage_samples,
+        "second_rerank_count": second_rerank_count,
         "stratified": stratified_paired_summary(paired_handled_rows),
     }
 
@@ -915,6 +935,25 @@ def render_markdown(
     else:
         lines.append("| - | - | - | - | 0 | - / - | - / - | - / - |")
 
+    if pairing["candidate_stage_samples"]:
+        lines.extend(
+            [
+                "",
+                "### 2.0.0 候选处理互不重叠拆分（任务 E1：收集/首轮重排/二次重排/候选合并，可直接相加）",
+                "",
+                f"- 样本 {pairing['candidate_stage_samples']} 笔；其中触发二次重排（`head_changed`）{pairing['second_rerank_count']} 笔。",
+                "",
+                "| 段 | P50 (ms) | P95 (ms) | 最大 (ms) |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for key in CANDIDATE_STAGE_KEYS:
+            stat = pairing["candidate_stages"][key]
+            label = key.removeprefix("engine_stage_")
+            lines.append(
+                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+            )
+
     lines.extend(
         [
             "",
@@ -1241,6 +1280,16 @@ def analyze_directory(
             if stat["p50"] is not None:
                 parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
         print(f"  主表引擎逐笔阶段 samples={stroke_pairing['stage_samples']} " + " ".join(parts))
+    if stroke_pairing["candidate_stage_samples"]:
+        parts = []
+        for key in CANDIDATE_STAGE_KEYS:
+            stat = stroke_pairing["candidate_stages"][key]
+            if stat["p50"] is not None:
+                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+        print(
+            f"  主表候选处理拆分（互不重叠） samples={stroke_pairing['candidate_stage_samples']}"
+            f" 二次重排={stroke_pairing['second_rerank_count']} " + " ".join(parts)
+        )
 
     if markdown_path:
         md = render_markdown(directory, touches, timeline, diag, stroke_pairing)
@@ -1610,6 +1659,54 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert "| 9 | async | 未知 | 4 |" in md_text
         assert "### 2.0 笔号配对与配对口径主表" in md_text
         assert "### 2.0.1 全量性能附表" in md_text
+
+    # 任务 E1：候选处理互不重叠拆分（引擎阶段新增字段）在配对主表输出并保留旧字段。
+    with tempfile.TemporaryDirectory(prefix="s1s6-candidate-stage-selftest-") as td:
+        c = Path(td)
+        sid = "cccccccccccccccc"
+        base = {
+            "kind": "glide_timeline", "session_id": sid, "grid": 26, "delivery_path": "async",
+            "handled": True, "engine_ms": 30.0, "total_to_render_ms": 40.0, "first_frame_proxy_ms": 45.0,
+            "build": "0.54.0(1)", "engine_path": "builtin", "curve": "smoothDecay",
+            "down_to_feedback_ms": 60.0, "feedback_to_lift_ms": 400.0,
+            "engine_stage_matcher_ms": 0.2, "engine_stage_beam_ms": 6.0,
+            "engine_stage_lex_regular_ms": 3.0, "engine_stage_lex_long_ms": 1.0,
+            "engine_stage_compositional_ms": 2.0, "engine_stage_compositional_hits": 4,
+            "engine_stage_sqlite_or_fallback_ms": 0.0, "engine_stage_dict_rank_ms": 2.0,
+            "engine_stage_rerank_ms": 5.0, "engine_stage_post_decode_ms": 8.0,
+            "engine_stage_post_collect_batches_ms": 1.5, "engine_stage_post_first_rerank_ms": 4.0,
+            "engine_stage_post_second_rerank_ms": 2.5, "engine_stage_post_merge_ms": 0.5,
+            "engine_stage_post_collect_readings": 2, "engine_stage_post_collect_rows": 40,
+            "engine_stage_post_first_rerank_candidates": 40, "engine_stage_post_second_rerank_candidates": 36,
+            "engine_stage_post_merge_candidates": 44,
+        }
+        touch = {
+            "kind": "touch", "v": 1, "session_id": sid, "stroke_id": 1, "grid": 26,
+            "curve": "smoothDecay", "out": "glide", "build": "0.54.0(1)",
+        }
+        perf_second = {**base, "stroke_id": 1, "engine_stage_post_second_rerank": True}
+        perf_first = {**base, "stroke_id": 2}
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 2}) + "\n", encoding="utf-8"
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(
+            json.dumps(perf_second) + "\n" + json.dumps(perf_first) + "\n", encoding="utf-8"
+        )
+        pairing = pair_by_stroke_id(c)
+        assert pairing["paired_handled"] == 2 and pairing["second_rerank_count"] == 1
+        assert pairing["candidate_stage_samples"] == 2
+        assert pairing["candidate_stages"]["engine_stage_post_collect_batches_ms"]["p50"] == 1.5
+        assert pairing["candidate_stages"]["engine_stage_post_first_rerank_ms"]["p50"] == 4.0
+        assert pairing["candidate_stages"]["engine_stage_post_second_rerank_ms"]["p50"] == 2.5
+        assert pairing["candidate_stages"]["engine_stage_post_merge_ms"]["p50"] == 0.5
+        md_c = c / "candidate-stage.md"
+        assert analyze_directory(c, markdown_path=md_c, run_replay=False) == 0
+        md_c_text = md_c.read_text(encoding="utf-8")
+        assert "### 2.0.0 候选处理互不重叠拆分" in md_c_text
+        assert "post_collect_batches_ms | 1.50 |" in md_c_text
+        assert "post_first_rerank_ms | 4.00 |" in md_c_text
+        assert "post_second_rerank_ms | 2.50 |" in md_c_text
+        assert "post_merge_ms | 0.50 |" in md_c_text
 
     with tempfile.TemporaryDirectory(prefix="s1s6-pairing-selftest-") as td:
         p = Path(td)

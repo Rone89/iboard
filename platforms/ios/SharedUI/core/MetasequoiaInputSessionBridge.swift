@@ -732,10 +732,22 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let lexLongOverlapEvals: Int
     let lexLongTimedOut: Bool
     let compositionalMs: Double
+    let compositionalHits: Int
     let sqliteOrFallbackMs: Double
     let dictRankMs: Double
     let rerankMs: Double
     let postDecodeMs: Double
+    // 任务 E1：候选处理互不重叠拆分（提交路径每段只归属一次，可直接相加）。
+    let postCollectBatchesMs: Double
+    let postFirstRerankMs: Double
+    let postSecondRerankMs: Double
+    let postMergeMs: Double
+    let postCollectReadings: Int
+    let postCollectRows: Int
+    let postFirstRerankCandidates: Int
+    let postSecondRerankCandidates: Int
+    let postMergeCandidates: Int
+    let postSecondRerank: Bool
 
     init?(json: [String: Any]) {
       // 两种合法输入：`decodeResponse` 已解掉 `{"ok","value"}` 信封的裸样本（真实 FFI 路径），
@@ -761,10 +773,21 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       lexLongOverlapEvals = count("lex_long_overlap_evals")
       lexLongTimedOut = flag("lex_long_timed_out")
       compositionalMs = ms("compositional_ms")
+      compositionalHits = count("compositional_hits")
       sqliteOrFallbackMs = ms("sqlite_or_fallback_ms")
       dictRankMs = ms("dict_rank_ms")
       rerankMs = ms("rerank_ms")
       postDecodeMs = ms("post_decode_ms")
+      postCollectBatchesMs = ms("post_collect_batches_ms")
+      postFirstRerankMs = ms("post_first_rerank_ms")
+      postSecondRerankMs = ms("post_second_rerank_ms")
+      postMergeMs = ms("post_merge_ms")
+      postCollectReadings = count("post_collect_readings")
+      postCollectRows = count("post_collect_rows")
+      postFirstRerankCandidates = count("post_first_rerank_candidates")
+      postSecondRerankCandidates = count("post_second_rerank_candidates")
+      postMergeCandidates = count("post_merge_candidates")
+      postSecondRerank = flag("post_second_rerank")
     }
   }
 

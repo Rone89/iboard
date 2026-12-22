@@ -343,10 +343,22 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["engine_stage_lex_long_overlap_evals"] = stages.lexLongOverlapEvals
       if stages.lexLongTimedOut { object["engine_stage_lex_long_timed_out"] = true }
       object["engine_stage_compositional_ms"] = Self.rounded2(max(0, stages.compositionalMs))
+      object["engine_stage_compositional_hits"] = stages.compositionalHits
       object["engine_stage_sqlite_or_fallback_ms"] = Self.rounded2(max(0, stages.sqliteOrFallbackMs))
       object["engine_stage_dict_rank_ms"] = Self.rounded2(max(0, stages.dictRankMs))
       object["engine_stage_rerank_ms"] = Self.rounded2(max(0, stages.rerankMs))
       object["engine_stage_post_decode_ms"] = Self.rounded2(max(0, stages.postDecodeMs))
+      // 任务 E1：候选处理互不重叠拆分（可直接相加；与上面的 rerank_ms/post_decode_ms 存在包含关系）。
+      object["engine_stage_post_collect_batches_ms"] = Self.rounded2(max(0, stages.postCollectBatchesMs))
+      object["engine_stage_post_first_rerank_ms"] = Self.rounded2(max(0, stages.postFirstRerankMs))
+      object["engine_stage_post_second_rerank_ms"] = Self.rounded2(max(0, stages.postSecondRerankMs))
+      object["engine_stage_post_merge_ms"] = Self.rounded2(max(0, stages.postMergeMs))
+      object["engine_stage_post_collect_readings"] = stages.postCollectReadings
+      object["engine_stage_post_collect_rows"] = stages.postCollectRows
+      object["engine_stage_post_first_rerank_candidates"] = stages.postFirstRerankCandidates
+      object["engine_stage_post_second_rerank_candidates"] = stages.postSecondRerankCandidates
+      object["engine_stage_post_merge_candidates"] = stages.postMergeCandidates
+      if stages.postSecondRerank { object["engine_stage_post_second_rerank"] = true }
     }
     appendJSONLine(object)
   }

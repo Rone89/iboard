@@ -194,8 +194,14 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
         "matcher_ms": 2.5, "beam_ms": 0.75, "beam_hit_hurry": true, "beam_hit_hard": false,
         "lex_regular_ms": 3.25, "lex_buckets": 12, "lex_regular_evals": 40, "lex_regular_timed_out": true,
         "lex_long_ms": 1.5, "lex_long_evals": 8, "lex_long_overlap_evals": 4, "lex_long_timed_out": false,
-        "compositional_ms": 0.5, "sqlite_or_fallback_ms": 0.0, "dict_rank_ms": 1.2,
+        "compositional_ms": 0.5, "compositional_hits": 3,
+        "sqlite_or_fallback_ms": 0.0, "dict_rank_ms": 1.2,
         "rerank_ms": 0.4, "post_decode_ms": 0.2,
+        "post_collect_batches_ms": 0.09, "post_first_rerank_ms": 0.11,
+        "post_second_rerank_ms": 0.05, "post_merge_ms": 0.02,
+        "post_collect_readings": 2, "post_collect_rows": 5,
+        "post_first_rerank_candidates": 5, "post_second_rerank_candidates": 4,
+        "post_merge_candidates": 6, "post_second_rerank": true,
       ],
     ]
   }
@@ -215,10 +221,22 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(profile.lexLongOverlapEvals, 4)
     XCTAssertFalse(profile.lexLongTimedOut)
     XCTAssertEqual(profile.compositionalMs, 0.5)
+    XCTAssertEqual(profile.compositionalHits, 3)
     XCTAssertEqual(profile.sqliteOrFallbackMs, 0.0)
     XCTAssertEqual(profile.dictRankMs, 1.2)
     XCTAssertEqual(profile.rerankMs, 0.4)
     XCTAssertEqual(profile.postDecodeMs, 0.2)
+    // 任务 E1：候选处理互不重叠拆分字段。
+    XCTAssertEqual(profile.postCollectBatchesMs, 0.09)
+    XCTAssertEqual(profile.postFirstRerankMs, 0.11)
+    XCTAssertEqual(profile.postSecondRerankMs, 0.05)
+    XCTAssertEqual(profile.postMergeMs, 0.02)
+    XCTAssertEqual(profile.postCollectReadings, 2)
+    XCTAssertEqual(profile.postCollectRows, 5)
+    XCTAssertEqual(profile.postFirstRerankCandidates, 5)
+    XCTAssertEqual(profile.postSecondRerankCandidates, 4)
+    XCTAssertEqual(profile.postMergeCandidates, 6)
+    XCTAssertTrue(profile.postSecondRerank)
     XCTAssertNil(MetasequoiaInputSessionBridge.GlideStageProfile(json: ["ok": true]), "缺 value 对象必须返回 nil")
   }
 
@@ -252,6 +270,18 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(rows[0]["engine_stage_dict_rank_ms"] as? Double, 1.2)
     XCTAssertEqual(rows[0]["engine_stage_rerank_ms"] as? Double, 0.4)
     XCTAssertEqual(rows[0]["engine_stage_post_decode_ms"] as? Double, 0.2)
+    // 任务 E1：候选处理互不重叠拆分落盘。
+    XCTAssertEqual(rows[0]["engine_stage_compositional_hits"] as? Int, 3)
+    XCTAssertEqual(rows[0]["engine_stage_post_collect_batches_ms"] as? Double, 0.09)
+    XCTAssertEqual(rows[0]["engine_stage_post_first_rerank_ms"] as? Double, 0.11)
+    XCTAssertEqual(rows[0]["engine_stage_post_second_rerank_ms"] as? Double, 0.05)
+    XCTAssertEqual(rows[0]["engine_stage_post_merge_ms"] as? Double, 0.02)
+    XCTAssertEqual(rows[0]["engine_stage_post_collect_readings"] as? Int, 2)
+    XCTAssertEqual(rows[0]["engine_stage_post_collect_rows"] as? Int, 5)
+    XCTAssertEqual(rows[0]["engine_stage_post_first_rerank_candidates"] as? Int, 5)
+    XCTAssertEqual(rows[0]["engine_stage_post_second_rerank_candidates"] as? Int, 4)
+    XCTAssertEqual(rows[0]["engine_stage_post_merge_candidates"] as? Int, 6)
+    XCTAssertEqual(rows[0]["engine_stage_post_second_rerank"] as? Bool, true)
     XCTAssertNil(rows[0]["engine_stage_beam_hit_hard"], "false 标志不落盘，保持行紧凑")
   }
 }
