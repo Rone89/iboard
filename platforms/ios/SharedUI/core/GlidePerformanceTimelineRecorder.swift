@@ -334,6 +334,10 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       object["engine_stage_beam_ms"] = Self.rounded2(max(0, stages.beamMs))
       if stages.beamHitHurry { object["engine_stage_beam_hit_hurry"] = true }
       if stages.beamHitHard { object["engine_stage_beam_hit_hard"] = true }
+      // 任务 E2：Beam 搜索规模。
+      object["engine_stage_beam_expansions"] = stages.beamExpansions
+      object["engine_stage_beam_states_peak"] = stages.beamStatesPeak
+      object["engine_stage_beam_pruned"] = stages.beamPruned
       object["engine_stage_lex_regular_ms"] = Self.rounded2(max(0, stages.lexRegularMs))
       object["engine_stage_lex_buckets"] = stages.lexBuckets
       object["engine_stage_lex_regular_evals"] = stages.lexRegularEvals

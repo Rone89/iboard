@@ -379,6 +379,12 @@ CANDIDATE_STAGE_KEYS = [
     "engine_stage_post_second_rerank_ms",
     "engine_stage_post_merge_ms",
 ]
+# 任务 E2：Beam 搜索规模（计数，非毫秒）。
+BEAM_SCALE_KEYS = [
+    "engine_stage_beam_expansions",
+    "engine_stage_beam_states_peak",
+    "engine_stage_beam_pruned",
+]
 DOWN_SEGMENT_KEYS = ["down_to_feedback_ms", "feedback_to_lift_ms", "lift_to_request_ms"]
 
 
@@ -523,6 +529,13 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         1 for r in paired_handled_rows if any(key in r for key in CANDIDATE_STAGE_KEYS)
     )
     second_rerank_count = sum(1 for r in paired_handled_rows if r.get("engine_stage_post_second_rerank") is True)
+    beam_scale = {
+        key: summarize_ms_list(
+            [float(r[key]) for r in paired_handled_rows if isinstance(r.get(key), (int, float))]
+        )
+        for key in BEAM_SCALE_KEYS
+    }
+    beam_scale_samples = sum(1 for r in paired_handled_rows if any(key in r for key in BEAM_SCALE_KEYS))
     sessions = {k[0] for k in touch_by_key} | {k[0] for k in perf_by_key}
     return {
         "touch_rows": len(touch_rows),
@@ -547,6 +560,8 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         "candidate_stages": candidate_stages,
         "candidate_stage_samples": candidate_stage_samples,
         "second_rerank_count": second_rerank_count,
+        "beam_scale": beam_scale,
+        "beam_scale_samples": beam_scale_samples,
         "stratified": stratified_paired_summary(paired_handled_rows),
     }
 
@@ -954,6 +969,25 @@ def render_markdown(
                 f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
             )
 
+    if pairing["beam_scale_samples"]:
+        lines.extend(
+            [
+                "",
+                "### 2.0.0.1 Beam 搜索规模（任务 E2：扩展次数 / 活跃状态峰值 / 剪枝丢弃数，计数非毫秒）",
+                "",
+                f"- 样本 {pairing['beam_scale_samples']} 笔。",
+                "",
+                "| 指标 | P50 | P95 | 最大 |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for key in BEAM_SCALE_KEYS:
+            stat = pairing["beam_scale"][key]
+            label = key.removeprefix("engine_stage_")
+            lines.append(
+                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+            )
+
     lines.extend(
         [
             "",
@@ -1290,6 +1324,13 @@ def analyze_directory(
             f"  主表候选处理拆分（互不重叠） samples={stroke_pairing['candidate_stage_samples']}"
             f" 二次重排={stroke_pairing['second_rerank_count']} " + " ".join(parts)
         )
+    if stroke_pairing["beam_scale_samples"]:
+        parts = []
+        for key in BEAM_SCALE_KEYS:
+            stat = stroke_pairing["beam_scale"][key]
+            if stat["p50"] is not None:
+                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, max={fmt_num(stat['max'])})")
+        print(f"  主表 Beam 搜索规模 samples={stroke_pairing['beam_scale_samples']} " + " ".join(parts))
 
     if markdown_path:
         md = render_markdown(directory, touches, timeline, diag, stroke_pairing)
@@ -1679,6 +1720,8 @@ def cmd_self_test(_: argparse.Namespace) -> int:
             "engine_stage_post_collect_readings": 2, "engine_stage_post_collect_rows": 40,
             "engine_stage_post_first_rerank_candidates": 40, "engine_stage_post_second_rerank_candidates": 36,
             "engine_stage_post_merge_candidates": 44,
+            "engine_stage_beam_expansions": 120, "engine_stage_beam_states_peak": 48,
+            "engine_stage_beam_pruned": 900,
         }
         touch = {
             "kind": "touch", "v": 1, "session_id": sid, "stroke_id": 1, "grid": 26,
@@ -1699,6 +1742,10 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert pairing["candidate_stages"]["engine_stage_post_first_rerank_ms"]["p50"] == 4.0
         assert pairing["candidate_stages"]["engine_stage_post_second_rerank_ms"]["p50"] == 2.5
         assert pairing["candidate_stages"]["engine_stage_post_merge_ms"]["p50"] == 0.5
+        assert pairing["beam_scale_samples"] == 2
+        assert pairing["beam_scale"]["engine_stage_beam_expansions"]["p50"] == 120
+        assert pairing["beam_scale"]["engine_stage_beam_states_peak"]["p50"] == 48
+        assert pairing["beam_scale"]["engine_stage_beam_pruned"]["p50"] == 900
         md_c = c / "candidate-stage.md"
         assert analyze_directory(c, markdown_path=md_c, run_replay=False) == 0
         md_c_text = md_c.read_text(encoding="utf-8")

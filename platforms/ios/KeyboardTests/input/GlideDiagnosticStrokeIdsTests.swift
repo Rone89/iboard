@@ -192,6 +192,7 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
       "ok": true,
       "value": [
         "matcher_ms": 2.5, "beam_ms": 0.75, "beam_hit_hurry": true, "beam_hit_hard": false,
+        "beam_expansions": 120, "beam_states_peak": 48, "beam_pruned": 900,
         "lex_regular_ms": 3.25, "lex_buckets": 12, "lex_regular_evals": 40, "lex_regular_timed_out": true,
         "lex_long_ms": 1.5, "lex_long_evals": 8, "lex_long_overlap_evals": 4, "lex_long_timed_out": false,
         "compositional_ms": 0.5, "compositional_hits": 3,
@@ -212,6 +213,9 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(profile.beamMs, 0.75)
     XCTAssertTrue(profile.beamHitHurry)
     XCTAssertFalse(profile.beamHitHard)
+    XCTAssertEqual(profile.beamExpansions, 120)
+    XCTAssertEqual(profile.beamStatesPeak, 48)
+    XCTAssertEqual(profile.beamPruned, 900)
     XCTAssertEqual(profile.lexRegularMs, 3.25)
     XCTAssertEqual(profile.lexBuckets, 12)
     XCTAssertEqual(profile.lexRegularEvals, 40)
@@ -261,6 +265,9 @@ final class GlideDiagnosticStrokeIdsTests: XCTestCase {
     XCTAssertEqual(rows[0]["engine_stage_matcher_ms"] as? Double, 2.5)
     XCTAssertEqual(rows[0]["engine_stage_beam_ms"] as? Double, 0.75)
     XCTAssertEqual((rows[0]["engine_stage_beam_hit_hurry"] as? Bool) ?? false, true)
+    XCTAssertEqual(rows[0]["engine_stage_beam_expansions"] as? Int, 120)
+    XCTAssertEqual(rows[0]["engine_stage_beam_states_peak"] as? Int, 48)
+    XCTAssertEqual(rows[0]["engine_stage_beam_pruned"] as? Int, 900)
     XCTAssertEqual(rows[0]["engine_stage_lex_regular_ms"] as? Double, 3.25)
     XCTAssertEqual(rows[0]["engine_stage_lex_buckets"] as? Int, 12)
     XCTAssertEqual(rows[0]["engine_stage_lex_regular_evals"] as? Int, 40)

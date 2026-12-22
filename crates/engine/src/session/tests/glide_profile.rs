@@ -90,3 +90,26 @@ fn glide_profile_records_second_rerank_when_head_changes() {
     // 二次重排完成后候选合并耗时也被记录（若走到 set_glide_candidates）。
     assert!(sample.post_merge_ms >= 0.0);
 }
+
+#[test]
+fn glide_profile_records_beam_search_scale() {
+    let _profile_guard = crate::pinyin::glide::lock_glide_profile_for_test();
+    let fixture = Fixture::new(PROFILE_FIXTURE);
+    let mut session = fixture.session();
+    let kb = keyboard();
+
+    crate::set_glide_profile_enabled(true);
+    crate::reset_glide_profile();
+    assert!(session.glide(&kb, &stroke("nihao", 0.0, &[])).handled);
+    let sample = take_sample();
+    crate::set_glide_profile_enabled(false);
+
+    // Beam 规模统计（任务 E2）：扩展次数与活跃状态峰值必须非零，剪枝数在长轨迹上通常非零。
+    assert!(sample.beam_expansions > 0, "beam 扩展次数未记录: {sample:?}");
+    assert!(sample.beam_states_peak > 0, "beam 活跃状态峰值未记录: {sample:?}");
+    assert!(
+        sample.beam_pruned > 0,
+        "短轨迹应至少有被束/剪枝丢弃的候选: {sample:?}"
+    );
+}
+

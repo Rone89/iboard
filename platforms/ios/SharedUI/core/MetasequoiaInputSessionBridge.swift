@@ -723,6 +723,10 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     let beamMs: Double
     let beamHitHurry: Bool
     let beamHitHard: Bool
+    // 任务 E2：Beam 搜索规模（每层扩展数合计/活跃状态峰值/剪枝丢弃数合计）。
+    let beamExpansions: Int
+    let beamStatesPeak: Int
+    let beamPruned: Int
     let lexRegularMs: Double
     let lexBuckets: Int
     let lexRegularEvals: Int
@@ -764,6 +768,9 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       beamMs = ms("beam_ms")
       beamHitHurry = flag("beam_hit_hurry")
       beamHitHard = flag("beam_hit_hard")
+      beamExpansions = count("beam_expansions")
+      beamStatesPeak = count("beam_states_peak")
+      beamPruned = count("beam_pruned")
       lexRegularMs = ms("lex_regular_ms")
       lexBuckets = count("lex_buckets")
       lexRegularEvals = count("lex_regular_evals")

@@ -40,6 +40,10 @@ pub struct GlideProfileSample {
     pub beam_ms: f64,
     pub beam_hit_hurry: bool,
     pub beam_hit_hard: bool,
+    /// Beam 搜索规模（任务 E2）：每层扩展的状态数合计、每层活跃状态数峰值、被束/剪枝丢弃的候选数合计。
+    pub beam_expansions: usize,
+    pub beam_states_peak: usize,
+    pub beam_pruned: usize,
     pub lex_regular_ms: f64,
     pub lex_buckets: usize,
     pub lex_regular_evals: usize,
@@ -1517,6 +1521,11 @@ impl Decoder {
             GlideDecodeMode::Preview => (PREVIEW_BEAM, 5.5f32, PREVIEW_TOKENS_PER_SAMPLE, 3usize),
         };
         let started = std::time::Instant::now();
+        // Beam 规模统计（任务 E2）：只在 profile 打开时累加，普通路径零额外成本。
+        let beam_profile_on = glide_profile_enabled();
+        let mut beam_expansions = 0usize;
+        let mut beam_states_peak = 0usize;
+        let mut beam_pruned = 0usize;
         let trie = syllable_trie();
         let count = self.count;
         let last = count - 1;
@@ -1592,6 +1601,9 @@ impl Decoder {
             }
             order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             next.clear();
+            if beam_profile_on {
+                beam_states_peak = beam_states_peak.max(level.len());
+            }
             for &(_, p_idx) in &order {
                 let prefix = &level[p_idx];
                 let p_letters = prefix.letters_slice();
@@ -1609,6 +1621,9 @@ impl Decoder {
                 while allowed != 0 {
                     let letter = allowed.trailing_zeros() as u8;
                     allowed &= allowed - 1;
+                    if beam_profile_on {
+                        beam_expansions += 1;
+                    }
                     let is_repeat = usize::from(letter) == from;
                     let is_vowel = matches!(letter, 0 | 4 | 8 | 14 | 20);
                     let boundary_consonant_repeat =
@@ -1675,9 +1690,14 @@ impl Decoder {
                         }
                         if cost + prior_lb <= floors[j] + beam {
                             candidate.costs.push((j, cost));
+                        } else if beam_profile_on {
+                            beam_pruned += 1;
                         }
                     }
                     if candidate.costs.is_empty() {
+                        if beam_profile_on {
+                            beam_pruned += 1;
+                        }
                         recycled.push(candidate);
                         continue;
                     }
@@ -1721,6 +1741,7 @@ impl Decoder {
                 }
             }
             recycled.append(&mut level);
+            let before_prune = next.len();
             prune(
                 &mut next,
                 &mut prune_scratch,
@@ -1728,6 +1749,9 @@ impl Decoder {
                 tokens_per_sample,
                 beam,
             );
+            if beam_profile_on {
+                beam_pruned += before_prune.saturating_sub(next.len());
+            }
             finals.extend(next.iter().filter_map(|prefix| {
                 let &(at, cost) = prefix.costs.last()?;
                 (at == last && prefix.states_slice().contains(&0)).then(|| {
@@ -1788,6 +1812,13 @@ impl Decoder {
                 .then_with(|| a.letters.cmp(&b.letters))
         });
         finals.truncate(limit);
+        if beam_profile_on {
+            with_glide_profile_mut(|p| {
+                p.beam_expansions += beam_expansions;
+                p.beam_states_peak = p.beam_states_peak.max(beam_states_peak);
+                p.beam_pruned += beam_pruned;
+            });
+        }
         finals
     }
 }
