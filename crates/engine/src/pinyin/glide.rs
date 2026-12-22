@@ -117,12 +117,16 @@ pub struct GlideProfileSample {
     pub post_merge_candidates: usize,
     /// 是否发生二次重排（`head_changed` 为真）。
     pub post_second_rerank: bool,
-    // 续滑路径（任务 F1）：单笔四段在续滑时不执行，这里补记录实际走的多笔路径耗时。
+    // 续滑路径（任务 F1 / G2）：单笔四段在续滑时不执行，这里补记录实际走的多笔路径耗时。
     /// 续滑词网格（`run_quanpin_multi_stroke_lattice`）耗时与返回候选条数。
     pub post_multi_lattice_ms: f64,
     pub post_multi_lattice_candidates: usize,
+    /// 词网格是否执行（返回空结果后可能转回溯，两段可同笔触发）。
+    pub post_multi_lattice_executed: bool,
     /// 续滑回溯（`resolve_cross_stroke_backtrack`）耗时。
     pub post_backtrack_ms: f64,
+    /// 回溯是否执行（`post_path` 只保留最终路径，阶段统计按执行标记独立判定）。
+    pub post_backtrack_executed: bool,
 }
 
 std::thread_local! {

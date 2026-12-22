@@ -211,6 +211,15 @@ fn glide_profile_continuation_skips_single_stroke_timings_but_records_path() {
         sample.post_path, "continuation_lattice",
         "两笔全拼续滑应走词网格: {sample:?}"
     );
+    // G2：续滑词网格与回溯有独立执行标记（词网格可能跑空再回溯，两段可同笔触发）。
+    assert!(
+        sample.post_multi_lattice_executed,
+        "续滑词网格应标执行: {sample:?}"
+    );
+    assert!(
+        !sample.post_backtrack_executed,
+        "词网格命中时不应标回溯执行: {sample:?}"
+    );
     assert!(!sample.post_collect_executed, "续滑不得执行单笔批次收集");
     assert!(
         !sample.post_first_rerank_executed,
@@ -227,4 +236,33 @@ fn glide_profile_continuation_skips_single_stroke_timings_but_records_path() {
             || sample.post_path.starts_with("continuation"),
         "续滑应记录多笔路径耗时或路径标记: {sample:?}"
     );
+}
+
+#[test]
+fn glide_profile_lattice_executed_then_backtrack_executed_flags_are_independent() {
+    let _profile_guard = crate::pinyin::glide::lock_glide_profile_for_test();
+    // 第一笔进入组字；第二笔在合成小词库里无任何成词组合，词网格先跑空、随后回溯执行。
+    let fixture = Fixture::new(PROFILE_FIXTURE);
+    let mut session = fixture.session();
+    let kb = keyboard();
+
+    assert!(session.glide(&kb, &stroke("nihao", 0.0, &[])).handled);
+    crate::set_glide_profile_enabled(true);
+    crate::reset_glide_profile();
+    assert!(session.glide(&kb, &stroke("zaowan", 0.0, &[])).handled);
+    let sample = take_sample();
+    crate::set_glide_profile_enabled(false);
+
+    // 词网格与回溯是两个独立执行标记：词网格空结果后回溯可以同笔执行，路径归为 continuation_other。
+    assert!(
+        sample.post_multi_lattice_executed,
+        "词网格执行标记未置位: {sample:?}"
+    );
+    assert!(
+        sample.post_backtrack_executed,
+        "回溯执行标记未置位: {sample:?}"
+    );
+    assert_eq!(sample.post_path, "continuation_other", "{sample:?}");
+    assert!(sample.post_multi_lattice_ms >= 0.0);
+    assert!(sample.post_backtrack_ms >= 0.0);
 }

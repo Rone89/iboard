@@ -2596,6 +2596,9 @@ impl InputSession {
                 })
                 .collect();
             if let Some(trial) = self.extract_pure_quanpin_lattice_segments(Some(&curr_alts)) {
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_multi_lattice_executed = true;
+                });
                 let lattice_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
                 let res = self.run_quanpin_multi_stroke_lattice(&trial, 16, true);
                 if let Some(t0) = lattice_t0 {
@@ -2616,6 +2619,9 @@ impl InputSession {
             None
         };
         let backtrack = if had_composition && multi_lattice.is_none() {
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.post_backtrack_executed = true;
+            });
             let backtrack_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
             let resolved = self.resolve_cross_stroke_backtrack(
                 scheme,
