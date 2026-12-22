@@ -608,9 +608,22 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
 
     e1_applicable_rows = [r for r in e1_complete_rows if _is_single_stroke(r)]
     e1_non_applicable = len(e1_complete_rows) - len(e1_applicable_rows)
+    # H2：各段按“是否执行”独立过滤，不再共用单笔分母——未执行的段写 0 会把 P50 拉成 0。
+    # 每个阶段字段对应一个执行标记（没有标记的旧数据视为已执行）。
+    def _stage_executed(row: dict[str, Any], key: str) -> bool:
+        flag_key = {
+            "engine_stage_post_collect_batches_ms": "engine_stage_post_collect_executed",
+            "engine_stage_post_first_rerank_ms": "engine_stage_post_first_rerank_executed",
+            "engine_stage_post_second_rerank_ms": "engine_stage_post_second_rerank_executed",
+            "engine_stage_post_merge_ms": "engine_stage_post_merge_executed",
+        }[key]
+        flag = row.get(flag_key)
+        return flag is not False
+
     candidate_stages = {
         key: summarize_ms_list(
-            [float(r[key]) for r in e1_applicable_rows if _is_number(r.get(key))]
+            [float(r[key]) for r in e1_applicable_rows
+             if _is_number(r.get(key)) and _stage_executed(r, key)]
         )
         for key in CANDIDATE_STAGE_KEYS
     }
@@ -620,6 +633,20 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
     second_rerank_rate = (
         round(second_rerank_count / candidate_stage_samples, 4) if candidate_stage_samples else None
     )
+    # H2：每段执行时的样本数与每笔平均摊销（执行段求和 ÷ 全部单笔适用行，未执行计 0）。
+    stage_executed_counts = {
+        key: sum(1 for r in e1_applicable_rows
+                 if _is_number(r.get(key)) and _stage_executed(r, key))
+        for key in CANDIDATE_STAGE_KEYS
+    }
+    stage_amortized_mean = {
+        key: (
+            round(sum(float(r[key]) for r in e1_applicable_rows
+                      if _is_number(r.get(key)) and _stage_executed(r, key)) / candidate_stage_samples, 4)
+            if candidate_stage_samples else None
+        )
+        for key in CANDIDATE_STAGE_KEYS
+    }
     # 逐笔求和后再取分位数（四段互不重叠；只对单笔适用行求和，未执行段计零）。
     e1_sums = [
         sum(float(r[key]) for key in CANDIDATE_STAGE_KEYS) for r in e1_applicable_rows
@@ -718,6 +745,8 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         "e1_field_presence": e1_fields,
         "candidate_stages": candidate_stages,
         "candidate_stage_samples": candidate_stage_samples,
+        "stage_executed_counts": stage_executed_counts,
+        "stage_amortized_mean": stage_amortized_mean,
         "e1_executed": e1_executed,
         "e1_non_applicable": e1_non_applicable,
         "e1_applicable_samples": len(e1_applicable_rows),
@@ -1137,16 +1166,18 @@ def render_markdown(
                 f"- 触发二次重排 `head_changed` {pairing['second_rerank_count']} 笔，触发率 {fmt_num((rate or 0) * 100, 1)}%（同一分母 = 完整行）。",
                 f"- 非适用行（续滑路径，四段标记为 false）{pairing['e1_non_applicable']} 笔。执行计数：{pairing['e1_executed']}",
                 f"- 四段逐笔和 P50/P95/max = {fmt_num(pairing['e1_sum_summary']['p50'])} / {fmt_num(pairing['e1_sum_summary']['p95'])} / {fmt_num(pairing['e1_sum_summary']['max'])} ms。",
+                "- 各段分母互不共用：执行耗时按**执行该段的样本**统计（未执行写 0 不拉低 P50），每笔平均摊销 = 执行段之和 ÷ 全部单笔适用行。",
                 "",
-                "| 段 | P50 (ms) | P95 (ms) | 最大 (ms) |",
-                "|---|---:|---:|---:|",
+                "| 段 | 执行样本 | 执行 P50 (ms) | 执行 P95 (ms) | 执行最大 (ms) | 每笔平均摊销 (ms) |",
+                "|---|---:|---:|---:|---:|---:|",
             ]
         )
         for key in CANDIDATE_STAGE_KEYS:
             stat = pairing["candidate_stages"][key]
             label = key.removeprefix("engine_stage_")
             lines.append(
-                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+                f"| {label} | {pairing['stage_executed_counts'][key]} | {fmt_num(stat['p50'])} | "
+                f"{fmt_num(stat['p95'])} | {fmt_num(stat['max'])} | {fmt_num(pairing['stage_amortized_mean'][key])} |"
             )
 
     if pairing["continuation_samples"]:
@@ -1540,7 +1571,11 @@ def analyze_directory(
         for key in CANDIDATE_STAGE_KEYS:
             stat = stroke_pairing["candidate_stages"][key]
             if stat["p50"] is not None:
-                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+                n = stroke_pairing["stage_executed_counts"][key]
+                amort = stroke_pairing["stage_amortized_mean"][key]
+                parts.append(
+                    f"{key.removeprefix('engine_stage_')}(n={n}, p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])}, 摊销={fmt_num(amort)})"
+                )
         presence = stroke_pairing["e1_field_presence"]
         print(
             f"  主表候选处理拆分（互不重叠） samples={stroke_pairing['candidate_stage_samples']}"
@@ -2003,10 +2038,15 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert analyze_directory(c, markdown_path=md_c, run_replay=False) == 0
         md_c_text = md_c.read_text(encoding="utf-8")
         assert "### 2.0.0 候选处理互不重叠拆分" in md_c_text
-        assert "post_collect_batches_ms | 1.50 |" in md_c_text
-        assert "post_first_rerank_ms | 4.00 |" in md_c_text
-        assert "post_second_rerank_ms | 2.50 |" in md_c_text
-        assert "post_merge_ms | 0.50 |" in md_c_text
+        # H2：新表含「执行样本 / 执行 P50 / 每笔平均摊销」三列。
+        for label, p50 in (
+            ("post_collect_batches_ms", "1.50"),
+            ("post_first_rerank_ms", "4.00"),
+            ("post_second_rerank_ms", "2.50"),
+            ("post_merge_ms", "0.50"),
+        ):
+            assert f"| {label} |" in md_c_text, label
+            assert f"| {p50} |" in md_c_text, (label, p50)
 
         # 任务 F1：用同一目录改造成「1 条完整行 + 1 条仅有二次重排标志的行」——
         # 样本数必须只数完整行（1 笔），触发次数也只能来自同一分母（≤ 1），
@@ -2177,6 +2217,59 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert dual["continuation"]["post_multi_lattice_ms"]["p50"] == 0.6
         assert dual["continuation"]["post_backtrack_ms"]["p50"] == 0.2
         assert dual["candidate_stage_samples"] == 0, "续滑不得进入单笔分母"
+
+    # H2：各段必须用独立分母——5 笔首笔中 1 笔二次重排 8 ms、4 笔未执行写 0。
+    # 期望：触发率 1/5、二次重排执行耗时 P50 = 8 ms（不得被 4 个 0 拉成 0）、每笔平均摊销 1.6 ms。
+    with tempfile.TemporaryDirectory(prefix="s1s6-h2-stage-selftest-") as td:
+        h = Path(td)
+        sid = "dddddddddddddddd"
+        touch = {
+            "kind": "touch", "v": 1, "session_id": sid, "grid": 26, "curve": "smoothDecay",
+            "out": "glide", "build": "0.54.0(1)",
+        }
+        rows = []
+        for i in range(5):
+            executed = i == 0
+            rows.append({
+                "kind": "glide_timeline", "session_id": sid, "stroke_id": i + 1, "grid": 26,
+                "delivery_path": "async", "handled": True, "engine_ms": 20.0,
+                "total_to_render_ms": 30.0, "first_frame_proxy_ms": 33.0, "build": "0.54.0(1)",
+                "engine_path": "builtin", "curve": "smoothDecay",
+                "down_to_feedback_ms": 60.0, "feedback_to_lift_ms": 300.0,
+                "engine_stage_post_path": "single_stroke",
+                "engine_stage_post_collect_executed": True,
+                "engine_stage_post_first_rerank_executed": True,
+                "engine_stage_post_second_rerank_executed": executed,
+                "engine_stage_post_merge_executed": True,
+                "engine_stage_post_collect_batches_ms": 0.5,
+                "engine_stage_post_first_rerank_ms": 1.0,
+                "engine_stage_post_second_rerank_ms": 8.0 if executed else 0.0,
+                "engine_stage_post_merge_ms": 0.2,
+                "engine_stage_post_second_rerank": executed,
+            })
+        (h / "glide-start-touches.jsonl").write_text(
+            "\n".join(json.dumps({**touch, "stroke_id": i + 1}) for i in range(5)) + "\n", encoding="utf-8"
+        )
+        (h / "glide-performance-timeline.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+        h2 = pair_by_stroke_id(h)
+        assert h2["candidate_stage_samples"] == 5
+        assert h2["second_rerank_count"] == 1
+        assert h2["second_rerank_rate"] == 0.2, h2["second_rerank_rate"]
+        assert h2["stage_executed_counts"]["engine_stage_post_second_rerank_ms"] == 1
+        # 执行耗时 P50 仍是 8 ms（不被未执行的 0 拉低）。
+        assert h2["candidate_stages"]["engine_stage_post_second_rerank_ms"]["p50"] == 8.0, (
+            h2["candidate_stages"]["engine_stage_post_second_rerank_ms"]
+        )
+        # 每笔平均摊销 = 8 / 5 = 1.6 ms。
+        assert h2["stage_amortized_mean"]["engine_stage_post_second_rerank_ms"] == 1.6
+        # 首轮重排 5 笔都执行：P50 = 1.0，摊销 = 1.0。
+        assert h2["stage_executed_counts"]["engine_stage_post_first_rerank_ms"] == 5
+        assert h2["candidate_stages"]["engine_stage_post_first_rerank_ms"]["p50"] == 1.0
+        # 逐笔四段总和保留未执行段零值：4 笔未执行二次重排(0)=1.7，1 笔执行=9.7 → P50 1.7、P95 9.7。
+        assert h2["e1_sum_summary"]["p50"] == 1.7, h2["e1_sum_summary"]
+        assert h2["e1_sum_summary"]["p95"] == 9.7, h2["e1_sum_summary"]
 
     with tempfile.TemporaryDirectory(prefix="s1s6-pairing-selftest-") as td:
         p = Path(td)
