@@ -81,9 +81,9 @@ pub use paths::RuntimePaths;
 pub use pinyin::glide::{GlideKeyboard, GlidePoint, GlidePosture};
 #[doc(hidden)]
 pub use pinyin::glide::{
-    build_glide_lexicon_bin, compiled_shape_dir_scale, reset_glide_profile,
-    set_glide_profile_enabled, take_glide_profile, GlideBinBuildStats, GlideLexiconBin,
-    GlideProfileSample,
+    build_glide_lexicon_bin, compiled_shape_dir_scale, glide_turn_arc_discount,
+    reset_glide_profile, set_glide_profile_enabled, set_glide_turn_arc_discount,
+    take_glide_profile, GlideBinBuildStats, GlideLexiconBin, GlideProfileSample,
 };
 pub use punctuation::{BracketMarks, PunctuationMarks, QuoteMarks};
 pub use session::{Clock, HelpcodeTrigger, Session, SessionOptions, SessionSnapshot};

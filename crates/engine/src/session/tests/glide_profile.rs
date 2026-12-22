@@ -266,3 +266,20 @@ fn glide_profile_lattice_executed_then_backtrack_executed_flags_are_independent(
     assert!(sample.post_multi_lattice_ms >= 0.0);
     assert!(sample.post_backtrack_ms >= 0.0);
 }
+
+#[test]
+fn quanpin_diagnostics_separate_reading_and_hanzi_ranks() {
+    let fixture = Fixture::new(PROFILE_FIXTURE);
+    let mut session = fixture.session();
+    let kb = keyboard();
+    let points = stroke("nihao", 0.0, &[]);
+    let diag = session.eval_quanpin_stroke_diagnostics(&kb, &points, "你好", "nihao");
+    assert_eq!(diag["expected_word"], "你好");
+    assert_eq!(diag["expected_reading"], "nihao");
+    assert_eq!(diag["reading_rank"], 1, "{diag:?}");
+    assert_eq!(diag["pre_merge_hanzi_rank"], 1, "{diag:?}");
+    assert!(diag["target_geometry"]["dual_best"].is_number(), "{diag:?}");
+    let pool = session.eval_quanpin_pool_features(&kb, &points);
+    assert!(!pool.is_empty());
+    assert!(pool.iter().any(|row| row["reading"] == "nihao"));
+}

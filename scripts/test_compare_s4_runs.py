@@ -113,6 +113,31 @@ def main() -> int:
         assert code == 0, f"正确配对应通过: {out}"
         assert "Top1: 204/217" in out and "-> 206/217" in out, f"历史首选数字应复现: {out[:400]}"
 
+        # ①b 同一可执行文件、仅切角实验开关不同（H1）：通过并标明两侧 turn 值。
+        h1_left = root / "h1-base.jsonl"
+        h1_right = root / "h1-cand.jsonl"
+        h1_base_att = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+        h1_cand_att = dict(h1_base_att)
+        h1_base_att["turn_arc_discount"] = 0.0
+        h1_cand_att["turn_arc_discount"] = 0.35
+        write_run(h1_left, h1_base_att, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+        write_run(h1_right, h1_cand_att, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+        code, out = run_compare(h1_left, h1_right)
+        assert code == 0, f"切角实验开关对照应通过: {out}"
+        assert "turn=0" in out and "turn=0.35" in out, f"应报告两侧折减系数: {out[:400]}"
+
+        # ①c 同一可执行文件且两侧都未切实验开关（同 turn_arc_discount）：仍拒绝。
+        same_left = root / "same-base.jsonl"
+        same_right = root / "same-cand.jsonl"
+        same_att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+        same_att_r = dict(same_att_l)
+        same_att_l["turn_arc_discount"] = 0.0
+        same_att_r["turn_arc_discount"] = 0.0
+        write_run(same_left, same_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+        write_run(same_right, same_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+        code, out = run_compare(same_left, same_right)
+        assert code != 0 and "两次运行的程序完全相同" in out, f"相同程序同开关应拒绝: {out}"
+
         # ② 误混内置与 ONNX：程序类型不同，默认拒绝。
         mixed = root / "mixed-onnx.jsonl"
         write_run(

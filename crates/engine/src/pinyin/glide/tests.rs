@@ -2450,6 +2450,45 @@ fn rank_by_dictionary_protects_geom_leader_low_freq_two_syllable_word_without_bo
 }
 
 #[test]
+fn turn_arc_discount_reduces_only_excess_arc_penalty_on_turning_traces() {
+    let kb = keyboard();
+    // 无局部急转的轨迹不改变任何弧长罚分。
+    let straight = corner_cut_stroke_with_turn_slowdown("weizhi", 0.0);
+    let straight_matcher = GlideMatcher::new(&kb, &straight).expect("straight matcher");
+    assert_eq!(straight_matcher.turn_arc_count_for_test(), 0);
+    assert_eq!(
+        straight_matcher.effective_arc_penalty_for_test(1.25, 0.35),
+        1.25f32.ln().abs() * 5.0
+    );
+    // 急转切角轨迹仅在弧长比 > 1 时折减超额部分；比例 <= 1 保持不变。
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let cut_matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    assert!(
+        cut_matcher.turn_arc_count_for_test() >= 1,
+        "36% 切角应检出局部急转采样点"
+    );
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_test(1.25, 0.0),
+        1.25f32.ln().abs() * 5.0,
+        "折减系数为 0 时必须保持原版弧长罚分"
+    );
+    assert!(
+        cut_matcher.effective_arc_penalty_for_test(1.25, 0.35) < 1.25f32.ln().abs() * 5.0,
+        "急转超额弧长罚分应被折减"
+    );
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_test(0.90, 0.35),
+        0.90f32.ln().abs() * 5.0,
+        "未超长轨迹不享受弧长折减"
+    );
+    // 默认产品值 0.35 开启折减，0 才回到原版；本用例使用显式参数保持确定性。
+    assert_eq!(super::glide_turn_arc_discount(), 0.35);
+    assert!(
+        cut_matcher.effective_arc_penalty_default_for_test(1.25) < 1.25f32.ln().abs() * 5.0
+    );
+}
+
+#[test]
 fn shape_direction_weight_favors_corner_cut_target_over_shortcut_rival() {
     let kb = keyboard();
     // 32% 圆角切弯下的 `duifang` 与少一个拐角的近邻词 `difang` 在 shape_mse/loc_mse 上接近，

@@ -32,7 +32,7 @@ mod beam_storage_tests;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
-pub use lexicon::{compiled_shape_dir_scale, GlideLexiconEntry, GlideMatcher};
+pub use lexicon::{compiled_shape_dir_scale, glide_turn_arc_discount, set_glide_turn_arc_discount, GlideLexiconEntry, GlideMatcher};
 
 /// 样本结构版本：新增字段时递增；宿主据此区分“引擎未采集”与“实测为零”（F1）。
 /// v2 = E1/E2 字段；v3 = 增加 schema、候选路径与各段执行标记、Beam 精确计数。

@@ -63,6 +63,28 @@ pub fn compiled_shape_dir_scale() -> f32 {
     SHAPE_DIR_SCALE
 }
 const SHAPE_ARC_RATIO_SCALE: f32 = 5.0;
+/// 局部急转弧长罚分修正：切角会把模板顶点内缩，使候选弧长比 `> 1` 不再代表路径不匹配。
+/// 轨迹每检出 1 个急转采样点（`turn >= 0.45`），就折减 35% 的超额弧长比例（最多折尽）。
+/// 只依赖轨迹局部转角和候选模板几何；无急转采样点或弧长未超长时与原版完全一致。
+const TURN_ARC_DISCOUNT: f32 = 0.35;
+const TURN_ARC_TURN_THRESHOLD: f32 = 0.45;
+/// 离线对照可覆盖的折减系数（默认 0.35 为产品值；0 为原版几何）。
+static TURN_ARC_DISCOUNT_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(TURN_ARC_DISCOUNT.to_bits());
+
+#[doc(hidden)]
+pub fn set_glide_turn_arc_discount(discount: f32) {
+    TURN_ARC_DISCOUNT_BITS.store(
+        discount.clamp(0.0, 1.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[doc(hidden)]
+pub fn glide_turn_arc_discount() -> f32 {
+    f32::from_bits(TURN_ARC_DISCOUNT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub(super) const SHAPE_BASE_BIAS: f32 = 2.15;
 pub(super) const SHAPE_ROUNDED_BIAS: f32 = 0.25;
 pub(super) const SHAPE_LETTER_SCALE: f32 = LETTER_COST;
@@ -377,6 +399,28 @@ fn is_ascii_vowel(b: u8) -> bool {
 
 /// 英文词表与拼音共用同一套轨迹几何；英文的连续重复字母不要求手指重复画一遍。
 /// 预计算起点/终点/可达字母位掩码以及 SHARK2 24 点归一化形状模板，让双语滑行与中文整词直评都能零堆分配完成 O(1) 剪枝与形状+位置双通道计分。
+/// 形状模板离线诊断分量（含转折附近误差子集）。
+#[derive(Debug, Clone, Copy)]
+struct TemplateDiag {
+    cost: f32,
+    base_lb: f32,
+    arc_ratio: f32,
+    arc_penalty: f32,
+    shape_mse: f32,
+    loc_mse: f32,
+    peak_excess: f32,
+    dir_mean: f32,
+    dir_turn_mismatch: f32,
+    dir_turn_count: usize,
+    dir_straight_mismatch: f32,
+    dir_straight_count: usize,
+    loc_turn_mse: f32,
+    loc_turn_count: usize,
+    peak_turn_excess: f32,
+    shape_turn_mse: f32,
+    turn_dir_cost: f32,
+}
+
 pub struct GlideMatcher {
     pub(super) decoder: Decoder,
     pub(super) centers: [(f32, f32); 26],
@@ -389,6 +433,10 @@ pub struct GlideMatcher {
     stroke_raw: [(f32, f32); SHAPE_POINTS],
     stroke_norm: [(f32, f32); SHAPE_POINTS],
     stroke_dirs: [(f32, f32); SHAPE_POINTS - 1],
+    /// 轨迹重采样 24 点各自就近采样的局部转角强度（`0..=1`），供局部急转弧长修正与离线切角几何诊断使用。
+    pub(super) stroke_turns: [f32; SHAPE_POINTS],
+    /// 重采样点中局部急转（`turn >= TURN_ARC_TURN_THRESHOLD`）点数，预计算避免每次模板评分重扫 24 点。
+    turn_arc_count: f32,
     raw_env_min: [(f32, f32); SHAPE_POINTS],
     raw_env_max: [(f32, f32); SHAPE_POINTS],
     norm_env_min: [(f32, f32); SHAPE_POINTS],
@@ -550,7 +598,27 @@ impl GlideMatcher {
             }
         }
         let sample_coords: Vec<(f32, f32)> = samples.iter().map(|s| (s.x, s.y)).collect();
-        let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) = resample_polyline(&sample_coords);
+        let (stroke_raw, stroke_norm, stroke_dirs, stroke_arc_len) =
+            resample_polyline(&sample_coords);
+        // 每个重采样点取最近原始采样点的局部转角，同时累计其中急转点数，供弧长罚分修正与诊断复用。
+        let mut stroke_turns = [0.0f32; SHAPE_POINTS];
+        let mut turn_arc_count = 0.0f32;
+        for (k, slot) in stroke_turns.iter_mut().enumerate() {
+            let point = stroke_raw[k];
+            let mut best_d2 = f32::INFINITY;
+            let mut best_turn = 0.0f32;
+            for sample in &samples {
+                let d2 = (sample.x - point.0).powi(2) + (sample.y - point.1).powi(2);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_turn = sample.turn;
+                }
+            }
+            *slot = best_turn;
+            if best_turn >= TURN_ARC_TURN_THRESHOLD {
+                turn_arc_count += 1.0;
+            }
+        }
         let (raw_env_min, raw_env_max) = compute_dtw_envelope(&stroke_raw);
         let (norm_env_min, norm_env_max) = compute_dtw_envelope(&stroke_norm);
         let pause_anchors = geometry::collect_pause_anchors(&samples);
@@ -694,6 +762,8 @@ impl GlideMatcher {
             stroke_raw,
             stroke_norm,
             stroke_dirs,
+            stroke_turns,
+            turn_arc_count,
             raw_env_min,
             raw_env_max,
             norm_env_min,
@@ -1476,6 +1546,22 @@ impl GlideMatcher {
         (self.lex_end_mask & (1u32 << last)) != 0 && (letter_mask & !self.lex_near_mask) == 0
     }
 
+    /// 形状通道弧长罚分：默认原版；离线实验开启后按轨迹局部急转点数折减超额弧长比例（最多折尽），无急转时与原版完全一致。
+    #[inline]
+    fn effective_arc_penalty(&self, arc_ratio: f32) -> f32 {
+        self.effective_arc_penalty_with_discount(arc_ratio, glide_turn_arc_discount())
+    }
+
+    #[inline]
+    fn effective_arc_penalty_with_discount(&self, arc_ratio: f32, discount: f32) -> f32 {
+        let mut ratio = arc_ratio;
+        if arc_ratio > 1.0 && self.turn_arc_count > 0.0 && discount > 0.0 {
+            let keep = (1.0 - discount * self.turn_arc_count).max(0.0);
+            ratio = 1.0 + (arc_ratio - 1.0) * keep;
+        }
+        ratio.ln().abs() * SHAPE_ARC_RATIO_SCALE
+    }
+
     /// 评估单条理想模板折线（锐角或圆角）与用户轨迹的 SHARK2 形状 + 位置 DTW + 局部峰值偏移 + 切向 + 弧长代价，
     /// 并在重采样与两次带状 DTW 之前严格按 `max_cost` 做无损分支定界早退。
     #[allow(clippy::too_many_arguments)]
@@ -1517,7 +1603,7 @@ impl GlideMatcher {
         if !(0.60..=max_arc_ratio).contains(&arc_ratio) {
             return None;
         }
-        let arc_penalty = arc_ratio.ln().abs() * SHAPE_ARC_RATIO_SCALE;
+        let arc_penalty = self.effective_arc_penalty(arc_ratio);
         let base_lb = SHAPE_BASE_BIAS
             + extra_bias
             + endpoint_cost
@@ -1772,6 +1858,343 @@ impl GlideMatcher {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn turn_arc_count_for_test(&self) -> usize {
+        self.turn_arc_count as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn effective_arc_penalty_for_test(&self, arc_ratio: f32, discount: f32) -> f32 {
+        self.effective_arc_penalty_with_discount(arc_ratio, discount)
+    }
+
+    #[cfg(test)]
+    pub(super) fn effective_arc_penalty_default_for_test(&self, arc_ratio: f32) -> f32 {
+        self.effective_arc_penalty(arc_ratio)
+    }
+
+    /// 离线切角诊断：返回一条读音的严格位置 DP、形状模板分解分量以及转折附近几何误差。
+    /// 仅用于离线评测程序输出，不影响任何生产打分路径。
+    #[doc(hidden)]
+    pub fn geometry_diag(&self, word: &str, mode: GlideDecodeMode) -> Option<serde_json::Value> {
+        let bytes = word.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > MAX_GLIDE_LETTERS
+            || !bytes.iter().all(|b| b.is_ascii_lowercase())
+        {
+            return None;
+        }
+        let repeat_cost = self.chinese_repeat_cost(word);
+        let mut dp_rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        let strict_result =
+            self.score_strict_bounded(word, f32::INFINITY, repeat_cost, false, &mut dp_rows);
+        let (strict, strict_status) = match strict_result {
+            BoundedTightScore::Within(t) => (Some(t), "within"),
+            BoundedTightScore::AboveBound => (Some(f32::INFINITY), "above_bound"),
+            BoundedTightScore::OutOfReach => (None, "out_of_reach"),
+        };
+        // 与生产双通道保持同一语义：严格位置通道 OutOfReach 时，长度 >= 3 的词走形状通道并叠加 0.75 罚分。
+        let actual_dual = self.score_pinyin_dual_bounded(word, mode, f32::INFINITY);
+        let mut coords = [(0.0f32, 0.0f32); MAX_GLIDE_LETTERS];
+        let mut letter_indices = [0usize; MAX_GLIDE_LETTERS];
+        let mut sharp_seg_lens = [0.0f32; MAX_GLIDE_LETTERS];
+        let mut sharp_arc_len = 0.0f32;
+        let mut len = 0usize;
+        let mut prev_idx = usize::MAX;
+        for &b in bytes {
+            let idx = usize::from(b - b'a');
+            if idx == prev_idx {
+                continue;
+            }
+            if len > 0 {
+                let seg_len = self.key_dist[prev_idx * 26 + idx];
+                sharp_seg_lens[len - 1] = seg_len;
+                sharp_arc_len += seg_len;
+            }
+            coords[len] = self.centers[idx];
+            letter_indices[len] = idx;
+            len += 1;
+            prev_idx = idx;
+        }
+        let first = letter_indices[0];
+        let last = letter_indices[len - 1];
+        let sc = self.centers[first];
+        let ec = self.centers[last];
+        let start_d2 = (self.start_point.0 - sc.0).powi(2) + (self.start_point.1 - sc.1).powi(2);
+        let end_d2 = (self.end_point.0 - ec.0).powi(2) + (self.end_point.1 - ec.1).powi(2);
+        let endpoint_cost = (start_d2 + end_d2) / ALIGN_SCALE * ENDPOINT_ALIGN_WEIGHT;
+        let mut collinear_fast_pass = 0.0f32;
+        if len >= 3 {
+            for i in 1..(len - 1) {
+                let pen = self.key_min_fast_pass[letter_indices[i]];
+                if pen <= 0.0 {
+                    continue;
+                }
+                let ax = coords[i].0 - coords[i - 1].0;
+                let ay = coords[i].1 - coords[i - 1].1;
+                let bx = coords[i + 1].0 - coords[i].0;
+                let by = coords[i + 1].1 - coords[i].1;
+                let al = sharp_seg_lens[i - 1];
+                let bl = sharp_seg_lens[i];
+                if al > 1e-4 && bl > 1e-4 && (ax * bx + ay * by) / (al * bl) >= 0.65 {
+                    collinear_fast_pass += pen;
+                }
+            }
+        }
+        let pause_penalty = geometry::uncovered_pause_penalty(&self.pause_anchors, &coords[..len])
+            + collinear_fast_pass;
+        let sharp = if len >= 3 {
+            self.eval_template_diag(
+                &coords[..len],
+                Some((&sharp_seg_lens[..len - 1], sharp_arc_len)),
+                endpoint_cost,
+                len,
+                repeat_cost,
+                pause_penalty,
+            )
+        } else {
+            None
+        };
+        let rounded = if len >= 3 {
+            let mut rounded_buf = [(0.0f32, 0.0f32); MAX_GLIDE_LETTERS * 2];
+            let rlen = smooth_polyline_corners(&coords[..len], &mut rounded_buf);
+            self.eval_template_diag(
+                &rounded_buf[..rlen],
+                None,
+                endpoint_cost,
+                len,
+                repeat_cost,
+                SHAPE_ROUNDED_BIAS + pause_penalty,
+            )
+        } else {
+            None
+        };
+        let shape_best = match (&sharp, &rounded) {
+            (Some(a), Some(b)) => Some(a.cost.min(b.cost)),
+            (Some(a), None) => Some(a.cost),
+            (None, Some(b)) => Some(b.cost),
+            (None, None) => None,
+        };
+        let dual_best = actual_dual;
+        let shape_with_penalty = match (strict, shape_best) {
+            (None, Some(s)) if len >= 3 => Some(s + SHAPE_OUT_OF_REACH_PENALTY),
+            (None, Some(s)) => Some(s),
+            (Some(t), Some(s)) => Some(t.min(s)),
+            (Some(t), None) => Some(t),
+            (None, None) => None,
+        };
+        let (align, align_source) = match self.align_letters(word) {
+            Some(items) => (
+                items
+                    .into_iter()
+                    .map(|(idx, x, y)| {
+                        serde_json::json!({"letter": char::from(b'a' + idx as u8).to_string(), "x": x, "y": y})
+                    })
+                    .collect::<Vec<_>>(),
+                "dp",
+            ),
+            None => {
+                // 严格通道 OutOfReach 的切角候选（如 `wei'zhi`）按每个字母键心最近的轨迹点给出
+                // 保守对齐，供离线诊断仍能同时比较目标与首选的轨迹对齐，不参与任何生产打分或校准。
+                let mut letter_indices = Vec::new();
+                let mut prev_idx = usize::MAX;
+                for &b in bytes {
+                    let idx = usize::from(b - b'a');
+                    if idx >= 26 || idx == prev_idx {
+                        continue;
+                    }
+                    letter_indices.push(idx);
+                    prev_idx = idx;
+                }
+                let mut items = Vec::new();
+                for idx in letter_indices {
+                    let center = self.centers[idx];
+                    let mut best = self.decoder.samples_xy[0];
+                    let mut best_d2 = f32::INFINITY;
+                    for &(x, y) in &self.decoder.samples_xy {
+                        let d2 = (x - center.0).powi(2) + (y - center.1).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = (x, y);
+                        }
+                    }
+                    items.push(serde_json::json!({
+                        "letter": char::from(b'a' + idx as u8).to_string(),
+                        "x": best.0,
+                        "y": best.1,
+                    }));
+                }
+                (items, "nearest_fallback")
+            }
+        };
+        let template_json = |t: &TemplateDiag| {
+            serde_json::json!({
+                "cost": t.cost,
+                "base_lb": t.base_lb,
+                "arc_ratio": t.arc_ratio,
+                "arc_penalty": t.arc_penalty,
+                "shape_mse": t.shape_mse,
+                "loc_mse": t.loc_mse,
+                "peak_excess": t.peak_excess,
+                "dir_mean": t.dir_mean,
+                "dir_turn_mismatch": t.dir_turn_mismatch,
+                "dir_turn_count": t.dir_turn_count,
+                "dir_straight_mismatch": t.dir_straight_mismatch,
+                "dir_straight_count": t.dir_straight_count,
+                "loc_turn_mse": t.loc_turn_mse,
+                "loc_turn_count": t.loc_turn_count,
+                "peak_turn_excess": t.peak_turn_excess,
+                "shape_turn_mse": t.shape_turn_mse,
+                "turn_dir_cost": t.turn_dir_cost,
+            })
+        };
+        Some(serde_json::json!({
+            "word": word,
+            "mode": match mode { GlideDecodeMode::Preview => "preview", GlideDecodeMode::Final => "final" },
+            "len": len,
+            "strict_dp": strict,
+            "strict_status": strict_status,
+            "shape_best": shape_best,
+            "shape_with_out_of_reach_penalty": shape_with_penalty,
+            "dual_best": dual_best,
+            "endpoint_cost": endpoint_cost,
+            "repeat_cost": repeat_cost,
+            "pause_penalty": pause_penalty,
+            "sharp": sharp.as_ref().map(template_json),
+            "rounded": rounded.as_ref().map(template_json),
+            "align": align,
+            "align_source": align_source,
+            "stroke_turns": self.stroke_turns.to_vec(),
+        }))
+    }
+
+    /// 计算一份形状模板全部几何分量（无上界早退；仅供离线诊断）。
+    fn eval_template_diag(
+        &self,
+        coords: &[(f32, f32)],
+        precomputed_segs: Option<(&[f32], f32)>,
+        endpoint_cost: f32,
+        unique_len: usize,
+        repeat_cost: f32,
+        extra_bias: f32,
+    ) -> Option<TemplateDiag> {
+        let stroke_len = self.stroke_arc_len.max(0.5);
+        let mut local_seg_lens = [0.0f32; MAX_GLIDE_LETTERS * 2];
+        let (seg_lens_slice, approx_arc_len) = if let Some((segs, total)) = precomputed_segs {
+            (segs, total)
+        } else {
+            let mut total = 0.0f32;
+            for i in 0..coords.len().saturating_sub(1) {
+                let a = coords[i];
+                let b = coords[i + 1];
+                let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+                local_seg_lens[i] = len;
+                total += len;
+            }
+            (&local_seg_lens[..coords.len().saturating_sub(1)], total)
+        };
+        let arc_ratio = approx_arc_len.max(0.5) / stroke_len;
+        let arc_penalty = self.effective_arc_penalty(arc_ratio);
+        let base_lb = SHAPE_BASE_BIAS
+            + extra_bias
+            + endpoint_cost
+            + arc_penalty
+            + unique_len as f32 * SHAPE_LETTER_SCALE
+            + repeat_cost;
+        let word_raw = resample_raw_with_seg_lens(coords, seg_lens_slice, approx_arc_len);
+        let word_norm = normalize_shape_points(&word_raw);
+        let shape_mse = banded_dtw_mse_bounded(&self.stroke_norm, &word_norm, f32::INFINITY);
+        let loc_mse = banded_dtw_mse_bounded(&self.stroke_raw, &word_raw, f32::INFINITY);
+        let mut peak_loc_d2 = 0.0f32;
+        let mut loc_turn_sum = 0.0f32;
+        let mut loc_turn_count = 0usize;
+        let mut shape_turn_sum = 0.0f32;
+        let mut peak_turn_excess = 0.0f32;
+        for i in 0..SHAPE_POINTS {
+            let j_start = i.saturating_sub(DTW_BAND);
+            let j_end = (i + DTW_BAND).min(SHAPE_POINTS - 1);
+            let mut best_d2 = f32::INFINITY;
+            let mut best_norm_d2 = f32::INFINITY;
+            for j in j_start..=j_end {
+                let dx = self.stroke_raw[i].0 - word_raw[j].0;
+                let dy = self.stroke_raw[i].1 - word_raw[j].1;
+                best_d2 = best_d2.min(dx * dx + dy * dy);
+                let nx = self.stroke_norm[i].0 - word_norm[j].0;
+                let ny = self.stroke_norm[i].1 - word_norm[j].1;
+                best_norm_d2 = best_norm_d2.min(nx * nx + ny * ny);
+            }
+            peak_loc_d2 = peak_loc_d2.max(best_d2);
+            if self.stroke_turns[i] >= geometry::CORNER_BRAKING_TURN_THRESHOLD {
+                loc_turn_sum += best_d2;
+                loc_turn_count += 1;
+                shape_turn_sum += best_norm_d2;
+                peak_turn_excess = peak_turn_excess.max((best_d2 - 0.50).max(0.0));
+            }
+        }
+        let peak_excess = (peak_loc_d2 - 0.50).max(0.0);
+        let mut dir_mismatch = 0.0f32;
+        let mut dir_turn_mismatch = 0.0f32;
+        let mut dir_turn_count = 0usize;
+        let mut dir_straight_mismatch = 0.0f32;
+        let mut dir_straight_count = 0usize;
+        let mut turn_dir_cost = 0.0f32;
+        for k in 0..(SHAPE_POINTS - 1) {
+            let dx = word_raw[k + 1].0 - word_raw[k].0;
+            let dy = word_raw[k + 1].1 - word_raw[k].1;
+            let len = (dx * dx + dy * dy).sqrt();
+            let (wx, wy) = if len > 1e-4 {
+                (dx / len, dy / len)
+            } else {
+                (0.0, 0.0)
+            };
+            let dot = self.stroke_dirs[k].0 * wx + self.stroke_dirs[k].1 * wy;
+            let mismatch = (1.0 - dot).max(0.0);
+            dir_mismatch += mismatch;
+            let turn = self.stroke_turns[k].max(self.stroke_turns[k + 1]);
+            if turn >= geometry::CORNER_BRAKING_TURN_THRESHOLD {
+                dir_turn_mismatch += mismatch;
+                dir_turn_count += 1;
+                turn_dir_cost += mismatch * turn * SHAPE_DIR_SCALE / (SHAPE_POINTS - 1) as f32;
+            } else {
+                dir_straight_mismatch += mismatch;
+                dir_straight_count += 1;
+            }
+        }
+        let dir_mean = dir_mismatch / (SHAPE_POINTS - 1) as f32;
+        let cost = base_lb
+            + shape_mse * SHAPE_MSE_SCALE
+            + loc_mse * LOC_MSE_SCALE
+            + peak_excess * LOC_PEAK_SCALE
+            + dir_mean * SHAPE_DIR_SCALE;
+        Some(TemplateDiag {
+            cost,
+            base_lb,
+            arc_ratio,
+            arc_penalty,
+            shape_mse,
+            loc_mse,
+            peak_excess,
+            dir_mean,
+            dir_turn_mismatch,
+            dir_turn_count,
+            dir_straight_mismatch,
+            dir_straight_count,
+            loc_turn_mse: if loc_turn_count > 0 {
+                loc_turn_sum / loc_turn_count as f32
+            } else {
+                0.0
+            },
+            loc_turn_count,
+            peak_turn_excess,
+            shape_turn_mse: if loc_turn_count > 0 {
+                shape_turn_sum / loc_turn_count as f32
+            } else {
+                0.0
+            },
+            turn_dir_cost,
+        })
     }
 
     /// 反向对齐一条已确认上屏词的拼音字母到本次轨迹采样点，返回各去重字母对应的 `(字母下标, 归一化采样 x, 归一化采样 y)`，供拇指偏移自适应学习。

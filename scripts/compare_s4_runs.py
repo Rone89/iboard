@@ -123,12 +123,21 @@ def check_attestations(
         for key in ("program", "shape_dir_scale", "exe_sha256", "rerank_enabled", "dataset_sha256"):
             if key not in att:
                 raise SystemExit(f"{side} attestation 缺少 {key} 字段")
-    if base_att["exe_sha256"] == cand_att["exe_sha256"]:
+    # H1 离线切角实验：同一可执行文件以环境变量切换局部急转弧长修正（attestation 记录 turn_arc_discount），
+    # 两侧唯一权重差异是该项。没有该字段的旧归档按 0.0 处理。
+    try:
+        base_turn = float(base_att.get("turn_arc_discount", 0.0))
+        cand_turn = float(cand_att.get("turn_arc_discount", 0.0))
+    except (TypeError, ValueError):
+        raise SystemExit("attestation 的 turn_arc_discount 不是数值")
+    turn_discount_differs = abs(base_turn - cand_turn) > 1e-9
+    same_exe = base_att["exe_sha256"] == cand_att["exe_sha256"]
+    if same_exe and not turn_discount_differs:
         raise SystemExit(
-            f"两次运行的程序完全相同（exe_sha256 相同），不是两个版本的对照；"
-            f"请用不同权重的程序重跑并为不同版本固定独立输出路径"
+            f"两次运行的程序完全相同（exe_sha256 相同且 turn_arc_discount 相同），不是两个版本的对照；"
+            f"请用不同权重/实验开关的程序重跑并为不同版本固定独立输出路径"
         )
-    if base_att["shape_dir_scale"] == cand_att["shape_dir_scale"] and not allow_same_weights:
+    if base_att["shape_dir_scale"] == cand_att["shape_dir_scale"] and not turn_discount_differs and not allow_same_weights:
         raise SystemExit(
             f"两侧权重相同（shape_dir_scale={cand_att['shape_dir_scale']}）：如确需比较同权重两次运行，"
             f"加 --allow-same-weights；否则请检查是否拿错了程序"
@@ -172,10 +181,10 @@ def check_attestations(
             print(f"[cross-config] {side} 构建提交号 unknown（已声明跳过）")
     print(
         f"[attested] baseline {base_att['program']} scale={base_att['shape_dir_scale']} "
-        f"rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
+        f"turn={base_turn:g} rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
         f"commit={str(base_att.get('build_commit'))[:12]} "
         f"| candidate {cand_att['program']} scale={cand_att['shape_dir_scale']} "
-        f"rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]} "
+        f"turn={cand_turn:g} rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]} "
         f"commit={str(cand_att.get('build_commit'))[:12]}"
     )
 

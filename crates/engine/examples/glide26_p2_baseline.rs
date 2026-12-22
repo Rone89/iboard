@@ -29,7 +29,10 @@ mod attest {
     pub fn file_sha256(path: &Path) -> Option<String> {
         use std::io::Read;
         let mut bytes = Vec::new();
-        std::fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+        std::fs::File::open(path)
+            .ok()?
+            .read_to_end(&mut bytes)
+            .ok()?;
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
         Some(hex::encode(hasher.finalize()))
@@ -40,7 +43,12 @@ mod attest {
     }
 
     /// 首行 attestation JSON；`extra` 携带本程序特有的资源/模型摘要。
-    pub fn line(program: &str, rerank_enabled: bool, dataset_path: &Path, extra: &[(String, String)]) -> serde_json::Value {
+    pub fn line(
+        program: &str,
+        rerank_enabled: bool,
+        dataset_path: &Path,
+        extra: &[(String, String)],
+    ) -> serde_json::Value {
         let mut resources = serde_json::Map::new();
         for (k, v) in extra {
             resources.insert(k.clone(), serde_json::Value::String(v.clone()));
@@ -143,7 +151,9 @@ fn qwerty_keyboard() -> GlideKeyboard {
 }
 
 fn lcg_signed(state: &mut u64) -> f32 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let val = ((*state >> 33) as u32) as f32 / (u32::MAX as f32 * 0.5);
     val * 2.0 - 1.0
 }
@@ -221,6 +231,42 @@ fn synth_stroke(kb: &GlideKeyboard, reading: &str, profile: &ProfileSpec) -> Vec
     points
 }
 
+/// 把几何诊断 JSON 压成一行：对齐点数、转折附近位置/方向误差与模板分量。
+fn summarize_geometry(g: &serde_json::Value) -> String {
+    let num = |v: &serde_json::Value| {
+        v.as_f64()
+            .map(|x| format!("{x:.2}"))
+            .unwrap_or_else(|| "n/a".to_owned())
+    };
+    let mode = |name: &str, t: &serde_json::Value| {
+        if t.is_null() {
+            format!("{name}=none")
+        } else {
+            format!(
+                "{name}[cost={} base={} shape={} loc={} peak={} dir={} loc_turn={} peak_turn={} dir_turn={}]",
+                num(&t["cost"]),
+                num(&t["base_lb"]),
+                num(&t["shape_mse"]),
+                num(&t["loc_mse"]),
+                num(&t["peak_excess"]),
+                num(&t["dir_mean"]),
+                num(&t["loc_turn_mse"]),
+                num(&t["peak_turn_excess"]),
+                num(&t["turn_dir_cost"]),
+            )
+        }
+    };
+    let align_count = g["align"].as_array().map_or(0, Vec::len);
+    format!(
+        "align={align_count} strict={} shape_best={} dual={} {} {}",
+        num(&g["strict_dp"]),
+        num(&g["shape_best"]),
+        num(&g["dual_best"]),
+        mode("sharp", &g["sharp"]),
+        mode("rounded", &g["rounded"])
+    )
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -237,6 +283,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let resources_dir = &args[1];
     let dataset_path = &args[2];
+    let turn_arc_discount = std::env::var("H1_TURN_ARC_DISCOUNT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f32>().ok())
+        .unwrap_or(msime_engine::glide_turn_arc_discount());
+    msime_engine::set_glide_turn_arc_discount(turn_arc_discount);
     // 可选：`alphas` 逗号列表、逐样本 JSONL 输出路径（不同版本固定独立输出路径）。
     let per_sample_out = args.get(4).map(std::path::PathBuf::from);
     // 预扫样本 ID：重复即明确报错，保证配对比较两侧样本一一对应。
@@ -269,7 +320,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warmup = synth_stroke(
         &kb,
         "ni'hao",
-        &ProfileSpec { kind: "clean".into(), dx: 0.0, dy: 0.0, cut_ratio: 0.0, jitter: 0.0, seed: 0 },
+        &ProfileSpec {
+            kind: "clean".into(),
+            dx: 0.0,
+            dy: 0.0,
+            cut_ratio: 0.0,
+            jitter: 0.0,
+            seed: 0,
+        },
     );
     let _ = session.glide(&kb, &warmup);
     session.command(Command::Cancel)?;
@@ -290,9 +348,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
-    let mut attestation = attest::line("glide26_p2_baseline", rerank_enabled, Path::new(dataset_path), &resource_digests);
+    let mut attestation = attest::line(
+        "glide26_p2_baseline",
+        rerank_enabled,
+        Path::new(dataset_path),
+        &resource_digests,
+    );
     attestation["dataset_rows"] = serde_json::json!(dataset_ids.len());
     attestation["dataset_unique_ids"] = serde_json::json!(dataset_ids.len());
+    attestation["turn_arc_discount"] = serde_json::json!(turn_arc_discount);
     let attestation_line = serde_json::to_string(&attestation)?;
     println!("attestation: {attestation_line}");
     if let Some(writer) = sample_writer.as_mut() {
@@ -338,9 +402,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total += 1;
         session.command(Command::Cancel)?;
         session.reset_context();
-        session.set_rescoring_context(&item.context);
+        let ignore_context = std::env::var("H1_IGNORE_CONTEXT").as_deref() == Ok("1");
+        session.set_rescoring_context(if ignore_context { "" } else { &item.context });
 
         // 先做只读读音假设覆盖率与 anchor_dp 单因素重排对照（仅限单笔）
+        let mut stroke_diag = None;
+        let mut pool_features: Option<Vec<serde_json::Value>> = None;
         if item.strokes.len() == 1 {
             single_total += 1;
             let expected_reading: String = item.strokes[0]
@@ -349,6 +416,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(char::from)
                 .collect();
             let pts = synth_stroke(&kb, &item.strokes[0], &item.profile);
+            let diag = session.eval_quanpin_stroke_diagnostics(
+                &kb,
+                &pts,
+                &item.expected,
+                &expected_reading,
+            );
+            pool_features = (std::env::var("H1_POOL_FEATURES").as_deref() == Ok("1"))
+                .then(|| session.eval_quanpin_pool_features(&kb, &pts));
             let t_adp = Instant::now();
             let (raw_pool, per_alpha) = session.eval_quanpin_anchor_dp_rerank(&kb, &pts, &alphas);
             let _ = t_adp.elapsed();
@@ -367,13 +442,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 None => {
-                    missing_reading_ids.push(format!("{}:{}({})", item.id, expected_reading, item.category));
+                    missing_reading_ids.push(format!(
+                        "{}:{}({})",
+                        item.id, expected_reading, item.category
+                    ));
                 }
             }
             // 纯 anchor_dp 在同一候选池内排序
             let mut by_anchor = raw_pool.clone();
             by_anchor.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            if let Some(p) = by_anchor.iter().position(|(r, _, _)| r == &expected_reading) {
+            if let Some(p) = by_anchor
+                .iter()
+                .position(|(r, _, _)| r == &expected_reading)
+            {
                 if p == 0 {
                     pure_anchor_top1 += 1;
                 }
@@ -391,7 +472,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .take(5)
                     .map(|(r, c)| {
-                        let g = raw_pool.iter().find(|(x, _, _)| x == r).map_or(0.0, |v| v.1);
+                        let g = raw_pool
+                            .iter()
+                            .find(|(x, _, _)| x == r)
+                            .map_or(0.0, |v| v.1);
                         format!("{r}(g={g:.2},r={c:.2})")
                     })
                     .collect();
@@ -412,6 +496,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     top_r.join(" ")
                 );
             }
+            if std::env::var("VERBOSE").as_deref() == Ok("1") {
+                println!(
+                    "  DIAG {} [{}] reading_rank={:?} target={} top1_reading={} pre_merge_hanzi_rank={:?} geom_gap={:?} dict_gap={:?} final_gap={:?} target_geom={} top1_geom={}",
+                    item.id,
+                    item.category,
+                    diag["reading_rank"],
+                    diag["expected_reading"],
+                    diag["top1_reading"],
+                    diag["pre_merge_hanzi_rank"],
+                    diag["target_reading_row"]["geom_cost"].as_f64().zip(diag["top1_reading_row"]["geom_cost"].as_f64()).map(|(t, o)| t - o),
+                    diag["target_reading_row"]["dict_discount"].as_f64().zip(diag["top1_reading_row"]["dict_discount"].as_f64()).map(|(t, o)| t - o),
+                    diag["target_reading_row"]["ranked_cost"].as_f64().zip(diag["top1_reading_row"]["ranked_cost"].as_f64()).map(|(t, o)| t - o),
+                    summarize_geometry(&diag["target_geometry"]),
+                    summarize_geometry(&diag["top1_reading_geometry"]),
+                );
+            }
+            stroke_diag = Some(diag);
             let base_t1 = base_pos == Some(0);
             for (ai, (_alpha, ranked)) in per_alpha.iter().enumerate() {
                 let pos = ranked.iter().position(|(r, _)| r == &expected_reading);
@@ -445,7 +546,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         lats.push(last_ms);
         let snap = session.snapshot()?;
-        let rank = snap.candidates.iter().position(|c| c == &item.expected).map(|i| i + 1);
+        let rank = snap
+            .candidates
+            .iter()
+            .position(|c| c == &item.expected)
+            .map(|i| i + 1);
         let entry = cat_stats.entry(item.category.clone()).or_default();
         entry.0 += 1;
         if rank == Some(1) {
@@ -503,6 +608,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         // 逐样本行与 s4_blind_eval 的 ResultEntry 同构，供 compare_s4_runs.py 直接配对校验。
+        if let Some(diag) = stroke_diag.as_mut() {
+            diag["post_merge_hanzi_rank"] = serde_json::json!(rank);
+            diag["post_merge_words"] =
+                serde_json::json!(snap.candidates.iter().take(8).cloned().collect::<Vec<_>>());
+        }
         if let (Some(writer), Some(latency)) = (sample_writer.as_mut(), lats.last()) {
             let row = serde_json::json!({
                 "id": item.id,
@@ -521,6 +631,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "top5": snap.candidates.iter().take(5).cloned().collect::<Vec<_>>(),
                 "latency_ms": *latency,
                 "first_failure_stage": stage,
+                "reading_rank": stroke_diag
+                    .as_ref()
+                    .and_then(|d| d["reading_rank"].as_u64()),
+                "pre_merge_hanzi_rank": stroke_diag
+                    .as_ref()
+                    .and_then(|d| d["pre_merge_hanzi_rank"].as_u64()),
+                "post_merge_hanzi_rank": rank,
+                "stroke_diag": stroke_diag,
+                "pool_features": pool_features,
             });
             writeln!(writer, "{row}")?;
         }
@@ -558,7 +677,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "未进入候选池示例 ({}): {}",
             missing_reading_ids.len(),
-            missing_reading_ids.iter().take(15).cloned().collect::<Vec<_>>().join(", ")
+            missing_reading_ids
+                .iter()
+                .take(15)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
 

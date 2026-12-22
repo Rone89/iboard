@@ -2304,6 +2304,217 @@ impl InputSession {
         (raw_with_anchor, per_alpha)
     }
 
+    /// 只读离线评测诊断：返回当前单笔全拼读音池全部候选的原始几何/词典排序与几何分量（供切角局部转折对照实验）。
+    pub(crate) fn eval_quanpin_pool_features(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+    ) -> Vec<serde_json::Value> {
+        let calibrated = self.glide_calibrator.apply(keyboard);
+        let Some(matcher) = GlideMatcher::new(&calibrated, points) else {
+            return Vec::new();
+        };
+        let fuzzy = self.engine.fuzzy_pinyin_options();
+        let (extra_context, prefix_syllables) = self.active_glide_context();
+        let has_context =
+            !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
+        let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+        let geom_costs: std::collections::HashMap<String, f32> = hypotheses
+            .iter()
+            .map(|h| (h.letters.clone(), h.cost))
+            .collect();
+        let engine = &self.engine;
+        let calibrator = &self.glide_calibrator;
+        let bonus_fn = |key: &str| {
+            let b = calibrator.word_bonus(key);
+            if has_context {
+                (b * 0.30).min(0.45)
+            } else {
+                b
+            }
+        };
+        let opts = GlideRankOptions {
+            prefix_syllables: prefix_syllables.as_deref(),
+            fuzzy,
+            word_bonus: Some(&bonus_fn),
+            source: GlideRankSource::Geometric,
+            lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+            max_splits: 0,
+            collinear_fast_pass_onsets: Some(&|syls| matcher.collinear_fast_pass_onset_count(syls)),
+        };
+        let ranked = rank_by_dictionary_with_options(hypotheses.clone(), &opts, |keys| {
+            engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+        });
+        let ranked_cost: std::collections::HashMap<String, f32> =
+            ranked.iter().map(|h| (h.letters.clone(), h.cost)).collect();
+        hypotheses
+            .iter()
+            .map(|h| {
+                let geom = geom_costs.get(&h.letters).copied().unwrap_or(h.cost);
+                let mut obj = serde_json::json!({
+                    "reading": h.letters,
+                    "geom_cost": geom,
+                    "ranked_cost": ranked_cost.get(&h.letters).copied(),
+                    "dict_discount": ranked_cost.get(&h.letters).map(|r| geom - *r),
+                });
+                obj["geometry"] = matcher
+                    .geometry_diag(&h.letters, GlideDecodeMode::Final)
+                    .unwrap_or(serde_json::Value::Null);
+                obj
+            })
+            .collect()
+    }
+
+    /// 只读离线评测诊断：输出指定目标读音/候选在单笔全拼滑行中的：
+    /// 读音池各候选的几何代价、词典折扣与排序名次，以及目标的轨迹对齐、转折附近几何分量、
+    /// 词典重排前后的读音/汉字名次（合并前候选由跨拼音重排返回，合并后名次由评测程序对最终快照读取）。
+    /// 不改动组字文本、选择或学习状态，仅可能填充确定性缓存。
+    pub(crate) fn eval_quanpin_stroke_diagnostics(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        expected_word: &str,
+        expected_reading: &str,
+    ) -> serde_json::Value {
+        let calibrated = self.glide_calibrator.apply(keyboard);
+        let Some(matcher) = GlideMatcher::new(&calibrated, points) else {
+            return serde_json::json!({"error": "matcher_unavailable"});
+        };
+        let fuzzy = self.engine.fuzzy_pinyin_options();
+        let (extra_context, prefix_syllables) = self.active_glide_context();
+        let has_context =
+            !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
+        let hypotheses = self.decode_quanpin_merged(&matcher, GlideDecodeMode::Final);
+        let raw_with_geom: Vec<(String, f32)> = hypotheses
+            .iter()
+            .map(|h| (h.letters.clone(), h.cost))
+            .collect();
+        let geom_costs: std::collections::HashMap<String, f32> =
+            raw_with_geom.iter().cloned().collect();
+        let engine = &self.engine;
+        let calibrator = &self.glide_calibrator;
+        let bonus_fn = |key: &str| {
+            let b = calibrator.word_bonus(key);
+            if has_context {
+                (b * 0.30).min(0.45)
+            } else {
+                b
+            }
+        };
+        let opts = GlideRankOptions {
+            prefix_syllables: prefix_syllables.as_deref(),
+            fuzzy,
+            word_bonus: Some(&bonus_fn),
+            source: GlideRankSource::Geometric,
+            lm_scale: calibrator.adaptive_lm_scale_for_posture(keyboard.resolved_posture()),
+            max_splits: 0,
+            collinear_fast_pass_onsets: Some(&|syls| matcher.collinear_fast_pass_onset_count(syls)),
+        };
+        let ranked = rank_by_dictionary_with_options(hypotheses, &opts, |keys| {
+            engine.quanpin_best_weights_with_context(keys, extra_context.as_deref())
+        });
+        let reading_row = |reading: &str, geom: f32, ranked_cost: f32| -> serde_json::Value {
+            serde_json::json!({
+                "reading": reading,
+                "geom_cost": geom,
+                "ranked_cost": ranked_cost,
+                "dict_discount": geom - ranked_cost,
+            })
+        };
+        let reading_rank = ranked
+            .iter()
+            .position(|h| h.letters == expected_reading)
+            .map(|i| i + 1);
+        let top1_reading = ranked
+            .first()
+            .map(|h| h.letters.clone())
+            .unwrap_or_default();
+        let top1_reading_geom = geom_costs.get(&top1_reading).copied();
+        let top1_reading_ranked_cost = ranked.first().map(|h| h.cost);
+        let target_geom = geom_costs.get(expected_reading).copied();
+        let target_ranked_cost = ranked
+            .iter()
+            .find(|h| h.letters == expected_reading)
+            .map(|h| h.cost);
+        let diag_for = |reading: &str, matcher: &GlideMatcher| -> serde_json::Value {
+            matcher
+                .geometry_diag(reading, GlideDecodeMode::Final)
+                .unwrap_or(serde_json::Value::Null)
+        };
+        let target_diag = diag_for(expected_reading, &matcher);
+        let top1_diag = diag_for(&top1_reading, &matcher);
+        let top_readings: Vec<serde_json::Value> = ranked
+            .iter()
+            .take(8)
+            .map(|h| {
+                let geom = geom_costs.get(&h.letters).copied().unwrap_or(h.cost);
+                let mut item = reading_row(&h.letters, geom, h.cost);
+                item["geometry"] = diag_for(&h.letters, &matcher);
+                item
+            })
+            .collect();
+
+        let batches = self.collect_single_stroke_batches(
+            SchemeType::Quanpin,
+            &ranked,
+            Some(&geom_costs),
+            fuzzy,
+        );
+        let outcome = self.run_cross_pinyin_rerank(
+            SchemeType::Quanpin,
+            &batches,
+            extra_context.as_deref(),
+            false,
+            true,
+        );
+        let (chosen_reading, pre_merge_words, pre_merge_rank, has_secondary) = match outcome {
+            Some(outcome) => {
+                let pre_merge_rank = outcome
+                    .candidates
+                    .iter()
+                    .position(|row| row.word.as_ref() == expected_word)
+                    .map(|i| i + 1);
+                let words: Vec<String> = outcome
+                    .candidates
+                    .iter()
+                    .take(8)
+                    .map(|row| row.word.to_string())
+                    .collect();
+                (
+                    Some(outcome.chosen_reading),
+                    words,
+                    pre_merge_rank,
+                    outcome.has_secondary_candidates,
+                )
+            }
+            None => (None, Vec::new(), None, false),
+        };
+        let chosen_diag = chosen_reading
+            .as_deref()
+            .map(|r| diag_for(r, &matcher))
+            .unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "expected_word": expected_word,
+            "expected_reading": expected_reading,
+            "reading_rank": reading_rank,
+            "top1_reading": top1_reading,
+            "top1_reading_row": top1_reading_geom
+                .zip(top1_reading_ranked_cost)
+                .map(|(g, r)| reading_row(&top1_reading, g, r)),
+            "target_reading_row": target_geom
+                .zip(target_ranked_cost)
+                .map(|(g, r)| reading_row(expected_reading, g, r)),
+            "target_geometry": target_diag,
+            "top1_reading_geometry": top1_diag,
+            "chosen_reading": chosen_reading,
+            "chosen_reading_geometry": chosen_diag,
+            "top_readings": top_readings,
+            "pre_merge_words": pre_merge_words,
+            "pre_merge_hanzi_rank": pre_merge_rank,
+            "pre_merge_has_secondary": has_secondary,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn glide_preview_cache_stats(
         &self,

@@ -853,6 +853,28 @@ impl Session {
             .map(|(result, restored)| (result_for(result), restored)))
     }
 
+    /// 只读评测诊断：返回单笔全拼滑行读音池全部候选的几何/词典排序与分量。
+    #[doc(hidden)]
+    pub fn eval_quanpin_pool_features(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+    ) -> Vec<serde_json::Value> {
+        self.inner.eval_quanpin_pool_features(keyboard, points)
+    }
+
+    /// 只读评测诊断：返回单笔全拼滑行的目标/首选读数、对齐、转折附近几何分量、词典折扣与合并前后名次。
+    #[doc(hidden)]
+    pub fn eval_quanpin_stroke_diagnostics(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        expected_word: &str,
+        expected_reading: &str,
+    ) -> serde_json::Value {
+        self.inner.eval_quanpin_stroke_diagnostics(keyboard, points, expected_word, expected_reading)
+    }
+
     /// 只读评测辅助：返回全拼滑行有界读音假设与 `anchor_dp` 重排结果（不改动会话状态）。
     #[doc(hidden)]
     pub fn eval_quanpin_anchor_dp_rerank(
