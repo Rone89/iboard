@@ -405,24 +405,32 @@ BEAM_PRECISE_KEYS = [
     "engine_stage_beam_prefixes_dropped_ceiling",
     "engine_stage_beam_prefixes_kept",
 ]
-# 任务 F1：续滑路径计时（与单笔四段互斥；单笔为 nil/缺键）。
+# 任务 F1/G2：续滑路径计时与计数（按执行标志过滤；单笔为 nil/缺键）。
 CONTINUATION_STAGE_KEYS = [
-    "engine_stage_post_multi_lattice_ms",
-    "engine_stage_post_multi_lattice_candidates",
-    "engine_stage_post_backtrack_ms",
+    "post_multi_lattice_ms",
+    "post_multi_lattice_candidates",
+    "post_backtrack_ms",
 ]
 
 
 def _is_number(value: Any) -> bool:
-    """整数/浮点都算数值；布尔值不算（避免 `True` 冒充 1）。"""
+    """整数/浮点都算数值；布尔值不算（避免 `True` 冒充 1）。null/字符串不算。"""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _has_valid_number(row: dict[str, Any], key: str) -> bool:
+    """G2：按值与类型判定该键是否有效（数值、非布尔、非 null/字符串）。"""
+    return key in row and row[key] is not None and _is_number(row[key])
+
+
 def _field_presence(rows: list[dict[str, Any]], keys: list[str]) -> dict[str, int]:
-    """按行分组：missing（无任一键）/ partial（部分键）/ complete（全部键）。"""
+    """按行分组：missing（无任一有效键）/ partial（部分有效键）/ complete（全部有效键）。
+
+    G2：只看 key 是否存在会被 null/字符串/布尔骗过，必须按值与类型判定，避免进入求和。
+    """
     missing = partial = complete = 0
     for row in rows:
-        present = sum(1 for key in keys if key in row)
+        present = sum(1 for key in keys if _has_valid_number(row, key))
         if present == 0:
             missing += 1
         elif present == len(keys):
@@ -564,26 +572,42 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         for key in ENGINE_STAGE_KEYS
     }
     stage_samples = sum(1 for r in paired_handled_rows if any(key in r for key in ENGINE_STAGE_KEYS))
+
+    # 任务 G2：按 post_path 区分首笔/续滑词网格/续滑回溯/其他续滑/未知（旧数据缺路径）。
+    def _path_key(row: dict[str, Any]) -> str:
+        raw = row.get("engine_stage_post_path")
+        if isinstance(raw, str) and raw:
+            return raw
+        return "unknown"
+
+    path_groups = Counter(_path_key(r) for r in paired_handled_rows)
+
     # 任务 F1：按 E1 字段完整性分组（missing / partial / complete），分位数只在完整行上算，
     # 避免旧引擎缺键被当成 0 参与；「部分字段」单列不混入分位数。
     e1_fields = _field_presence(paired_handled_rows, CANDIDATE_STAGE_KEYS)
     e1_complete_rows = [
-        r for r in paired_handled_rows if all(key in r for key in CANDIDATE_STAGE_KEYS)
+        r for r in paired_handled_rows if all(_has_valid_number(r, key) for key in CANDIDATE_STAGE_KEYS)
     ]
-    # 非适用（续滑路径）单列：E1 四段标记全部为 false 的完整行。
-    e1_non_applicable = sum(
-        1
-        for r in e1_complete_rows
-        if r.get("engine_stage_post_collect_executed") is False
-        and r.get("engine_stage_post_first_rerank_executed") is False
-    )
-    # 单笔四段的耗时与触发率只在**适用行**上算（执行了单笔收集）：续滑行四段为 0 且未执行，
-    # 混入会拉低单笔 P50（复核要求“续滑不可拉低单笔 P50”）。
-    e1_applicable_rows = [
-        r for r in e1_complete_rows
-        if r.get("engine_stage_post_collect_executed") is not False
-        and r.get("engine_stage_post_first_rerank_executed") is not False
-    ]
+    e1_executed = {
+        "collect": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_collect_executed") is True),
+        "first_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_first_rerank_executed") is True),
+        "second_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_second_rerank_executed") is True),
+        "merge": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_merge_executed") is True),
+    }
+
+    # 单笔四段只在**单笔适用行**上统计：路径必须为 single_stroke（或旧数据缺路径），且执行标记未标 false。
+    # 续滑行四段为 0 且未执行；若混入会拉低单笔 P50（G2：不能仅看字段是否存在）。
+    def _is_single_stroke(row: dict[str, Any]) -> bool:
+        path = _path_key(row)
+        if path not in ("single_stroke", "unknown"):
+            return False
+        return (
+            row.get("engine_stage_post_collect_executed") is not False
+            and row.get("engine_stage_post_first_rerank_executed") is not False
+        )
+
+    e1_applicable_rows = [r for r in e1_complete_rows if _is_single_stroke(r)]
+    e1_non_applicable = len(e1_complete_rows) - len(e1_applicable_rows)
     candidate_stages = {
         key: summarize_ms_list(
             [float(r[key]) for r in e1_applicable_rows if _is_number(r.get(key))]
@@ -591,22 +615,17 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         for key in CANDIDATE_STAGE_KEYS
     }
     candidate_stage_samples = len(e1_applicable_rows)
-    # 触发率与可评估样本用同一分母：适用行里 post_second_rerank 为 true 的比例。
+    # 触发率与可评估样本用同一分母：单笔适用行里 post_second_rerank 为 true 的比例。
     second_rerank_count = sum(1 for r in e1_applicable_rows if r.get("engine_stage_post_second_rerank") is True)
-    e1_executed = {
-        "collect": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_collect_executed") is True),
-        "first_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_first_rerank_executed") is True),
-        "second_rerank": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_second_rerank_executed") is True),
-        "merge": sum(1 for r in e1_complete_rows if r.get("engine_stage_post_merge_executed") is True),
-    }
     second_rerank_rate = (
         round(second_rerank_count / candidate_stage_samples, 4) if candidate_stage_samples else None
     )
-    # 逐笔求和后再取分位数（四段互不重叠；只对适用行求和）。
+    # 逐笔求和后再取分位数（四段互不重叠；只对单笔适用行求和，未执行段计零）。
     e1_sums = [
         sum(float(r[key]) for key in CANDIDATE_STAGE_KEYS) for r in e1_applicable_rows
     ]
     e1_sum_summary = summarize_ms_list(e1_sums)
+
     beam_scale = {
         key: summarize_ms_list(
             [float(r[key]) for r in paired_handled_rows if _is_number(r.get(key))]
@@ -617,7 +636,7 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
     # 任务 F2：Beam 精确计数，按同单位分母；用完整行（全部精确键）算，部分行单列。
     beam_fields = _field_presence(paired_handled_rows, BEAM_PRECISE_KEYS)
     beam_complete_rows = [
-        r for r in paired_handled_rows if all(key in r for key in BEAM_PRECISE_KEYS)
+        r for r in paired_handled_rows if all(_has_valid_number(r, key) for key in BEAM_PRECISE_KEYS)
     ]
     beam_precise = {
         key: summarize_ms_list(
@@ -645,17 +664,36 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
             )
         )
         beam_rate = round(dropped / beam_totals["engine_stage_beam_expand_attempts"], 4)
-    # 任务 F1 续滑路径：单笔 vs 续滑分组，单列计时（互斥）。
+    # 任务 F1 / G2 续滑路径：按 post_path 分组（首笔单列、词网格/回溯/其他续滑），
+    # 阶段统计按执行标志过滤（词网格可能先跑空再回溯，两段可同笔触发，故按执行标志而非路径互斥）。
+    continuation_rows = [r for r in paired_handled_rows if _path_key(r).startswith("continuation")]
+    lattice_rows = [
+        r for r in paired_handled_rows
+        if r.get("engine_stage_post_multi_lattice_executed") is True
+        or _path_key(r) == "continuation_lattice"
+    ]
+    backtrack_rows = [
+        r for r in paired_handled_rows
+        if r.get("engine_stage_post_backtrack_executed") is True
+        or _path_key(r) == "continuation_backtrack"
+    ]
     continuation = {
-        key: summarize_ms_list(
-            [float(r[key]) for r in paired_handled_rows if _is_number(r.get(key))]
-        )
-        for key in CONTINUATION_STAGE_KEYS
+        "post_multi_lattice_ms": summarize_ms_list(
+            [float(r["engine_stage_post_multi_lattice_ms"]) for r in lattice_rows
+             if _is_number(r.get("engine_stage_post_multi_lattice_ms"))]
+        ),
+        "post_multi_lattice_candidates": summarize_ms_list(
+            [float(r["engine_stage_post_multi_lattice_candidates"]) for r in lattice_rows
+             if _is_number(r.get("engine_stage_post_multi_lattice_candidates"))]
+        ),
+        "post_backtrack_ms": summarize_ms_list(
+            [float(r["engine_stage_post_backtrack_ms"]) for r in backtrack_rows
+             if _is_number(r.get("engine_stage_post_backtrack_ms"))]
+        ),
     }
-    continuation_samples = sum(
-        1 for r in paired_handled_rows if any(key in r for key in CONTINUATION_STAGE_KEYS)
-    )
-    path_groups = Counter(str(r.get("engine_stage_post_path") or "unknown") for r in paired_handled_rows)
+    continuation_samples = len(continuation_rows)
+    lattice_executed_samples = len(lattice_rows)
+    backtrack_executed_samples = len(backtrack_rows)
     sessions = {k[0] for k in touch_by_key} | {k[0] for k in perf_by_key}
     return {
         "touch_rows": len(touch_rows),
@@ -695,6 +733,8 @@ def pair_by_stroke_id(directory: Path) -> dict[str, Any]:
         "beam_rate": beam_rate,
         "continuation": continuation,
         "continuation_samples": continuation_samples,
+        "lattice_executed_samples": lattice_executed_samples,
+        "backtrack_executed_samples": backtrack_executed_samples,
         "path_groups": dict(path_groups),
         "stratified": stratified_paired_summary(paired_handled_rows),
     }
@@ -1113,9 +1153,9 @@ def render_markdown(
         lines.extend(
             [
                 "",
-                "### 2.0.0.2 续滑路径（非单笔：词网格 / 回溯，与单笔四段互斥）",
+                "### 2.0.0.2 续滑路径（非单笔：词网格 / 回溯；按执行标志过滤，两段可同笔触发）",
                 "",
-                f"- 样本 {pairing['continuation_samples']} 笔；路径分组：{pairing['path_groups']}",
+                f"- 续滑笔数 {pairing['continuation_samples']}；词网格执行 {pairing['lattice_executed_samples']} 笔，回溯执行 {pairing['backtrack_executed_samples']} 笔；路径分组：{pairing['path_groups']}",
                 "",
                 "| 指标 | P50 | P95 | 最大 |",
                 "|---|---:|---:|---:|",
@@ -1123,9 +1163,8 @@ def render_markdown(
         )
         for key in CONTINUATION_STAGE_KEYS:
             stat = pairing["continuation"][key]
-            label = key.removeprefix("engine_stage_")
             lines.append(
-                f"| {label} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
+                f"| {key} | {fmt_num(stat['p50'])} | {fmt_num(stat['p95'])} | {fmt_num(stat['max'])} |"
             )
 
     if pairing["beam_scale_samples"]:
@@ -1519,8 +1558,12 @@ def analyze_directory(
         for key in CONTINUATION_STAGE_KEYS:
             stat = stroke_pairing["continuation"][key]
             if stat["p50"] is not None:
-                parts.append(f"{key.removeprefix('engine_stage_')}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
-        print(f"  主表续滑路径 samples={stroke_pairing['continuation_samples']} 路径分组={stroke_pairing['path_groups']} " + " ".join(parts))
+                parts.append(f"{key}(p50={fmt_num(stat['p50'])}, p95={fmt_num(stat['p95'])})")
+        print(
+            f"  主表续滑路径 samples={stroke_pairing['continuation_samples']} 路径分组={stroke_pairing['path_groups']}"
+            f" 词网格执行={stroke_pairing['lattice_executed_samples']} 回溯执行={stroke_pairing['backtrack_executed_samples']} "
+            + " ".join(parts)
+        )
     if stroke_pairing["beam_scale_samples"]:
         parts = []
         for key in BEAM_SCALE_KEYS:
@@ -2022,7 +2065,7 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         cont_row = {
             **{k: v for k, v in base.items()},
             "stroke_id": 6,
-            "engine_stage_post_path": "continuation",
+            "engine_stage_post_path": "continuation_lattice",
             "engine_stage_post_collect_executed": False,
             "engine_stage_post_first_rerank_executed": False,
             "engine_stage_post_second_rerank_executed": False,
@@ -2031,8 +2074,10 @@ def cmd_self_test(_: argparse.Namespace) -> int:
             "engine_stage_post_first_rerank_ms": 0.0,
             "engine_stage_post_second_rerank_ms": 0.0,
             "engine_stage_post_merge_ms": 0.0,
+            "engine_stage_post_multi_lattice_executed": True,
             "engine_stage_post_multi_lattice_ms": 0.7,
             "engine_stage_post_multi_lattice_candidates": 9,
+            "engine_stage_post_backtrack_executed": False,
             "engine_stage_post_backtrack_ms": 0.3,
         }
         (c / "glide-performance-timeline.jsonl").write_text(
@@ -2047,8 +2092,12 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         cont = pair_by_stroke_id(c)
         assert cont["e1_non_applicable"] == 1
         assert cont["continuation_samples"] == 1
-        assert cont["continuation"]["engine_stage_post_multi_lattice_ms"]["p50"] == 0.7
-        assert cont["path_groups"].get("continuation") == 1
+        assert cont["continuation"]["post_multi_lattice_ms"]["p50"] == 0.7
+        assert cont["continuation"]["post_multi_lattice_candidates"]["p50"] == 9
+        # 未执行回溯（flag=false）：回溯分位数不得用该行凑数，应为 None。
+        assert cont["continuation"]["post_backtrack_ms"]["p50"] is None
+        assert cont["path_groups"].get("continuation_lattice") == 1
+        assert cont["lattice_executed_samples"] == 1 and cont["backtrack_executed_samples"] == 0
 
         # 布尔值不能冒充数值参与分位数（F1 / 复核“排除布尔型冒充数值”）。
         bool_row = {**only_flag_row, "stroke_id": 7, "engine_stage_post_first_rerank_ms": True}
@@ -2084,6 +2133,50 @@ def cmd_self_test(_: argparse.Namespace) -> int:
         assert beam_pairing["beam_precise_samples"] == 1
         assert beam_pairing["beam_totals"]["engine_stage_beam_expand_attempts"] == 10
         assert beam_pairing["beam_rate"] == 0.3, beam_pairing["beam_rate"]
+
+        # G2：null / 字符串字段不算有效数值（不能凭“存在”进入完整行或求和）。
+        null_str_row = {
+            **base, "stroke_id": 9,
+            "engine_stage_post_collect_batches_ms": None,
+            "engine_stage_post_first_rerank_ms": "1.5",
+        }
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 9}) + "\n", encoding="utf-8"
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(json.dumps(null_str_row) + "\n", encoding="utf-8")
+        null_pair = pair_by_stroke_id(c)
+        # 其余两个键仍是有效数值，但 2 个被 null/字符串顶掉 → 只能算部分，不能进完整行。
+        assert null_pair["e1_field_presence"] == {"missing": 0, "partial": 1, "complete": 0}, null_pair["e1_field_presence"]
+        assert null_pair["candidate_stage_samples"] == 0
+
+        # G2：词网格先跑空再回溯（双执行标记同笔为真）→ 路径归 continuation_other，
+        # 两段按执行标记各自计入，不能互相排斥或重复计笔。
+        dual_row = {
+            **{k: v for k, v in base.items()},
+            "stroke_id": 10,
+            "engine_stage_post_path": "continuation_other",
+            "engine_stage_post_collect_executed": False,
+            "engine_stage_post_first_rerank_executed": False,
+            "engine_stage_post_second_rerank_executed": False,
+            "engine_stage_post_merge_executed": False,
+            "engine_stage_post_multi_lattice_executed": True,
+            "engine_stage_post_multi_lattice_ms": 0.6,
+            "engine_stage_post_multi_lattice_candidates": 0,
+            "engine_stage_post_backtrack_executed": True,
+            "engine_stage_post_backtrack_ms": 0.2,
+        }
+        (c / "glide-start-touches.jsonl").write_text(
+            json.dumps(touch) + "\n" + json.dumps({**touch, "stroke_id": 10}) + "\n", encoding="utf-8"
+        )
+        (c / "glide-performance-timeline.jsonl").write_text(json.dumps(dual_row) + "\n", encoding="utf-8")
+        dual = pair_by_stroke_id(c)
+        assert dual["lattice_executed_samples"] == 1
+        assert dual["backtrack_executed_samples"] == 1
+        assert dual["continuation_samples"] == 1, "同笔双执行不得计两笔"
+        assert dual["path_groups"].get("continuation_other") == 1
+        assert dual["continuation"]["post_multi_lattice_ms"]["p50"] == 0.6
+        assert dual["continuation"]["post_backtrack_ms"]["p50"] == 0.2
+        assert dual["candidate_stage_samples"] == 0, "续滑不得进入单笔分母"
 
     with tempfile.TemporaryDirectory(prefix="s1s6-pairing-selftest-") as td:
         p = Path(td)
