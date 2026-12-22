@@ -34,8 +34,14 @@ pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
 pub use lexicon::{compiled_shape_dir_scale, GlideLexiconEntry, GlideMatcher};
 
+/// 样本结构版本：新增字段时递增；宿主据此区分“引擎未采集”与“实测为零”（F1）。
+/// v2 = E1/E2 字段；v3 = 增加 schema、候选路径与各段执行标记、Beam 精确计数。
+pub const GLIDE_PROFILE_SCHEMA: u32 = 3;
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GlideProfileSample {
+    /// 本样本的字段结构版本（`GLIDE_PROFILE_SCHEMA`）。旧引擎没有此键。
+    pub profile_schema: u32,
     pub matcher_ms: f64,
     pub beam_ms: f64,
     pub beam_hit_hurry: bool,
@@ -44,6 +50,29 @@ pub struct GlideProfileSample {
     pub beam_expansions: usize,
     pub beam_states_peak: usize,
     pub beam_pruned: usize,
+    // 任务 F2：Beam 精确计数（单位：次 / 前缀数 / 位置数；旧 `beam_expansions`/`beam_pruned` 保留历史语义）。
+    /// 尝试扩展的 (前缀, 字母) 次数（进入循环即计，含可达性与字典树过滤前）。
+    pub beam_expand_attempts: usize,
+    /// 被可达性检查（`last_reach` 评论）滤掉的尝试次数。
+    pub beam_reach_filtered: usize,
+    /// 被音节前缀树（`trie.extend == 0`）拒绝的尝试次数。
+    pub beam_trie_filtered: usize,
+    /// 通过可达性与字典树、进入几何扫描的前缀候选数。
+    pub beam_candidate_prefixes: usize,
+    /// 被束宽下界（`cost + prior_lb <= floors[j] + beam`）滤掉的对齐位置数。
+    pub beam_positions_lower_filtered: usize,
+    /// 精确先验复评后被滤掉的对齐位置数。
+    pub beam_positions_prior_filtered: usize,
+    /// 几何阶段后无任何位置存活的整条前缀淘汰数。
+    pub beam_prefixes_dropped_geometry: usize,
+    /// 精确先验后无任何位置存活的整条前缀淘汰数。
+    pub beam_prefixes_dropped_prior: usize,
+    /// 被 `prune()` 束宽裁剪淘汰的整条前缀数。
+    pub beam_prefixes_dropped_prune: usize,
+    /// 被后续上界（`finals` 上限/`LONGER_WORD_MARGIN` ceiling）淘汰的整条前缀数。
+    pub beam_prefixes_dropped_ceiling: usize,
+    /// 通过全部过滤、进入下一层的前缀数。
+    pub beam_prefixes_kept: usize,
     pub lex_regular_ms: f64,
     pub lex_buckets: usize,
     pub lex_regular_evals: usize,
@@ -62,11 +91,19 @@ pub struct GlideProfileSample {
     /// 候选后处理总耗时（当前等于 `post_collect_batches_ms + post_first_rerank_ms`，包含二者，不可与它们相加）。
     pub post_decode_ms: f64,
     // 以下为任务 E1 新增的互不重叠拆分：提交路径上每个候选处理段只归属一次，彼此可直接相加。
+    /// 候选处理路径：`single_stroke`（单笔提交）、`continuation_lattice`（续滑词网格）、
+    /// `continuation_backtrack`（续滑回溯）或 `continuation_other`。空串表示未判定。
+    pub post_path: &'static str,
+    /// 各段是否实际执行（未执行 ≠ 实测为零，宿主与分析器据此区分非适用）。
+    pub post_collect_executed: bool,
+    pub post_first_rerank_executed: bool,
+    pub post_second_rerank_executed: bool,
+    pub post_merge_executed: bool,
     /// `collect_single_stroke_batches`：单笔读音批次收集（读库/遍历候选/构批）耗时。
     pub post_collect_batches_ms: f64,
     /// 首轮跨拼音重排（`run_cross_pinyin_rerank` 第一次调用）耗时。
     pub post_first_rerank_ms: f64,
-    /// `head_changed` 触发的二次重排耗时（不发生时为零）。
+    /// `head_changed` 触发的二次重排耗时（不发生时为零，且 `post_second_rerank_executed` 为 false）。
     pub post_second_rerank_ms: f64,
     /// 落字后候选合并与写入（`set_glide_candidates` 合并路径）耗时。
     pub post_merge_ms: f64,
@@ -80,6 +117,12 @@ pub struct GlideProfileSample {
     pub post_merge_candidates: usize,
     /// 是否发生二次重排（`head_changed` 为真）。
     pub post_second_rerank: bool,
+    // 续滑路径（任务 F1）：单笔四段在续滑时不执行，这里补记录实际走的多笔路径耗时。
+    /// 续滑词网格（`run_quanpin_multi_stroke_lattice`）耗时与返回候选条数。
+    pub post_multi_lattice_ms: f64,
+    pub post_multi_lattice_candidates: usize,
+    /// 续滑回溯（`resolve_cross_stroke_backtrack`）耗时。
+    pub post_backtrack_ms: f64,
 }
 
 std::thread_local! {
@@ -111,7 +154,12 @@ pub fn glide_profile_enabled() -> bool {
 /// 无条件清零当前输入线程的累计样本：不依赖开关状态，避免“关→再开”的循环把旧计数带进新样本。
 /// 每个滑行请求（预览/同步提交/异步提交）入口都必须调用一次，保证请求之间互不污染。
 pub fn reset_glide_profile() {
-    GLIDE_PROFILE.with(|p| *p.borrow_mut() = GlideProfileSample::default());
+    GLIDE_PROFILE.with(|p| {
+        *p.borrow_mut() = GlideProfileSample {
+            profile_schema: GLIDE_PROFILE_SCHEMA,
+            ..GlideProfileSample::default()
+        }
+    });
 }
 
 pub fn with_glide_profile_mut(f: impl FnOnce(&mut GlideProfileSample)) {
@@ -121,7 +169,15 @@ pub fn with_glide_profile_mut(f: impl FnOnce(&mut GlideProfileSample)) {
 }
 
 pub fn take_glide_profile() -> GlideProfileSample {
-    GLIDE_PROFILE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    GLIDE_PROFILE.with(|p| {
+        let sample = std::mem::take(&mut *p.borrow_mut());
+        // 取走后保持 schema：下一请求即使尚未 reset 也带当前版本（`reset_glide_profile` 是入口常规路径）。
+        *p.borrow_mut() = GlideProfileSample {
+            profile_schema: GLIDE_PROFILE_SCHEMA,
+            ..GlideProfileSample::default()
+        };
+        sample
+    })
 }
 pub use shuangpin::{
     rank_shuangpin_by_dictionary_with_prefix, ShuangpinGlideLexiconEntry, ShuangpinGlideMatcher,
@@ -1521,11 +1577,26 @@ impl Decoder {
             GlideDecodeMode::Preview => (PREVIEW_BEAM, 5.5f32, PREVIEW_TOKENS_PER_SAMPLE, 3usize),
         };
         let started = std::time::Instant::now();
-        // Beam 规模统计（任务 E2）：只在 profile 打开时累加，普通路径零额外成本。
+        // Beam 规模统计（任务 E2 / F2）：只在 profile 打开时累加，普通路径零额外成本。
+        // F2 按单位分计：尝试（前缀, 字母）→ 可达性过滤 → 字典树过滤 → 进入几何扫描；
+        // 几何位置数过滤 → 整条前缀无存活淘汰 → 精确先验后位置过滤 → 无存活淘汰 →
+        // prune() 整条淘汰 → 后续上界淘汰 → 保留前缀数。旧 `beam_expansions`/`beam_pruned`
+        // 保留历史语义（后者是混合单位，不可与前者相除当剪枝率）。
         let beam_profile_on = glide_profile_enabled();
         let mut beam_expansions = 0usize;
         let mut beam_states_peak = 0usize;
         let mut beam_pruned = 0usize;
+        let mut beam_expand_attempts = 0usize;
+        let mut beam_reach_filtered = 0usize;
+        let mut beam_trie_filtered = 0usize;
+        let mut beam_candidate_prefixes = 0usize;
+        let mut beam_positions_lower_filtered = 0usize;
+        let mut beam_positions_prior_filtered = 0usize;
+        let mut beam_prefixes_dropped_geometry = 0usize;
+        let mut beam_prefixes_dropped_prior = 0usize;
+        let mut beam_prefixes_dropped_prune = 0usize;
+        let mut beam_prefixes_dropped_ceiling = 0usize;
+        let mut beam_prefixes_kept = 0usize;
         let trie = syllable_trie();
         let count = self.count;
         let last = count - 1;
@@ -1623,6 +1694,7 @@ impl Decoder {
                     allowed &= allowed - 1;
                     if beam_profile_on {
                         beam_expansions += 1;
+                        beam_expand_attempts += 1;
                     }
                     let is_repeat = usize::from(letter) == from;
                     let is_vowel = matches!(letter, 0 | 4 | 8 | 14 | 20);
@@ -1635,11 +1707,20 @@ impl Decoder {
                     } else {
                         last_reach <= Some(&earliest)
                     } {
+                        if beam_profile_on {
+                            beam_reach_filtered += 1;
+                        }
                         continue;
                     }
                     let states_len = trie.extend(p_states, letter, &mut states);
                     if states_len == 0 {
+                        if beam_profile_on {
+                            beam_trie_filtered += 1;
+                        }
                         continue;
+                    }
+                    if beam_profile_on {
+                        beam_candidate_prefixes += 1;
                     }
                     let lines = self
                         .line(from, usize::from(letter))
@@ -1692,11 +1773,13 @@ impl Decoder {
                             candidate.costs.push((j, cost));
                         } else if beam_profile_on {
                             beam_pruned += 1;
+                            beam_positions_lower_filtered += 1;
                         }
                     }
                     if candidate.costs.is_empty() {
                         if beam_profile_on {
                             beam_pruned += 1;
+                            beam_prefixes_dropped_geometry += 1;
                         }
                         recycled.push(candidate);
                         continue;
@@ -1728,10 +1811,16 @@ impl Decoder {
                             floors[j] = floors[j].min(ranked_cost);
                             true
                         } else {
+                            if beam_profile_on {
+                                beam_positions_prior_filtered += 1;
+                            }
                             false
                         }
                     });
                     if candidate.costs.is_empty() {
+                        if beam_profile_on {
+                            beam_prefixes_dropped_prior += 1;
+                        }
                         recycled.push(candidate);
                         continue;
                     }
@@ -1750,7 +1839,9 @@ impl Decoder {
                 beam,
             );
             if beam_profile_on {
-                beam_pruned += before_prune.saturating_sub(next.len());
+                let dropped = before_prune.saturating_sub(next.len());
+                beam_pruned += dropped;
+                beam_prefixes_dropped_prune += dropped;
             }
             finals.extend(next.iter().filter_map(|prefix| {
                 let &(at, cost) = prefix.costs.last()?;
@@ -1799,10 +1890,16 @@ impl Decoder {
                     }
                     write += 1;
                 }
+                if beam_profile_on {
+                    beam_prefixes_dropped_ceiling += next.len().saturating_sub(write);
+                }
                 recycled.extend(next.drain(write..));
             }
             if next.is_empty() {
                 break;
+            }
+            if beam_profile_on {
+                beam_prefixes_kept += next.len();
             }
             std::mem::swap(&mut level, &mut next);
         }
@@ -1817,6 +1914,17 @@ impl Decoder {
                 p.beam_expansions += beam_expansions;
                 p.beam_states_peak = p.beam_states_peak.max(beam_states_peak);
                 p.beam_pruned += beam_pruned;
+                p.beam_expand_attempts += beam_expand_attempts;
+                p.beam_reach_filtered += beam_reach_filtered;
+                p.beam_trie_filtered += beam_trie_filtered;
+                p.beam_candidate_prefixes += beam_candidate_prefixes;
+                p.beam_positions_lower_filtered += beam_positions_lower_filtered;
+                p.beam_positions_prior_filtered += beam_positions_prior_filtered;
+                p.beam_prefixes_dropped_geometry += beam_prefixes_dropped_geometry;
+                p.beam_prefixes_dropped_prior += beam_prefixes_dropped_prior;
+                p.beam_prefixes_dropped_prune += beam_prefixes_dropped_prune;
+                p.beam_prefixes_dropped_ceiling += beam_prefixes_dropped_ceiling;
+                p.beam_prefixes_kept += beam_prefixes_kept;
             });
         }
         finals

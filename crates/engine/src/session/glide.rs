@@ -2539,6 +2539,11 @@ impl InputSession {
         }
         let post_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
         let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.post_path = "single_stroke";
+                p.post_collect_executed = true;
+                p.post_first_rerank_executed = true;
+            });
             // 互不重叠拆分（任务 E1）：批次收集与首轮重排各计一次，段内数量一并记录。
             let collect_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
             let batches =
@@ -2569,6 +2574,10 @@ impl InputSession {
             }
             (batches, reranked)
         } else {
+            // 续滑：单笔四段不执行（执行标记保持 false，与"实测为零"区分）；改记实际走的多笔路径。
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.post_path = "continuation";
+            });
             (Vec::new(), None)
         };
         if let Some(t0) = post_t0 {
@@ -2587,7 +2596,18 @@ impl InputSession {
                 })
                 .collect();
             if let Some(trial) = self.extract_pure_quanpin_lattice_segments(Some(&curr_alts)) {
+                let lattice_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
                 let res = self.run_quanpin_multi_stroke_lattice(&trial, 16, true);
+                if let Some(t0) = lattice_t0 {
+                    let candidates = res.len();
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.post_multi_lattice_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        p.post_multi_lattice_candidates += candidates;
+                        if !res.is_empty() {
+                            p.post_path = "continuation_lattice";
+                        }
+                    });
+                }
                 (!res.is_empty()).then_some(res)
             } else {
                 None
@@ -2596,12 +2616,24 @@ impl InputSession {
             None
         };
         let backtrack = if had_composition && multi_lattice.is_none() {
-            self.resolve_cross_stroke_backtrack(
+            let backtrack_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
+            let resolved = self.resolve_cross_stroke_backtrack(
                 scheme,
                 &ranked,
                 &geom_costs,
                 extra_context.as_deref(),
-            )
+            );
+            if let Some(t0) = backtrack_t0 {
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_backtrack_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                    if resolved.is_some() {
+                        p.post_path = "continuation_backtrack";
+                    } else {
+                        p.post_path = "continuation_other";
+                    }
+                });
+            }
+            resolved
         } else {
             None
         };
@@ -2728,6 +2760,10 @@ impl InputSession {
                 {
                     batch.rows = authoritative_rows;
                 }
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_second_rerank_executed = true;
+                    p.post_second_rerank = true;
+                });
                 let second_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
                 let reranked = self.run_cross_pinyin_rerank(
                     scheme,
@@ -2741,7 +2777,6 @@ impl InputSession {
                     crate::pinyin::glide::with_glide_profile_mut(|p| {
                         p.post_second_rerank_ms += t0.elapsed().as_secs_f64() * 1000.0;
                         p.post_second_rerank_candidates += candidates;
-                        p.post_second_rerank = true;
                     });
                 }
                 reranked
@@ -2763,7 +2798,8 @@ impl InputSession {
                     .take(8)
                     .any(|(a, b)| a.word != b.word);
                 let merged_total = merged.len();
-                if reranked.has_secondary_candidates || reordered_head {
+                let wrote = reranked.has_secondary_candidates || reordered_head;
+                if wrote {
                     // 纯中文滑行保留常规标点顶字与失焦上屏语义，不设置仅限中英混滑使用的 `glide_selection_pending`。
                     self.set_glide_candidates(best.letters, merged, 0..complete_count);
                 }
@@ -2771,6 +2807,7 @@ impl InputSession {
                     crate::pinyin::glide::with_glide_profile_mut(|p| {
                         p.post_merge_ms += t0.elapsed().as_secs_f64() * 1000.0;
                         p.post_merge_candidates += merged_total;
+                        p.post_merge_executed = true;
                     });
                 }
             }
