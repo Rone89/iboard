@@ -40,6 +40,10 @@ const HALF_MAX_WORD_COST: f32 = 3.2;
 const SUB_ARC_MISMATCH_SCALE: f32 = 1.65;
 /// 送入整笔 `score_collapsed_path_dual` 严格复评的最大拼接路径数。
 const MAX_JOINED_REVAL: usize = 24;
+/// 跨半段同边界键拼接允许的最大各向同性弧长间隙（匹配 `80×49pt` 宽扁九键 `iso_scales` 物理尺度）。
+const SAME_BOUNDARY_MAX_GAP_ARC: f32 = 2.4;
+/// 跨半段异边界键拼接允许的最大各向同性弧长间隙（覆盖如 `kuai'di(4) -> dan'hao(3)` 等自然弧形跨键跳步）。
+const CROSS_BOUNDARY_MAX_GAP_ARC: f32 = 4.8;
 /// 最终返回给联合查词的 2+2 拼音对上限。
 const MAX_OUTPUT_PAIRS: usize = 24;
 /// 路径多样性保底阶段中，允许真实 4 音节词典整词读音（`is_exact_whole`）跨路径保底的最大几何落后窗口。
@@ -941,7 +945,7 @@ pub(super) fn score_nine_key_compositional(
                             continue;
                         }
                         let gap_arc = cum_arc[r.boundary_sample] - cum_arc[l.boundary_sample];
-                        if gap_arc > 1.8 {
+                        if gap_arc > SAME_BOUNDARY_MAX_GAP_ARC {
                             continue;
                         }
                         gap_arc * 0.35
@@ -950,7 +954,7 @@ pub(super) fn score_nine_key_compositional(
                             continue;
                         }
                         let gap_arc = cum_arc[r.boundary_sample] - cum_arc[l.boundary_sample];
-                        if gap_arc > 3.6 {
+                        if gap_arc > CROSS_BOUNDARY_MAX_GAP_ARC {
                             continue;
                         }
                         decoder.segment_cost(
@@ -1538,4 +1542,6 @@ mod tests {
             &ordered[..len]
         );
     }
+
+
 }

@@ -1141,6 +1141,32 @@ enum DpOutcome {
     Unreachable,
 }
 
+/// 计算九键折叠路径在双通道（精确 DP + SHARK2 形状）中的形状融合权重：
+/// - 短中词（`klen < 8`）维持 `0.90` 严格防抄近道门槛；
+/// - 长词（`klen >= 8`）在 `arc_ratio = 0.70..0.85` 平滑线性爬坡至 `0.35`，消除 `0.90` 处的阶跃悬崖，
+///   防止真机手指圆弧弯曲导致正确长词（`arc_ratio` 常在 `0.76..0.89`）被剥夺形状折扣而被绕路伪词反杀；
+/// - 切角长度（`arc_ratio >= 0.98`）维持 `0.55`。
+#[inline]
+fn collapsed_path_shape_weight(klen: usize, arc_ratio: f32) -> f32 {
+    if klen < 3 {
+        0.0
+    } else if arc_ratio >= 0.98 {
+        0.55
+    } else if klen >= 8 {
+        if arc_ratio <= 0.70 {
+            0.0
+        } else if arc_ratio >= 0.85 {
+            0.35
+        } else {
+            0.35 * ((arc_ratio - 0.70) / 0.15)
+        }
+    } else if arc_ratio >= 0.90 {
+        0.35
+    } else {
+        0.0
+    }
+}
+
 /// 评估一条折叠九键序列（如 `2→6→3→4`）的双通道纯几何代价：
 /// - 通道 A：沿 `decoder.reach` / `align` / `lines` 做零堆分配精确单调 DP（支持数学无损早退）；
 /// - 通道 B：当 `keys.len() >= 3` 且精确 DP 落空或因切角/偏心偏高时，启用 SHARK2 锐角 + Chaikin 圆角带状 DTW 兜底。
@@ -1159,8 +1185,14 @@ pub(super) fn score_collapsed_path_dual(
     } else {
         0.0
     };
-    let is_short_shortcut = klen >= 3 && tpl_len < decoder.arc_length * 0.90;
-    let is_cut_corner_length = klen >= 3 && tpl_len >= decoder.arc_length * 0.98;
+    let arc_ratio = if klen >= 3 {
+        tpl_len / decoder.arc_length.max(1e-3)
+    } else {
+        0.0
+    };
+    let is_cut_corner_length = klen >= 3 && arc_ratio >= 0.98;
+    let shape_weight = collapsed_path_shape_weight(klen, arc_ratio);
+    let is_short_shortcut = shape_weight <= 0.0;
     // `ShapeContext::score_keys` 的严格下界（所有附加罚分、MSE、方向误差与圆角偏置均非负）。
     let s_min = SHAPE_BASE_BIAS + klen as f32 * LEX_KEY_STEP_COST;
     let exact_len_floor = klen.saturating_sub(3) as f32 * 0.22;
@@ -1169,10 +1201,9 @@ pub(super) fn score_collapsed_path_dual(
         f32::INFINITY
     } else if klen < 3 || is_short_shortcut {
         max_cost
-    } else if is_cut_corner_length {
-        max_cost.max((max_cost - 0.55 * (s_min + exact_len_floor)) / 0.45)
     } else {
-        max_cost.max((max_cost - 0.35 * (s_min + exact_len_floor)) / 0.65)
+        let dp_w = (1.0 - shape_weight).max(0.45);
+        max_cost.max((max_cost - shape_weight * (s_min + exact_len_floor)) / dp_w)
     };
 
     match score_collapsed_path_dp_bounded(keys, decoder, dp, next_dp, dp_bound) {
@@ -1181,26 +1212,26 @@ pub(super) fn score_collapsed_path_dual(
                 return Some(t);
             }
             let len_floor = exact_len_floor;
+            let dp_w = 1.0 - shape_weight;
             let shape_budget = if !max_cost.is_finite() || t < max_cost {
                 t - len_floor
             } else if is_cut_corner_length {
-                let for_blend = (max_cost - 0.45 * t) / 0.55 - len_floor;
+                let for_blend = (max_cost - dp_w * t) / shape_weight - len_floor;
                 let for_bound = max_cost - SHAPE_OUT_OF_REACH_PENALTY - len_floor;
                 for_blend.max(for_bound)
             } else {
-                (max_cost - 0.65 * t) / 0.35 - len_floor
+                (max_cost - dp_w * t) / shape_weight - len_floor
             };
             if shape_budget <= s_min {
                 return (t < max_cost).then_some(t);
             }
             if let Some(s) = shape_ctx.score_keys(keys, is_preview, shape_budget) {
+                let blended = t * dp_w + (s + len_floor) * shape_weight;
                 if is_cut_corner_length {
                     // 上界与 `Unreachable` 分支的 `SHAPE_OUT_OF_REACH_PENALTY` 保持严格连续单调。
                     let shape_bound = s + SHAPE_OUT_OF_REACH_PENALTY + len_floor;
-                    let blended = t * 0.45 + (s + len_floor) * 0.55;
                     return Some(t.min(blended).min(shape_bound));
                 }
-                let blended = t * 0.65 + (s + len_floor) * 0.35;
                 return Some(t.min(blended));
             }
             (t < max_cost).then_some(t)
@@ -3113,5 +3144,26 @@ mod tests {
         assert!(
             (score_of(&base, "自装") - score_of(&exempted, "自装")).abs() < 1e-5
         );
+    }
+
+    #[test]
+    fn collapsed_path_shape_weight_ramps_smoothly_for_long_paths_and_preserves_short_gate() {
+        // 短中词（klen < 8）维持 0.90 严格防抄近道门槛不变。
+        assert_eq!(collapsed_path_shape_weight(2, 0.95), 0.0);
+        assert_eq!(collapsed_path_shape_weight(6, 0.89), 0.0);
+        assert!((collapsed_path_shape_weight(6, 0.90) - 0.35).abs() < 1e-6);
+        assert!((collapsed_path_shape_weight(6, 0.98) - 0.55).abs() < 1e-6);
+
+        // 长路径（klen >= 8）在 0.70..0.85 单调平滑爬坡至 0.35，消除 0.90 阶跃悬崖。
+        assert_eq!(collapsed_path_shape_weight(10, 0.70), 0.0);
+        let w75 = collapsed_path_shape_weight(10, 0.75);
+        let w80 = collapsed_path_shape_weight(10, 0.80);
+        let w85 = collapsed_path_shape_weight(10, 0.85);
+        let w89 = collapsed_path_shape_weight(10, 0.89);
+        let w91 = collapsed_path_shape_weight(10, 0.91);
+        assert!(w75 > 0.0 && w75 < w80 && w80 < w85);
+        assert!((w85 - 0.35).abs() < 1e-6);
+        assert!((w89 - w91).abs() < 1e-6);
+        assert!((collapsed_path_shape_weight(12, 0.98) - 0.55).abs() < 1e-6);
     }
 }

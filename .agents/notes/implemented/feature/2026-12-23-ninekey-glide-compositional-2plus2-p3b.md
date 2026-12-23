@@ -110,3 +110,9 @@ P3-D 真机 56 笔（43 项有效）复盘及内部阶段剖析暴露了五处�
 - 在 `build_nine_key_decoder` 中，当 `(end_mask & VALID_FINAL_DIGIT_MASK) == 0` 时保留原 `5`/`9` 位（不影响英文混输），同时补入 `REACH` 内可达终点或最近的合法中文尾键（`2/3/4/6/7/8`）。
 
 同时完成单因子负向消融并回退两项噪声实验：放宽对 3 字整词的准入门槛至 `0.22` 会导致两笔 `张婧仪` 被 4 字 OOV 反杀；在 2+2 `rank_score` 引入跨界音节 Bigram 罚分对 Top1 零净增且使两笔 `支付密码` 排名由 `#2` 退至 `#3`，均已明确否决并移除。
+
+### P3-F 宽扁九键跨半段桥接适配与长词 SHARK2 连续斜坡
+
+全量 344 项真实九键样本（6 批汇总）的失误盘点与内部几何 X 光剖析暴露两处纯几何尺度缺陷：
+1. **跨半段 `gap_arc` 阈值偏紧**：[glide_compositional.rs](../../../../crates/engine/src/nine_key/glide_compositional.rs) 原设 `1.8 / 3.6`，未充分适配 `80×49 pt` 宽扁九键在 `iso_scales = (1.278, 0.783)` 下的跨键斜跳物理弧长（如 `kuai'di(4) -> dan'hao(3)` 略带弧度即超 `3.6`），导致 3 笔真机 `快递单号` 误被剪枝；放宽至 `SAME_BOUNDARY_MAX_GAP_ARC = 2.4` / `CROSS_BOUNDARY_MAX_GAP_ARC = 4.8`（物理仍由 `segment_cost` 与整笔复评严格护栏）后，全量 344 项中 `快递单号` 达成 `19/19 (100%)`；
+2. **长词 `0.90` SHARK2 形状融合阶跃悬崖**：[glide_lexicon.rs](../../../../crates/engine/src/nine_key/glide_lexicon.rs) 原用二值门槛 `tpl_len < 0.90 * arc_length` 决定是否施加 `0.35` SHARK2 形状融合，真机 4 字长轨迹因手指自然圆弧弯曲常使正确目标落于 `0.76..0.89` 而被剥夺折扣，反被略微绕路跨过 `0.90` 的伪词白嫖 2.5–5.6 分；新增 `collapsed_path_shape_weight` 保持短中词（`klen < 8`）严格 `0.90` 不变，对长路径（`klen >= 8`）在 `0.70..0.85` 平滑爬坡至 `0.35` 并同步维持 `dp_bound` 数学无损。
