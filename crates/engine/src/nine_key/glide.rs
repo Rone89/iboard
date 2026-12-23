@@ -963,6 +963,44 @@ impl NineKeyDecoder {
                 }
             }
         }
+        // 九键上 `5(jkl)`（bit 3）与 `9(wxyz)`（bit 7）没有任何中文全拼合法韵尾字母：
+        // 若抬手点仅落在 5/9 键上（例如想落 6/8 键时略微滑过头进 9 键），保留原 5/9 位（不影响英文混输），
+        // 同时将 `REACH` 内可达终点（或最近 1 个）拥有合法中文韵尾的邻键（2/3/4/6/7/8）补入 `end_mask`，
+        // 避免整笔中文滑行全部通道无命中返回空候选。
+        const VALID_FINAL_DIGIT_MASK: u8 = !((1u8 << 3) | (1u8 << 7));
+        if (end_mask & VALID_FINAL_DIGIT_MASK) == 0 {
+            let mut added_valid = false;
+            for k in 0..8 {
+                if (VALID_FINAL_DIGIT_MASK & (1u8 << k)) != 0 && reach[k].last() == Some(&last) {
+                    end_mask |= 1u8 << k;
+                    added_valid = true;
+                }
+            }
+            if !added_valid {
+                let mut best_k = None;
+                let mut best_d = f32::INFINITY;
+                let end_s = samples[last];
+                for k in 0..8 {
+                    if (VALID_FINAL_DIGIT_MASK & (1u8 << k)) == 0 {
+                        continue;
+                    }
+                    let (cx, cy) = endpoint_centers[k];
+                    let d = (end_s.x - cx).hypot(end_s.y - cy);
+                    if d < best_d {
+                        best_d = d;
+                        best_k = Some(k);
+                    }
+                }
+                if let Some(k) = best_k {
+                    end_mask |= 1u8 << k;
+                    if reach[k].last() != Some(&last) {
+                        reach[k].push(last);
+                        max_reach[k] = Some(last);
+                        present_mask |= 1u8 << k;
+                    }
+                }
+            }
+        }
 
         let mut future_mask = vec![0u8; count];
         for (t, slot) in future_mask.iter_mut().enumerate() {
@@ -2831,13 +2869,23 @@ impl NineKeySession {
         //   自由 OOV 2+2 必须在全轨迹几何上严格领先至少 `0.50` 分才可入池，彻底杜绝同码/弱码伪组合反杀「张婧仪」「谷歌邮箱」「快递单号」「高德导航」；
         //   否则（主通道仅 Beam 碎片或单字，无 3–4 字整词命中）施加 `+0.85` 温和拼接代价放行交由 ONNX 终审。
         const NON_WHOLE_COMP_LEAD_MARGIN: f32 = 0.50;
+        // 4 音节组合词在 `geom_cost` 中已比 3 字整词多计入 `1 * LEX_SYLLABLE_COST (+0.32)`；
+        // 准入护栏对 3/4 字整词统一维持严格 `0.50` 领先门槛（守护「张婧仪」等 3 字词零被劫持），
+        // 仅对已通过严格 `0.50` 准入的强势 4 字 OOV 在相对 3 字整词计算拼接减免时补偿 `0.28` 音节税。
+        const NON_WHOLE_COMP_3CHAR_RELIEF_OFFSET: f32 = 0.28;
         const NON_WHOLE_COMP_STITCH_PENALTY: f32 = 0.85;
         const DICT_WHOLE_COMP_MAX_LAG: f32 = 0.35;
-        let mut best_whole_34_lex_geom = owned_rows
+        let mut best_whole_3_lex_geom = owned_rows
             .iter()
-            .filter(|r| !r.5 && r.0.chars().count() >= 3 && batch.lexicon_34_keys.contains(&r.1))
+            .filter(|r| !r.5 && r.0.chars().count() == 3 && batch.lexicon_34_keys.contains(&r.1))
             .map(|r| r.4)
             .fold(f32::INFINITY, f32::min);
+        let mut best_whole_4_lex_geom = owned_rows
+            .iter()
+            .filter(|r| !r.5 && r.0.chars().count() >= 4 && batch.lexicon_34_keys.contains(&r.1))
+            .map(|r| r.4)
+            .fold(f32::INFINITY, f32::min);
+        let mut best_whole_34_lex_geom = best_whole_3_lex_geom.min(best_whole_4_lex_geom);
         let has_beam_whole_34 = owned_rows
             .iter()
             .any(|r| !r.5 && r.0.chars().count() >= 3 && !batch.lexicon_34_keys.contains(&r.1));
@@ -2919,19 +2967,36 @@ impl NineKeySession {
                         existing.4 = *geom_cost;
                     }
                     if !existing.5 && existing.0.chars().count() >= 3 {
+                        if existing.0.chars().count() == 3 {
+                            best_whole_3_lex_geom = best_whole_3_lex_geom.min(*geom_cost);
+                        } else {
+                            best_whole_4_lex_geom = best_whole_4_lex_geom.min(*geom_cost);
+                        }
                         best_whole_34_lex_geom = best_whole_34_lex_geom.min(*geom_cost);
                     }
                 }
             }
-            // 用于拼接罚分减免的比较基准：纳入组合找回的词典整词几何，防止 OOV 借减免反超这些真实整词。
-            let stitch_relief_baseline = if best_whole_34_lex_geom.is_finite() {
-                comp_best
-                    .values()
-                    .filter_map(|(_, _, _, cost, weight)| weight.map(|_| *cost))
-                    .fold(best_whole_34_lex_geom, f32::min)
-            } else {
-                best_whole_34_lex_geom
-            };
+            // 统一 OOV 防劫持准入与拼接减免比较基准：
+            // 纳入所有通过 `DICT_WHOLE_COMP_MAX_LAG` 准入的 2+2 救回真实 4 字词典整词（如「高德导航」「谷歌邮箱」），
+            // 确保同码/弱码 OOV 2+2（如「好的导航」「回复头像」）在准入阶段即被拦下，不得反杀真实词典整词。
+            let oov_whole_4_baseline = comp_best
+                .values()
+                .filter_map(|(_, _, _, cost, weight)| {
+                    if weight.is_some()
+                        && (!best_whole_34_lex_geom.is_finite()
+                            || *cost <= best_whole_34_lex_geom + DICT_WHOLE_COMP_MAX_LAG)
+                    {
+                        Some(*cost)
+                    } else {
+                        None
+                    }
+                })
+                .fold(best_whole_4_lex_geom, f32::min);
+            // 准入护栏保持对 3/4 字词典整词统一的严格 `0.50` 领先门槛；
+            // 仅在拼接减免计算时对 3 字整词补偿 `+0.28` 音节税，避免已大幅领先的 4 字真词（如「微信消息」）被双重扣税。
+            let oov_whole_baseline = oov_whole_4_baseline.min(best_whole_3_lex_geom);
+            let oov_relief_baseline = oov_whole_4_baseline
+                .min(best_whole_3_lex_geom + NON_WHOLE_COMP_3CHAR_RELIEF_OFFSET);
             for (word, (full_py, digits, synth_w, geom_cost, dict_whole_w)) in comp_best {
                 if owned_rows.iter().any(|r| r.0 == word) {
                     continue;
@@ -2945,8 +3010,8 @@ impl NineKeySession {
                     comp_words.insert(word.clone());
                     owned_rows.push((word, full_py, digits, effective_w, geom_cost, false));
                 } else {
-                    if best_whole_34_lex_geom.is_finite() {
-                        if geom_cost > best_whole_34_lex_geom - NON_WHOLE_COMP_LEAD_MARGIN {
+                    if oov_whole_baseline.is_finite() {
+                        if geom_cost > oov_whole_baseline - NON_WHOLE_COMP_LEAD_MARGIN {
                             continue;
                         }
                     } else if has_beam_whole_34 {
@@ -2958,7 +3023,7 @@ impl NineKeySession {
                     let stitch_penalty = non_whole_comp_stitch_penalty(
                         synth_w,
                         geom_cost,
-                        stitch_relief_baseline,
+                        oov_relief_baseline,
                         NON_WHOLE_COMP_LEAD_MARGIN,
                         NON_WHOLE_COMP_STITCH_PENALTY,
                     );
@@ -7128,6 +7193,44 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::nine_key) fn build_nine_key_decoder_for_test(
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+    ) -> NineKeyDecoder {
+        build_nine_key_decoder(keyboard, points, false, None)
+            .expect("测试轨迹应成功构建 NineKeyDecoder")
+            .decoder
+    }
+
+    #[test]
+    fn non_final_end_key_fallback_recovers_valid_chinese_final_while_preserving_nine() {
+        let kb = nine_key_keyboard();
+        // 轨迹末端精准落在无合法中文全拼韵尾的键 9（bit 7）上。
+        let pts = stroke_digits(&kb, "489");
+        let prep = build_nine_key_decoder(&kb, &pts, false, None).unwrap();
+        let valid_final_mask: u8 = !((1u8 << 3) | (1u8 << 7));
+        assert_ne!(
+            prep.decoder.end_mask & (1u8 << 7),
+            0,
+            "原键 9 位应保留以不影响英文混输"
+        );
+        assert_ne!(
+            prep.decoder.end_mask & valid_final_mask,
+            0,
+            "仅落于无中文韵尾的键 9 时，应自动补入邻近合法中文尾键（如 6 或 8）防空候选"
+        );
+        let last = prep.decoder.count - 1;
+        let has_reachable_valid_final = (0..8usize).any(|k| {
+            (prep.decoder.end_mask & valid_final_mask & (1u8 << k)) != 0
+                && prep.decoder.reach[k].last() == Some(&last)
+        });
+        assert!(
+            has_reachable_valid_final,
+            "补入的合法尾键必须在 reach 中可达末尾采样点"
+        );
     }
 
     #[test]

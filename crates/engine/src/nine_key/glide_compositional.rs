@@ -41,7 +41,14 @@ const SUB_ARC_MISMATCH_SCALE: f32 = 1.65;
 /// 送入整笔 `score_collapsed_path_dual` 严格复评的最大拼接路径数。
 const MAX_JOINED_REVAL: usize = 24;
 /// 最终返回给联合查词的 2+2 拼音对上限。
-const MAX_OUTPUT_PAIRS: usize = 20;
+const MAX_OUTPUT_PAIRS: usize = 24;
+/// 路径多样性保底阶段中，允许真实 4 音节词典整词读音（`is_exact_whole`）跨路径保底的最大几何落后窗口。
+const DIVERSE_EXACT_WHOLE_GEOM_WINDOW: f32 = 1.5;
+/// 路径多样性保底阶段中，允许普通 2+2 合并路径各保留 1 条代表读音的最大几何落后窗口。
+const DIVERSE_PATH_REP_GEOM_WINDOW: f32 = 1.2;
+/// 竞争填满阶段中，单条合并路径的软上限：既保证主路径同码低频真词（如第 5 名的「国庆旅游」）稳定入选，
+/// 又阻止单条路径的 16 组笛卡尔积占满 24 槽挤死次优真实路径（如「谷歌邮箱」）。
+const PER_MERGED_PATH_SOFT_CAP: usize = 8;
 /// 每侧路径展开的 2 音节读音上限。
 const PER_HALF_ENTRIES_CAP: usize = 4;
 /// 合并路径反查九键整词索引时提取的 4 音节词典读音上限。
@@ -110,6 +117,149 @@ fn unpack_keys(packed: u64, out: &mut [u8; 16]) -> usize {
         *slot = ((packed >> (i * 3)) & 7) as u8;
     }
     klen
+}
+
+/// 分层路径多样性挑选：
+/// 1) 轮次 1A：在 `best_geom + DIVERSE_EXACT_WHOLE_GEOM_WINDOW` 窗口内，为每条反查命中真实 4 音节词典整词的合并路径
+///    保底 1 条最优整词读音（确保如「谷歌邮箱」即使排在第 6+ 条拼接路径也能进入 SQLite 查词）；
+/// 2) 轮次 1B：在 `best_geom + DIVERSE_PATH_REP_GEOM_WINDOW` 窗口内，为其余尚未入选的竞争路径各保底 1 条最优代表读音；
+/// 3) 轮次 2：将剩余绝大部分名额按全局 `rank_score` 自由填满至 `limit`，避免高优主路径上的同码低频真词
+///    （如「国庆旅游」之于同码高频「国庆具有」）被均分名额截断。
+fn select_diverse_compositional_pairs(
+    mut candidates: Vec<(NineKeyCompositionalPair, f32, u64, bool)>,
+    limit: usize,
+) -> Vec<NineKeyCompositionalPair> {
+    candidates.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.geom_cost.total_cmp(&b.0.geom_cost))
+            .then_with(|| a.0.full_pinyin.cmp(&b.0.full_pinyin))
+    });
+    if candidates.len() <= limit {
+        return candidates.into_iter().map(|(p, _, _, _)| p).collect();
+    }
+
+    let best_geom = candidates
+        .iter()
+        .map(|(p, _, _, _)| p.geom_cost)
+        .fold(f32::INFINITY, f32::min);
+    let exact_geom_cap = best_geom + DIVERSE_EXACT_WHOLE_GEOM_WINDOW;
+    let rep_geom_cap = best_geom + DIVERSE_PATH_REP_GEOM_WINDOW;
+
+    let mut chosen = vec![false; candidates.len()];
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(limit);
+    let mut path_counts: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(16);
+
+    // 轮次 1A：窗口内每条含真实 4 音节词典整词读音的合并路径保底 1 槽。
+    for (idx, (pair, _, merged_packed, is_exact_whole)) in candidates.iter().enumerate() {
+        if selected_indices.len() >= limit {
+            break;
+        }
+        if !*is_exact_whole || pair.geom_cost > exact_geom_cap {
+            continue;
+        }
+        let cnt = path_counts.entry(*merged_packed).or_insert(0);
+        if *cnt == 0 {
+            *cnt = 1;
+            chosen[idx] = true;
+            selected_indices.push(idx);
+        }
+    }
+
+    // 轮次 1B：窗口内其余竞争合并路径各保底 1 槽代表读音。
+    for (idx, (pair, _, merged_packed, _)) in candidates.iter().enumerate() {
+        if selected_indices.len() >= limit {
+            break;
+        }
+        if chosen[idx] || pair.geom_cost > rep_geom_cap {
+            continue;
+        }
+        let cnt = path_counts.entry(*merged_packed).or_insert(0);
+        if *cnt == 0 {
+            *cnt = 1;
+            chosen[idx] = true;
+            selected_indices.push(idx);
+        }
+    }
+
+    // 轮次 2A：按全局排序填充至 `limit`，同时对每条合并路径施加软上限 `PER_MERGED_PATH_SOFT_CAP`，
+    // 防止单条路径的 16 组笛卡尔积吃光剩余名额，把邻近真实路径上的第 2–4 位读音（如 `gu'ge'you'xiang`）挤出。
+    for (idx, (_, _, merged_packed, _)) in candidates.iter().enumerate() {
+        if selected_indices.len() >= limit {
+            break;
+        }
+        if chosen[idx] {
+            continue;
+        }
+        let cnt = path_counts.entry(*merged_packed).or_insert(0);
+        if *cnt < PER_MERGED_PATH_SOFT_CAP {
+            *cnt += 1;
+            chosen[idx] = true;
+            selected_indices.push(idx);
+        }
+    }
+
+    // 轮次 2B：若不同路径总数很少导致尚未填满 `limit`，放开单路径软上限按全局顺序补满。
+    for idx in 0..candidates.len() {
+        if selected_indices.len() >= limit {
+            break;
+        }
+        if !chosen[idx] {
+            chosen[idx] = true;
+            selected_indices.push(idx);
+        }
+    }
+
+    selected_indices.sort_unstable();
+    let mut out = Vec::with_capacity(selected_indices.len());
+    let mut slots: Vec<Option<NineKeyCompositionalPair>> =
+        candidates.into_iter().map(|(p, _, _, _)| Some(p)).collect();
+    for idx in selected_indices {
+        if let Some(pair) = slots[idx].take() {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+/// 按切分中段 `[split_lo..=split_hi]` 的最小键对齐代价筛选并升序排列合法中段切分键：
+/// 1) 若某键在中段完全无可达采样点，对应半词 DP 必然为空，直接跳过零浪费；
+/// 2) 按中段贴合度升序扫描，根治固定 `0..8` 顺序在超时预算下饿死高编号键（如 `8`/`9`）的问题。
+fn ordered_split_mid_keys(
+    decoder: &NineKeyDecoder,
+    lex_present_mask: u8,
+    split_lo: usize,
+    split_hi: usize,
+) -> ([usize; 8], usize) {
+    let mut scored = [(0usize, f32::INFINITY); 8];
+    let mut len = 0usize;
+    for k in 0..8usize {
+        if (lex_present_mask & (1u8 << k)) == 0 {
+            continue;
+        }
+        let reach = &decoder.reach[k];
+        let lo_idx = reach.partition_point(|&t| t < split_lo);
+        let mut best_align = f32::INFINITY;
+        for &t in &reach[lo_idx..] {
+            if t > split_hi {
+                break;
+            }
+            let a = decoder.align[k][t];
+            if a < best_align {
+                best_align = a;
+            }
+        }
+        if best_align.is_finite() {
+            scored[len] = (k, best_align);
+            len += 1;
+        }
+    }
+    scored[..len].sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = [0usize; 8];
+    for i in 0..len {
+        out[i] = scored[i].0;
+    }
+    (out, len)
 }
 
 #[inline]
@@ -635,13 +785,19 @@ pub(super) fn score_nine_key_compositional(
         .min(count - 4)
         .max(split_lo);
 
+    let (mid_digits, mid_len) =
+        ordered_split_mid_keys(decoder, lex_present_mask, split_lo, split_hi);
+    if mid_len == 0 {
+        return Vec::new();
+    }
+
     let shape_ctx = ShapeContext::from_decoder(decoder, centers, iso_x, iso_y);
     let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
     let side_budget = Duration::from_millis(3 * debug_scale);
     let mut dp_buf = [f32::INFINITY; 96];
     let mut next_dp_buf = [f32::INFINITY; 96];
 
-    // 1) 左半段 2 字高频半词发现
+    // 1) 左半段 2 字高频半词发现（按中段贴合度升序遍历 `mid_k`，避免高编号键被预算截断饿死）
     let mut left_zones: [Vec<HalfCandidate>; SPLIT_ZONES] =
         std::array::from_fn(|_| Vec::with_capacity(TOP_PER_ZONE + 1));
     let mut left_cutoffs = [f32::INFINITY; SPLIT_ZONES];
@@ -652,9 +808,9 @@ pub(super) fn score_nine_key_compositional(
         if left_timed_out {
             break;
         }
-        for mid_k in 0..8usize {
-            if (lex_present_mask & (1u8 << mid_k)) == 0 || left_timed_out {
-                continue;
+        for &mid_k in &mid_digits[..mid_len] {
+            if left_timed_out {
+                break;
             }
             bin.for_each_nine_key_bucket_paths(
                 sk,
@@ -704,7 +860,7 @@ pub(super) fn score_nine_key_compositional(
         }
     }
 
-    // 2) 右半段 2 字高频半词发现
+    // 2) 右半段 2 字高频半词发现（按中段贴合度升序遍历 `mid_k`，避免高编号键被预算截断饿死）
     let mut right_zones: [Vec<HalfCandidate>; SPLIT_ZONES] =
         std::array::from_fn(|_| Vec::with_capacity(TOP_PER_ZONE + 1));
     let mut right_cutoffs = [f32::INFINITY; SPLIT_ZONES];
@@ -715,9 +871,9 @@ pub(super) fn score_nine_key_compositional(
         if right_timed_out {
             break;
         }
-        for mid_k in 0..8usize {
-            if (lex_present_mask & (1u8 << mid_k)) == 0 || right_timed_out {
-                continue;
+        for &mid_k in &mid_digits[..mid_len] {
+            if right_timed_out {
+                break;
             }
             bin.for_each_nine_key_bucket_paths(
                 mid_k,
@@ -848,7 +1004,9 @@ pub(super) fn score_nine_key_compositional(
     joined.truncate(MAX_JOINED_REVAL);
 
     // 4) 对 Top-24 拼接路径执行整笔 `score_collapsed_path_dual` 严格同量纲复评，展开 2+2 高频读音对。
-    let mut results: Vec<(NineKeyCompositionalPair, f32)> = Vec::with_capacity(MAX_OUTPUT_PAIRS * 2);
+    // 元素格式：`(pair, rank_score, merged_packed, is_exact_whole)`。
+    let mut results: Vec<(NineKeyCompositionalPair, f32, u64, bool)> =
+        Vec::with_capacity(MAX_OUTPUT_PAIRS * 2);
     let mut seen_full: HashSet<String> = HashSet::with_capacity(MAX_OUTPUT_PAIRS * 2);
     let mut best_geom = f32::INFINITY;
     for jc in joined {
@@ -873,11 +1031,13 @@ pub(super) fn score_nine_key_compositional(
         if base_geom + arc_pen < best_geom {
             best_geom = base_geom + arc_pen;
         }
+        let merged_packed_opt = pack_keys(keys);
+        let merged_group_key = merged_packed_opt.unwrap_or(jc.left.packed ^ jc.right.packed.rotate_left(17));
 
         // 先反查合并后的完整折叠路径在九键索引中是否已有真实 4 音节词典整词：
         // 即使某半段（如 `dan'hao` 在 `326426` 桶排第 22）被 `PER_HALF_ENTRIES_CAP = 4` 截断，
         // 或整词在原直评大桶中排在 `per_bucket_paths` 之后，只要合并路径命中即可零 OOV 噪声救回。
-        if let Some(merged_packed) = pack_keys(keys) {
+        if let Some(merged_packed) = merged_packed_opt {
             let mut whole_added = 0usize;
             bin.for_each_nine_key_exact_path_entries(
                 usize::from(keys[0]),
@@ -927,6 +1087,8 @@ pub(super) fn score_nine_key_compositional(
                             geom_cost,
                         },
                         rank_score,
+                        merged_group_key,
+                        true,
                     ));
                 },
             );
@@ -1012,27 +1174,24 @@ pub(super) fn score_nine_key_compositional(
                         geom_cost,
                     },
                     rank_score,
+                    merged_group_key,
+                    false,
                 ));
             }
         }
     }
 
-    results.sort_by(|a, b| {
-        a.1.total_cmp(&b.1)
-            .then_with(|| a.0.geom_cost.total_cmp(&b.0.geom_cost))
-            .then_with(|| a.0.full_pinyin.cmp(&b.0.full_pinyin))
-    });
+    let expanded_count = results.len();
+    let selected = select_diverse_compositional_pairs(results, MAX_OUTPUT_PAIRS);
     // 离线构建时显式开启。只输出阶段计数，避免记录触摸、读音或候选文本。
     if option_env!("MSIME_NK_COMP_STATS").is_some() {
         eprintln!(
-            "[NK_COMP] left_timeout={left_timed_out} right_timeout={right_timed_out} joined={joined_count} rechecked={} expanded={} kept={}",
+            "[NK_COMP] left_timeout={left_timed_out} right_timeout={right_timed_out} joined={joined_count} rechecked={} expanded={expanded_count} kept={}",
             joined_count.min(MAX_JOINED_REVAL),
-            results.len(),
-            results.len().min(MAX_OUTPUT_PAIRS),
+            selected.len(),
         );
     }
-    results.truncate(MAX_OUTPUT_PAIRS);
-    results.into_iter().map(|(p, _)| p).collect()
+    selected
 }
 
 /// 2+2 合成权重校准区间：与真实 4 字词典词频同量纲，上限同时是拼接罚分减免的可信度门槛。
@@ -1303,5 +1462,80 @@ mod tests {
         assert_eq!(split_four_syllable_halves("wei'xin"), None);
         assert_eq!(split_four_syllable_halves("zhang'jing'yi"), None);
         assert_eq!(split_four_syllable_halves("zhao'wo'men'lao'shi"), None);
+    }
+
+    #[test]
+    fn select_diverse_compositional_pairs_preserves_primary_depth_and_secondary_paths() {
+        let mk = |full: &str, geom: f32, rank: f32, packed: u64, exact: bool| {
+            let (l, r) = split_four_syllable_halves(full).unwrap_or(("a'b", "c'd"));
+            (
+                NineKeyCompositionalPair {
+                    left_pinyin: l.to_owned(),
+                    right_pinyin: r.to_owned(),
+                    full_pinyin: full.to_owned(),
+                    digits: String::new(),
+                    geom_cost: geom,
+                },
+                rank,
+                packed,
+                exact,
+            )
+        };
+        // 路径 A 含 16 条笛卡尔积读音（模拟 `484386894264` 霸占名额）；
+        // 路径 A 第 5 名为同码低频真词（模拟 `guo'qing'lv'you`），
+        // 路径 B 第 2 名为次优竞争路径真词（模拟 `gu'ge'you'xiang`），
+        // 路径 C 含真实 4 音节词典整词（`is_exact_whole = true`）。
+        let mut cands = Vec::new();
+        for i in 0..16u32 {
+            cands.push(mk(
+                &format!("a'a'b'b{i}"),
+                5.0,
+                5.0 + i as f32 * 0.02,
+                0xAAA,
+                false,
+            ));
+        }
+        cands.push(mk("hui'he'you'xiang", 5.3, 5.40, 0xBBB, false));
+        cands.push(mk("gu'ge'you'xiang", 5.3, 5.45, 0xBBB, false));
+        cands.push(mk("kuai'di'dan'hao", 6.2, 6.50, 0xCCC, true));
+
+        let picked = select_diverse_compositional_pairs(cands, 12);
+        let names: Vec<&str> = picked.iter().map(|p| p.full_pinyin.as_str()).collect();
+        assert_eq!(picked.len(), 12);
+        // 主路径第 5 名（index 4）仍在软上限 8 内，稳定保留。
+        assert!(names.contains(&"a'a'b'b4"), "主路径第 5 名不应被截断: {names:?}");
+        // 次优路径的第 1、2 名（`gu'ge'you'xiang`）不被主路径 16 条笛卡尔积挤出。
+        assert!(
+            names.contains(&"gu'ge'you'xiang"),
+            "次优竞争路径应稳定保留: {names:?}"
+        );
+        // 窗口内（6.2 <= 5.0 + 1.5）真实 4 音节词典整词保底入选。
+        assert!(
+            names.contains(&"kuai'di'dan'hao"),
+            "窗口内 exact_whole 整词应保底入选: {names:?}"
+        );
+    }
+
+    #[test]
+    fn ordered_split_mid_keys_prioritizes_high_digit_mid_hit_and_prunes_unreachable() {
+        let kb = super::super::glide::tests::nine_key_keyboard();
+        // 构造一条中段严格经过键 9（k=7）而完全远离键 2（k=0）的轨迹：4 -> 9 -> 6。
+        let pts = super::super::glide::tests::stroke_digits(&kb, "496");
+        let prep = super::super::glide::tests::build_nine_key_decoder_for_test(&kb, &pts);
+        let n = prep.count;
+        let split_lo = n / 3;
+        let split_hi = (n * 2) / 3;
+        let (ordered, len) = ordered_split_mid_keys(&prep, 0xff, split_lo, split_hi);
+        assert!(len >= 1);
+        assert_eq!(
+            ordered[0], 7,
+            "中段精准命中键 9 (idx 7) 时应排在扫描首位而非固定 0..8 末尾: {:?}",
+            &ordered[..len]
+        );
+        assert!(
+            !ordered[..len].contains(&0),
+            "中段不可达键 2 (idx 0) 应被剪枝跳过: {:?}",
+            &ordered[..len]
+        );
     }
 }
