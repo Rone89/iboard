@@ -1,0 +1,1212 @@
+//! 九键超长轨迹 2+2 双段组合词桥接模块（Compositional Split-Stroke）：
+//!
+//! 针对真机 11–12 键四字超长词（如 `谷歌邮箱 = gu'ge + you'xiang`、`微信消息 = wei'xin + xiao'xi`、
+//! `腾讯会议 = teng'xun + hui'yi`、`快递单号 = kuai'di + dan'hao`、`支付密码 = zhi'fu + mi'ma`）：
+//! 1. **零短词开销**：仅在非预览且物理轨迹弧长 `>= 13.5` 键、采样点 `>= 36` 时触发，日常 1–3 字短中词零触发；
+//! 2. **零分配双段发现**：复用 `msime-glide.bin` 九键 8×8 折叠路径索引，对左半段（从 `sample 0` 出发的前向 DP）
+//!    与右半段（倒推至 `last_sample` 的后向 DP）在 5 个等宽弧长切分带内各保留最优 2 字高频半词路径；
+//! 3. **同量纲整笔严格复评**：将衔接顺畅的左右半词拼接为完整折叠路径，统一交由 `score_collapsed_path_dual`
+//!    在整条轨迹上做精确 DP + SHARK2/DTW 双通道复评，保证与整词直评严格同量纲、零误报；
+//! 4. **零额外 SQL 往返**：返回最优 `(left_pinyin, right_pinyin, full_pinyin, digits, geom_cost)` 供调用方并入
+//!    同一次 `exact_rows_for_keys` 批量查询完成 2+2 汉字合成，再交由共享 ONNX 整句模型终审。
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use super::glide::{
+    iso_distance_xy, NineKeyDecoder, END_REPEAT_LOOP_BONUS, START_REPEAT_LOOP_BONUS,
+};
+use super::glide_lexicon::{
+    collapsed_arc_mismatch_penalty, score_collapsed_path_dual, ShapeContext, LEX_ENDPOINT_REACH,
+    LEX_EXCESS_REPEAT_COST, LEX_REACH, LEX_SYLLABLE_COST,
+};
+use super::KEYPAD;
+use crate::pinyin::glide::GlideLexiconBin;
+
+/// 启动九键双段组合的最小物理弧长与最少采样点数：严格避开日常 1–2 字词，仅覆盖 3–4 字超长轨迹。
+const MIN_COMP_ARC_LEN: f32 = 13.5;
+const MIN_COMP_SAMPLES: usize = 36;
+/// 切分弧长分带数（覆盖 20%..80% 弧长的任意 2+2 切分比例）。
+const SPLIT_ZONES: usize = 5;
+/// 每个弧长分带每侧保留的最优半词路径上限。
+const TOP_PER_ZONE: usize = 8;
+/// 半词路径扫描的折叠键数范围（覆盖绝大多数 2 字词的 3–8 折叠键）。
+const HALF_MIN_COLLAPSED: usize = 3;
+const HALF_MAX_COLLAPSED: usize = 8;
+/// 单桶半词扫描上限与半词最低词频代价上限（400 覆盖 `you'xiang(#192)`、`dao'hang(#203)`、`kuai'di(#217)`、`guo'qing(#359)` 等高频半词）。
+const HALF_PER_BUCKET_CAP: usize = 400;
+const HALF_MAX_WORD_COST: f32 = 3.2;
+/// 半段模板弧长与实际子弧长偏离的排序权重（防止过短 3 键前缀挤掉真实 6–7 键半词）。
+const SUB_ARC_MISMATCH_SCALE: f32 = 1.65;
+/// 送入整笔 `score_collapsed_path_dual` 严格复评的最大拼接路径数。
+const MAX_JOINED_REVAL: usize = 24;
+/// 最终返回给联合查词的 2+2 拼音对上限。
+const MAX_OUTPUT_PAIRS: usize = 20;
+/// 每侧路径展开的 2 音节读音上限。
+const PER_HALF_ENTRIES_CAP: usize = 4;
+
+/// 一条通过整笔严格复评的九键 2+2 双段组合命中。
+#[derive(Clone, Debug)]
+pub(super) struct NineKeyCompositionalPair {
+    pub left_pinyin: String,
+    pub right_pinyin: String,
+    pub full_pinyin: String,
+    pub digits: String,
+    pub geom_cost: f32,
+}
+
+#[derive(Clone, Copy)]
+struct HalfCandidate {
+    packed: u64,
+    entry_start: u32,
+    entry_count: u16,
+    first_key: u8,
+    last_key: u8,
+    boundary_sample: usize,
+    dp_cost: f32,
+    rank_cost: f32,
+    word_cost: f32,
+}
+
+#[derive(Clone, Copy)]
+struct JoinedCandidate {
+    left: HalfCandidate,
+    right: HalfCandidate,
+    merged: [u8; 16],
+    merged_len: usize,
+    est_cost: f32,
+}
+
+#[inline]
+fn unpack_keys(packed: u64, out: &mut [u8; 16]) -> usize {
+    let klen = ((packed >> 48) as usize).min(16);
+    for (i, slot) in out.iter_mut().take(klen).enumerate() {
+        *slot = ((packed >> (i * 3)) & 7) as u8;
+    }
+    klen
+}
+
+#[inline]
+fn record_joined_candidate(
+    joined: &mut Vec<JoinedCandidate>,
+    seen_pair_packed: &mut std::collections::HashMap<(u64, u64), usize>,
+    pair: (u64, u64),
+    est_cost: f32,
+    build: impl FnOnce() -> JoinedCandidate,
+) -> bool {
+    use std::collections::hash_map::Entry;
+    match seen_pair_packed.entry(pair) {
+        Entry::Occupied(entry) => {
+            let previous = &mut joined[*entry.get()];
+            previous.est_cost = previous.est_cost.min(est_cost);
+            false
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(joined.len());
+            joined.push(build());
+            true
+        }
+    }
+}
+
+#[inline]
+fn half_arc_penalty(cand: &HalfCandidate) -> f32 {
+    // rank_cost 含 dp、半段弧长罚分和词频项；仅取弧长罚分的非负部分，避免重复计词频。
+    (cand.rank_cost - cand.dp_cost - cand.word_cost * 0.20).max(0.0)
+}
+
+#[inline]
+fn joined_estimate_cost(left: &HalfCandidate, right: &HalfCandidate, bridge_cost: f32) -> f32 {
+    left.dp_cost
+        + half_arc_penalty(left)
+        + bridge_cost
+        + right.dp_cost
+        + half_arc_penalty(right)
+        + (left.word_cost + right.word_cost) * 0.25
+}
+
+#[inline]
+fn sub_arc_penalty(tpl_arc: f32, actual_arc: f32) -> f32 {
+    let ratio = tpl_arc.max(0.5) / actual_arc.max(0.5);
+    ratio.ln().abs() * SUB_ARC_MISMATCH_SCALE
+}
+
+/// 在 `[split_lo ..= split_hi]` 范围内执行零分配前向 DP，把每条左半路径按 5 个弧长分带写入最优池。
+#[allow(clippy::too_many_arguments)]
+fn score_prefix_into_zones(
+    keys: &[u8],
+    packed: u64,
+    entry_start: u32,
+    entry_count: u16,
+    word_cost: f32,
+    tpl_arc: f32,
+    decoder: &NineKeyDecoder,
+    cum_arc: &[f32; 96],
+    zone_bounds: &[f32; SPLIT_ZONES + 1],
+    split_lo: usize,
+    split_hi: usize,
+    dp: &mut [f32; 96],
+    next_dp: &mut [f32; 96],
+    zones: &mut [Vec<HalfCandidate>; SPLIT_ZONES],
+    zone_cutoffs: &mut [f32; SPLIT_ZONES],
+) {
+    let klen = keys.len();
+    let first = usize::from(keys[0]);
+    if decoder.reach[first].first() != Some(&0) {
+        return;
+    }
+    let worst_cutoff = zone_cutoffs
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let start_align = decoder.align[first][0];
+    if start_align >= worst_cutoff {
+        return;
+    }
+
+    let mut active = [0usize; 96];
+    let mut active_len = 1usize;
+    active[0] = 0;
+    dp[0] = start_align;
+
+    let mut from_key = first;
+    let mut prefix_min_dp = [f32::INFINITY; 96];
+    for (step_idx, &to_u8) in keys[1..].iter().enumerate() {
+        let to_key = usize::from(to_u8);
+        let to_reach = &decoder.reach[to_key];
+        let mut run_min = f32::INFINITY;
+        for j in 0..active_len {
+            let c = dp[active[j]];
+            if c < run_min {
+                run_min = c;
+            }
+            prefix_min_dp[j] = run_min;
+        }
+        let min_prev = active[0];
+        let max_prev = active[active_len - 1];
+        let line = &decoder.lines[from_key * 8 + to_key];
+        let line_at_max_prev = if line.is_empty() { 0.0 } else { line[max_prev] };
+        let start_idx = to_reach.partition_point(|&t| t <= min_prev);
+        let is_last = step_idx + 2 == klen;
+        let max_target = if is_last {
+            split_hi
+        } else {
+            split_hi.saturating_sub(1)
+        };
+
+        let mut next_active = [0usize; 96];
+        let mut next_len = 0usize;
+        let mut hi = 0usize;
+        for &t in &to_reach[start_idx..] {
+            if t > max_target {
+                break;
+            }
+            if is_last && t < split_lo {
+                continue;
+            }
+            if !line.is_empty()
+                && t > max_prev + 1
+                && run_min + (line[t - 1] - line_at_max_prev) >= worst_cutoff
+            {
+                break;
+            }
+            let align_t = decoder.align[to_key][t];
+            if run_min + align_t >= worst_cutoff {
+                continue;
+            }
+            while hi < active_len && active[hi] < t {
+                hi += 1;
+            }
+            let mut best = worst_cutoff;
+            let line_tm1 = if line.is_empty() || t == 0 {
+                0.0
+            } else {
+                line[t - 1]
+            };
+            for j in (0..hi).rev() {
+                let prev_t = active[j];
+                if !line.is_empty() && t > prev_t + 1 {
+                    let min_possible = prefix_min_dp[j] + align_t + (line_tm1 - line[prev_t]);
+                    if min_possible >= best {
+                        break;
+                    }
+                }
+                let base = dp[prev_t] + align_t;
+                if base >= best {
+                    continue;
+                }
+                let cand = base + decoder.segment_cost(from_key, to_key, prev_t, t);
+                if cand < best {
+                    best = cand;
+                }
+            }
+            if best < worst_cutoff {
+                next_dp[t] = best;
+                next_active[next_len] = t;
+                next_len += 1;
+            }
+        }
+        for &idx in &active[..active_len] {
+            dp[idx] = f32::INFINITY;
+        }
+        if next_len == 0 {
+            return;
+        }
+        std::mem::swap(dp, next_dp);
+        active[..next_len].copy_from_slice(&next_active[..next_len]);
+        active_len = next_len;
+        from_key = to_key;
+    }
+
+    // 按 5 个弧长分带各自取该路径的最优落点，入带保持 Top-K。
+    let mut best_in_zone = [(usize::MAX, f32::INFINITY, f32::INFINITY); SPLIT_ZONES];
+    for &t in &active[..active_len] {
+        let dp_c = dp[t];
+        dp[t] = f32::INFINITY;
+        if t < split_lo || t > split_hi || !dp_c.is_finite() {
+            continue;
+        }
+        let arc_t = cum_arc[t];
+        let mut z = 0usize;
+        while z + 1 < SPLIT_ZONES && arc_t >= zone_bounds[z + 1] {
+            z += 1;
+        }
+        let rank_c = dp_c + sub_arc_penalty(tpl_arc, arc_t) + word_cost * 0.20;
+        if rank_c < best_in_zone[z].2 {
+            best_in_zone[z] = (t, dp_c, rank_c);
+        }
+    }
+    let last_key = keys[klen - 1];
+    for z in 0..SPLIT_ZONES {
+        let (t, dp_c, rank_c) = best_in_zone[z];
+        if t == usize::MAX || rank_c >= zone_cutoffs[z] {
+            continue;
+        }
+        insert_half_into_zone(
+            &mut zones[z],
+            &mut zone_cutoffs[z],
+            HalfCandidate {
+                packed,
+                entry_start,
+                entry_count,
+                first_key: keys[0],
+                last_key,
+                boundary_sample: t,
+                dp_cost: dp_c,
+                rank_cost: rank_c,
+                word_cost,
+            },
+        );
+    }
+}
+
+/// 从 `last_sample` 倒推至 `[split_lo ..= split_hi]` 执行零分配后向 DP，把每条右半路径按 5 个弧长分带写入最优池。
+#[allow(clippy::too_many_arguments)]
+fn score_suffix_into_zones(
+    keys: &[u8],
+    packed: u64,
+    entry_start: u32,
+    entry_count: u16,
+    word_cost: f32,
+    tpl_arc: f32,
+    decoder: &NineKeyDecoder,
+    cum_arc: &[f32; 96],
+    total_arc: f32,
+    zone_bounds: &[f32; SPLIT_ZONES + 1],
+    split_lo: usize,
+    split_hi: usize,
+    dp: &mut [f32; 96],
+    next_dp: &mut [f32; 96],
+    zones: &mut [Vec<HalfCandidate>; SPLIT_ZONES],
+    zone_cutoffs: &mut [f32; SPLIT_ZONES],
+) {
+    let klen = keys.len();
+    let last_sample = decoder.count - 1;
+    let last_key = usize::from(keys[klen - 1]);
+    if decoder.reach[last_key].last() != Some(&last_sample) {
+        return;
+    }
+    let worst_cutoff = zone_cutoffs
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let end_align = decoder.align[last_key][last_sample];
+    if end_align >= worst_cutoff {
+        return;
+    }
+
+    let mut active = [0usize; 96];
+    let mut active_len = 1usize;
+    active[0] = last_sample;
+    dp[last_sample] = end_align;
+
+    let mut to_key = last_key;
+    let mut suffix_min_dp = [f32::INFINITY; 96];
+    for step_rev in (0..(klen - 1)).rev() {
+        let from_key = usize::from(keys[step_rev]);
+        let from_reach = &decoder.reach[from_key];
+        // `active` 保持严格升序；自右向左累计最小 DP 供无损早退。
+        let mut run_min = f32::INFINITY;
+        for j in (0..active_len).rev() {
+            let c = dp[active[j]];
+            if c < run_min {
+                run_min = c;
+            }
+            suffix_min_dp[j] = run_min;
+        }
+        let max_next = active[active_len - 1];
+        let min_next = active[0];
+        let line = &decoder.lines[from_key * 8 + to_key];
+        let line_at_min_next = if line.is_empty() || min_next == 0 {
+            0.0
+        } else {
+            line[min_next - 1]
+        };
+        let is_first = step_rev == 0;
+        let min_target = if is_first {
+            split_lo
+        } else {
+            split_lo + 1
+        };
+        let end_idx = from_reach.partition_point(|&t| t < max_next);
+
+        let mut next_active = [0usize; 96];
+        let mut next_len = 0usize;
+        let mut lo = 0usize;
+        for &prev_t in &from_reach[..end_idx] {
+            if prev_t < min_target {
+                continue;
+            }
+            if is_first && prev_t > split_hi {
+                break;
+            }
+            let align_p = decoder.align[from_key][prev_t];
+            if run_min + align_p >= worst_cutoff {
+                continue;
+            }
+            if !line.is_empty()
+                && min_next > prev_t + 1
+                && run_min + align_p + (line_at_min_next - line[prev_t]) >= worst_cutoff
+            {
+                continue;
+            }
+            while lo < active_len && active[lo] <= prev_t {
+                lo += 1;
+            }
+            let mut best = worst_cutoff;
+            let line_p = if line.is_empty() { 0.0 } else { line[prev_t] };
+            for j in lo..active_len {
+                let next_t = active[j];
+                if !line.is_empty() && next_t > prev_t + 1 {
+                    let min_possible = suffix_min_dp[j] + align_p + (line[next_t - 1] - line_p);
+                    if min_possible >= best {
+                        break;
+                    }
+                }
+                let base = dp[next_t] + align_p;
+                if base >= best {
+                    continue;
+                }
+                let cand = base + decoder.segment_cost(from_key, to_key, prev_t, next_t);
+                if cand < best {
+                    best = cand;
+                }
+            }
+            if best < worst_cutoff {
+                next_dp[prev_t] = best;
+                next_active[next_len] = prev_t;
+                next_len += 1;
+            }
+        }
+        for &idx in &active[..active_len] {
+            dp[idx] = f32::INFINITY;
+        }
+        if next_len == 0 {
+            return;
+        }
+        std::mem::swap(dp, next_dp);
+        active[..next_len].copy_from_slice(&next_active[..next_len]);
+        active_len = next_len;
+        to_key = from_key;
+    }
+
+    let mut best_in_zone = [(usize::MAX, f32::INFINITY, f32::INFINITY); SPLIT_ZONES];
+    for &t in &active[..active_len] {
+        let dp_c = dp[t];
+        dp[t] = f32::INFINITY;
+        if t < split_lo || t > split_hi || !dp_c.is_finite() {
+            continue;
+        }
+        let arc_t = cum_arc[t];
+        let right_arc = (total_arc - arc_t).max(0.5);
+        let mut z = 0usize;
+        while z + 1 < SPLIT_ZONES && arc_t >= zone_bounds[z + 1] {
+            z += 1;
+        }
+        let rank_c = dp_c + sub_arc_penalty(tpl_arc, right_arc) + word_cost * 0.20;
+        if rank_c < best_in_zone[z].2 {
+            best_in_zone[z] = (t, dp_c, rank_c);
+        }
+    }
+    let first_key = keys[0];
+    for z in 0..SPLIT_ZONES {
+        let (t, dp_c, rank_c) = best_in_zone[z];
+        if t == usize::MAX || rank_c >= zone_cutoffs[z] {
+            continue;
+        }
+        insert_half_into_zone(
+            &mut zones[z],
+            &mut zone_cutoffs[z],
+            HalfCandidate {
+                packed,
+                entry_start,
+                entry_count,
+                first_key,
+                last_key: keys[klen - 1],
+                boundary_sample: t,
+                dp_cost: dp_c,
+                rank_cost: rank_c,
+                word_cost,
+            },
+        );
+    }
+}
+
+fn insert_half_into_zone(zone: &mut Vec<HalfCandidate>, cutoff: &mut f32, cand: HalfCandidate) {
+    if let Some(existing) = zone.iter_mut().find(|c| c.packed == cand.packed) {
+        if cand.rank_cost < existing.rank_cost {
+            *existing = cand;
+            if zone.len() >= TOP_PER_ZONE {
+                *cutoff = zone
+                    .iter()
+                    .map(|c| c.rank_cost)
+                    .fold(f32::NEG_INFINITY, f32::max);
+            }
+        }
+        return;
+    }
+    zone.push(cand);
+    if zone.len() > TOP_PER_ZONE {
+        let mut worst_idx = 0usize;
+        let mut worst_c = zone[0].rank_cost;
+        for (i, item) in zone.iter().enumerate().skip(1) {
+            if item.rank_cost > worst_c {
+                worst_c = item.rank_cost;
+                worst_idx = i;
+            }
+        }
+        zone.swap_remove(worst_idx);
+        *cutoff = zone
+            .iter()
+            .map(|c| c.rank_cost)
+            .fold(f32::NEG_INFINITY, f32::max);
+    } else if zone.len() == TOP_PER_ZONE {
+        *cutoff = zone
+            .iter()
+            .map(|c| c.rank_cost)
+            .fold(f32::NEG_INFINITY, f32::max);
+    }
+}
+
+/// 在超长九键轨迹上执行 2+2 双段组合发现与整笔严格复评，返回最优 2+2 读音对。
+pub(super) fn score_nine_key_compositional(
+    bin: &GlideLexiconBin,
+    decoder: &NineKeyDecoder,
+    centers: [(f32, f32); 8],
+    iso_x: f32,
+    iso_y: f32,
+    is_preview: bool,
+) -> Vec<NineKeyCompositionalPair> {
+    if is_preview
+        || decoder.arc_length < MIN_COMP_ARC_LEN
+        || decoder.count < MIN_COMP_SAMPLES
+        || decoder.count > 96
+        || !bin.has_nine_key_index()
+    {
+        return Vec::new();
+    }
+
+    let count = decoder.count;
+    let start_pt = (decoder.samples[0].x, decoder.samples[0].y);
+    let end_pt = (decoder.samples[count - 1].x, decoder.samples[count - 1].y);
+
+    let mut lex_start_mask = decoder.start_mask;
+    let mut lex_end_mask = decoder.end_mask;
+    let mut lex_present_mask = decoder.present_mask;
+    for k in 0..8usize {
+        let (cx, cy) = centers[k];
+        if (start_pt.0 - cx).hypot(start_pt.1 - cy) <= LEX_ENDPOINT_REACH {
+            lex_start_mask |= 1u8 << k;
+        }
+        if (end_pt.0 - cx).hypot(end_pt.1 - cy) <= LEX_ENDPOINT_REACH {
+            lex_end_mask |= 1u8 << k;
+        }
+        if (lex_present_mask & (1u8 << k)) == 0
+            && decoder
+                .samples
+                .iter()
+                .any(|s| (s.x - cx).hypot(s.y - cy) <= LEX_REACH)
+        {
+            lex_present_mask |= 1u8 << k;
+        }
+    }
+
+    let mut start_digits = [0usize; 8];
+    let mut start_len = 0usize;
+    let mut end_digits = [0usize; 8];
+    let mut end_len = 0usize;
+    for k in 0..8usize {
+        if (lex_start_mask & (1u8 << k)) != 0 {
+            start_digits[start_len] = k;
+            start_len += 1;
+        }
+        if (lex_end_mask & (1u8 << k)) != 0 {
+            end_digits[end_len] = k;
+            end_len += 1;
+        }
+    }
+    if start_len == 0 || end_len == 0 {
+        return Vec::new();
+    }
+    start_digits[..start_len].sort_by(|&a, &b| {
+        let da = (start_pt.0 - centers[a].0).powi(2) + (start_pt.1 - centers[a].1).powi(2);
+        let db = (start_pt.0 - centers[b].0).powi(2) + (start_pt.1 - centers[b].1).powi(2);
+        da.total_cmp(&db)
+    });
+    end_digits[..end_len].sort_by(|&a, &b| {
+        let da = (end_pt.0 - centers[a].0).powi(2) + (end_pt.1 - centers[a].1).powi(2);
+        let db = (end_pt.0 - centers[b].0).powi(2) + (end_pt.1 - centers[b].1).powi(2);
+        da.total_cmp(&db)
+    });
+    let start_use = start_len.min(2);
+    let end_use = end_len.min(2);
+
+    // 预计算每个采样点的累计各向同性弧长与 5 个切分分带边界（覆盖 20%..80% 总弧长）。
+    let mut cum_arc = [0.0f32; 96];
+    for i in 1..count {
+        cum_arc[i] = cum_arc[i - 1]
+            + iso_distance_xy(
+                decoder.samples[i - 1].x,
+                decoder.samples[i - 1].y,
+                decoder.samples[i].x,
+                decoder.samples[i].y,
+                iso_x,
+                iso_y,
+            );
+    }
+    let total_arc = cum_arc[count - 1].max(1.0);
+    let arc_lo = total_arc * 0.20;
+    let arc_hi = total_arc * 0.80;
+    let mut zone_bounds = [0.0f32; SPLIT_ZONES + 1];
+    for (i, slot) in zone_bounds.iter_mut().enumerate() {
+        *slot = arc_lo + (arc_hi - arc_lo) * (i as f32 / SPLIT_ZONES as f32);
+    }
+    let split_lo = cum_arc[..count]
+        .partition_point(|&a| a < arc_lo)
+        .clamp(3, count - 4);
+    let split_hi = cum_arc[..count]
+        .partition_point(|&a| a <= arc_hi)
+        .min(count - 4)
+        .max(split_lo);
+
+    let shape_ctx = ShapeContext::from_decoder(decoder, centers, iso_x, iso_y);
+    let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
+    let side_budget = Duration::from_millis(3 * debug_scale);
+    let mut dp_buf = [f32::INFINITY; 96];
+    let mut next_dp_buf = [f32::INFINITY; 96];
+
+    // 1) 左半段 2 字高频半词发现
+    let mut left_zones: [Vec<HalfCandidate>; SPLIT_ZONES] =
+        std::array::from_fn(|_| Vec::with_capacity(TOP_PER_ZONE + 1));
+    let mut left_cutoffs = [f32::INFINITY; SPLIT_ZONES];
+    let left_started = Instant::now();
+    let mut left_evals = 0usize;
+    let mut left_timed_out = false;
+    for &sk in &start_digits[..start_use] {
+        if left_timed_out {
+            break;
+        }
+        for mid_k in 0..8usize {
+            if (lex_present_mask & (1u8 << mid_k)) == 0 || left_timed_out {
+                continue;
+            }
+            bin.for_each_nine_key_bucket_paths(
+                sk,
+                mid_k,
+                lex_present_mask,
+                HALF_MIN_COLLAPSED,
+                HALF_MAX_COLLAPSED,
+                HALF_PER_BUCKET_CAP,
+                |packed, entry_start, entry_count, best_word_cost| {
+                    if best_word_cost > HALF_MAX_WORD_COST {
+                        return false;
+                    }
+                    left_evals += 1;
+                    if left_evals & 63 == 0 && left_started.elapsed() >= side_budget {
+                        left_timed_out = true;
+                        return false;
+                    }
+                    let mut keys = [0u8; 16];
+                    let klen = unpack_keys(packed, &mut keys);
+                    if !(HALF_MIN_COLLAPSED..=HALF_MAX_COLLAPSED).contains(&klen) {
+                        return true;
+                    }
+                    let tpl_arc = shape_ctx.template_arc_len(&keys[..klen]);
+                    if tpl_arc > arc_hi * 1.65 {
+                        return true;
+                    }
+                    score_prefix_into_zones(
+                        &keys[..klen],
+                        packed,
+                        entry_start,
+                        entry_count,
+                        best_word_cost,
+                        tpl_arc,
+                        decoder,
+                        &cum_arc,
+                        &zone_bounds,
+                        split_lo,
+                        split_hi,
+                        &mut dp_buf,
+                        &mut next_dp_buf,
+                        &mut left_zones,
+                        &mut left_cutoffs,
+                    );
+                    true
+                },
+            );
+        }
+    }
+
+    // 2) 右半段 2 字高频半词发现
+    let mut right_zones: [Vec<HalfCandidate>; SPLIT_ZONES] =
+        std::array::from_fn(|_| Vec::with_capacity(TOP_PER_ZONE + 1));
+    let mut right_cutoffs = [f32::INFINITY; SPLIT_ZONES];
+    let right_started = Instant::now();
+    let mut right_evals = 0usize;
+    let mut right_timed_out = false;
+    for &ek in &end_digits[..end_use] {
+        if right_timed_out {
+            break;
+        }
+        for mid_k in 0..8usize {
+            if (lex_present_mask & (1u8 << mid_k)) == 0 || right_timed_out {
+                continue;
+            }
+            bin.for_each_nine_key_bucket_paths(
+                mid_k,
+                ek,
+                lex_present_mask,
+                HALF_MIN_COLLAPSED,
+                HALF_MAX_COLLAPSED,
+                HALF_PER_BUCKET_CAP,
+                |packed, entry_start, entry_count, best_word_cost| {
+                    if best_word_cost > HALF_MAX_WORD_COST {
+                        return false;
+                    }
+                    right_evals += 1;
+                    if right_evals & 63 == 0 && right_started.elapsed() >= side_budget {
+                        right_timed_out = true;
+                        return false;
+                    }
+                    let mut keys = [0u8; 16];
+                    let klen = unpack_keys(packed, &mut keys);
+                    if !(HALF_MIN_COLLAPSED..=HALF_MAX_COLLAPSED).contains(&klen) {
+                        return true;
+                    }
+                    let tpl_arc = shape_ctx.template_arc_len(&keys[..klen]);
+                    if tpl_arc > arc_hi * 1.65 {
+                        return true;
+                    }
+                    score_suffix_into_zones(
+                        &keys[..klen],
+                        packed,
+                        entry_start,
+                        entry_count,
+                        best_word_cost,
+                        tpl_arc,
+                        decoder,
+                        &cum_arc,
+                        total_arc,
+                        &zone_bounds,
+                        split_lo,
+                        split_hi,
+                        &mut dp_buf,
+                        &mut next_dp_buf,
+                        &mut right_zones,
+                        &mut right_cutoffs,
+                    );
+                    true
+                },
+            );
+        }
+    }
+
+    // 3) 同带与相邻带拼接衔接顺畅的 (L, R) 对，取估算最优 Top-24 交由整笔精确复评。
+    let mut joined: Vec<JoinedCandidate> = Vec::with_capacity(128);
+    let mut seen_pair_packed = std::collections::HashMap::with_capacity(128);
+    for z in 0..SPLIT_ZONES {
+        for &l in &left_zones[z] {
+            let mut l_keys = [0u8; 16];
+            let l_len = unpack_keys(l.packed, &mut l_keys);
+            let r_zone_lo = z.saturating_sub(1);
+            let r_zone_hi = (z + 1).min(SPLIT_ZONES - 1);
+            for rz in r_zone_lo..=r_zone_hi {
+                for &r in &right_zones[rz] {
+                    let same_boundary = l.last_key == r.first_key;
+                    let bridge_cost = if same_boundary {
+                        if r.boundary_sample < l.boundary_sample {
+                            continue;
+                        }
+                        let gap_arc = cum_arc[r.boundary_sample] - cum_arc[l.boundary_sample];
+                        if gap_arc > 1.8 {
+                            continue;
+                        }
+                        gap_arc * 0.35
+                    } else {
+                        if r.boundary_sample <= l.boundary_sample {
+                            continue;
+                        }
+                        let gap_arc = cum_arc[r.boundary_sample] - cum_arc[l.boundary_sample];
+                        if gap_arc > 3.6 {
+                            continue;
+                        }
+                        decoder.segment_cost(
+                            usize::from(l.last_key),
+                            usize::from(r.first_key),
+                            l.boundary_sample,
+                            r.boundary_sample,
+                        )
+                    };
+                    if !bridge_cost.is_finite() {
+                        continue;
+                    }
+                    let mut r_keys = [0u8; 16];
+                    let r_len = unpack_keys(r.packed, &mut r_keys);
+                    let skip_r0 = usize::from(same_boundary);
+                    let merged_len = l_len + r_len - skip_r0;
+                    if !(6..=16).contains(&merged_len) {
+                        continue;
+                    }
+                    // 相同左右路径可能在不同切分带相接。整笔复评只依赖合并键序，
+                    // 取最优衔接代价，避免首次遇到的较差切点决定路径能否进入复评。
+                    // 拼接收入左右半段既有弧长罚分，避免忽略弧长后过短半段挤占复评名额。
+                    let est_cost = joined_estimate_cost(&l, &r, bridge_cost);
+                    record_joined_candidate(
+                        &mut joined,
+                        &mut seen_pair_packed,
+                        (l.packed, r.packed),
+                        est_cost,
+                        || {
+                            let mut merged = [0u8; 16];
+                            merged[..l_len].copy_from_slice(&l_keys[..l_len]);
+                            merged[l_len..merged_len].copy_from_slice(&r_keys[skip_r0..r_len]);
+                            JoinedCandidate {
+                                left: l,
+                                right: r,
+                                merged,
+                                merged_len,
+                                est_cost,
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if joined.is_empty() {
+        return Vec::new();
+    }
+    joined.sort_by(|a, b| a.est_cost.total_cmp(&b.est_cost));
+    let joined_count = joined.len();
+    joined.truncate(MAX_JOINED_REVAL);
+
+    // 4) 对 Top-24 拼接路径执行整笔 `score_collapsed_path_dual` 严格同量纲复评，展开 2+2 高频读音对。
+    let mut results: Vec<(NineKeyCompositionalPair, f32)> = Vec::with_capacity(MAX_OUTPUT_PAIRS * 2);
+    let mut seen_full: HashSet<String> = HashSet::with_capacity(MAX_OUTPUT_PAIRS * 2);
+    let mut best_geom = f32::INFINITY;
+    for jc in joined {
+        let keys = &jc.merged[..jc.merged_len];
+        let cutoff = if best_geom.is_finite() {
+            best_geom + 4.5
+        } else {
+            f32::INFINITY
+        };
+        let Some(base_geom) = score_collapsed_path_dual(
+            keys,
+            decoder,
+            &shape_ctx,
+            &mut dp_buf,
+            &mut next_dp_buf,
+            false,
+            cutoff,
+        ) else {
+            continue;
+        };
+        let arc_pen = collapsed_arc_mismatch_penalty(keys, 4, decoder);
+        if base_geom + arc_pen < best_geom {
+            best_geom = base_geom + arc_pen;
+        }
+
+        // 分别提取左右路径中至多 `PER_HALF_ENTRIES_CAP` 条 2 音节读音。
+        let mut left_entries: Vec<(String, f32, bool)> = Vec::with_capacity(PER_HALF_ENTRIES_CAP);
+        bin.for_each_nine_key_path_entries(
+            jc.left.entry_start,
+            jc.left.entry_count,
+            16,
+            |entry| {
+                if entry.syl_count == 2 && left_entries.len() < PER_HALF_ENTRIES_CAP {
+                    left_entries.push((
+                        entry.pinyin_key.to_owned(),
+                        entry.word_cost,
+                        entry.starts_with_repeat,
+                    ));
+                }
+            },
+        );
+        if left_entries.is_empty() {
+            continue;
+        }
+        let mut right_entries: Vec<(String, f32, bool)> = Vec::with_capacity(PER_HALF_ENTRIES_CAP);
+        bin.for_each_nine_key_path_entries(
+            jc.right.entry_start,
+            jc.right.entry_count,
+            16,
+            |entry| {
+                if entry.syl_count == 2 && right_entries.len() < PER_HALF_ENTRIES_CAP {
+                    right_entries.push((
+                        entry.pinyin_key.to_owned(),
+                        entry.word_cost,
+                        entry.ends_with_repeat,
+                    ));
+                }
+            },
+        );
+        if right_entries.is_empty() {
+            continue;
+        }
+
+        for (lp, lw, l_start_rep) in &left_entries {
+            for (rp, rw, r_end_rep) in &right_entries {
+                let mut full_pinyin = String::with_capacity(lp.len() + 1 + rp.len());
+                full_pinyin.push_str(lp);
+                full_pinyin.push('\'');
+                full_pinyin.push_str(rp);
+                if !seen_full.insert(full_pinyin.clone()) {
+                    continue;
+                }
+                let mut digits = String::with_capacity(full_pinyin.len());
+                for &b in full_pinyin.as_bytes() {
+                    if b.is_ascii_lowercase() {
+                        digits.push(char::from(KEYPAD[usize::from(b - b'a')]));
+                    }
+                }
+                let letter_len = digits.len();
+                let mut cost = base_geom;
+                if decoder.has_start_repeat && *l_start_rep {
+                    cost -= START_REPEAT_LOOP_BONUS;
+                }
+                if decoder.has_end_repeat && *r_end_rep {
+                    cost -= END_REPEAT_LOOP_BONUS;
+                }
+                let hidden_repeats = letter_len.saturating_sub(jc.merged_len);
+                let free_repeats = 2usize
+                    + usize::from(decoder.has_start_repeat && *l_start_rep)
+                    + usize::from(decoder.has_end_repeat && *r_end_rep);
+                let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
+                    * LEX_EXCESS_REPEAT_COST)
+                    .min(0.12);
+                let geom_cost =
+                    cost + arc_pen + 4.0 * LEX_SYLLABLE_COST + excess_repeat_pen;
+                let rank_score = geom_cost + (*lw + *rw) * 0.25;
+                results.push((
+                    NineKeyCompositionalPair {
+                        left_pinyin: lp.clone(),
+                        right_pinyin: rp.clone(),
+                        full_pinyin,
+                        digits,
+                        geom_cost,
+                    },
+                    rank_score,
+                ));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.0.geom_cost.total_cmp(&b.0.geom_cost))
+            .then_with(|| a.0.full_pinyin.cmp(&b.0.full_pinyin))
+    });
+    // 离线构建时显式开启。只输出阶段计数，避免记录触摸、读音或候选文本。
+    if option_env!("MSIME_NK_COMP_STATS").is_some() {
+        eprintln!(
+            "[NK_COMP] left_timeout={left_timed_out} right_timeout={right_timed_out} joined={joined_count} rechecked={} expanded={} kept={}",
+            joined_count.min(MAX_JOINED_REVAL),
+            results.len(),
+            results.len().min(MAX_OUTPUT_PAIRS),
+        );
+    }
+    results.truncate(MAX_OUTPUT_PAIRS);
+    results.into_iter().map(|(p, _)| p).collect()
+}
+
+/// 2+2 合成权重校准区间：与真实 4 字词典词频同量纲，上限同时是拼接罚分减免的可信度门槛。
+pub(super) const SYNTH_COMP_WEIGHT_MIN: i64 = 1000;
+pub(super) const SYNTH_COMP_WEIGHT_MAX: i64 = 5000;
+
+/// 计算词库外 2+2 组合的拼接罚分。
+/// 仅当合成权重达到上限、几何领先为有限值且超过 `lead_margin` 时，按超出门槛的部分线性减免，
+/// 最多减免 `max_penalty`，不产生负罚分；其余情况保留原始罚分。
+#[inline]
+pub(super) fn non_whole_comp_stitch_penalty(
+    synth_w: i64,
+    geom_cost: f32,
+    best_whole_geom: f32,
+    lead_margin: f32,
+    max_penalty: f32,
+) -> f32 {
+    if synth_w < SYNTH_COMP_WEIGHT_MAX
+        || !geom_cost.is_finite()
+        || !best_whole_geom.is_finite()
+    {
+        return max_penalty;
+    }
+    let lead_excess = (best_whole_geom - geom_cost - lead_margin).max(0.0);
+    let relief = lead_excess.min(max_penalty.max(0.0));
+    (max_penalty - relief).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stitch_penalty_relief_clamps_at_margin_nonfinite_and_low_weight() {
+        let margin = 0.50;
+        let max_penalty = 0.85;
+        // 恰好领先门槛：无减免。
+        assert!((non_whole_comp_stitch_penalty(5000, 3.5, 4.0, margin, max_penalty) - 0.85).abs() < 1e-6);
+        // 非有限几何或无可比整词：无减免。
+        assert_eq!(non_whole_comp_stitch_penalty(5000, f32::NAN, 4.0, margin, max_penalty), 0.85);
+        assert_eq!(non_whole_comp_stitch_penalty(5000, 3.0, f32::INFINITY, margin, max_penalty), 0.85);
+        // 未达权重上限：无减免。
+        assert_eq!(non_whole_comp_stitch_penalty(4999, 3.0, 4.0, margin, max_penalty), 0.85);
+        // 超过门槛的部分线性减免。
+        let p = non_whole_comp_stitch_penalty(5000, 3.25, 4.0, margin, max_penalty);
+        assert!((p - 0.60).abs() < 1e-6);
+        // 截断为 0，不产生负罚分。
+        assert_eq!(non_whole_comp_stitch_penalty(5000, 2.0, 4.0, margin, max_penalty), 0.0);
+    }
+
+    #[test]
+    fn stitch_penalty_relief_is_monotonic_with_geom_lead() {
+        let lead = |geom: f32| non_whole_comp_stitch_penalty(5000, geom, 5.0, 0.50, 0.85);
+        assert!((lead(4.6) - 0.85).abs() < 1e-6);
+        assert!((lead(4.4) - 0.75).abs() < 1e-6);
+        assert!((lead(4.0) - 0.35).abs() < 1e-6);
+        assert!(lead(3.5) <= lead(4.0));
+        assert_eq!(lead(3.5), 0.0);
+    }
+
+    #[test]
+    fn sub_arc_penalty_is_zero_on_exact_match_and_symmetric_in_log_ratio() {
+        assert!((sub_arc_penalty(8.0, 8.0)).abs() < 1e-6);
+        let p_double = sub_arc_penalty(16.0, 8.0);
+        let p_half = sub_arc_penalty(4.0, 8.0);
+        assert!(p_double > 1.0);
+        assert!((p_double - p_half).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unpack_keys_round_trips_packed_nine_key_path() {
+        let keys = [2u8, 6, 2, 1, 7, 4, 6, 7, 2, 0, 4, 2];
+        let mut packed = (keys.len() as u64) << 48;
+        for (i, &k) in keys.iter().enumerate() {
+            packed |= u64::from(k) << (i * 3);
+        }
+        let mut out = [0u8; 16];
+        let len = unpack_keys(packed, &mut out);
+        assert_eq!(len, keys.len());
+        assert_eq!(&out[..len], &keys);
+    }
+
+    #[test]
+    fn insert_half_into_zone_dedupes_and_maintains_top_k_cutoff() {
+        let mk = |packed: u64, rank_cost: f32| HalfCandidate {
+            packed,
+            entry_start: 0,
+            entry_count: 1,
+            first_key: 0,
+            last_key: 1,
+            boundary_sample: 10,
+            dp_cost: rank_cost,
+            rank_cost,
+            word_cost: 0.5,
+        };
+        let mut zone = Vec::new();
+        let mut cutoff = f32::INFINITY;
+        for i in 0..(TOP_PER_ZONE as u64 + 4) {
+            insert_half_into_zone(&mut zone, &mut cutoff, mk(100 + i, 5.0 - i as f32 * 0.25));
+        }
+        assert_eq!(zone.len(), TOP_PER_ZONE);
+        let actual_max = zone
+            .iter()
+            .map(|c| c.rank_cost)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((cutoff - actual_max).abs() < 1e-6);
+
+        // 相同 packed 若 rank_cost 更优应原地更新且不增加元素个数。
+        let best_packed = zone[0].packed;
+        insert_half_into_zone(&mut zone, &mut cutoff, mk(best_packed, 0.1));
+        assert_eq!(zone.len(), TOP_PER_ZONE);
+        assert!(
+            zone.iter()
+                .find(|c| c.packed == best_packed)
+                .is_some_and(|c| (c.rank_cost - 0.1).abs() < 1e-6)
+        );
+    }
+
+    fn synth_joined_candidate(est_cost: f32, tag: u8) -> JoinedCandidate {
+        let half = HalfCandidate {
+            packed: u64::from(tag),
+            entry_start: 0,
+            entry_count: 1,
+            first_key: 1,
+            last_key: 2,
+            boundary_sample: 10,
+            dp_cost: 0.0,
+            rank_cost: 0.0,
+            word_cost: 0.0,
+        };
+        JoinedCandidate {
+            left: half,
+            right: half,
+            merged: [tag; 16],
+            merged_len: usize::from(tag),
+            est_cost,
+        }
+    }
+
+    #[test]
+    fn record_joined_candidate_keeps_better_cost_when_same_pair_seen_later() {
+        let mut joined = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        let pair = (11u64, 22u64);
+        assert!(record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair,
+            5.0,
+            || synth_joined_candidate(5.0, 3),
+        ));
+        assert_eq!(joined.len(), 1);
+        assert!(!record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair,
+            2.0,
+            || synth_joined_candidate(2.0, 9),
+        ));
+        assert_eq!(joined.len(), 1);
+        assert_eq!(seen.len(), 1);
+        assert!((joined[0].est_cost - 2.0).abs() < 1e-6);
+        assert_eq!(joined[0].merged_len, 3);
+        assert_eq!(joined[0].merged[0], 3);
+    }
+
+    #[test]
+    fn record_joined_candidate_ignores_worse_cost_when_same_pair_seen_later() {
+        let mut joined = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        let pair = (11u64, 22u64);
+        assert!(record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair,
+            2.0,
+            || synth_joined_candidate(2.0, 3),
+        ));
+        assert!(!record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair,
+            5.0,
+            || synth_joined_candidate(5.0, 9),
+        ));
+        assert_eq!(joined.len(), 1);
+        assert_eq!(seen.len(), 1);
+        assert!((joined[0].est_cost - 2.0).abs() < 1e-6);
+        assert_eq!(joined[0].merged_len, 3);
+        assert_eq!(joined[0].merged[0], 3);
+    }
+
+    #[test]
+    fn record_joined_candidate_keeps_different_pairs_independent() {
+        let mut joined = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        let pair_a = (11u64, 22u64);
+        let pair_b = (11u64, 23u64);
+        let pair_c = (12u64, 22u64);
+        assert!(record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair_a,
+            4.0,
+            || synth_joined_candidate(4.0, 1),
+        ));
+        assert!(record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair_b,
+            6.0,
+            || synth_joined_candidate(6.0, 2),
+        ));
+        assert!(record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair_c,
+            7.0,
+            || synth_joined_candidate(7.0, 3),
+        ));
+        assert_eq!(joined.len(), 3);
+        assert_eq!(seen.len(), 3);
+        assert!(!record_joined_candidate(
+            &mut joined,
+            &mut seen,
+            pair_b,
+            1.0,
+            || synth_joined_candidate(1.0, 9),
+        ));
+        assert_eq!(joined.len(), 3);
+        assert_eq!(seen.len(), 3);
+        assert!((joined[0].est_cost - 4.0).abs() < 1e-6);
+        assert!((joined[1].est_cost - 1.0).abs() < 1e-6);
+        assert!((joined[2].est_cost - 7.0).abs() < 1e-6);
+        assert_eq!(joined[1].merged[0], 2);
+    }
+
+    #[test]
+    fn joined_estimate_cost_adds_nonnegative_half_arc_penalties_without_word_double_count() {
+        let half = |dp_cost: f32, rank_cost: f32, word_cost: f32| HalfCandidate {
+            packed: 1,
+            entry_start: 0,
+            entry_count: 1,
+            first_key: 1,
+            last_key: 2,
+            boundary_sample: 10,
+            dp_cost,
+            rank_cost,
+            word_cost,
+        };
+        // 弧长罚分 0.6，词频项 0.20*1.0 已包含在 rank_cost 内，不应再被取进罚分。
+        let left = half(1.0, 1.0 + 0.6 + 0.20, 1.0);
+        assert!((half_arc_penalty(&left) - 0.6).abs() < 1e-6);
+        // 缺失弧长罚分时钳制为 0，不产生负代价。
+        let right = half(2.0, 2.0 + 0.20, 1.0);
+        assert!(half_arc_penalty(&right).abs() < 1e-6);
+        // 1.0 + 0.6 + 3.0 + 2.0 + 0 + 0.25*(1.0+1.0) = 7.1
+        let est = joined_estimate_cost(&left, &right, 3.0);
+        assert!((est - 7.1).abs() < 1e-5);
+    }
+}

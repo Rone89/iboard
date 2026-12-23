@@ -6,6 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::glide_adapt::{ActiveNineKeyGlideStroke, NineKeyGlideCalibrator};
+use super::glide_compositional::{
+    non_whole_comp_stitch_penalty, score_nine_key_compositional, NineKeyCompositionalPair,
+    SYNTH_COMP_WEIGHT_MAX, SYNTH_COMP_WEIGHT_MIN,
+};
 use super::glide_english::{
     english_should_lead_mixed, select_secondary_mixed_english, EnglishGlideMode,
     NineKeyEnglishCache, NineKeyEnglishHit,
@@ -15,6 +19,23 @@ pub(crate) static NK_DIAGNOSE_ENABLED: std::sync::atomic::AtomicBool =
 
 pub fn set_nine_key_glide_diagnose_enabled(enabled: bool) {
     NK_DIAGNOSE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 空前文因 2+2 组合触发 ONNX 重排后，保持非组合整词彼此之间的原始相对顺序不变，
+/// 同时保留所有 2+2 组合词经 ONNX 评定的精确排位。
+fn preserve_non_compositional_order(
+    ranked: &mut [JointNineKeyCandidate],
+    comp_words: &HashSet<String>,
+    pre_non_comp: Vec<JointNineKeyCandidate>,
+) {
+    let mut non_comp_iter = pre_non_comp.into_iter();
+    for slot in ranked.iter_mut() {
+        if !comp_words.contains(&slot.word) {
+            if let Some(orig) = non_comp_iter.next() {
+                *slot = orig;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -112,6 +133,10 @@ impl DecodeConfig {
 }
 
 const DWELL_MS: u32 = 115;
+/// 原始轨迹停顿判定半径（各向同性键格单位）：九键单键 `80×49pt` 等效边长 `62.6pt`，`0.20` 对应 ~`12.5pt`
+///（与 26 键 ~`11.5pt` 物理停留半径一致），防止 24% 切角短边匀速滑过误触发 `s.dwell` 带来 `+1.60` 跳过停顿罚分；
+/// 下方 `DWELL_RADIUS = 0.35` 仅保留用于将已判定的停顿中心投影到最近内点采样。
+const DWELL_DETECT_RADIUS: f32 = 0.20;
 const DWELL_RADIUS: f32 = 0.35;
 pub(super) const SLOW_WINDOW_MS: u32 = 55;
 const SLOW_SPEED_RATIO: f32 = 0.30;
@@ -397,7 +422,7 @@ fn collapse_stationary_jitter(points: &[GlidePoint], iso_x: f32, iso_y: f32) -> 
     cleaned
 }
 
-/// 在未折叠的原始轨迹上找出停留中心（在物理各向同性半径 `DWELL_RADIUS` 内停满 `DWELL_MS`），避免抖动折叠后时间跨段涂抹。
+/// 在未折叠的原始轨迹上找出停留中心（在物理各向同性半径 `DWELL_DETECT_RADIUS` 内停满 `DWELL_MS`），避免抖动折叠后时间跨段涂抹。
 fn dwell_locations(points: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<(f32, f32)> {
     let mut dwells = Vec::new();
     let mut start = 0;
@@ -408,7 +433,7 @@ fn dwell_locations(points: &[GlidePoint], iso_x: f32, iso_y: f32) -> Vec<(f32, f
         };
         let mut end = start;
         while end + 1 < points.len()
-            && point_iso_distance(points[start], points[end + 1], iso_x, iso_y) <= DWELL_RADIUS
+            && point_iso_distance(points[start], points[end + 1], iso_x, iso_y) <= DWELL_DETECT_RADIUS
         {
             end += 1;
         }
@@ -1092,14 +1117,20 @@ impl NineKeyDecoder {
             } else {
                 0.0
             };
-        let boundary_mid_ev =
-            if prev_key == Some(first_key) && start_at > 1 && start_at + 2 < self.count {
-                self.key_mid_repeat_evidence[first_key]
-            } else {
-                0.0
-            };
+        // 边界同键驻留奖励仅对多键续接音节且边界点确有停顿/深减速时生效；同时与音节内中段驻留奖励严格互斥（取 `.max()`），
+        // 确保单音节总中段重键加成不超过 `MID_REPEAT_DWELL_BONUS (0.28) < SYLLABLE_COST (0.32)`，彻底根除负成本连字重复环。
+        let boundary_mid_ev = if prev_key == Some(first_key)
+            && start_at > 1
+            && start_at + 2 < self.count
+            && syl.keys.len() > 1
+            && (self.samples[start_at].dwell || self.samples[start_at].slow)
+        {
+            self.key_mid_repeat_evidence[first_key]
+        } else {
+            0.0
+        };
         let boundary_repeat_bonus = boundary_mid_ev * MID_REPEAT_DWELL_BONUS;
-        let intra_mid_repeat_ev = if syl.has_repeat {
+        let intra_mid_repeat_ev = if syl.has_repeat && !(prev_key == Some(first_key) && syl.keys.len() == 1) {
             let mut best = 0.0f32;
             for k in 0..8 {
                 if (syl.repeat_key_mask & (1u8 << k)) != 0
@@ -1120,8 +1151,7 @@ impl NineKeyDecoder {
                 0.0
             };
             let bonus_slack = start_repeat_bonus
-                + boundary_repeat_bonus
-                + end_repeat_slack.max(intra_mid_repeat_bonus);
+                + end_repeat_slack.max(boundary_repeat_bonus.max(intra_mid_repeat_bonus));
             let c = max_delta + bonus_slack - SYLLABLE_COST;
             if c <= 0.0 {
                 return (kept, 0);
@@ -1273,7 +1303,7 @@ impl NineKeyDecoder {
             && !(prev_key.is_none() && syl.keys.len() == 1 && self.has_start_repeat);
         // 音节频率先验 `syl.prior_penalty` 仅用于 `prune_beam` 剪枝排序，不写入纯几何代价 `delta`，
         // 彻底消除与词典整词权重双重计权（防止高频 `de(33)` 让「道德感」「得给」在几何阶段反超「饭店」「弟弟」）。
-        let extra = SYLLABLE_COST + repeat_penalty - start_repeat_bonus - boundary_repeat_bonus;
+        let extra = SYLLABLE_COST + repeat_penalty - start_repeat_bonus;
 
         let last_sample = self.count - 1;
         scratch.results.clear();
@@ -1286,13 +1316,13 @@ impl NineKeyDecoder {
                 } else {
                     0.0
                 };
-                // 尾键主动回环奖励与中段驻留重键奖励严格互斥，防止双重加分。
-                let eff_intra_bonus = if end_bonus > 0.0 {
+                // 尾键主动回环奖励与中段驻留重键奖励严格互斥，边界与音节内中段驻留奖励亦取 `.max()` 互斥，杜绝负成本重复环。
+                let eff_mid_bonus = if end_bonus > 0.0 {
                     0.0
                 } else {
-                    intra_mid_repeat_bonus
+                    boundary_repeat_bonus.max(intra_mid_repeat_bonus)
                 };
-                let final_cost = c + extra - end_bonus - eff_intra_bonus;
+                let final_cost = c + extra - end_bonus - eff_mid_bonus;
                 if final_cost < max_delta {
                     scratch.results.push((t, final_cost));
                 }
@@ -1420,6 +1450,7 @@ fn extract_nine_key_centers(keyboard: &GlideKeyboard) -> Option<[(f32, f32); 8]>
 struct DecodedNineKeyStroke {
     hypotheses: Vec<NineKeyHypothesis>,
     lexicon_hits: Vec<NineKeyLexiconHit>,
+    compositional_pairs: Vec<NineKeyCompositionalPair>,
     english_hits: Vec<NineKeyEnglishHit>,
     raw_centers: [(f32, f32); 8],
     sample_points: Vec<(f32, f32)>,
@@ -1535,6 +1566,22 @@ fn decode_nine_key_hypotheses(
     let mut lexicon_hits = if let Some(b) = bin {
         let lex_limit = if config.is_preview { 24 } else { 48 };
         score_nine_key_binary_lexicon(b, &decoder, centers, iso_x, iso_y, lex_limit, config.is_preview)
+    } else {
+        Vec::new()
+    };
+    // 超长四字轨迹（`!is_preview && arc_length >= 13.5`）在尚未命中高置信 3–4 字整词时，
+    // 启动 2+2 双段组合直评；早退阈值随物理弧长自适应标定（真机 18–26 键轨迹允许按弧长比例放宽），
+    // 让高置信真实整词 0.0 ms 跳过以保真机 <50ms 时延并杜绝反杀整词。
+    let best_whole_34_lex_geom = lexicon_hits
+        .iter()
+        .filter(|h| h.syl_count >= 3)
+        .map(|h| h.geom_cost)
+        .fold(f32::INFINITY, f32::min);
+    let whole_skip_limit = (decoder.arc_length * 0.25).max(3.6);
+    let compositional_pairs = if best_whole_34_lex_geom <= whole_skip_limit {
+        Vec::new()
+    } else if let Some(b) = bin {
+        score_nine_key_compositional(b, &decoder, centers, iso_x, iso_y, config.is_preview)
     } else {
         Vec::new()
     };
@@ -1870,6 +1917,7 @@ fn decode_nine_key_hypotheses(
     Some(DecodedNineKeyStroke {
         hypotheses,
         lexicon_hits,
+        compositional_pairs,
         english_hits,
         raw_centers,
         sample_points,
@@ -2097,6 +2145,10 @@ struct ActiveNineKeyContext {
 
 struct ScoredGlideBatch {
     scored: Vec<ScoredNineKeyHypothesis>,
+    /// 主通道整词直评（`score_collapsed_path_dual` 同量纲）命中的 3–4 音节读音键，用于区分同量纲整词与 Beam 跨量纲整词。
+    lexicon_34_keys: HashSet<String>,
+    /// 超长四字轨迹双段组合发现的 2+2 读音对，供 `build_joint_candidates_for_batch` 零额外 SQL 合成 4 字候选。
+    compositional_pairs: Vec<NineKeyCompositionalPair>,
     /// 开启模糊音时由几何前排读音展开出的 `(fuzzy_reading, source_digits, adjusted_geom_cost)`。
     fuzzy_readings: Vec<(String, String, f32)>,
     /// 中英混滑开启时同轨迹匹配到的高频英文候选（纯几何 + 词频升序）。
@@ -2319,12 +2371,20 @@ impl NineKeySession {
         )?;
         let hypotheses = decoded.hypotheses;
         let lexicon_hits = decoded.lexicon_hits;
+        let lexicon_34_keys: HashSet<String> = lexicon_hits
+            .iter()
+            .filter(|h| h.syl_count >= 3)
+            .map(|h| h.pinyin_key.clone())
+            .collect();
+        let compositional_pairs = decoded.compositional_pairs;
         let english_hits = decoded.english_hits;
         let raw_centers = decoded.raw_centers;
         let sample_points = decoded.sample_points;
-        if hypotheses.is_empty() && lexicon_hits.is_empty() {
+        if hypotheses.is_empty() && lexicon_hits.is_empty() && compositional_pairs.is_empty() {
             return Some(ScoredGlideBatch {
                 scored: Vec::new(),
+                lexicon_34_keys: HashSet::new(),
+                compositional_pairs: Vec::new(),
                 fuzzy_readings: Vec::new(),
                 english_hits,
                 weights: HashMap::new(),
@@ -2622,6 +2682,8 @@ impl NineKeySession {
 
         Some(ScoredGlideBatch {
             scored,
+            lexicon_34_keys,
+            compositional_pairs,
             fuzzy_readings,
             english_hits,
             weights,
@@ -2703,7 +2765,7 @@ impl NineKeySession {
                 query_keys.push(fuzzy_key.clone());
             }
         }
-        if query_keys.is_empty() {
+        if query_keys.is_empty() && batch.compositional_pairs.is_empty() {
             return Vec::new();
         }
         let options = self.dictionary_options();
@@ -2713,7 +2775,35 @@ impl NineKeySession {
             .dictionary
             .get_or_insert_with(|| open_dictionary(paths, options));
         dictionary.set_rescoring_context(rescoring_context);
-        let exact_map = dictionary.exact_rows_for_keys(&query_keys, 5);
+        // 将几何护栏内的 2+2 双段组合左右读音并入同一次 `exact_rows_for_keys` 批量查词（零额外 SQL 往返）。
+        let best_geom_for_comp = query_keys
+            .iter()
+            .filter_map(|k| key_meta.get(k).map(|m| m.1))
+            .fold(f32::INFINITY, f32::min);
+        let active_comp_pairs: Vec<&NineKeyCompositionalPair> = batch
+            .compositional_pairs
+            .iter()
+            .filter(|p| !best_geom_for_comp.is_finite() || p.geom_cost <= best_geom_for_comp + 2.8)
+            .collect();
+        let mut batch_lookup_keys = query_keys.clone();
+        if !active_comp_pairs.is_empty() {
+            let mut seen_lookup: HashSet<&str> =
+                batch_lookup_keys.iter().map(String::as_str).collect();
+            let mut extra_keys: Vec<String> = Vec::with_capacity(active_comp_pairs.len() * 3);
+            for pair in &active_comp_pairs {
+                if seen_lookup.insert(pair.left_pinyin.as_str()) {
+                    extra_keys.push(pair.left_pinyin.clone());
+                }
+                if seen_lookup.insert(pair.right_pinyin.as_str()) {
+                    extra_keys.push(pair.right_pinyin.clone());
+                }
+                if seen_lookup.insert(pair.full_pinyin.as_str()) {
+                    extra_keys.push(pair.full_pinyin.clone());
+                }
+            }
+            batch_lookup_keys.extend(extra_keys);
+        }
+        let exact_map = dictionary.exact_rows_for_keys(&batch_lookup_keys, 5);
 
         let mut owned_rows: Vec<(String, String, String, i64, f32, bool)> = Vec::new();
         for key in &query_keys {
@@ -2733,6 +2823,157 @@ impl NineKeySession {
                 }
             }
         }
+        // 由 2+2 双段组合合成 4 字高频候选（如 `微信+消息 -> 微信消息`、`谷歌+邮箱 -> 谷歌邮箱`、`腾讯+会议 -> 腾讯会议`）：
+        // - 若合成词本身在主通道已有（`owned_rows`），严格保留其真实 SQLite 4 字语料词频与非组合身份；
+        // - 若合成词在词典整词表中但未被主通道召回（如深桶 `谷歌邮箱`/`中华人民`），仅在不明显劣于已有整词时以零拼接罚分救回；
+        // - 若为词库外自由 2+2（OOV）拼接，执行全量程相对几何护栏：
+        //   只要主通道已存在任何真实 3–4 字词典整词（`best_whole_34_geom.is_finite()`，不设合成绝对上限，覆盖真机高噪声轨迹），
+        //   自由 OOV 2+2 必须在全轨迹几何上严格领先至少 `0.50` 分才可入池，彻底杜绝同码/弱码伪组合反杀「张婧仪」「谷歌邮箱」「快递单号」「高德导航」；
+        //   否则（主通道仅 Beam 碎片或单字，无 3–4 字整词命中）施加 `+0.85` 温和拼接代价放行交由 ONNX 终审。
+        const NON_WHOLE_COMP_LEAD_MARGIN: f32 = 0.50;
+        const NON_WHOLE_COMP_STITCH_PENALTY: f32 = 0.85;
+        const DICT_WHOLE_COMP_MAX_LAG: f32 = 0.35;
+        let mut best_whole_34_lex_geom = owned_rows
+            .iter()
+            .filter(|r| !r.5 && r.0.chars().count() >= 3 && batch.lexicon_34_keys.contains(&r.1))
+            .map(|r| r.4)
+            .fold(f32::INFINITY, f32::min);
+        let has_beam_whole_34 = owned_rows
+            .iter()
+            .any(|r| !r.5 && r.0.chars().count() >= 3 && !batch.lexicon_34_keys.contains(&r.1));
+        let mut comp_words: HashSet<String> = HashSet::new();
+        if !active_comp_pairs.is_empty() {
+            // value: `(full_pinyin, digits, synth_weight, geom_cost, dict_whole_weight)`
+            let mut comp_best: HashMap<String, (String, String, i64, f32, Option<i64>)> =
+                HashMap::with_capacity(active_comp_pairs.len() * 4);
+            for pair in &active_comp_pairs {
+                let (Some(l_rows), Some(r_rows)) = (
+                    exact_map.get(&pair.left_pinyin),
+                    exact_map.get(&pair.right_pinyin),
+                ) else {
+                    continue;
+                };
+                let full_dict_rows = exact_map.get(&pair.full_pinyin);
+                for l_row in l_rows
+                    .iter()
+                    .filter(|r| r.weight >= 1000 && r.value.chars().count() == 2)
+                    .take(2)
+                {
+                    for r_row in r_rows
+                        .iter()
+                        .filter(|r| r.weight >= 1000 && r.value.chars().count() == 2)
+                        .take(2)
+                    {
+                        let mut word = String::with_capacity(l_row.value.len() + r_row.value.len());
+                        word.push_str(&l_row.value);
+                        word.push_str(&r_row.value);
+                        let dict_whole_w = full_dict_rows.and_then(|rows| {
+                            rows.iter()
+                                .filter(|r| r.value == word)
+                                .map(|r| r.weight)
+                                .max()
+                        });
+                        // 2 字半词词频在 10^5–10^6 量级，而 4 字整词常规在 10^3–10^4 量级；
+                        // 将新增 2+2 组合词的合成权重校准至 [1000, 5000] 真实 4 字词量纲。
+                        let synth_w = (((l_row.weight as f64) * (r_row.weight as f64)).sqrt() * 0.025)
+                            .round()
+                            .clamp(
+                                SYNTH_COMP_WEIGHT_MIN as f64,
+                                SYNTH_COMP_WEIGHT_MAX as f64,
+                            ) as i64;
+                        match comp_best.get_mut(&word) {
+                            Some(entry) => {
+                                if pair.geom_cost < entry.3 {
+                                    entry.0 = pair.full_pinyin.clone();
+                                    entry.1 = pair.digits.clone();
+                                    entry.3 = pair.geom_cost;
+                                }
+                                if synth_w > entry.2 {
+                                    entry.2 = synth_w;
+                                }
+                                if let Some(w) = dict_whole_w {
+                                    entry.4 = Some(entry.4.map_or(w, |cur| cur.max(w)));
+                                }
+                            }
+                            None => {
+                                comp_best.insert(
+                                    word,
+                                    (
+                                        pair.full_pinyin.clone(),
+                                        pair.digits.clone(),
+                                        synth_w,
+                                        pair.geom_cost,
+                                        dict_whole_w,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // 先将主通道已有整词（可能来自高基准的 Beam）同步到 `score_collapsed_path_dual` 同量纲几何，
+            // 保持其真实 SQLite 词频与非组合身份不变，确保同码 OOV 2+2（如「快递蛋糕」「贵的邮箱」）无法靠量纲差反杀。
+            for (word, (_, _, _, geom_cost, _)) in &comp_best {
+                if let Some(existing) = owned_rows.iter_mut().find(|r| r.0 == *word) {
+                    if *geom_cost < existing.4 {
+                        existing.4 = *geom_cost;
+                    }
+                    if !existing.5 && existing.0.chars().count() >= 3 {
+                        best_whole_34_lex_geom = best_whole_34_lex_geom.min(*geom_cost);
+                    }
+                }
+            }
+            // 用于拼接罚分减免的比较基准：纳入组合找回的词典整词几何，防止 OOV 借减免反超这些真实整词。
+            let stitch_relief_baseline = if best_whole_34_lex_geom.is_finite() {
+                comp_best
+                    .values()
+                    .filter_map(|(_, _, _, cost, weight)| weight.map(|_| *cost))
+                    .fold(best_whole_34_lex_geom, f32::min)
+            } else {
+                best_whole_34_lex_geom
+            };
+            for (word, (full_py, digits, synth_w, geom_cost, dict_whole_w)) in comp_best {
+                if owned_rows.iter().any(|r| r.0 == word) {
+                    continue;
+                } else if let Some(real_w) = dict_whole_w {
+                    if best_whole_34_lex_geom.is_finite()
+                        && geom_cost > best_whole_34_lex_geom + DICT_WHOLE_COMP_MAX_LAG
+                    {
+                        continue;
+                    }
+                    let effective_w = real_w.max(synth_w);
+                    comp_words.insert(word.clone());
+                    owned_rows.push((word, full_py, digits, effective_w, geom_cost, false));
+                } else {
+                    if best_whole_34_lex_geom.is_finite() {
+                        if geom_cost > best_whole_34_lex_geom - NON_WHOLE_COMP_LEAD_MARGIN {
+                            continue;
+                        }
+                    } else if has_beam_whole_34 {
+                        // 主通道 Beam 已从 SQLite 命中真实 3–4 字词典整词（如「快递单号」「张婧仪」），
+                        // 跨量纲 OOV 2+2 禁止反杀该真实整词。
+                        continue;
+                    }
+                    comp_words.insert(word.clone());
+                    let stitch_penalty = non_whole_comp_stitch_penalty(
+                        synth_w,
+                        geom_cost,
+                        stitch_relief_baseline,
+                        NON_WHOLE_COMP_LEAD_MARGIN,
+                        NON_WHOLE_COMP_STITCH_PENALTY,
+                    );
+                    owned_rows.push((
+                        word,
+                        full_py,
+                        digits,
+                        synth_w,
+                        geom_cost + stitch_penalty,
+                        false,
+                    ));
+                }
+            }
+        }
+        let has_compositional_4char = !comp_words.is_empty();
         if owned_rows.is_empty() {
             return Vec::new();
         }
@@ -2891,6 +3132,53 @@ impl NineKeySession {
                             }
                         }
                     }
+                }
+            } else if has_compositional_4char
+                && ranked.iter().take(12).any(|c| comp_words.contains(&c.word))
+            {
+                // 超长单笔触发 2+2 双段组合且无前文时，复用多笔整句流畅度 ONNX 终审（含 BOS 去偏），
+                // 精准区分自然 4 字组合词（如「微信消息」「谷歌邮箱」「腾讯会议」）与同路径偶合 2+2 组合；
+                // 同时保持原有非组合整词彼此之间的相对顺序不变，杜绝空前文通用先验翻转既有整词（如「软件大小」）。
+                let pre_non_comp: Vec<JointNineKeyCandidate> = ranked
+                    .iter()
+                    .filter(|c| !comp_words.contains(&c.word))
+                    .cloned()
+                    .collect();
+                let mut ran_onnx = false;
+                if let Some(scorer) = self.sentence_scorer.0.as_deref() {
+                    let mut backend = GlideLmBackend::Scorer(scorer);
+                    rerank_joint_candidates_with_neural_lm(
+                        &mut ranked,
+                        "",
+                        true,
+                        &mut backend,
+                        &mut self.glide_lm_uncond_cache,
+                    );
+                    ran_onnx = true;
+                } else {
+                    let paths = &self.paths;
+                    let keyboard = self.keyboard.get_or_insert_with(|| {
+                        super::shared_sentence_model(
+                            &paths.resource(crate::assets::NEURAL_MODEL_KEYBOARD),
+                        )
+                        .map(|model| {
+                            super::NeuralReranker::new(CandidateSource::NeuralKeyboard, model)
+                        })
+                    });
+                    if let Some(reranker) = keyboard.as_mut() {
+                        let mut backend = GlideLmBackend::Reranker(reranker);
+                        rerank_joint_candidates_with_neural_lm(
+                            &mut ranked,
+                            "",
+                            true,
+                            &mut backend,
+                            &mut self.glide_lm_uncond_cache,
+                        );
+                        ran_onnx = true;
+                    }
+                }
+                if ran_onnx {
+                    preserve_non_compositional_order(&mut ranked, &comp_words, pre_non_comp);
                 }
             }
         }
@@ -6724,5 +7012,138 @@ pub(super) mod tests {
                 .map(|c| &c.word)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn cut_corner_short_segment_does_not_trigger_false_dwell_and_repeat_bonus_never_turns_negative() {
+        // 1) 模拟 80×49pt 九键上「鸡蛋 (54326)」24% 圆角切弯的匀速轨迹（每段 8 步 × 14ms = 112ms）：
+        //    收紧 `DWELL_DETECT_RADIUS = 0.20`（~12.5pt）后，连续切角短边不得误触 `s.dwell`，避免误打 `+1.60` 跳过停顿罚分。
+        let kb = nine_key_keyboard();
+        let raw_knots: Vec<(f32, f32)> = [b'5', b'4', b'3', b'2', b'6']
+            .iter()
+            .map(|&d| kb.centers[DIGIT_REP_INDICES[usize::from(d - b'2')]])
+            .collect();
+        let mut cut_knots = raw_knots.clone();
+        for i in 1..(raw_knots.len() - 1) {
+            let prev = raw_knots[i - 1];
+            let next = raw_knots[i + 1];
+            let mx = (prev.0 + next.0) * 0.5;
+            let my = (prev.1 + next.1) * 0.5;
+            cut_knots[i] = (
+                raw_knots[i].0 * 0.76 + mx * 0.24,
+                raw_knots[i].1 * 0.76 + my * 0.24,
+            );
+        }
+        let mut pts = Vec::new();
+        let mut t_ms = 0u32;
+        for (seg_idx, pair) in cut_knots.windows(2).enumerate() {
+            for step in 0..=8usize {
+                if seg_idx > 0 && step == 0 {
+                    continue;
+                }
+                let f = step as f32 / 8.0;
+                pts.push(GlidePoint {
+                    x: pair[0].0 + (pair[1].0 - pair[0].0) * f,
+                    y: pair[0].1 + (pair[1].1 - pair[0].1) * f,
+                    time_ms: Some(t_ms),
+                });
+                t_ms += 14;
+            }
+        }
+        let prep = build_nine_key_decoder(&kb, &pts, false, None).unwrap();
+        assert!(
+            prep.decoder.samples.iter().all(|s| !s.dwell),
+            "匀速 24% 切角轨迹不应误触物理停顿 s.dwell"
+        );
+
+        // 2) 在中段键 3 上人工制造真实 150ms 停顿后，单音节 `match_syllable` 增量代价必须严格 > 0，绝不出现负成本重复环。
+        let p4 = kb.centers[DIGIT_REP_INDICES[usize::from(b'4' - b'2')]];
+        let p3 = kb.centers[DIGIT_REP_INDICES[usize::from(b'3' - b'2')]];
+        let p6 = kb.centers[DIGIT_REP_INDICES[usize::from(b'6' - b'2')]];
+        let mut dwell_pts = Vec::new();
+        let mut dt = 0u32;
+        for step in 0..=6usize {
+            let f = step as f32 / 6.0;
+            dwell_pts.push(GlidePoint {
+                x: p4.0 + (p3.0 - p4.0) * f,
+                y: p4.1 + (p3.1 - p4.1) * f,
+                time_ms: Some(dt),
+            });
+            dt += 16;
+        }
+        for _ in 0..3 {
+            dt += 55;
+            dwell_pts.push(GlidePoint {
+                x: p3.0,
+                y: p3.1,
+                time_ms: Some(dt),
+            });
+        }
+        for step in 1..=6usize {
+            let f = step as f32 / 6.0;
+            dwell_pts.push(GlidePoint {
+                x: p3.0 + (p6.0 - p3.0) * f,
+                y: p3.1 + (p6.1 - p3.1) * f,
+                time_ms: Some(dt),
+            });
+            dt += 16;
+        }
+        let dprep = build_nine_key_decoder(&kb, &dwell_pts, false, None).unwrap();
+        let k3 = usize::from(b'3' - b'2');
+        assert!(
+            dprep.decoder.key_mid_repeat_evidence[k3] >= 0.9,
+            "真实 165ms 停顿仍应产生强中段重键证据，实际={}",
+            dprep.decoder.key_mid_repeat_evidence[k3]
+        );
+        let dwell_idx = dprep
+            .decoder
+            .samples
+            .iter()
+            .position(|s| s.dwell)
+            .expect("真实 165ms 停顿应标记 s.dwell");
+        let table = syllable_table();
+        let mut scratch = MatchScratch::new();
+        for syl in table.syllables.iter().filter(|s| s.keys[0] == k3 as u8) {
+            let (kept, n) =
+                dprep
+                    .decoder
+                    .match_syllable(syl, Some(k3), dwell_idx, f32::INFINITY, &mut scratch);
+            for &(end_t, delta) in &kept[..n] {
+                assert!(
+                    delta > 0.0,
+                    "中段停顿边界续接音节 {:?} (end_t={end_t}) 不得产生负增量代价: delta={delta}",
+                    syl.digits
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_non_compositional_order_keeps_existing_whole_words_stable() {
+        let mk = |word: &str, score: f32| JointNineKeyCandidate {
+            word: word.to_owned(),
+            canonical_pinyin: String::new(),
+            digits: String::new(),
+            weight: 1000,
+            geom_cost: 3.0,
+            joint_score: score,
+            fuzzy: false,
+            is_oov_synthesized: false,
+        };
+        // 场景 A：空前文 ONNX 把既有整词「全面发展」翻到「软件大小」之前，应恢复原有非组合整词顺序。
+        let pre_non_comp = vec![mk("软件大小", 1.0), mk("全面发展", 1.2)];
+        let comp_words: HashSet<String> = ["软件发展".to_owned()].into_iter().collect();
+        let mut ranked = vec![mk("全面发展", 0.5), mk("软件大小", 0.9), mk("软件发展", 1.1)];
+        preserve_non_compositional_order(&mut ranked, &comp_words, pre_non_comp);
+        let words: Vec<&str> = ranked.iter().map(|c| c.word.as_str()).collect();
+        assert_eq!(words, vec!["软件大小", "全面发展", "软件发展"]);
+
+        // 场景 B：空前文 ONNX 将 2+2 组合词「谷歌邮箱」评为首位时，组合词排位应完整保留。
+        let pre_non_comp_b = vec![mk("关系正", 2.0), mk("换了一种", 2.2)];
+        let comp_words_b: HashSet<String> = ["谷歌邮箱".to_owned()].into_iter().collect();
+        let mut ranked_b = vec![mk("谷歌邮箱", 0.4), mk("换了一种", 1.5), mk("关系正", 1.8)];
+        preserve_non_compositional_order(&mut ranked_b, &comp_words_b, pre_non_comp_b);
+        let words_b: Vec<&str> = ranked_b.iter().map(|c| c.word.as_str()).collect();
+        assert_eq!(words_b, vec!["谷歌邮箱", "关系正", "换了一种"]);
     }
 }

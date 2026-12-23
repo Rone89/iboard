@@ -105,7 +105,6 @@ fn select_neural_pool(
     } else {
         (limit * 2 / 3).max(6).min(limit)
     };
-    let top_prefix_cap = if limit >= 16 { 5 } else { 3 };
     let mut used = vec![false; meta.len()];
 
     // 1) 广度优先：前 `breadth_budget` 个不同前缀各取 1 槽。
@@ -126,50 +125,90 @@ fn select_neural_pool(
         }
     }
 
-    // 2a) 优先回填前三主前缀（`p_rank < 3`）至 `top_prefix_cap` 槽，防止后续弱前缀次优尾词抢占主前缀第 3/4 尾词席位。
-    for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
-        if picked.len() >= limit {
-            break;
-        }
-        if used[m_idx] {
-            continue;
-        }
-        let p_rank = prefix_ranks.get(prefix).copied().unwrap_or(usize::MAX);
-        if p_rank >= 3 {
-            continue;
-        }
-        let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
-        let n_chars = candidates[*idx].word.chars().count();
-        let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
-        if p_cnt < top_prefix_cap && s_ok {
-            *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
-            if n_chars >= 4 {
-                *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+    if limit >= 24 {
+        // 宿主共享 ONNX 28 槽大池采用分层轮转（Round-Robin）扩深：先让前 `breadth_budget`（8）个主前缀
+        // 依次补齐第 2、第 3 尾词（`8 × 3 = 24 <= 28`），再为前排主前缀补第 4 尾词，
+        // 彻底避免前几个高频短前缀独占深度槽位而饿死第 6–8 主前缀（如「找我们+老师」）。
+        for target_depth in 2..=4usize {
+            let max_rank = if target_depth <= 3 {
+                breadth_budget
+            } else {
+                4
+            };
+            for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
+                if picked.len() >= limit {
+                    break;
+                }
+                if used[m_idx] {
+                    continue;
+                }
+                let p_rank = prefix_ranks.get(prefix).copied().unwrap_or(usize::MAX);
+                if p_rank >= max_rank {
+                    continue;
+                }
+                let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+                let n_chars = candidates[*idx].word.chars().count();
+                let s_ok =
+                    n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+                if p_cnt < target_depth && s_ok {
+                    *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+                    if n_chars >= 4 {
+                        *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+                    }
+                    picked.push(*idx);
+                    used[m_idx] = true;
+                }
             }
-            picked.push(*idx);
-            used[m_idx] = true;
         }
-    }
+    } else {
+        let top_prefix_cap = if limit >= 16 { 5 } else { 3 };
+        // 2a) 优先回填前三主前缀（`p_rank < 3`）至 `top_prefix_cap` 槽，防止后续弱前缀次优尾词抢占主前缀第 3/4 尾词席位。
+        for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
+            if picked.len() >= limit {
+                break;
+            }
+            if used[m_idx] {
+                continue;
+            }
+            let p_rank = prefix_ranks.get(prefix).copied().unwrap_or(usize::MAX);
+            if p_rank >= 3 {
+                continue;
+            }
+            let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+            let n_chars = candidates[*idx].word.chars().count();
+            let s_ok =
+                n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+            if p_cnt < top_prefix_cap && s_ok {
+                *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+                if n_chars >= 4 {
+                    *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+                }
+                picked.push(*idx);
+                used[m_idx] = true;
+            }
+        }
 
-    // 2b) 其余前缀补槽（大池 `limit >= 16` 允许至 3 槽，使第 4–6 主前缀如「找我们」能带入第 3 尾词「老师」），仍遵守后缀上限。
-    let other_prefix_cap = if limit >= 16 { 3 } else { 2 };
-    for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
-        if picked.len() >= limit {
-            break;
-        }
-        if used[m_idx] {
-            continue;
-        }
-        let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
-        let n_chars = candidates[*idx].word.chars().count();
-        let s_ok = n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
-        if p_cnt < other_prefix_cap && s_ok {
-            *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
-            if n_chars >= 4 {
-                *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+        // 2b) 其余前缀补槽（`limit >= 16` 允许至 3 槽），仍遵守后缀上限。
+        let other_prefix_cap = if limit >= 16 { 3 } else { 2 };
+        for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
+            if picked.len() >= limit {
+                break;
             }
-            picked.push(*idx);
-            used[m_idx] = true;
+            if used[m_idx] {
+                continue;
+            }
+            let p_cnt = prefix_counts.get(prefix).copied().unwrap_or(0);
+            let n_chars = candidates[*idx].word.chars().count();
+            let s_ok =
+                n_chars < 4 || suffix_counts.get(suffix).copied().unwrap_or(0) < suffix_cap;
+            if p_cnt < other_prefix_cap && s_ok {
+                *prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
+                if n_chars >= 4 {
+                    *suffix_counts.entry(suffix.clone()).or_insert(0) += 1;
+                }
+                picked.push(*idx);
+                used[m_idx] = true;
+            }
         }
     }
 
@@ -602,6 +641,48 @@ mod tests {
         assert!(
             picked_words.contains(&"找我们老师"),
             "20+ 槽多笔池中第 4 前缀第 3 尾词「找我们老师」应入选: {picked_words:?}"
+        );
+    }
+
+    #[test]
+    fn multi_stroke_large_pool_protects_fourth_and_eighth_prefix_via_round_robin() {
+        // 模拟宿主 ONNX 28 槽大池下：
+        // 1) 前 7 个高频前缀各有 5 个尾词，第 8 主前缀（`p_rank = 7`）「找我们」的第 3 尾词「老师」必须靠分层轮转进入 28 槽池；
+        // 2) 前 4 主前缀的第 4 尾词亦在余槽中获得保留。
+        let mut list = Vec::new();
+        for (i, pref) in [
+            "先问", "小文", "站稳", "献吻", "小雯", "小我们", "先我们",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (j, tail) in ["老是", "考试", "看似", "蓝狮", "劳什"].iter().enumerate() {
+                list.push(cand(
+                    &format!("{pref}{tail}"),
+                    "prefix'tail",
+                    2.0,
+                    -0.95 + (i * 5 + j) as f32 * 0.02,
+                ));
+            }
+        }
+        for (j, tail) in ["考试", "老是", "老师"].iter().enumerate() {
+            list.push(cand(
+                &format!("找我们{tail}"),
+                "zhao'wo'men'lao'shi",
+                2.0,
+                -0.20 + j as f32 * 0.05,
+            ));
+        }
+        list.sort_by(|a, b| a.joint_score.total_cmp(&b.joint_score));
+        let pool = select_neural_pool(&list, true, crate::glide_lm::MAX_SCORER_PATHS);
+        let picked_words: Vec<&str> = pool.iter().map(|&i| list[i].word.as_str()).collect();
+        assert!(
+            picked_words.contains(&"找我们老师"),
+            "28 槽分层轮转池应保住第 8 主前缀第 3 尾词「找我们老师」进入神经打分池: {picked_words:?}"
+        );
+        assert!(
+            picked_words.contains(&"先问蓝狮"),
+            "28 槽分层轮转池应同时保留首主前缀第 4 尾词: {picked_words:?}"
         );
     }
 }

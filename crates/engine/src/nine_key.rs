@@ -5,6 +5,7 @@
 mod glide;
 pub(crate) use glide::set_nine_key_glide_diagnose_enabled;
 mod glide_adapt;
+mod glide_compositional;
 mod glide_english;
 mod glide_lattice;
 mod glide_lexicon;

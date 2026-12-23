@@ -50,10 +50,10 @@ pub(super) const LEX_ENDPOINT_REACH: f32 = 1.15;
 /// 整词路径每多一次不同键位跳变的温和步长成本。
 const LEX_KEY_STEP_COST: f32 = 0.10;
 /// 整词路径每多一个音节的结构成本（与束搜索 `SYLLABLE_COST = 0.42` 严格一致，消除整词通道与单音节束通道的尺度落差）。
-const LEX_SYLLABLE_COST: f32 = 0.32;
+pub(super) const LEX_SYLLABLE_COST: f32 = 0.32;
 /// 超过 1 次隐藏重键（`digits.len() - collapsed.len() > 1`）时每次额外隐藏重键的罚分；
 /// 1 次隐藏重键（`包子`/`地址`/`你好`/`我们`/`二手`）零罚分，抑制 3 次隐藏重键的 `你的答案`/`的时候` 抢跑。
-const LEX_EXCESS_REPEAT_COST: f32 = 0.24;
+pub(super) const LEX_EXCESS_REPEAT_COST: f32 = 0.24;
 
 /// 九键 SHARK2 形状通道定长采样点数与带状 DTW 偏移带宽（全栈零分配）。
 const SHAPE_POINTS: usize = 20;
@@ -2118,14 +2118,12 @@ pub(super) fn nine_key_phrase_bonus(
     if syl_n <= 1 {
         return 0.0;
     }
-    let long_single_competing =
-        collapsed_len >= 6 && best_single_from_len[5].is_finite() && item_geom > best_single_geom + 0.10;
+    let long_single_competing = collapsed_len >= 6
+        && best_single_from_len[5].is_finite()
+        && item_geom > best_single_geom + 0.10;
     if long_single_competing {
         return 0.0;
     }
-    // 放宽至 3 个折叠键（如 `963` 对 `93`），仅在无等长 3+ 键单音节竞争时恢复多音节补偿；
-    // 当已有 3 键单音节（如 `wei 934`、`duo 386`）或 4 键单音节（如 `xiao 9426`）竞争时，
-    // 对顺路多蹭 1 键的双字词（如 `业绩 9354`、`自考 94526`）统一收紧几何容差至 `+0.16`，避免白拿 `+1.22` 跨长劫持奖励。
     let span_margin = if (syl_n == 2 && collapsed_len == 4 && best_single_from_len[3].is_finite())
         || (syl_n == 2 && collapsed_len == 5 && best_single_from_len[4].is_finite())
     {
