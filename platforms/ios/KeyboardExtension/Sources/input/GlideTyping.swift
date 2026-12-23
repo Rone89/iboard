@@ -889,7 +889,7 @@ enum GlideTyping {
   }
 
   /// `msime_client_glide` 的请求 JSON：`keys` 是 a..z 各键的中心，`key_width`/`key_height` 是一个字母键的大小（取二十六个键里最小的宽和高），`points` 是至多 `pointLimit` 个 `[x, y, ms]`；
-  /// 可选附带 `readings` / `reading_scores`（外部滑行引擎预解出的纯小写拼音候选与真实分数）、`preview`（只读实时预览快速档）、`english_only`（纯英文独立滑行）、`semicolon`（微软双拼第 27 键 `;` 中心）及 `landscape`（横竖屏姿态分桶校准）。
+  /// 可选附带 `readings` / `reading_scores`（外部滑行引擎预解出的纯小写拼音候选与真实分数）、`preview`（只读实时预览快速档）、`english_only`（纯英文独立滑行）、`semicolon`（微软双拼第 27 键 `;` 中心）、`landscape`（横竖屏姿态分桶校准）、`turn_arc_trial`（仅显式开启时写入的切角折减实验开关）及 `tail_recovery`（仅显式开启且非预览、非双语、无外部读音时写入的空候选恢复实验开关）。
   static func request(
     frames: [CGRect],
     samples: [Sample],
@@ -901,6 +901,8 @@ enum GlideTyping {
     semicolon: CGRect? = nil,
     landscape: Bool = false,
     posture: KeyboardPosture? = nil,
+    turnArcTrial: Bool = false,
+    tailRecovery: Bool = false,
     layoutCache: RequestLayoutCache? = nil
   ) -> Data? {
     guard frames.count == letters.count, samples.count >= 2,
@@ -949,6 +951,13 @@ enum GlideTyping {
     }
     if englishOnly {
       payload.append(",\"english_only\":true")
+    }
+    if turnArcTrial {
+      payload.append(",\"turn_arc_trial\":true")
+    }
+    // 空候选恢复实验只在非预览、非双语、无外部读音的显式请求里写开关；其余情况保持原 payload。
+    if tailRecovery, !preview, !bilingual, !englishOnly, readings.isEmpty {
+      payload.append(",\"tail_recovery\":true")
     }
     if let semicolon, !semicolon.isEmpty, semicolon.midX.isFinite, semicolon.midY.isFinite {
       payload.append(",\"semicolon\":[")

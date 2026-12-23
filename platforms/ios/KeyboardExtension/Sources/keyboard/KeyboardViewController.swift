@@ -428,6 +428,10 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 滑行输入（`KeyboardLayoutPreference.glideTyping`）的开关，每次键盘出现时读一次，按键时不再读 App Group。
   var glideTypingEnabled = false
   var bilingualGlideEnabled = false
+  /// 切角折减实验开关（App Group `GlideStartTouchRecorder.turnArcTrialKey`），每次键盘出现时读一次并缓存。
+  var glideTurnArcTrialEnabled = false
+  /// 空候选恢复实验开关（App Group `GlideStartTouchRecorder.tailRecoveryKey`），每次键盘出现时读一次并缓存，独立于切角折减实验。
+  var glideTailRecoveryEnabled = false
   let glideGesture = GlideTypingGestureRecognizer()
   let glideTrail = GlideTrailView()
   var glideActive = false
@@ -639,6 +643,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var asynchronousInputDocument: UUID?
   var nineKeyGlideStartEditor: (document: UUID?, epoch: UInt64, credential: Bool)?
   var glideTouchDownEditor: (document: UUID?, epoch: UInt64, credential: Bool, nineKey: Bool, scheme: ChineseInputScheme, isChinese: Bool)?
+  /// 滑行时间线的本笔起手内存基线，仅时间线开启且同一非敏感文档时采样；绑定笔号，取消/换笔不串用。
+  var glideTimelineMemory = GlidePerformanceTimelineRecorder.StrokeMemoryTracker()
   /// 连续异步按键（九键数字、26 键全拼和双拼字母）返回的中间组字只保留最新一帧，避免主线程逐个重画候选栏；含上屏文本的快照仍立即交付。
   var deferredInputSnapshot: MetasequoiaInputSnapshot?
   var deferredInputRenderScheduled = false
@@ -1767,6 +1773,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   /// 读取本机手势开关；字母键和根手势使用缓存，按键时不再读 App Group。
   func readGesturePreferences() {
     // 读取本机手势开关；精简版已移除内置语音输入，长按空格始终用于移动光标。
+    glideTurnArcTrialEnabled = GlideStartTouchRecorder.isTurnArcTrialEnabled
+    glideTailRecoveryEnabled = GlideStartTouchRecorder.isTailRecoveryEnabled
     let spaceVoice = false
     let spaceVoiceChanged = spaceVoice != spaceVoiceEnabled
     spaceVoiceEnabled = spaceVoice

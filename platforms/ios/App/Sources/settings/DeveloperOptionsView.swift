@@ -312,6 +312,7 @@ private enum DeveloperDiagnostics {
       (KeyboardPrivacyPreference.defaults, [KeyboardPrivacyPreference.incognitoKey]),
       (InputSchemePreference.appGroupDefaults, [NineKeyGlideTraceRecorder.appGroupKey,
                                                 GlideStartTouchRecorder.appGroupKey, GlideStartTouchRecorder.curveKey,
+                                                GlideStartTouchRecorder.turnArcTrialKey,
                                                 GlidePerformanceTimelineRecorder.appGroupKey]),
       (TouchToolbarLocalPreference.defaults, TouchToolbarLocalPreference.keys),
       (ImeModeMemoryPreference.defaults, [ImeModeMemoryPreference.enabledKey, ImeModeMemoryPreference.lastChineseKey]),

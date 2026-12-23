@@ -879,7 +879,16 @@ final class GlideTypingTests: XCTestCase {
     controller.loadViewIfNeeded()
     controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
     controller.viewWillAppear(false)
+    // 本精简版只提供全拼 26 键与 9 键，`InputSchemePreference.scheme` 会把未提供的方案回退到第一个启用项。
+    // 这些断言仍要验证控制器在各方案下的滑行武装判断，所以未进入目标方案时直接切换控制器并应用该方案。
+    if controller.inputScheme != scheme {
+      controller.inputScheme = scheme
+      _ = controller.applyInputScheme()
+      controller.updateSchemeButton()
+      controller.updateLanguageModeButton()
+    }
     controller.view.layoutIfNeeded()
+    XCTAssertEqual(controller.inputScheme, scheme, "测试键盘必须实际进入 \(scheme.rawValue) 方案")
     return controller
   }
 
@@ -1594,6 +1603,99 @@ final class GlideTypingTests: XCTestCase {
     ))
     XCTAssertNil(controller.postGlideBounceGuard)
   }
+
+  /// 实际全拼控制器 + 真实 session 连续异步滑行 4 轮 × 12 笔：每笔起预览、画轨迹、结束并异步交付，
+  /// 取消后恢复空组字。预热后的末轮相对第二轮堆增长有界，全程视图树数量不增长。
+  func testContinuousQuanpinGlideMemory() async throws {
+    let previousScheme = InputSchemePreference.scheme
+    let controller = keyboard(.quanpin, glide: true)
+    let previousAsync = controller.asynchronousInputEnabled
+    defer {
+      controller.session.setGlideProfileSampleEnabled(false)
+      controller.endGlide()
+      controller.render(controller.session.cancel())
+      controller.asynchronousInputEnabled = previousAsync
+      controller.viewWillDisappear(false)
+      controller.viewDidDisappear(false)
+      InputSchemePreference.scheme = previousScheme
+    }
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    controller.asynchronousInputEnabled = true
+    controller.session.setGlideProfileSampleEnabled(true)
+    let glide = try gesture(controller)
+    let frames = glide.keyFrames()
+    XCTAssertEqual(frames.count, 26)
+    let spellings = [
+      "nihao", "shijie", "zhongguo", "women", "pengyou", "shijian",
+      "shenghuo", "gongzuo", "xuexiao", "diannao", "yinwei", "suoyi",
+    ]
+    let traces = spellings.map { Self.stroke($0, in: frames) }
+    let preedit = try XCTUnwrap(
+      nodes(controller.view).first { $0.accessibilityIdentifier == "preeditButton" } as? UIButton)
+
+    func heapInUse() -> Double {
+      var stats = malloc_statistics_t()
+      malloc_zone_statistics(nil, &stats)
+      return Double(stats.size_in_use)
+    }
+    func footprint() -> Double {
+      Double(DiagnosticLog.MemorySample.current().footprint)
+    }
+    func drain() async {
+      let drained = expectation(description: "异步滑行与主线程已交付")
+      MSIMEInputThread.shared.async { DispatchQueue.main.async { drained.fulfill() } }
+      await fulfillment(of: [drained], timeout: 10)
+    }
+
+    var roundHeap: [Double] = []
+    var roundViews: [Int] = []
+    var strokeNumber = 0
+    for round in 1...4 {
+      for (index, spelling) in spellings.enumerated() {
+        let samples = traces[index]
+        strokeNumber += 1
+        controller.glideActive = true
+        controller.beginGlideLivePreview()
+        controller.glideTrail.draw(samples, color: KeyboardTheme.current.glideTrailColor)
+        controller.scheduleGlideLivePreview(samples: samples, frames: frames)
+        await drain()
+        XCTAssertNotNil(controller.activeGlideLivePreview, "第 \(round) 轮 \(spelling) 预览未交付")
+        controller.endGlide(fading: true, keepPreviewUntilCommit: true)
+        controller.fallbackGlideToSession(samples, frames: frames)
+        XCTAssertTrue(controller.hasPendingAsynchronousInput, "\(spelling) 未进入异步交付")
+        await drain()
+        XCTAssertTrue(controller.hasComposition, "第 \(round) 轮 \(spelling) 未形成组字")
+        XCTAssertFalse(controller.visibleCandidates.isEmpty, "第 \(round) 轮 \(spelling) 未产生候选")
+        controller.render(controller.session.cancel())
+        XCTAssertFalse(controller.hasComposition, "第 \(round) 轮 \(spelling) 取消后仍有组字")
+        XCTAssertTrue(preedit.accessibilityValue?.isEmpty ?? true, "第 \(round) 轮 \(spelling) 取消后仍有预编辑")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        if strokeNumber % 6 == 0 {
+          let heap = heapInUse()
+          let views = nodes(controller.view).count
+          print(String(
+            format: "I4MEM stroke=%d footprint=%.2fMiB heap=%.2fMiB views=%d",
+            strokeNumber, footprint() / 1_048_576, heap / 1_048_576, views))
+          if index == spellings.count - 1 {
+            roundHeap.append(heap)
+            roundViews.append(views)
+          }
+        }
+      }
+    }
+
+    XCTAssertEqual(roundHeap.count, 4)
+    XCTAssertEqual(roundViews.count, 4)
+    let heapGrowth = Int64(roundHeap[3]) - Int64(roundHeap[1])
+    XCTAssertLessThan(
+      heapGrowth, 8 << 20,
+      "预热后末轮相对第二轮堆增长 \(heapGrowth >> 20) MiB：\(roundHeap.map { $0 / 1_048_576 })")
+    for round in 2..<roundViews.count {
+      XCTAssertLessThanOrEqual(
+        roundViews[round], roundViews[1] + 32,
+        "第 \(round + 1) 轮视图数 \(roundViews[round]) 超出基线 \(roundViews[1]) + 32")
+    }
+  }
 }
 
 extension GlideTypingTests {
@@ -1648,5 +1750,275 @@ extension GlideTypingTests {
     XCTAssertEqual(GlideTyping.request(
       frames: Self.frames, samples: samples, preview: true, layoutCache: cache
     ), expected)
+  }
+}
+
+extension GlideTypingTests {
+  func testTurnArcTrialRequestFieldIsOptInAndOmittedByDefault() throws {
+    let samples = Self.stroke("nihao")
+    let original = try decode(XCTUnwrap(GlideTyping.request(frames: Self.frames, samples: samples)))
+    XCTAssertNil(original["turn_arc_trial"], "默认请求不得写入 turn_arc_trial")
+    let trial = try decode(XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, turnArcTrial: true)))
+    XCTAssertEqual(trial["turn_arc_trial"] as? Bool, true)
+    XCTAssertEqual(trial["points"] as? [[Double]], original["points"] as? [[Double]])
+
+    var frames = Self.frames
+    frames[0] = .null
+    XCTAssertNil(GlideTyping.request(
+      frames: frames, samples: samples, preview: true, turnArcTrial: true),
+      "带实验开关也不能绕过原有请求校验")
+  }
+
+  func testTurnArcTrialPreferenceDefaultsOffAndStoresInAppGroup() {
+    let defaults = InputSchemePreference.appGroupDefaults
+    let previous = defaults.object(forKey: GlideStartTouchRecorder.turnArcTrialKey)
+    defer {
+      if let previous {
+        defaults.set(previous, forKey: GlideStartTouchRecorder.turnArcTrialKey)
+      } else {
+        defaults.removeObject(forKey: GlideStartTouchRecorder.turnArcTrialKey)
+      }
+    }
+    defaults.removeObject(forKey: GlideStartTouchRecorder.turnArcTrialKey)
+    XCTAssertFalse(GlideStartTouchRecorder.isTurnArcTrialEnabled, "切角折减实验默认关闭")
+    GlideStartTouchRecorder.isTurnArcTrialEnabled = true
+    XCTAssertTrue(GlideStartTouchRecorder.isTurnArcTrialEnabled)
+    XCTAssertTrue(defaults.bool(forKey: GlideStartTouchRecorder.turnArcTrialKey))
+    GlideStartTouchRecorder.isTurnArcTrialEnabled = false
+    XCTAssertFalse(GlideStartTouchRecorder.isTurnArcTrialEnabled)
+  }
+
+  func testTurnArcTrialTimelineFieldMarksActualRequestAndStaysPrivate() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("glide-turn-arc-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let recorder = GlidePerformanceTimelineRecorder()
+    recorder.configure(directory: dir.path, enabled: true)
+    let base = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 1, grid: 26, deliveryPath: "sync", handled: true,
+      liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+      renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+      enginePath: "builtin")
+    recorder.record(base, isSensitiveContext: false)
+    recorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 2, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+        renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+        enginePath: "builtin", turnArcTrial: true),
+      isSensitiveContext: false)
+
+    let url = try XCTUnwrap(GlidePerformanceTimelineRecorder.url(in: dir.path))
+    let rows = try String(contentsOf: url, encoding: .utf8)
+      .split(separator: "\n")
+      .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    XCTAssertEqual(rows.count, 2)
+    XCTAssertEqual(rows[0]["turn_arc_trial"] as? Bool, false)
+    XCTAssertEqual(rows[1]["turn_arc_trial"] as? Bool, true)
+    XCTAssertEqual(rows[0]["engine_path"] as? String, "builtin")
+    XCTAssertEqual(rows[1]["engine_path"] as? String, "builtin")
+
+    let secretDir = dir.appendingPathComponent("secret", isDirectory: true)
+    try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+    let privateRecorder = GlidePerformanceTimelineRecorder()
+    privateRecorder.configure(directory: secretDir.path, enabled: true)
+    privateRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 3, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+        renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+        enginePath: "builtin", turnArcTrial: true),
+      isSensitiveContext: true)
+    XCTAssertFalse(FileManager.default.fileExists(
+      atPath: secretDir.appendingPathComponent(GlidePerformanceTimelineRecorder.fileName).path),
+      "隐私门关闭时不得写出 turn_arc_trial 时间线")
+  }
+}
+
+extension GlideTypingTests {
+  func testTailRecoveryRequestFieldIsOptInAndOmittedByDefault() throws {
+    let samples = Self.stroke("nihao")
+    let original = try decode(XCTUnwrap(GlideTyping.request(frames: Self.frames, samples: samples)))
+    XCTAssertNil(original["tail_recovery"], "默认请求不得写入 tail_recovery")
+    let recovery = try decode(XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, tailRecovery: true)))
+    XCTAssertEqual(recovery["tail_recovery"] as? Bool, true)
+    XCTAssertEqual(recovery["points"] as? [[Double]], original["points"] as? [[Double]])
+    XCTAssertNil(recovery["turn_arc_trial"], "空候选恢复实验不依赖切角折减实验")
+
+    let previewDefault = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, preview: true))
+    XCTAssertEqual(
+      GlideTyping.request(frames: Self.frames, samples: samples, preview: true, tailRecovery: true),
+      previewDefault, "预览请求不得写入 tail_recovery")
+    let bilingualDefault = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, bilingual: true))
+    XCTAssertEqual(
+      GlideTyping.request(frames: Self.frames, samples: samples, bilingual: true, tailRecovery: true),
+      bilingualDefault, "双语请求不得写入 tail_recovery")
+    let readingsDefault = try XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, readings: ["nihao"], readingScores: [0.5]))
+    XCTAssertEqual(
+      GlideTyping.request(
+        frames: Self.frames, samples: samples, readings: ["nihao"], readingScores: [0.5],
+        tailRecovery: true),
+      readingsDefault, "带外部读音的请求不得写入 tail_recovery")
+
+    let both = try decode(XCTUnwrap(GlideTyping.request(
+      frames: Self.frames, samples: samples, turnArcTrial: true, tailRecovery: true)))
+    XCTAssertEqual(both["turn_arc_trial"] as? Bool, true)
+    XCTAssertEqual(both["tail_recovery"] as? Bool, true)
+
+    var frames = Self.frames
+    frames[0] = .null
+    XCTAssertNil(GlideTyping.request(
+      frames: frames, samples: samples, tailRecovery: true),
+      "带空候选恢复开关也不能绕过原有请求校验")
+  }
+
+  func testTailRecoveryPreferenceDefaultsOffAndStoresInAppGroup() {
+    let defaults = InputSchemePreference.appGroupDefaults
+    let previous = defaults.object(forKey: GlideStartTouchRecorder.tailRecoveryKey)
+    defer {
+      if let previous {
+        defaults.set(previous, forKey: GlideStartTouchRecorder.tailRecoveryKey)
+      } else {
+        defaults.removeObject(forKey: GlideStartTouchRecorder.tailRecoveryKey)
+      }
+    }
+    defaults.removeObject(forKey: GlideStartTouchRecorder.tailRecoveryKey)
+    XCTAssertFalse(GlideStartTouchRecorder.isTailRecoveryEnabled, "空候选恢复实验默认关闭")
+    GlideStartTouchRecorder.isTailRecoveryEnabled = true
+    XCTAssertTrue(GlideStartTouchRecorder.isTailRecoveryEnabled)
+    XCTAssertTrue(defaults.bool(forKey: GlideStartTouchRecorder.tailRecoveryKey))
+    GlideStartTouchRecorder.isTailRecoveryEnabled = false
+    XCTAssertFalse(GlideStartTouchRecorder.isTailRecoveryEnabled)
+  }
+
+  func testTailRecoveryRequestBoundary() throws {
+    let previousScheme = InputSchemePreference.scheme
+    let previousTail = GlideStartTouchRecorder.isTailRecoveryEnabled
+    defer {
+      InputSchemePreference.scheme = previousScheme
+      GlideStartTouchRecorder.isTailRecoveryEnabled = previousTail
+    }
+    GlideStartTouchRecorder.isTailRecoveryEnabled = true
+
+    // 测试宿主默认没有有效文档，不得请求空候选恢复。
+    let noDocument = keyboard(.quanpin, glide: true)
+    defer { noDocument.viewWillDisappear(false); noDocument.viewDidDisappear(false) }
+    XCTAssertTrue(noDocument.glideTailRecoveryEnabled, "键盘出现时读取本地开关")
+    XCTAssertFalse(noDocument.shouldRequestTailRecovery(readings: []), "无有效文档不得请求 tail_recovery")
+
+    let document = Document()
+    let selector = #selector(getter: UIInputViewController.textDocumentProxy)
+    let inherited = try XCTUnwrap(class_getInstanceMethod(UIInputViewController.self, selector))
+    let original = method_getImplementation(inherited)
+    let block: @convention(block) (AnyObject) -> AnyObject = { _ in document }
+    let replacement = imp_implementationWithBlock(block)
+    if !class_addMethod(KeyboardViewController.self, selector, replacement, method_getTypeEncoding(inherited)) {
+      method_setImplementation(try XCTUnwrap(class_getInstanceMethod(KeyboardViewController.self, selector)), replacement)
+    }
+    defer {
+      if let own = class_getInstanceMethod(KeyboardViewController.self, selector) { method_setImplementation(own, original) }
+      imp_removeBlock(replacement)
+    }
+
+    let controller = keyboard(.quanpin, glide: true)
+    defer { controller.viewWillDisappear(false); controller.viewDidDisappear(false) }
+    if !controller.isChineseMode { controller.toggleInputMode(rememberChoice: false) }
+    XCTAssertTrue(controller.typesQuanpinLetters)
+    XCTAssertTrue(controller.shouldRequestTailRecovery(readings: []))
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: [], preview: true), "预览不得请求")
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: ["nihao"]), "外部读音不得请求")
+    XCTAssertFalse(
+      controller.shouldRequestTailRecovery(readings: [], enginePath: "glidebeam_async"),
+      "非内置引擎路径不得请求")
+    XCTAssertFalse(
+      controller.shouldRequestTailRecovery(readings: [], enginePath: "glidebeam_sync"),
+      "非内置引擎路径不得请求")
+
+    let previousBilingual = controller.bilingualGlideEnabled
+    controller.bilingualGlideEnabled = true
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: []), "双语不得请求")
+    controller.bilingualGlideEnabled = previousBilingual
+
+    let previousComposition = controller.hasComposition
+    controller.hasComposition = true
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: []), "已有组字不得请求")
+    controller.hasComposition = previousComposition
+
+    let previousIncognito = controller.incognito
+    controller.incognito = true
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: []), "隐私上下文不得请求")
+    controller.incognito = previousIncognito
+
+    let previousInputScheme = controller.inputScheme
+    controller.inputScheme = .nineKey
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: []), "非 26 键全拼不得请求")
+    controller.inputScheme = previousInputScheme
+
+    // 与切角折减实验互不依赖。
+    let previousTurnArc = controller.glideTurnArcTrialEnabled
+    controller.glideTurnArcTrialEnabled = false
+    controller.glideTailRecoveryEnabled = true
+    XCTAssertTrue(controller.shouldRequestTailRecovery(readings: []))
+    controller.glideTurnArcTrialEnabled = true
+    controller.glideTailRecoveryEnabled = false
+    XCTAssertFalse(controller.shouldRequestTailRecovery(readings: []), "开关关闭时即使切角实验开启也不得请求")
+    controller.glideTurnArcTrialEnabled = previousTurnArc
+    controller.glideTailRecoveryEnabled = true
+  }
+
+  func testTailRecoveryTimelineFieldMarksActualRequestAndStaysPrivate() throws {
+    let dir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("glide-tail-recovery-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let recorder = GlidePerformanceTimelineRecorder()
+    recorder.configure(directory: dir.path, enabled: true)
+    let base = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 1, grid: 26, deliveryPath: "sync", handled: true,
+      liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+      renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+      enginePath: "builtin")
+    recorder.record(base, isSensitiveContext: false)
+    recorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 2, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+        renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+        enginePath: "builtin", turnArcTrial: false, tailRecoveryRequested: true),
+      isSensitiveContext: false)
+
+    let url = try XCTUnwrap(GlidePerformanceTimelineRecorder.url(in: dir.path))
+    let rows = try String(contentsOf: url, encoding: .utf8)
+      .split(separator: "\n")
+      .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    XCTAssertEqual(rows.count, 2)
+    XCTAssertEqual(rows[0]["tail_recovery_requested"] as? Bool, false)
+    XCTAssertEqual(rows[1]["tail_recovery_requested"] as? Bool, true)
+    XCTAssertEqual(rows[0]["turn_arc_trial"] as? Bool, false)
+    XCTAssertEqual(rows[1]["turn_arc_trial"] as? Bool, false)
+    XCTAssertEqual(rows[1]["engine_path"] as? String, "builtin")
+
+    let secretDir = dir.appendingPathComponent("secret", isDirectory: true)
+    try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+    let privateRecorder = GlidePerformanceTimelineRecorder()
+    privateRecorder.configure(directory: secretDir.path, enabled: true)
+    privateRecorder.record(
+      GlidePerformanceTimelineRecorder.Entry(
+        strokeId: 3, grid: 26, deliveryPath: "async", handled: true,
+        liftToEnqueueMs: 0.1, queueWaitMs: 0.2, engineMs: 2.0, mainHopMs: 0.3,
+        renderMs: 1.0, firstFrameProxyMs: nil, totalToRenderMs: 3.0,
+        enginePath: "builtin", tailRecoveryRequested: true),
+      isSensitiveContext: true)
+    XCTAssertFalse(FileManager.default.fileExists(
+      atPath: secretDir.appendingPathComponent(GlidePerformanceTimelineRecorder.fileName).path),
+      "隐私门关闭时不得写出 tail_recovery_requested 时间线")
   }
 }

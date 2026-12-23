@@ -931,25 +931,39 @@ pub unsafe extern "C" fn msime_client_glide(
     // SAFETY：由调用方契约保证。
     let bytes = unsafe { std::slice::from_raw_parts(request, length) };
     match parse_glide_request(bytes) {
-        Ok(ParsedGlideRequest::Commit(action)) => dispatch(handle, action),
+        Ok(ParsedGlideRequest::Commit {
+            action,
+            turn_arc_trial,
+            tail_recovery,
+        }) => with_glide_commit_trials(turn_arc_trial, tail_recovery, || {
+            dispatch(handle, action)
+        }),
         Ok(ParsedGlideRequest::Preview {
             keyboard,
             points,
             bilingual,
             readings,
             reading_scores,
+            turn_arc_trial,
         }) => response(|| {
             with_session(handle, |session| {
-                let preview = session
-                    .runtime
-                    .preview_glide_with_scores_and_bilingual(
-                        &keyboard,
-                        &points,
-                        &readings,
-                        &reading_scores,
-                        bilingual,
-                    )
-                    .map_err(|e| e.to_string())?;
+                let mut decode = || {
+                    session
+                        .runtime
+                        .preview_glide_with_scores_and_bilingual(
+                            &keyboard,
+                            &points,
+                            &readings,
+                            &reading_scores,
+                            bilingual,
+                        )
+                        .map_err(|e| e.to_string())
+                };
+                let preview = if turn_arc_trial {
+                    msime_engine::with_glide_turn_arc_trial(decode)
+                } else {
+                    decode()
+                }?;
                 if let Some((reading, words)) = preview {
                     let candidates: Vec<serde_json::Value> = words
                         .into_iter()
@@ -1053,13 +1067,18 @@ pub unsafe extern "C" fn msime_client_glide_calibration_offsets(
 }
 
 enum ParsedGlideRequest {
-    Commit(Action),
+    Commit {
+        action: Action,
+        turn_arc_trial: bool,
+        tail_recovery: bool,
+    },
     Preview {
         keyboard: Box<GlideKeyboard>,
         points: Vec<GlidePoint>,
         bilingual: bool,
         readings: Vec<String>,
         reading_scores: Vec<f32>,
+        turn_arc_trial: bool,
     },
     EnglishOnly {
         keyboard: Box<GlideKeyboard>,
@@ -1142,6 +1161,10 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
         landscape: bool,
         #[serde(default)]
         posture: Option<String>,
+        #[serde(default)]
+        turn_arc_trial: bool,
+        #[serde(default)]
+        tail_recovery: bool,
     }
     let request: GlideRequest =
         serde_json::from_slice(bytes).map_err(|_| "invalid glide request")?;
@@ -1195,6 +1218,18 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
             preview: request.preview,
         });
     }
+    // I3 切角折减实验只对显式 true、且不是双语、没有外部读音、没有分号布局的预览或提交生效。
+    let turn_arc_trial = request.turn_arc_trial
+        && !request.bilingual
+        && request.readings.is_empty()
+        && request.semicolon.is_none();
+    // 尾部回退实验只对非预览、非双语、无外部读音、无分号布局的提交生效；
+    // 方案、九键和已有组字由引擎再次守卫。
+    let tail_recovery = request.tail_recovery
+        && !request.preview
+        && !request.bilingual
+        && request.readings.is_empty()
+        && request.semicolon.is_none();
     if request.preview {
         return Ok(ParsedGlideRequest::Preview {
             keyboard: Box::new(keyboard),
@@ -1202,15 +1237,36 @@ fn parse_glide_request(bytes: &[u8]) -> Result<ParsedGlideRequest, String> {
             bilingual: request.bilingual,
             readings: request.readings,
             reading_scores: request.reading_scores,
+            turn_arc_trial,
         });
     }
-    Ok(ParsedGlideRequest::Commit(Action::Glide {
-        keyboard: Box::new(keyboard),
-        points,
-        bilingual: request.bilingual,
-        readings: request.readings,
-        reading_scores: request.reading_scores,
-    }))
+    Ok(ParsedGlideRequest::Commit {
+        action: Action::Glide {
+            keyboard: Box::new(keyboard),
+            points,
+            bilingual: request.bilingual,
+            readings: request.readings,
+            reading_scores: request.reading_scores,
+        },
+        turn_arc_trial,
+        tail_recovery,
+    })
+}
+
+/// 两个提交实验各自独立生效；同时开启时在各自作用域内叠加。
+fn with_glide_commit_trials<R>(
+    turn_arc_trial: bool,
+    tail_recovery: bool,
+    run: impl FnOnce() -> R,
+) -> R {
+    match (turn_arc_trial, tail_recovery) {
+        (true, true) => msime_engine::with_glide_turn_arc_trial(|| {
+            msime_engine::with_glide_tail_recovery(run)
+        }),
+        (true, false) => msime_engine::with_glide_turn_arc_trial(run),
+        (false, true) => msime_engine::with_glide_tail_recovery(run),
+        (false, false) => run(),
+    }
 }
 
 /// Copy every cached Engine candidate only when a host opens an expanded panel.
@@ -1371,4 +1427,164 @@ pub unsafe extern "C" fn msime_client_undo_last_learning(
             Ok(json!({ "undone": undone }))
         })
     })
+}
+
+#[cfg(test)]
+mod glide_trial_protocol_tests {
+    use super::*;
+
+    fn valid_request() -> Value {
+        let keys: Vec<[f32; 2]> = (0..26)
+            .map(|index| [index as f32 * 30.0, 0.0])
+            .collect();
+        json!({
+            "keys": keys,
+            "key_width": 30.0,
+            "key_height": 40.0,
+            "points": [[0.0, 0.0, 0.0], [10.0, 0.0, 10.0]],
+        })
+    }
+
+    fn parse(value: &Value) -> Result<ParsedGlideRequest, String> {
+        parse_glide_request(&serde_json::to_vec(value).unwrap())
+    }
+
+    fn preview_trial(value: &Value) -> bool {
+        match parse(value).expect("preview parsed") {
+            ParsedGlideRequest::Preview { turn_arc_trial, .. } => turn_arc_trial,
+            _ => panic!("expected preview"),
+        }
+    }
+
+    fn commit_trial(value: &Value) -> bool {
+        match parse(value).expect("commit parsed") {
+            ParsedGlideRequest::Commit { turn_arc_trial, .. } => turn_arc_trial,
+            _ => panic!("expected commit"),
+        }
+    }
+
+    fn commit_flags(value: &Value) -> (bool, bool) {
+        match parse(value).expect("commit parsed") {
+            ParsedGlideRequest::Commit {
+                turn_arc_trial,
+                tail_recovery,
+                ..
+            } => (turn_arc_trial, tail_recovery),
+            _ => panic!("expected commit"),
+        }
+    }
+
+    #[test]
+    fn turn_arc_trial_defaults_false_and_accepts_only_explicit_true() {
+        let request = valid_request();
+        assert!(!commit_trial(&request));
+
+        let mut preview = request.clone();
+        preview["preview"] = json!(true);
+        assert!(!preview_trial(&preview));
+
+        let mut commit_trial_request = request.clone();
+        commit_trial_request["turn_arc_trial"] = json!(true);
+        assert!(commit_trial(&commit_trial_request));
+        commit_trial_request["turn_arc_trial"] = json!(false);
+        assert!(!commit_trial(&commit_trial_request));
+
+        preview["turn_arc_trial"] = json!(true);
+        assert!(preview_trial(&preview));
+
+        // 类型错误与未知键仍然拒绝。
+        let mut wrong_type = request.clone();
+        wrong_type["turn_arc_trial"] = json!("true");
+        assert!(parse(&wrong_type).is_err());
+        wrong_type["turn_arc_trial"] = json!(1);
+        assert!(parse(&wrong_type).is_err());
+        let mut unknown = request.clone();
+        unknown["turn_arc_trial"] = json!(true);
+        unknown["turn_arc_trial_extra"] = json!(true);
+        assert!(parse(&unknown).is_err());
+    }
+
+    #[test]
+    fn turn_arc_trial_is_ignored_for_english_bilingual_readings_and_semicolon() {
+        for preview_mode in [false, true] {
+            let mut base = valid_request();
+            base["turn_arc_trial"] = json!(true);
+            if preview_mode {
+                base["preview"] = json!(true);
+            }
+            let trial = |value: &Value| {
+                if preview_mode {
+                    preview_trial(value)
+                } else {
+                    commit_trial(value)
+                }
+            };
+            assert!(trial(&base), "eligible request must keep trial ({preview_mode})");
+
+            let mut bilingual = base.clone();
+            bilingual["bilingual"] = json!(true);
+            assert!(!trial(&bilingual), "bilingual must not apply ({preview_mode})");
+
+            let mut readings = base.clone();
+            readings["readings"] = json!(["nihao"]);
+            assert!(!trial(&readings), "external readings must not apply ({preview_mode})");
+
+            let mut semicolon = base.clone();
+            semicolon["semicolon"] = json!([357.0, 68.0]);
+            assert!(!trial(&semicolon), "semicolon layout must not apply ({preview_mode})");
+
+            let mut english = base.clone();
+            english["english_only"] = json!(true);
+            assert!(matches!(
+                parse(&english).expect("english parsed"),
+                ParsedGlideRequest::EnglishOnly { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn tail_recovery_is_independent_and_only_for_eligible_commit() {
+        let request = valid_request();
+        assert_eq!(commit_flags(&request), (false, false));
+
+        let mut enabled = request.clone();
+        enabled["tail_recovery"] = json!(true);
+        assert_eq!(commit_flags(&enabled), (false, true));
+
+        let mut both = enabled.clone();
+        both["turn_arc_trial"] = json!(true);
+        assert_eq!(commit_flags(&both), (true, true));
+
+        let mut wrong_type = request.clone();
+        wrong_type["tail_recovery"] = json!("true");
+        assert!(parse(&wrong_type).is_err());
+        wrong_type["tail_recovery"] = json!(1);
+        assert!(parse(&wrong_type).is_err());
+
+        let mut preview = enabled.clone();
+        preview["preview"] = json!(true);
+        assert!(matches!(
+            parse(&preview).expect("preview parsed"),
+            ParsedGlideRequest::Preview { .. }
+        ));
+
+        let mut bilingual = enabled.clone();
+        bilingual["bilingual"] = json!(true);
+        assert_eq!(commit_flags(&bilingual), (false, false));
+
+        let mut readings = enabled.clone();
+        readings["readings"] = json!(["nihao"]);
+        assert_eq!(commit_flags(&readings), (false, false));
+
+        let mut semicolon = enabled.clone();
+        semicolon["semicolon"] = json!([357.0, 68.0]);
+        assert_eq!(commit_flags(&semicolon), (false, false));
+
+        let mut english = enabled.clone();
+        english["english_only"] = json!(true);
+        assert!(matches!(
+            parse(&english).expect("english parsed"),
+            ParsedGlideRequest::EnglishOnly { .. }
+        ));
+    }
 }

@@ -11,6 +11,36 @@ extension KeyboardViewController {
     GlideStartTouchRecorder.curveOverride.flatMap(GlideTyping.StartThresholdCurve.init(rawValue:)) ?? .smoothDecay
   }
 
+  /// 切角折减实验只在中文 26 键全拼内置引擎、关闭双语、无凭据/隐私上下文时启用。
+  var glideTurnArcTrialActive: Bool {
+    guard glideTurnArcTrialEnabled, typesQuanpinLetters, !bilingualGlideEnabled,
+          !isCredentialField, privacyGate.allows(.diagnosticLog),
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) != nil else { return false }
+    return true
+  }
+
+  /// 本次请求是否可携带 `turn_arc_trial`：外部读音或非内置引擎路径一律不套用。
+  func shouldRequestTurnArcTrial(readings: [String], enginePath: String = "builtin") -> Bool {
+    enginePath == "builtin" && readings.isEmpty && glideTurnArcTrialActive
+  }
+
+  /// 空候选恢复实验只在中文 26 键全拼内置引擎、关闭双语、无已有组字、无凭据/隐私上下文且文档有效时启用；独立于切角折减实验。
+  var glideTailRecoveryActive: Bool {
+    guard glideTailRecoveryEnabled, typesQuanpinLetters, !bilingualGlideEnabled,
+          !hasComposition, !isCredentialField, privacyGate.allows(.diagnosticLog),
+          KeyboardHostContext.documentIdentifier(for: textDocumentProxy) != nil else { return false }
+    return true
+  }
+
+  /// 本次最终提交是否可携带 `tail_recovery`：预览、外部读音或非内置引擎路径一律不套用。
+  func shouldRequestTailRecovery(
+    readings: [String],
+    enginePath: String = "builtin",
+    preview: Bool = false
+  ) -> Bool {
+    !preview && enginePath == "builtin" && readings.isEmpty && glideTailRecoveryActive
+  }
+
   func installGlideTyping(on root: KeyAreaStackView) {
     glideLetterKeys = GlideTyping.letters.compactMap { letter in
       letterButtons.first { $0.lowercase == String(letter) }?.button
@@ -106,9 +136,21 @@ extension KeyboardViewController {
     }
     glideGesture.onReset = { [weak self] in
       self?.glideTouchDownEditor = nil
+      self?.glideTimelineMemory.cancel()
     }
     glideGesture.onBegan = { [weak self, weak root] in
       guard let self, let root else { return }
+      if GlidePerformanceTimelineRecorder.shared.isEnabled,
+         !self.isCredentialField, self.privacyGate.allows(.diagnosticLog) {
+        self.glideTimelineMemory.markStart(
+          isTimelineEnabled: true,
+          isSensitiveContext: false,
+          document: KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy),
+          epoch: self.inputDeliveryEpoch,
+          strokeId: self.glideGesture.strokeId)
+      } else {
+        self.glideTimelineMemory.cancel()
+      }
       clearPostGlideBounceGuard()
       nineKeyGlideStartEditor = nil
       let didDiscardOldEditor: Bool
@@ -189,8 +231,11 @@ extension KeyboardViewController {
       recordPostGlideBounceGuard(samples: cleanedSamples, frames: frames, endedAtUptime: endedUptime)
       endGlide(fading: true, keepPreviewUntilCommit: true)
       typeGlide(cleanedSamples, frames: frames)
+      // 抬手路径若未进入时间线（英文、未武装等）或已由入口取走，清掉本笔基线避免残留到下一笔。
+      self.glideTimelineMemory.cancel()
     }
     glideGesture.onCancelled = { [weak self] in
+      self?.glideTimelineMemory.cancel()
       self?.nineKeyGlideStartEditor = nil
       self?.clearPostGlideBounceGuard()
       self?.endGlide()
@@ -526,6 +571,7 @@ extension KeyboardViewController {
       semicolon: semicolonFrame,
       landscape: landscape,
       posture: currentTouchPosture,
+      turnArcTrial: shouldRequestTurnArcTrial(readings: []),
       layoutCache: glideLivePreviewCoalescer.layoutCache
     ) {
       session.previewGlideAsync(request, maxCandidates: candidatePageSize) { preview in
@@ -730,6 +776,20 @@ extension KeyboardViewController {
     session.glideCalibrationOffsets(landscape: landscape)
   }
 
+  /// 首帧提交回调专用：统一上下文校验通过后，仅本笔未变成新笔时补采堆统计，不重复查文档。
+  func glideFirstFrameHeapMemory(
+    expectedStrokeId: UInt64,
+    document: UUID
+  ) -> GlidePerformanceTimelineRecorder.HeapMemoryMb? {
+    guard glideGesture.strokeId == expectedStrokeId else { return nil }
+    return GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true,
+      isSensitiveContext: false,
+      document: document,
+      expectedDocument: document
+    )
+  }
+
   /// 抬手：把这一笔交给 Engine，回应像轻点字母键那样渲染。Engine 不处理（方案或模式不对、解不出音节）时丢掉这一笔，一个键也不输入。
   func typeGlide(_ samples: [GlideTyping.Sample], frames: [CGRect]) {
     synchronizeInputSchemePreference()
@@ -782,24 +842,53 @@ extension KeyboardViewController {
     frames: [CGRect],
     readings: [String] = [],
     readingScores: [Double] = [],
-    enginePath: String = "builtin"
+    enginePath: String = "builtin",
+    timelineHandoff: GlidePerformanceTimelineRecorder.StrokeMemoryHandoff? = nil
   ) {
+    // 抬手进入会话入口的第一件事：取出本笔起手内存基线并记录入口 footprint；
+    // 异步 GlideBeam 用抬手时捕获的 handoff，避免旧回调串到新一笔的基线。
+    let timelineStrokeId: UInt64?
+    let pendingMemoryStart: GlidePerformanceTimelineRecorder.StrokeMemoryStart?
+    if let timelineHandoff {
+      timelineStrokeId = timelineHandoff.strokeId
+      pendingMemoryStart = timelineHandoff.start
+    } else {
+      timelineStrokeId = glideGesture.strokeId
+      pendingMemoryStart = glideTimelineMemory.takeStart(matchingStrokeId: timelineStrokeId)
+    }
+    let perfTimelineEnabled = GlidePerformanceTimelineRecorder.shared.isEnabled
+    let perfDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
+    let perfSensitive = isCredentialField || !privacyGate.allows(.diagnosticLog) || perfDocument == nil
+    let perfStartFootprintMb = GlidePerformanceTimelineRecorder.startFootprintMb(
+      start: pendingMemoryStart,
+      isTimelineEnabled: perfTimelineEnabled,
+      isSensitiveContext: perfSensitive,
+      document: perfDocument,
+      epoch: inputDeliveryEpoch,
+      strokeId: timelineStrokeId
+    )
+    let perfLiftFootprintMb = GlidePerformanceTimelineRecorder.liftFootprintMb(
+      start: pendingMemoryStart,
+      isTimelineEnabled: perfTimelineEnabled,
+      isSensitiveContext: perfSensitive,
+      document: perfDocument,
+      epoch: inputDeliveryEpoch,
+      strokeId: timelineStrokeId
+    )
     // 120Hz/240Hz 高密轨迹先经保形保时序降采样再序列化过 FFI，原始采样仍完整交给下方轨迹录制。
     let wireSamples = GlideTyping.downsampledPreservingGeometry(samples, frames: frames)
     let semicolonFrame = typesShuangpinLetters ? currentKeyLayout?.semicolon : nil
     let digitsBefore = inputScheme == .nineKey ? currentNineKeyEditingText : ""
     let traceLandscape = isLandscape
-    let perfDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
-    let perfSensitive = isCredentialField || !privacyGate.allows(.diagnosticLog) || perfDocument == nil
     let traceStrokeId: UInt64? = (inputScheme == .nineKey && NineKeyGlideTraceRecorder.shared.isEnabled && !perfSensitive)
       ? NineKeyGlideTraceRecorder.shared.allocateStrokeId()
       : nil
     let traceStartedAt = CACurrentMediaTime()
     // 与触摸日志共用的会话内匿名笔号：识别器按下时分配，这里直接沿用，保证两份日志按笔配对。
-    let diagStrokeId = glideGesture.strokeId ?? GlideDiagnosticStrokeIds.shared.allocate()
+    let diagStrokeId = timelineStrokeId ?? glideGesture.strokeId ?? GlideDiagnosticStrokeIds.shared.allocate()
     let diagCurve = glideGesture.startThresholdCurve.rawValue
     let diagScheme = inputScheme.rawValue
-    let perfStrokeId: UInt64? = (GlidePerformanceTimelineRecorder.shared.isEnabled && !perfSensitive)
+    let perfStrokeId: UInt64? = (perfTimelineEnabled && !perfSensitive)
       ? diagStrokeId
       : nil
     let perfGrid = inputScheme == .nineKey ? 9 : 26
@@ -816,9 +905,11 @@ extension KeyboardViewController {
     let feedbackToLiftMs = glideGesture.firstFeedbackAt.map { max(0, (glideGesture.liftProcessedAt - $0) * 1_000) }
     let liftProcessedAt = glideGesture.liftProcessedAt
     var requestReadyAt: CFTimeInterval = 0
+    var requestTurnArcTrial = false
+    var requestTailRecovery = false
     var asyncTiming: MetasequoiaInputSessionBridge.GlideExecutionTiming?
-    let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, String?) -> Void = { path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt, rejectReason in
-      guard let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
+    let recordPerformanceTimeline: (String, Bool, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, CFTimeInterval, String?) -> Void = { [weak self] path, handled, enqueuedAt, engineStartedAt, engineFinishedAt, deliveredAt, renderFinishedAt, rejectReason in
+      guard let self, let perfStrokeId, GlidePerformanceTimelineRecorder.shared.isEnabled else { return }
       let renderPhases = handled
         ? RenderPhaseTimeline.takePendingRecord(onOrAfter: glideRenderTokenMark)
         : nil
@@ -863,12 +954,26 @@ extension KeyboardViewController {
         liftToSessionMs: liftToSessionMs,
         requestBuildMs: requestBuildMs,
         buildToEnqueueMs: buildToEnqueueMs,
-        engineStages: asyncTiming?.stageProfile
+        engineStages: asyncTiming?.stageProfile,
+        turnArcTrial: requestTurnArcTrial,
+        tailRecoveryRequested: requestTailRecovery,
+        startFootprintMb: perfStartFootprintMb,
+        liftFootprintMb: perfLiftFootprintMb
       )
       CATransaction.begin()
-      CATransaction.setCompletionBlock {
+      CATransaction.setCompletionBlock { [weak self] in
+        guard let self,
+              GlidePerformanceTimelineRecorder.shared.isEnabled,
+              let perfDocument,
+              KeyboardHostContext.documentIdentifier(for: self.textDocumentProxy) == perfDocument,
+              !self.isCredentialField,
+              self.privacyGate.allows(.diagnosticLog) else { return }
         let proxyMs = max(0, (CACurrentMediaTime() - perfLiftAt) * 1_000)
         let memory = DiagnosticLog.MemorySample.current()
+        let heapMemory = self.glideFirstFrameHeapMemory(
+          expectedStrokeId: perfStrokeId,
+          document: perfDocument
+        )
         GlidePerformanceTimelineRecorder.shared.record(
           GlidePerformanceTimelineRecorder.Entry(
             strokeId: entry.strokeId,
@@ -903,7 +1008,13 @@ extension KeyboardViewController {
             liftToSessionMs: entry.liftToSessionMs,
             requestBuildMs: entry.requestBuildMs,
             buildToEnqueueMs: entry.buildToEnqueueMs,
-            engineStages: entry.engineStages
+            engineStages: entry.engineStages,
+            turnArcTrial: entry.turnArcTrial,
+            tailRecoveryRequested: entry.tailRecoveryRequested,
+            startFootprintMb: entry.startFootprintMb,
+            liftFootprintMb: entry.liftFootprintMb,
+            heapInUseMb: heapMemory?.inUseMb,
+            heapAllocatedMb: heapMemory?.allocatedMb
           ),
           isSensitiveContext: perfSensitive
         )
@@ -920,6 +1031,8 @@ extension KeyboardViewController {
       stopGlideLivePreview()
       return
     }
+    let trialEligible = shouldRequestTurnArcTrial(readings: readings, enginePath: enginePath)
+    let tailRecoveryEligible = shouldRequestTailRecovery(readings: readings, enginePath: enginePath)
     guard let request = GlideTyping.request(
       frames: frames,
       samples: wireSamples,
@@ -928,11 +1041,15 @@ extension KeyboardViewController {
       readingScores: readingScores,
       semicolon: semicolonFrame,
       landscape: isLandscape,
-      posture: currentTouchPosture) else {
+      posture: currentTouchPosture,
+      turnArcTrial: trialEligible,
+      tailRecovery: tailRecoveryEligible) else {
       recordRejectedTimeline("request_build_failed")
       stopGlideLivePreview()
       return
     }
+    requestTurnArcTrial = trialEligible
+    requestTailRecovery = tailRecoveryEligible
     requestReadyAt = CACurrentMediaTime()
     let recordNineKeyGlideUndo: (MetasequoiaInputSnapshot, NineKeyGlideTraceRecorder.StageTiming?) -> Void = { [weak self] snapshot, stageTiming in
       guard let self else { return }
@@ -1210,6 +1327,11 @@ extension KeyboardViewController {
     glideDecodeGeneration &+= 1
     let generation = glideDecodeGeneration
     let previewGeneration = glideLivePreviewCoalescer.generation
+    let timelineStrokeId = glideGesture.strokeId
+    let timelineHandoff = GlidePerformanceTimelineRecorder.StrokeMemoryHandoff(
+      strokeId: timelineStrokeId,
+      start: glideTimelineMemory.takeStart(matchingStrokeId: timelineStrokeId)
+    )
     let expectedDocument = KeyboardHostContext.documentIdentifier(for: textDocumentProxy)
     let expectedEpoch = inputDeliveryEpoch
     let expectedScheme = inputScheme
@@ -1241,7 +1363,8 @@ extension KeyboardViewController {
         frames: frames,
         readings: scored.map(\.reading),
         readingScores: scored.map(\.score),
-        enginePath: "glidebeam_async")
+        enginePath: "glidebeam_async",
+        timelineHandoff: timelineHandoff)
     }
   }
   #endif

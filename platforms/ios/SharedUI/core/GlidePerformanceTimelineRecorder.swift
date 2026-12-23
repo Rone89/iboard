@@ -32,6 +32,10 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let enginePageFaults: Int?
     /// 实际走的解码引擎路径（`builtin` / `glidebeam_sync` / `glidebeam_async`），与 Swift 侧投递路径分开。
     let enginePath: String?
+    /// 实际请求是否携带切角折减实验开关（`turn_arc_trial: true`）。
+    let turnArcTrial: Bool
+    /// 实际请求是否携带空候选恢复实验开关（`tail_recovery: true`）；只表示本笔请求过，不代表已恢复。
+    let tailRecoveryRequested: Bool
     /// 未处理或被丢弃的原因（`engine_unhandled` / `superseded_by_newer_gesture` / `stale_epoch` /
     /// `scheme_changed` / `mode_changed` / `credential_field` / `document_changed` / `not_armed` /
     /// `request_build_failed`）；正常交付为 nil。
@@ -57,6 +61,14 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     let buildToEnqueueMs: Double?
     /// 引擎内逐笔阶段耗时（matcher/beam/词典/组词/重排/后处理）；仅异步路径且诊断开关开启时有值。
     let engineStages: MetasequoiaInputSessionBridge.GlideStageProfile?
+    /// 起手（预览前）进程 `phys_footprint`（MiB）；仅时间线开启且同一非敏感文档时采集，缺失不写。
+    let startFootprintMb: Double?
+    /// 抬手进入会话入口时进程 `phys_footprint`（MiB）；缺失不写。
+    let liftFootprintMb: Double?
+    /// 首帧提交时代理堆 `size_in_use`（MiB）；仅首帧采集，缺失不写。
+    let heapInUseMb: Double?
+    /// 首帧提交时代理堆 `size_allocated`（MiB）；仅首帧采集，缺失不写。
+    let heapAllocatedMb: Double?
 
     init(
       strokeId: UInt64,
@@ -91,7 +103,13 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       liftToSessionMs: Double? = nil,
       requestBuildMs: Double? = nil,
       buildToEnqueueMs: Double? = nil,
-      engineStages: MetasequoiaInputSessionBridge.GlideStageProfile? = nil
+      engineStages: MetasequoiaInputSessionBridge.GlideStageProfile? = nil,
+      turnArcTrial: Bool = false,
+      tailRecoveryRequested: Bool = false,
+      startFootprintMb: Double? = nil,
+      liftFootprintMb: Double? = nil,
+      heapInUseMb: Double? = nil,
+      heapAllocatedMb: Double? = nil
     ) {
       self.strokeId = strokeId
       self.grid = grid
@@ -115,6 +133,8 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.enginePhaseSnapshotMs = enginePhaseSnapshotMs
       self.enginePageFaults = enginePageFaults
       self.enginePath = enginePath
+      self.turnArcTrial = turnArcTrial
+      self.tailRecoveryRequested = tailRecoveryRequested
       self.rejectReason = rejectReason
       self.build = build
       self.scheme = scheme
@@ -126,7 +146,152 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
       self.requestBuildMs = requestBuildMs
       self.buildToEnqueueMs = buildToEnqueueMs
       self.engineStages = engineStages
+      self.startFootprintMb = startFootprintMb
+      self.liftFootprintMb = liftFootprintMb
+      self.heapInUseMb = heapInUseMb
+      self.heapAllocatedMb = heapAllocatedMb
     }
+  }
+
+  /// 单笔起手内存基线：绑定起手文档、输入代次与笔号，只用于校验，不写入日志。
+  struct StrokeMemoryStart: Equatable {
+    let strokeId: UInt64
+    let document: UUID
+    let epoch: UInt64
+    let footprintMb: Double
+
+    func matches(
+      isTimelineEnabled: Bool,
+      isSensitiveContext: Bool,
+      document: UUID?,
+      epoch: UInt64,
+      strokeId: UInt64?
+    ) -> Bool {
+      guard isTimelineEnabled, !isSensitiveContext,
+            let document, let strokeId else { return false }
+      return self.document == document && self.epoch == epoch && self.strokeId == strokeId
+    }
+  }
+
+  /// 每笔起手内存基线的生命周期：起手覆盖、取消清空、按笔号取出后清空，避免串笔或旧异步回调复用。
+  struct StrokeMemoryTracker: Equatable {
+    private(set) var start: StrokeMemoryStart? = nil
+
+    init() {}
+
+    mutating func markStart(
+      isTimelineEnabled: Bool,
+      isSensitiveContext: Bool,
+      document: UUID?,
+      epoch: UInt64,
+      strokeId: UInt64?
+    ) {
+      start = GlidePerformanceTimelineRecorder.captureStartMemory(
+        isTimelineEnabled: isTimelineEnabled,
+        isSensitiveContext: isSensitiveContext,
+        document: document,
+        epoch: epoch,
+        strokeId: strokeId
+      )
+    }
+
+    mutating func cancel() {
+      start = nil
+    }
+
+    mutating func takeStart(matchingStrokeId strokeId: UInt64?) -> StrokeMemoryStart? {
+      guard let start, let strokeId, start.strokeId == strokeId else { return nil }
+      self.start = nil
+      return start
+    }
+  }
+
+  /// 异步 GlideBeam 在抬手时捕获本笔起手值与笔号，回调落到会话入口时原样交回，不再读当前笔状态。
+  struct StrokeMemoryHandoff: Equatable {
+    let strokeId: UInt64?
+    let start: StrokeMemoryStart?
+  }
+
+  /// 首帧堆统计（MiB）：`inUseMb` 为 `size_in_use`，`allocatedMb` 为 `size_allocated`。
+  struct HeapMemoryMb: Equatable {
+    let inUseMb: Double
+    let allocatedMb: Double
+  }
+
+  /// 起手（预览前）采样：仅时间线开启且文档非敏感有效时读取进程 footprint；关闭或敏感时不采样。
+  static func captureStartMemory(
+    isTimelineEnabled: Bool,
+    isSensitiveContext: Bool,
+    document: UUID?,
+    epoch: UInt64,
+    strokeId: UInt64?
+  ) -> StrokeMemoryStart? {
+    guard isTimelineEnabled, !isSensitiveContext, let document, let strokeId else { return nil }
+    let footprint = DiagnosticLog.MemorySample.current().footprint
+    guard footprint > 0 else { return nil }
+    return StrokeMemoryStart(
+      strokeId: strokeId,
+      document: document,
+      epoch: epoch,
+      footprintMb: Double(footprint) / 1_048_576.0
+    )
+  }
+
+  /// 校验起手基线仍属于本笔同一非敏感文档后返回起手 footprint；不匹配或缺失返回 nil。
+  static func startFootprintMb(
+    start: StrokeMemoryStart?,
+    isTimelineEnabled: Bool,
+    isSensitiveContext: Bool,
+    document: UUID?,
+    epoch: UInt64,
+    strokeId: UInt64?
+  ) -> Double? {
+    guard let start, start.matches(
+      isTimelineEnabled: isTimelineEnabled,
+      isSensitiveContext: isSensitiveContext,
+      document: document,
+      epoch: epoch,
+      strokeId: strokeId
+    ) else { return nil }
+    return start.footprintMb
+  }
+
+  /// 抬手会话入口采样：仅本笔同一非敏感文档有效时读取进程 footprint；关闭、敏感或串笔时不采样。
+  static func liftFootprintMb(
+    start: StrokeMemoryStart?,
+    isTimelineEnabled: Bool,
+    isSensitiveContext: Bool,
+    document: UUID?,
+    epoch: UInt64,
+    strokeId: UInt64?
+  ) -> Double? {
+    guard let start, start.matches(
+      isTimelineEnabled: isTimelineEnabled,
+      isSensitiveContext: isSensitiveContext,
+      document: document,
+      epoch: epoch,
+      strokeId: strokeId
+    ) else { return nil }
+    let footprint = DiagnosticLog.MemorySample.current().footprint
+    guard footprint > 0 else { return nil }
+    return Double(footprint) / 1_048_576.0
+  }
+
+  /// 首帧堆统计：仅时间线开启且仍为同一非敏感文档时调用 `malloc_zone_statistics`；关闭或敏感不采样。
+  static func heapMemoryMb(
+    isTimelineEnabled: Bool,
+    isSensitiveContext: Bool,
+    document: UUID?,
+    expectedDocument: UUID?
+  ) -> HeapMemoryMb? {
+    guard isTimelineEnabled, !isSensitiveContext,
+          let document, let expectedDocument, document == expectedDocument else { return nil }
+    var statistics = malloc_statistics_t()
+    malloc_zone_statistics(nil, &statistics)
+    let inUseMb = Double(statistics.size_in_use) / 1_048_576.0
+    let allocatedMb = Double(statistics.size_allocated) / 1_048_576.0
+    guard inUseMb > 0 || allocatedMb > 0 else { return nil }
+    return HeapMemoryMb(inUseMb: inUseMb, allocatedMb: allocatedMb)
   }
 
   /// 进程内笔序与距上次 9/26 网格切换的笔数；切换后的第一笔与进程内第一笔都记 0。
@@ -299,6 +464,8 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     if let enginePath = entry.enginePath {
       object["engine_path"] = enginePath
     }
+    object["turn_arc_trial"] = entry.turnArcTrial
+    object["tail_recovery_requested"] = entry.tailRecoveryRequested
     if let reason = entry.rejectReason {
       object["reject_reason"] = reason
     }
@@ -328,6 +495,18 @@ final class GlidePerformanceTimelineRecorder: @unchecked Sendable {
     }
     if let buildToEnqueue = entry.buildToEnqueueMs {
       object["build_to_enqueue_ms"] = Self.rounded2(max(0, buildToEnqueue))
+    }
+    if let startFootprintMb = entry.startFootprintMb {
+      object["start_footprint_mb"] = Self.rounded2(max(0, startFootprintMb))
+    }
+    if let liftFootprintMb = entry.liftFootprintMb {
+      object["lift_footprint_mb"] = Self.rounded2(max(0, liftFootprintMb))
+    }
+    if let heapInUseMb = entry.heapInUseMb {
+      object["heap_in_use_mb"] = Self.rounded2(max(0, heapInUseMb))
+    }
+    if let heapAllocatedMb = entry.heapAllocatedMb {
+      object["heap_allocated_mb"] = Self.rounded2(max(0, heapAllocatedMb))
     }
     if let stages = entry.engineStages {
       object["engine_stage_profile_schema"] = stages.profileSchema

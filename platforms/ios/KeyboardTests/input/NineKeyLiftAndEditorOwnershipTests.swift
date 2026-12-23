@@ -267,6 +267,184 @@ final class NineKeyLiftAndEditorOwnershipTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: rotated.path))
   }
 
+  func testPerformanceTimelineMemoryFieldsSerializeAsOptionalNumbersAndSkipSensitive() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-memory-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let recorder = GlidePerformanceTimelineRecorder()
+    recorder.configure(directory: dir.path, enabled: true)
+    defer { recorder.configure(directory: nil, enabled: false) }
+
+    let base = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 1, grid: 26, deliveryPath: "sync", handled: true,
+      liftToEnqueueMs: 0.1, queueWaitMs: 0.0, engineMs: 1.0, mainHopMs: 0.0,
+      renderMs: 0.5, firstFrameProxyMs: 2.0, totalToRenderMs: 1.5
+    )
+    recorder.record(base, isSensitiveContext: false)
+    let detailed = GlidePerformanceTimelineRecorder.Entry(
+      strokeId: 2, grid: 9, deliveryPath: "async", handled: true,
+      liftToEnqueueMs: 0.2, queueWaitMs: 0.3, engineMs: 3.0, mainHopMs: 0.2,
+      renderMs: 1.1, firstFrameProxyMs: 4.0, totalToRenderMs: 4.2,
+      physFootprintMb: 159.0, availableMemoryMb: 12.0,
+      startFootprintMb: 93.456, liftFootprintMb: 110.234,
+      heapInUseMb: 45.678, heapAllocatedMb: 88.123
+    )
+    recorder.record(detailed, isSensitiveContext: false)
+
+    let logURL = try XCTUnwrap(GlidePerformanceTimelineRecorder.url(in: dir.path))
+    let rows = try String(contentsOf: logURL, encoding: .utf8)
+      .split(separator: "\n")
+      .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    XCTAssertEqual(rows.count, 2)
+    for key in ["start_footprint_mb", "lift_footprint_mb", "heap_in_use_mb", "heap_allocated_mb"] {
+      XCTAssertNil(rows[0][key], "缺省不得写出 \(key)")
+      XCTAssertTrue(rows[1][key] is NSNumber, "\(key) 应为数值")
+    }
+    XCTAssertEqual(rows[1]["start_footprint_mb"] as? Double ?? -1, 93.46, accuracy: 1e-9)
+    XCTAssertEqual(rows[1]["lift_footprint_mb"] as? Double ?? -1, 110.23, accuracy: 1e-9)
+    XCTAssertEqual(rows[1]["heap_in_use_mb"] as? Double ?? -1, 45.68, accuracy: 1e-9)
+    XCTAssertEqual(rows[1]["heap_allocated_mb"] as? Double ?? -1, 88.12, accuracy: 1e-9)
+    XCTAssertEqual(rows[1]["phys_footprint_mb"] as? Double ?? -1, 159.0, accuracy: 1e-9)
+    XCTAssertEqual(rows[0]["phys_footprint_mb"] as? Double, nil)
+    let raw = try String(contentsOf: logURL, encoding: .utf8)
+    XCTAssertFalse(raw.contains("document"), "日志不得包含文档标识")
+
+    let sensitiveDir = dir.appendingPathComponent("sensitive", isDirectory: true)
+    try FileManager.default.createDirectory(at: sensitiveDir, withIntermediateDirectories: true)
+    let sensitiveRecorder = GlidePerformanceTimelineRecorder()
+    sensitiveRecorder.configure(directory: sensitiveDir.path, enabled: true)
+    sensitiveRecorder.record(detailed, isSensitiveContext: true)
+    XCTAssertFalse(FileManager.default.fileExists(
+      atPath: sensitiveDir.appendingPathComponent(GlidePerformanceTimelineRecorder.fileName).path),
+      "敏感上下文不得写出新增内存字段")
+  }
+
+  func testPerformanceTimelineMemorySamplingRequiresEnabledSameSensitiveDocumentAndStroke() throws {
+    let startDocument = UUID()
+    let otherDocument = UUID()
+
+    XCTAssertNil(GlidePerformanceTimelineRecorder.captureStartMemory(
+      isTimelineEnabled: false, isSensitiveContext: false,
+      document: startDocument, epoch: 3, strokeId: 7))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.captureStartMemory(
+      isTimelineEnabled: true, isSensitiveContext: true,
+      document: startDocument, epoch: 3, strokeId: 7))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.captureStartMemory(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: nil, epoch: 3, strokeId: 7))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.captureStartMemory(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 3, strokeId: nil))
+
+    let start = try XCTUnwrap(GlidePerformanceTimelineRecorder.captureStartMemory(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 3, strokeId: 7))
+    XCTAssertGreaterThan(start.footprintMb, 0)
+
+    func startValue(
+      enabled: Bool = true, sensitive: Bool = false, document: UUID? = startDocument,
+      epoch: UInt64 = 3, strokeId: UInt64? = 7
+    ) -> Double? {
+      GlidePerformanceTimelineRecorder.startFootprintMb(
+        start: start, isTimelineEnabled: enabled, isSensitiveContext: sensitive,
+        document: document, epoch: epoch, strokeId: strokeId)
+    }
+    XCTAssertEqual(try XCTUnwrap(startValue()), start.footprintMb)
+    XCTAssertNil(startValue(enabled: false))
+    XCTAssertNil(startValue(sensitive: true))
+    XCTAssertNil(startValue(document: otherDocument))
+    XCTAssertNil(startValue(document: nil))
+    XCTAssertNil(startValue(epoch: 4))
+    XCTAssertNil(startValue(strokeId: 8))
+    XCTAssertNil(startValue(strokeId: nil))
+
+    func liftValue(
+      enabled: Bool = true, sensitive: Bool = false, document: UUID? = startDocument,
+      epoch: UInt64 = 3, strokeId: UInt64? = 7, startValue: GlidePerformanceTimelineRecorder.StrokeMemoryStart? = start
+    ) -> Double? {
+      GlidePerformanceTimelineRecorder.liftFootprintMb(
+        start: startValue, isTimelineEnabled: enabled, isSensitiveContext: sensitive,
+        document: document, epoch: epoch, strokeId: strokeId)
+    }
+    let lift = try XCTUnwrap(liftValue())
+    XCTAssertGreaterThan(lift, 0)
+    XCTAssertNil(liftValue(enabled: false))
+    XCTAssertNil(liftValue(sensitive: true))
+    XCTAssertNil(liftValue(document: otherDocument))
+    XCTAssertNil(liftValue(document: nil))
+    XCTAssertNil(liftValue(epoch: 4))
+    XCTAssertNil(liftValue(strokeId: 8))
+    XCTAssertNil(liftValue(strokeId: nil))
+    XCTAssertNil(liftValue(startValue: nil))
+
+    let heap = try XCTUnwrap(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, expectedDocument: startDocument))
+    XCTAssertGreaterThan(heap.inUseMb, 0)
+    XCTAssertGreaterThan(heap.allocatedMb, 0)
+    XCTAssertNil(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: false, isSensitiveContext: false,
+      document: startDocument, expectedDocument: startDocument))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true, isSensitiveContext: true,
+      document: startDocument, expectedDocument: startDocument))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: otherDocument, expectedDocument: startDocument))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: nil, expectedDocument: startDocument))
+    XCTAssertNil(GlidePerformanceTimelineRecorder.heapMemoryMb(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, expectedDocument: nil))
+  }
+
+  func testPerformanceTimelineStrokeMemoryTrackerIsolatesAcrossStrokesAndCancellation() throws {
+    let startDocument = UUID()
+    var tracker = GlidePerformanceTimelineRecorder.StrokeMemoryTracker()
+
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 11)
+    let first = try XCTUnwrap(tracker.start)
+    XCTAssertEqual(first.strokeId, 11)
+    XCTAssertNil(tracker.takeStart(matchingStrokeId: 12), "其他笔号不得取走本笔起手值")
+    XCTAssertEqual(tracker.takeStart(matchingStrokeId: 11), first, "匹配本笔后可取出")
+    XCTAssertNil(tracker.takeStart(matchingStrokeId: 11), "取出后不得复用")
+
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 11)
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 12)
+    XCTAssertNil(tracker.takeStart(matchingStrokeId: 11), "新一笔覆盖旧起手值，旧笔不得串用")
+    XCTAssertEqual(tracker.takeStart(matchingStrokeId: 12)?.strokeId, 12)
+
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 13)
+    tracker.cancel()
+    XCTAssertNil(tracker.takeStart(matchingStrokeId: 13), "取消后不得留下起手值")
+
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 14)
+    tracker.markStart(
+      isTimelineEnabled: false, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 14)
+    XCTAssertNil(tracker.start, "时间线关闭时清空且不保留旧起手值")
+
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: false,
+      document: startDocument, epoch: 5, strokeId: 15)
+    tracker.markStart(
+      isTimelineEnabled: true, isSensitiveContext: true,
+      document: startDocument, epoch: 5, strokeId: 15)
+    XCTAssertNil(tracker.start, "敏感上下文清空且不保留旧起手值")
+  }
+
   // MARK: - S1.3 手势状态机交互不变式自动化验证
 
   private final class StubTouch: UITouch {

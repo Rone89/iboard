@@ -126,6 +126,10 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
   static let appGroupKey = "keyboard.debug.glideStartTouchTrace"
   /// 开发者选的起滑曲线名（本机 App Group，不随设置同步）；没有这个键就是出厂曲线。
   static let curveKey = "keyboard.debug.glideStartCurve"
+  /// 切角折减实验开关（本机 App Group，默认关闭）；下次弹出键盘时生效，只用于中文 26 键全拼内置引擎。
+  static let turnArcTrialKey = "keyboard.debug.glideTurnArcTrial"
+  /// 空候选恢复实验开关（本机 App Group，默认关闭）；下次弹出键盘时生效，只用于中文 26 键全拼内置引擎。
+  static let tailRecoveryKey = "keyboard.debug.glideTailRecovery"
   static let fileName = "glide-start-touches.jsonl"
   static let maxBytes = 8 * 1024 * 1024
   /// 一笔触摸最多记多少次移动事件。
@@ -149,6 +153,18 @@ final class GlideStartTouchRecorder: @unchecked Sendable {
         InputSchemePreference.appGroupDefaults.removeObject(forKey: curveKey)
       }
     }
+  }
+
+  /// 是否启用切角折减实验（multi + 折减 0.35 + cap 0.50）；默认关闭。
+  static var isTurnArcTrialEnabled: Bool {
+    get { InputSchemePreference.appGroupDefaults.bool(forKey: turnArcTrialKey) }
+    set { InputSchemePreference.appGroupDefaults.set(newValue, forKey: turnArcTrialKey) }
+  }
+
+  /// 是否启用空候选恢复实验；默认关闭，与切角折减实验互不依赖。
+  static var isTailRecoveryEnabled: Bool {
+    get { InputSchemePreference.appGroupDefaults.bool(forKey: tailRecoveryKey) }
+    set { InputSchemePreference.appGroupDefaults.set(newValue, forKey: tailRecoveryKey) }
   }
 
   static func url(in directory: String) -> URL? {

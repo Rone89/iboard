@@ -6,6 +6,8 @@ import SwiftUI
 /// 触摸记录只在开发者选项的「录制滑行起滑触摸」打开且键盘有「完全访问」时写入，超过 8 MiB 时保留一份 `.1`。
 struct GlideStartAbView: View {
   @State private var curve = ""
+  @State private var turnArcTrial = false
+  @State private var tailRecovery = false
   @State private var size = 0
   @State private var lineCount = 0
   @State private var confirmsClear = false
@@ -24,6 +26,24 @@ struct GlideStartAbView: View {
         .accessibilityIdentifier("glideStartCurve")
       } footer: {
         Text("下次弹出键盘时生效。")
+      }
+      .designRow()
+
+      Section {
+        DesignToggleRow(
+          title: "切角折减实验",
+          info: "仅中文 26 键内置引擎，关闭双语；下次弹出键盘时生效。",
+          isOn: turnArcTrialBinding)
+          .accessibilityIdentifier("glideStartTurnArcTrialToggle")
+      }
+      .designRow()
+
+      Section {
+        DesignToggleRow(
+          title: "空候选恢复实验",
+          info: "仅中文 26 键全拼内置引擎，无已有组字；下次弹出键盘时生效。",
+          isOn: tailRecoveryBinding)
+          .accessibilityIdentifier("glideStartTailRecoveryToggle")
       }
       .designRow()
 
@@ -69,6 +89,26 @@ struct GlideStartAbView: View {
     )
   }
 
+  private var turnArcTrialBinding: Binding<Bool> {
+    Binding(
+      get: { turnArcTrial },
+      set: { value in
+        turnArcTrial = value
+        GlideStartTouchRecorder.isTurnArcTrialEnabled = value
+      }
+    )
+  }
+
+  private var tailRecoveryBinding: Binding<Bool> {
+    Binding(
+      get: { tailRecovery },
+      set: { value in
+        tailRecovery = value
+        GlideStartTouchRecorder.isTailRecoveryEnabled = value
+      }
+    )
+  }
+
   private func clear() {
     guard let file else { return }
     try? FileManager.default.removeItem(at: file)
@@ -78,6 +118,8 @@ struct GlideStartAbView: View {
 
   private func reload() {
     curve = GlideStartTouchRecorder.curveOverride ?? ""
+    turnArcTrial = GlideStartTouchRecorder.isTurnArcTrialEnabled
+    tailRecovery = GlideStartTouchRecorder.isTailRecoveryEnabled
     guard let file,
           let result = try? NineKeyGlideTraceRecorder.readTail(from: file, maximumBytes: 1024) else {
       size = 0
