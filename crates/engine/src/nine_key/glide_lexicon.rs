@@ -2081,6 +2081,9 @@ pub(super) struct JointRankingExtras<'a> {
     pub fuzzy_flags: &'a [bool],
     /// 与 `inputs` 同长的个人自造词标记：`true` 时豁免静态 `word_trie` 低频/缺失惩罚。
     pub user_words: &'a [bool],
+    /// 与 `inputs` 同长的树外罚分豁免标记：`true` 表示已通过九键索引或 2+2 组合门控认证的 4 字词，
+    /// 不再重复施加面向 2–3 字生僻读音的 `+0.80` `word_trie` 缺失罚分。
+    pub exempt_trie_miss_penalty: &'a [bool],
     /// 自适应语言模型倍率（冷启动期恒为 `1.0`，成熟期收敛在 `[0.82, 1.20]`）。
     pub lm_scale: f32,
 }
@@ -2095,6 +2098,7 @@ impl Default for JointRankingExtras<'static> {
             combo_stitches: &[],
             fuzzy_flags: &[],
             user_words: &[],
+            exempt_trie_miss_penalty: &[],
             lm_scale: 1.0,
         }
     }
@@ -2263,6 +2267,11 @@ pub(super) fn rank_joint_nine_key_candidates(
             ((max_weight / item.weight.max(1) as f64).ln() as f32 * 0.45).clamp(0.0, 4.0);
         let is_combo = extras.combo_stitches.get(idx).copied().unwrap_or(false);
         let is_user_word = extras.user_words.get(idx).copied().unwrap_or(false);
+        let exempt_trie_miss = extras
+            .exempt_trie_miss_penalty
+            .get(idx)
+            .copied()
+            .unwrap_or(false);
         let is_supplement_word =
             crate::dictionary::supplement::contains_word(item.canonical_pinyin, item.word);
         let personal_bonus = extras.personal_bonuses.get(idx).copied().unwrap_or(0.0);
@@ -2287,7 +2296,11 @@ pub(super) fn rank_joint_nine_key_candidates(
                 let trie_rel =
                     ((trie_cost - min_trie) * (0.45 / 0.22) + within_rel).clamp(0.0, 4.0);
                 sqlite_rel * 0.25 + trie_rel * 0.75
-            } else if !is_combo && item.canonical_pinyin.len() >= 2 && personal_bonus <= 0.0 {
+            } else if !is_combo
+                && !exempt_trie_miss
+                && item.canonical_pinyin.len() >= 2
+                && personal_bonus <= 0.0
+            {
                 (sqlite_rel + 0.80).clamp(0.0, 4.0)
             } else {
                 sqlite_rel
@@ -3040,6 +3053,65 @@ mod tests {
         assert_eq!(
             uncovered_nine_key_corner_penalty(&corner_anchors, first_path, &centers, 0.16, 0.15),
             0.0
+        );
+    }
+
+    #[test]
+    fn exempt_trie_miss_penalty_removes_extra_out_of_trie_cost_without_weakening_regular_words() {
+        let inputs = vec![
+            JointCandidateInput {
+                word: "新华书店",
+                canonical_pinyin: "xin'hua'shu'dian",
+                digits: "9464827483426",
+                weight: 5_000,
+                geom_cost: 4.0,
+            },
+            JointCandidateInput {
+                word: "微信消息",
+                canonical_pinyin: "wei'xin'xiao'xi",
+                digits: "934946942694",
+                weight: 5_000,
+                geom_cost: 3.6,
+            },
+            JointCandidateInput {
+                word: "自装",
+                canonical_pinyin: "zi'zhuang",
+                digits: "94948264",
+                weight: 5_000,
+                geom_cost: 3.6,
+            },
+        ];
+        // 仅第一条在 word_trie 内，后两条不在 word_trie 内。
+        let trie_costs = vec![Some(1.0), None, None];
+        let base = rank_joint_nine_key_candidates(
+            &inputs,
+            &[],
+            &JointRankingExtras {
+                glide_trie_costs: &trie_costs,
+                ..JointRankingExtras::default()
+            },
+            4,
+        );
+        let exempt_flags = vec![false, true, false];
+        let exempted = rank_joint_nine_key_candidates(
+            &inputs,
+            &[],
+            &JointRankingExtras {
+                glide_trie_costs: &trie_costs,
+                exempt_trie_miss_penalty: &exempt_flags,
+                ..JointRankingExtras::default()
+            },
+            4,
+        );
+        let score_of = |list: &[JointNineKeyCandidate], w: &str| {
+            list.iter().find(|c| c.word == w).unwrap().joint_score
+        };
+        // 豁免项应刚好少吃 +0.80 树外罚分，未豁免的树外普通词「自装」必须保持原罚分不变。
+        assert!(
+            (score_of(&base, "微信消息") - score_of(&exempted, "微信消息") - 0.80).abs() < 1e-4
+        );
+        assert!(
+            (score_of(&base, "自装") - score_of(&exempted, "自装")).abs() < 1e-5
         );
     }
 }

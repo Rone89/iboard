@@ -3014,6 +3014,15 @@ impl NineKeySession {
             .iter()
             .map(|r| self.glide_user_words.contains_word(&r.1, &r.0))
             .collect();
+        let exempt_trie_miss_penalty: Vec<bool> = owned_rows
+            .iter()
+            .map(|r| {
+                comp_words.contains(&r.0)
+                    || (!r.5
+                        && r.1.bytes().filter(|&b| b == b'\'').count() == 3
+                        && batch.lexicon_34_keys.contains(&r.1))
+            })
+            .collect();
         let inputs: Vec<JointCandidateInput<'_>> = owned_rows
             .iter()
             .map(|(word, canonical, digits, weight, geom_cost, _)| JointCandidateInput {
@@ -3036,6 +3045,7 @@ impl NineKeySession {
             combo_stitches: &[],
             fuzzy_flags: &fuzzy_flags,
             user_words: &user_words,
+            exempt_trie_miss_penalty: &exempt_trie_miss_penalty,
             lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
@@ -3506,6 +3516,7 @@ impl NineKeySession {
             combo_stitches: &combo_stitches,
             fuzzy_flags: &[],
             user_words: &user_words,
+            exempt_trie_miss_penalty: &[],
             lm_scale,
         };
         let mut ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, limit);
@@ -3769,6 +3780,7 @@ impl NineKeySession {
                         combo_stitches: &[],
                         fuzzy_flags: &[],
                         user_words: &user_words,
+                        exempt_trie_miss_penalty: &[],
                         lm_scale: 1.0,
                     };
                     let ranked = rank_joint_nine_key_candidates(&inputs, &ctx_bonuses, &extras, 24);

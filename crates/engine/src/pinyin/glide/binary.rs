@@ -531,6 +531,24 @@ impl GlideLexiconBin {
         }
     }
 
+    /// 零拷贝在 `(first_key, last_key)` 桶中精确查找指定 `packed_keys` 的词条区间并遍历前 `limit` 条（`MSGL` v3）。
+    pub(crate) fn for_each_nine_key_exact_path_entries<'a>(
+        &'a self,
+        first_key: usize,
+        last_key: usize,
+        target_packed: u64,
+        limit: usize,
+        f: impl FnMut(NineKeyIndexEntry<'a>),
+    ) {
+        if let Some(nk) = self.nine_key_index {
+            if let Some((entry_start, entry_count)) =
+                nk.find_bucket_path(&self.bytes, first_key, last_key, target_packed)
+            {
+                nk.for_each_path_entries(&self.bytes, entry_start, entry_count, limit, f);
+            }
+        }
+    }
+
     #[inline]
     pub fn word_trie_node_count(&self) -> usize {
         self.word_trie.map_or(0, |wt| wt.node_count)

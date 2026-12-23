@@ -44,6 +44,32 @@ const MAX_JOINED_REVAL: usize = 24;
 const MAX_OUTPUT_PAIRS: usize = 20;
 /// 每侧路径展开的 2 音节读音上限。
 const PER_HALF_ENTRIES_CAP: usize = 4;
+/// 合并路径反查九键整词索引时提取的 4 音节词典读音上限。
+const MERGED_WHOLE_ENTRIES_CAP: usize = 4;
+
+#[inline]
+fn pack_keys(keys: &[u8]) -> Option<u64> {
+    if keys.len() < 2 || keys.len() > 16 {
+        return None;
+    }
+    let mut packed = (keys.len() as u64) << 48;
+    for (i, &k) in keys.iter().enumerate() {
+        packed |= u64::from(k & 7) << (i * 3);
+    }
+    Some(packed)
+}
+
+#[inline]
+fn split_four_syllable_halves(full_pinyin: &str) -> Option<(&str, &str)> {
+    let mut apos = full_pinyin.match_indices('\'');
+    let _first = apos.next()?;
+    let (second_idx, _) = apos.next()?;
+    let _third = apos.next()?;
+    if apos.next().is_some() {
+        return None;
+    }
+    Some((&full_pinyin[..second_idx], &full_pinyin[second_idx + 1..]))
+}
 
 /// 一条通过整笔严格复评的九键 2+2 双段组合命中。
 #[derive(Clone, Debug)]
@@ -848,6 +874,64 @@ pub(super) fn score_nine_key_compositional(
             best_geom = base_geom + arc_pen;
         }
 
+        // 先反查合并后的完整折叠路径在九键索引中是否已有真实 4 音节词典整词：
+        // 即使某半段（如 `dan'hao` 在 `326426` 桶排第 22）被 `PER_HALF_ENTRIES_CAP = 4` 截断，
+        // 或整词在原直评大桶中排在 `per_bucket_paths` 之后，只要合并路径命中即可零 OOV 噪声救回。
+        if let Some(merged_packed) = pack_keys(keys) {
+            let mut whole_added = 0usize;
+            bin.for_each_nine_key_exact_path_entries(
+                usize::from(keys[0]),
+                usize::from(keys[keys.len() - 1]),
+                merged_packed,
+                16,
+                |entry| {
+                    if entry.syl_count != 4 || whole_added >= MERGED_WHOLE_ENTRIES_CAP {
+                        return;
+                    }
+                    let Some((lp, rp)) = split_four_syllable_halves(entry.pinyin_key) else {
+                        return;
+                    };
+                    if !seen_full.insert(entry.pinyin_key.to_owned()) {
+                        return;
+                    }
+                    whole_added += 1;
+                    let mut digits = String::with_capacity(entry.pinyin_key.len());
+                    for &b in entry.pinyin_key.as_bytes() {
+                        if b.is_ascii_lowercase() {
+                            digits.push(char::from(KEYPAD[usize::from(b - b'a')]));
+                        }
+                    }
+                    let letter_len = digits.len();
+                    let mut cost = base_geom;
+                    if decoder.has_start_repeat && entry.starts_with_repeat {
+                        cost -= START_REPEAT_LOOP_BONUS;
+                    }
+                    if decoder.has_end_repeat && entry.ends_with_repeat {
+                        cost -= END_REPEAT_LOOP_BONUS;
+                    }
+                    let hidden_repeats = letter_len.saturating_sub(jc.merged_len);
+                    let free_repeats = 2usize
+                        + usize::from(decoder.has_start_repeat && entry.starts_with_repeat)
+                        + usize::from(decoder.has_end_repeat && entry.ends_with_repeat);
+                    let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
+                        * LEX_EXCESS_REPEAT_COST)
+                        .min(0.12);
+                    let geom_cost = cost + arc_pen + 4.0 * LEX_SYLLABLE_COST + excess_repeat_pen;
+                    let rank_score = geom_cost + entry.word_cost * 0.25;
+                    results.push((
+                        NineKeyCompositionalPair {
+                            left_pinyin: lp.to_owned(),
+                            right_pinyin: rp.to_owned(),
+                            full_pinyin: entry.pinyin_key.to_owned(),
+                            digits,
+                            geom_cost,
+                        },
+                        rank_score,
+                    ));
+                },
+            );
+        }
+
         // 分别提取左右路径中至多 `PER_HALF_ENTRIES_CAP` 条 2 音节读音。
         let mut left_entries: Vec<(String, f32, bool)> = Vec::with_capacity(PER_HALF_ENTRIES_CAP);
         bin.for_each_nine_key_path_entries(
@@ -1208,5 +1292,16 @@ mod tests {
         // 1.0 + 0.6 + 3.0 + 2.0 + 0 + 0.25*(1.0+1.0) = 7.1
         let est = joined_estimate_cost(&left, &right, 3.0);
         assert!((est - 7.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_four_syllable_halves_accepts_only_four_syllables() {
+        assert_eq!(
+            split_four_syllable_halves("kuai'di'dan'hao"),
+            Some(("kuai'di", "dan'hao"))
+        );
+        assert_eq!(split_four_syllable_halves("wei'xin"), None);
+        assert_eq!(split_four_syllable_halves("zhang'jing'yi"), None);
+        assert_eq!(split_four_syllable_halves("zhao'wo'men'lao'shi"), None);
     }
 }

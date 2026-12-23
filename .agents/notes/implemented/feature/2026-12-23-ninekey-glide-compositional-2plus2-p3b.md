@@ -49,6 +49,16 @@ P3-A 九键真机首测（`RCe2027`，76 笔）以 `+3/-0` 验收通过，同时
 
 保留原有准入门槛。减免时，先要求主通道有可比的有限整词几何代价，再把已由组合查回的 SQLite 整词也纳入比较，取最小代价。缺少可比基准、低于权重上限或几何非有限时不减免。没有改变候选生成、查库次数、模型、分段预算和多笔排序。
 
+### P3-D 合并路径反查九键整词索引与 4 字词树外误罚消除
+
+四批共 258 项九键真机失误盘点暴露两处结构性断层：
+1. **同键序半词与深桶整词双重截断**：部分真实四字整词在九键索引大桶中排在常规直评 `per_bucket_paths = 2400` 之后（如 `kuai'di'dan'hao` 在 `5→6` 桶 `len>=7` 排 `#4,278`），走 2+2 组合时其右半词（如 `dan'hao` 在 `326426` 桶排 `#22/33`）又被 `PER_HALF_ENTRIES_CAP = 4` 截断，导致反复输出同键序 OOV（`快递方案 / 快递蛋糕`）却漏掉词典真实整词；
+2. **`word_trie` 树外 `+0.80` 误罚**：`rank_joint_nine_key_candidates` 对所有不在 `word_trie`（仅含 45,000 条旧四字词）里的多字母读音施加 `+0.80` 生僻读音罚分，原意用于防 2–3 字树外生僻读音（如 `zi'zhuang`），却误伤了 P3-C.2 刻意只写入 `nine_key_index` 的 12,792 条补录四字整词与全部已过严格门控的 2+2 组合候选。
+
+因此实施两项零格式变动、零额外 SQL 的精准修复：
+- 在 [nine_key_index.rs](../../../../crates/engine/src/pinyin/glide/nine_key_index.rs) 与 [binary.rs](../../../../crates/engine/src/pinyin/glide/binary.rs) 新增零分配精确折叠路径查找 `find_bucket_path`；[glide_compositional.rs](../../../../crates/engine/src/nine_key/glide_compositional.rs) 对通过整笔复评的 Top-24 合并路径先反查九键索引内真实 4 音节词典整词（每路径最多 4 条），拆回 `(left_pinyin, right_pinyin)` 并入同一次批量查词，零 OOV 噪声救回深桶整词；
+- 在 [glide_lexicon.rs](../../../../crates/engine/src/nine_key/glide_lexicon.rs) 的 `JointRankingExtras` 新增 `exempt_trie_miss_penalty`，仅在 [nine_key/glide.rs](../../../../crates/engine/src/nine_key/glide.rs) 单笔路径为已过 2+2 门控的组合词与九键索引收录的 4 音节整词免除 `+0.80` 树外罚分，1–3 字普通树外读音维持原罚分不变。
+
 ## Alternatives considered
 
 - **只和主通道已有整词比较**能提升可信组合，但遗漏了经分段搜索找回的词典整词。首版回放中同一词的三笔排名分别从第 1 降到第 2、第 1 降到第 2、第 3 降到第 6。因此只在减免阶段增加对已查回整词的比较，不改变准入逻辑。

@@ -391,6 +391,32 @@ impl NineKeyIndexLayout {
         true
     }
 
+    /// 零拷贝在 `(first_key, last_key)` 桶中精确查找指定 `packed_keys` 对应的条目区间 `(entry_start, entry_count)`。
+    pub(crate) fn find_bucket_path(
+        &self,
+        bytes: &[u8],
+        first_key: usize,
+        last_key: usize,
+        target_packed: u64,
+    ) -> Option<(u32, u16)> {
+        if first_key >= 8 || last_key >= 8 || self.path_count == 0 {
+            return None;
+        }
+        let bucket = first_key * 8 + last_key;
+        let b_off = self.buckets_offset + bucket * 4;
+        let start = read_u32(bytes, b_off) as usize;
+        let end = read_u32(bytes, b_off + 4) as usize;
+        for idx in start..end {
+            let p_off = self.paths_offset + idx * NK_PATH_BYTES;
+            if read_u64(bytes, p_off) == target_packed {
+                let entry_start = read_u32(bytes, p_off + 8);
+                let entry_count = read_u16(bytes, p_off + 12);
+                return Some((entry_start, entry_count));
+            }
+        }
+        None
+    }
+
     /// 零拷贝遍历一条唯一折叠路径挂接的前 `limit` 条规范全拼词条（已按清洗词频升序代价排列）。
     pub(crate) fn for_each_path_entries<'a>(
         &self,
@@ -588,5 +614,31 @@ mod tests {
             },
         );
         assert_eq!(bad_hits, 0);
+    }
+
+    #[test]
+    fn find_bucket_path_locates_exact_packed_path_and_returns_none_on_miss() {
+        let built = build_nine_key_index(&[
+            ("kuai'di'dan'hao".to_string(), 1969),
+            ("kuai'di'dan'gao".to_string(), 5000),
+            ("cao'mei".to_string(), 60_000),
+        ]);
+        let (bytes, layout) = serialize_index(&built);
+        // `kuai'di'dan'hao` 折叠键序 `582434326426` -> 下标 [3,6,0,2,1,2,1,0,4,2,0,4]
+        let keys = [3u8, 6, 0, 2, 1, 2, 1, 0, 4, 2, 0, 4];
+        let packed = pack_nine_key_path(&keys).unwrap();
+        let (estart, ecount) = layout
+            .find_bucket_path(&bytes, 3, 4, packed)
+            .expect("应精确命中折叠路径");
+        let mut found = Vec::new();
+        layout.for_each_path_entries(&bytes, estart, ecount, 8, |e| {
+            found.push(e.pinyin_key.to_owned());
+        });
+        assert!(found.contains(&"kuai'di'dan'hao".to_string()));
+        assert!(found.contains(&"kuai'di'dan'gao".to_string()));
+        // 错桶或不存在的路径必须返回 None
+        assert!(layout.find_bucket_path(&bytes, 0, 4, packed).is_none());
+        let missing = pack_nine_key_path(&[3u8, 6, 0, 4]).unwrap();
+        assert!(layout.find_bucket_path(&bytes, 3, 4, missing).is_none());
     }
 }
