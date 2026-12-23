@@ -828,8 +828,8 @@ impl InputSession {
             .collect()
     }
 
-    /// Staged host editing applied to the scheme (input_session_composition.cpp:1037-1070).
-    pub(super) fn apply_pending_sequence(&mut self) {
+    /// 只把暂存的编辑串交给引擎并作废在线请求，不刷新混排候选；调用方随后统一刷新，避免同一次编辑算两遍候选。
+    pub(super) fn apply_pending_sequence_without_refresh(&mut self) {
         self.caret = None;
         let raw = self
             .pending_sequence
@@ -841,6 +841,11 @@ impl InputSession {
             .unwrap_or_else(|| raw.clone());
         self.engine.replace_active_raw_input(&raw, &raw_with_cases);
         self.online_requests.invalidate();
+    }
+
+    /// Staged host editing applied to the scheme (input_session_composition.cpp:1037-1070).
+    pub(super) fn apply_pending_sequence(&mut self) {
+        self.apply_pending_sequence_without_refresh();
         self.update_mixed_candidates();
     }
 

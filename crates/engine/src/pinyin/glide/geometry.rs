@@ -5,7 +5,7 @@
 use super::{GlidePoint, Sample, CORNER_COS_THRESHOLD, ENDPOINT_EXEMPT_RADIUS, SKIPPED_DWELL_COST};
 
 /// 形状通道判定某候选词是否「覆盖」了轨迹停顿/减速锚点的最大键距（键宽单位）；小于相邻键中心距 `1.0`，避免邻键冒领。
-const PAUSE_ANCHOR_COVER_RADIUS_SQ: f32 = 0.75 * 0.75;
+pub(super) const PAUSE_ANCHOR_COVER_RADIUS_SQ: f32 = 0.75 * 0.75;
 /// 合并相近停顿/减速锚点的去重半径平方（键宽单位）。
 const PAUSE_ANCHOR_MERGE_RADIUS_SQ: f32 = 0.65 * 0.65;
 
@@ -18,13 +18,23 @@ pub(super) struct PauseAnchor {
 }
 
 /// 从重采样点收集去重后的中段停顿/减速锚点（无时间戳或匀速合成轨迹返回空列表，零开销）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn collect_pause_anchors(samples: &[Sample]) -> Vec<PauseAnchor> {
+    collect_pause_anchors_scaled(samples, 1.0)
+}
+
+/// 从重采样点收集去重后的中段停顿锚点：`slow_valley_scale` 控制相对速度减速谷的权重缩放
+/// （短/中轨迹为 `1.0`；超长多转折轨迹衰减，避免跨音节思考减速覆盖主几何与词频，同时保留真实 `dwell`）。
+pub(super) fn collect_pause_anchors_scaled(
+    samples: &[Sample],
+    slow_valley_scale: f32,
+) -> Vec<PauseAnchor> {
     let mut anchors: Vec<PauseAnchor> = Vec::new();
     for s in samples {
         let penalty = if s.dwell {
             SKIPPED_DWELL_COST
-        } else if s.slow_valley > 0.0 {
-            s.slow_valley * SKIPPED_SLOW_VALLEY_COST
+        } else if slow_valley_scale > 0.0 && s.slow_valley > 0.0 {
+            s.slow_valley * SKIPPED_SLOW_VALLEY_COST * slow_valley_scale
         } else {
             0.0
         };
@@ -628,5 +638,34 @@ mod tests {
             "急转拐点减速不得生成伪减速谷锚点: {:?}",
             cornered.iter().map(|s| s.slow_valley).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn collect_pause_anchors_scaled_halves_slow_valley_while_preserving_dwell() {
+        let mut dwell_sample = sample(1.0, 0.0);
+        dwell_sample.dwell = true;
+        let mut valley_sample = sample(4.0, 0.0);
+        valley_sample.slow_valley = 1.0;
+        let samples = [dwell_sample, valley_sample];
+
+        let full = collect_pause_anchors(&samples);
+        let scaled = collect_pause_anchors_scaled(&samples, 0.5);
+        assert_eq!(full.len(), 2);
+        assert_eq!(scaled.len(), 2);
+        assert_eq!(
+            scaled[0].penalty.to_bits(),
+            full[0].penalty.to_bits(),
+            "真实 dwell 停顿锚点罚分不得被 slow_valley 缩放影响"
+        );
+        assert!(
+            (scaled[1].penalty - full[1].penalty * 0.5).abs() < 1e-6,
+            "slow_valley 锚点应精确按倍率缩放：full={} scaled={}",
+            full[1].penalty,
+            scaled[1].penalty
+        );
+
+        let dwell_only = collect_pause_anchors_scaled(&samples, 0.0);
+        assert_eq!(dwell_only.len(), 1);
+        assert_eq!(dwell_only[0].penalty.to_bits(), SKIPPED_DWELL_COST.to_bits());
     }
 }

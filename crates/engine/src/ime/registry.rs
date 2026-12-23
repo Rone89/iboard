@@ -67,6 +67,8 @@ pub struct ProviderRegistry {
     stroke_scheme: StrokeScheme,
     stroke_buffer: StrokeQueryBuffer,
     stroke_candidates: Vec<StrokeCandidate>,
+    /// 26 键滑行提交作用域内的轻量词网格状态（懒建全拼引擎时一并同步）。
+    glide_fast_lattice: bool,
 }
 
 /// 五笔码表所在的数据库。准备代次时单独发布的 `msime-wubi.db` 已并回工作主词库，学习、删词与个人词典也写那里，所以优先读代次的 `msime-pinyin.db`，读写落在同一个文件上。代次目录就是资源目录（只读布局）时读其中的 `msime-wubi.db`；没有代次工作副本时退回资源目录，先找拆分后的 `msime-wubi.db`，再找旧的合并发布。
@@ -128,6 +130,7 @@ impl ProviderRegistry {
             stroke_scheme: StrokeScheme::new(),
             stroke_buffer: StrokeQueryBuffer::default(),
             stroke_candidates: Vec::new(),
+            glide_fast_lattice: false,
         }
     }
 
@@ -140,7 +143,22 @@ impl ProviderRegistry {
             return None;
         }
         let paths = &self.paths;
-        Some(self.quanpin.get_or_insert_with(|| QuanpinEngine::new(paths)))
+        let fast = self.glide_fast_lattice;
+        Some(self.quanpin.get_or_insert_with(|| {
+            let mut engine = QuanpinEngine::new(paths);
+            if fast {
+                engine.set_glide_fast_lattice(true);
+            }
+            engine
+        }))
+    }
+
+    /// 切换全拼词典的滑行轻量词网格模式；不触发懒建，也不清空既有缓存。
+    pub(crate) fn set_glide_fast_lattice(&mut self, enabled: bool) {
+        self.glide_fast_lattice = enabled;
+        if let Some(quanpin) = self.quanpin.as_mut() {
+            quanpin.set_glide_fast_lattice(enabled);
+        }
     }
 
     fn ensure_shuangpin(&mut self) -> Option<&mut ShuangpinEngine> {
@@ -460,6 +478,13 @@ impl ProviderRegistry {
             {
                 code.clear();
             }
+        }
+    }
+
+    /// 只释放已加载的全拼引擎查询与词典缓存（含滑行查权缓存），不懒创建尚未加载的 provider；不改当前方案、组字或候选。
+    pub(crate) fn trim_quanpin_cache(&mut self) {
+        if let Some(quanpin) = &mut self.quanpin {
+            quanpin.reset_cache();
         }
     }
 

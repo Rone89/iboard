@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use super::binary::{read_u16, read_u32};
 
 /// 九键 2–9 字母映射表（与 `nine_key::KEYPAD` 一致，下标 `0..26` 对应 `a..z`，值 `0..8` 对应键 `2..=9`）。
-const LETTER_TO_NINE_KEY: [u8; 26] = [
+pub(super) const LETTER_TO_NINE_KEY: [u8; 26] = [
     0, 0, 0, // a b c -> 2
     1, 1, 1, // d e f -> 3
     2, 2, 2, // g h i -> 4
@@ -32,9 +32,9 @@ pub(crate) const NK_PATH_BYTES: usize = 16;
 pub(crate) const NK_ENTRY_BYTES: usize = 8;
 
 const COST_SCALE: f32 = 1000.0;
-const MAX_NK_PATHS: usize = 300_000;
-const MAX_NK_ENTRIES: usize = 600_000;
-const MAX_NK_ARENA_BYTES: usize = 24 * 1024 * 1024;
+pub(super) const MAX_NK_PATHS: usize = 300_000;
+pub(super) const MAX_NK_ENTRIES: usize = 600_000;
+pub(super) const MAX_NK_ARENA_BYTES: usize = 24 * 1024 * 1024;
 
 pub(crate) const ENTRY_META_STARTS_REPEAT: u8 = 1 << 4;
 pub(crate) const ENTRY_META_ENDS_REPEAT: u8 = 1 << 5;

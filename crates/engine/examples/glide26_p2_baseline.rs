@@ -275,6 +275,110 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// 解析离线 H1 折减系数：未设置时沿用引擎默认值（0.0，原版几何）；
+/// 显式设置时必须为非空、有限且位于 `[0, 1]` 内的数值，不做静默回落或夹取。
+fn parse_turn_arc_discount(raw: Option<&str>, default: f32) -> Result<f32, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("H1_TURN_ARC_DISCOUNT 不能为空".to_owned());
+    }
+    let value = trimmed
+        .parse::<f32>()
+        .map_err(|_| format!("H1_TURN_ARC_DISCOUNT 不是有效数值: {raw:?}"))?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!(
+            "H1_TURN_ARC_DISCOUNT 必须是 [0, 1] 内的有限数值: {raw:?}"
+        ));
+    }
+    Ok(value)
+}
+
+fn resolve_turn_arc_discount(default: f32) -> Result<f32, String> {
+    match std::env::var("H1_TURN_ARC_DISCOUNT") {
+        Ok(raw) => parse_turn_arc_discount(Some(&raw), default),
+        Err(std::env::VarError::NotPresent) => parse_turn_arc_discount(None, default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("H1_TURN_ARC_DISCOUNT 不是有效的 UTF-8 文本".to_owned())
+        }
+    }
+}
+
+/// 解析离线 H1 计数模式：未设置时沿用引擎默认值（`raw`，原 H1）；显式仅接受 `raw` / `runs` / `multi`。
+fn parse_turn_arc_mode(
+    raw: Option<&str>,
+    default: msime_engine::TurnArcMode,
+) -> Result<msime_engine::TurnArcMode, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    match raw.trim() {
+        "raw" => Ok(msime_engine::TurnArcMode::Raw),
+        "runs" => Ok(msime_engine::TurnArcMode::Runs),
+        "multi" => Ok(msime_engine::TurnArcMode::Multi),
+        _ => Err(format!(
+            "H1_TURN_ARC_MODE 必须是 raw、runs 或 multi: {raw:?}"
+        )),
+    }
+}
+
+fn resolve_turn_arc_mode(
+    default: msime_engine::TurnArcMode,
+) -> Result<msime_engine::TurnArcMode, String> {
+    match std::env::var("H1_TURN_ARC_MODE") {
+        Ok(raw) => parse_turn_arc_mode(Some(&raw), default),
+        Err(std::env::VarError::NotPresent) => parse_turn_arc_mode(None, default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("H1_TURN_ARC_MODE 不是有效的 UTF-8 文本".to_owned())
+        }
+    }
+}
+
+/// 解析离线 H1 弧长罚分降幅上限：未设置时沿用引擎默认值（无上限）；
+/// 显式设置时必须为非空、有限且非负的数值，0 表示不允许降分，不做静默回落或夹取。
+fn parse_turn_arc_cap(
+    raw: Option<&str>,
+    default: Option<f32>,
+) -> Result<Option<f32>, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("H1_TURN_ARC_CAP 不能为空".to_owned());
+    }
+    let value = trimmed
+        .parse::<f32>()
+        .map_err(|_| format!("H1_TURN_ARC_CAP 不是有效数值: {raw:?}"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("H1_TURN_ARC_CAP 必须是有限非负数值: {raw:?}"));
+    }
+    // 非零尾数（如 1e-50、1e-400）舍入成 f32 零时必须拒绝，不能静默当成 cap=0；真零允许。
+    if value == 0.0
+        && trimmed
+            .bytes()
+            .take_while(|byte| *byte != b'e' && *byte != b'E')
+            .any(|byte| matches!(byte, b'1'..=b'9'))
+    {
+        return Err(format!(
+            "H1_TURN_ARC_CAP 非零数值下溢为 f32 零: {raw:?}"
+        ));
+    }
+    Ok(Some(if value == 0.0 { 0.0 } else { value }))
+}
+
+fn resolve_turn_arc_cap(default: Option<f32>) -> Result<Option<f32>, String> {
+    match std::env::var("H1_TURN_ARC_CAP") {
+        Ok(raw) => parse_turn_arc_cap(Some(&raw), default),
+        Err(std::env::VarError::NotPresent) => parse_turn_arc_cap(None, default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("H1_TURN_ARC_CAP 不是有效的 UTF-8 文本".to_owned())
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -283,11 +387,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let resources_dir = &args[1];
     let dataset_path = &args[2];
-    let turn_arc_discount = std::env::var("H1_TURN_ARC_DISCOUNT")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<f32>().ok())
-        .unwrap_or(msime_engine::glide_turn_arc_discount());
+    let turn_arc_discount = match resolve_turn_arc_discount(msime_engine::glide_turn_arc_discount()) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     msime_engine::set_glide_turn_arc_discount(turn_arc_discount);
+    let effective_turn_arc_discount = msime_engine::glide_turn_arc_discount();
+    let turn_arc_mode = match resolve_turn_arc_mode(msime_engine::glide_turn_arc_mode()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    msime_engine::set_glide_turn_arc_mode(turn_arc_mode);
+    let effective_turn_arc_mode = msime_engine::glide_turn_arc_mode();
+    let turn_arc_cap = match resolve_turn_arc_cap(msime_engine::glide_turn_arc_cap()) {
+        Ok(cap) => cap,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    msime_engine::set_glide_turn_arc_cap(turn_arc_cap);
+    let effective_turn_arc_cap = msime_engine::glide_turn_arc_cap();
     // 可选：`alphas` 逗号列表、逐样本 JSONL 输出路径（不同版本固定独立输出路径）。
     let per_sample_out = args.get(4).map(std::path::PathBuf::from);
     // 预扫样本 ID：重复即明确报错，保证配对比较两侧样本一一对应。
@@ -356,7 +482,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     attestation["dataset_rows"] = serde_json::json!(dataset_ids.len());
     attestation["dataset_unique_ids"] = serde_json::json!(dataset_ids.len());
-    attestation["turn_arc_discount"] = serde_json::json!(turn_arc_discount);
+    attestation["turn_arc_discount"] = serde_json::json!(effective_turn_arc_discount);
+    attestation["turn_arc_mode"] = serde_json::json!(effective_turn_arc_mode.as_str());
+    attestation["turn_arc_cap"] = match effective_turn_arc_cap {
+        Some(cap) => serde_json::json!(cap),
+        None => serde_json::Value::Null,
+    };
     let attestation_line = serde_json::to_string(&attestation)?;
     println!("attestation: {attestation_line}");
     if let Some(writer) = sample_writer.as_mut() {
@@ -701,4 +832,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = std::fs::remove_dir_all(&state_dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_turn_arc_cap, parse_turn_arc_discount, parse_turn_arc_mode};
+    use msime_engine::TurnArcMode;
+
+    #[test]
+    fn turn_arc_mode_param_defaults_raw_and_rejects_invalid_values() {
+        assert_eq!(parse_turn_arc_mode(None, TurnArcMode::Raw).unwrap(), TurnArcMode::Raw);
+        assert_eq!(parse_turn_arc_mode(Some("raw"), TurnArcMode::Raw).unwrap(), TurnArcMode::Raw);
+        assert_eq!(
+            parse_turn_arc_mode(Some(" runs "), TurnArcMode::Raw).unwrap(),
+            TurnArcMode::Runs
+        );
+        assert_eq!(
+            parse_turn_arc_mode(Some("multi"), TurnArcMode::Raw).unwrap(),
+            TurnArcMode::Multi
+        );
+        for bad in ["", "   ", "RAW", "merge", "raw,runs", "0"] {
+            assert!(
+                parse_turn_arc_mode(Some(bad), TurnArcMode::Raw).is_err(),
+                "非法 H1_TURN_ARC_MODE={bad:?} 必须报错"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_arc_discount_param_defaults_off_and_rejects_invalid_explicit_values() {
+        // 未设置环境变量时沿用引擎默认值（0.0，原版几何）。
+        assert_eq!(parse_turn_arc_discount(None, 0.0).unwrap(), 0.0);
+        // 显式合法值原样生效，不静默夹取。
+        assert_eq!(parse_turn_arc_discount(Some("0.35"), 0.0).unwrap(), 0.35);
+        assert_eq!(parse_turn_arc_discount(Some(" 0 "), 0.0).unwrap(), 0.0);
+        assert_eq!(parse_turn_arc_discount(Some("1"), 0.0).unwrap(), 1.0);
+        // 显式空、非数值、NaN/Inf、负数或 >1 一律报错退出，不回落也不夹取。
+        for bad in [
+            "",
+            "   ",
+            "abc",
+            "0.35x",
+            "NaN",
+            "nan",
+            "inf",
+            "-inf",
+            "Infinity",
+            "-0.01",
+            "1.01",
+            "2",
+        ] {
+            assert!(
+                parse_turn_arc_discount(Some(bad), 0.0).is_err(),
+                "非法 H1_TURN_ARC_DISCOUNT={bad:?} 必须报错"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_arc_cap_param_defaults_unbounded_and_handles_numeric_boundaries() {
+        // 未设置环境变量时沿用引擎默认值（None，无上限）。
+        assert_eq!(parse_turn_arc_cap(None, None).unwrap(), None);
+        assert_eq!(parse_turn_arc_cap(None, Some(0.25)).unwrap(), Some(0.25));
+        // 显式合法值原样生效：0 不允许降分，小数、整数与 f32 边界有限值均可表示。
+        assert_eq!(parse_turn_arc_cap(Some("0"), None).unwrap(), Some(0.0));
+        assert_eq!(parse_turn_arc_cap(Some(" -0 "), None).unwrap(), Some(0.0));
+        assert_eq!(parse_turn_arc_cap(Some("+0"), None).unwrap(), Some(0.0));
+        assert_eq!(parse_turn_arc_cap(Some("0e10"), None).unwrap(), Some(0.0));
+        assert_eq!(parse_turn_arc_cap(Some("0.000e-400"), None).unwrap(), Some(0.0));
+        assert_eq!(parse_turn_arc_cap(Some("0.35"), None).unwrap(), Some(0.35));
+        assert_eq!(parse_turn_arc_cap(Some(" 1e-30 "), None).unwrap(), Some(1e-30));
+        assert_eq!(parse_turn_arc_cap(Some("2"), None).unwrap(), Some(2.0));
+        let max = f32::MAX.to_string();
+        assert_eq!(parse_turn_arc_cap(Some(&max), None).unwrap(), Some(f32::MAX));
+        // 显式空、非数值、NaN/Inf 或负数一律报错退出，不回落也不夹取。
+        // 非零尾数下溢成 f32 零同样拒绝，不能与真零混淆。
+        for bad in [
+            "",
+            "   ",
+            "abc",
+            "0.35x",
+            "null",
+            "NaN",
+            "nan",
+            "inf",
+            "infinity",
+            "-inf",
+            "Infinity",
+            "-0.01",
+            "-1",
+            "-1e-30",
+            "1e-50",
+            "-1e-50",
+            "1e-46",
+            "1e-400",
+            "-1e-400",
+            "9e-400",
+        ] {
+            assert!(
+                parse_turn_arc_cap(Some(bad), None).is_err(),
+                "非法 H1_TURN_ARC_CAP={bad:?} 必须报错"
+            );
+        }
+    }
 }

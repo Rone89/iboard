@@ -32,7 +32,11 @@ mod beam_storage_tests;
 pub use binary::{build_glide_lexicon_bin, GlideBinBuildStats, GlideLexiconBin};
 pub use calibration::{GlideCalibrationUndo, GlideKeyCalibrator};
 pub(crate) use fuzzy::canonical_matches_spelling_fuzzy;
-pub use lexicon::{compiled_shape_dir_scale, glide_turn_arc_discount, set_glide_turn_arc_discount, GlideLexiconEntry, GlideMatcher};
+pub use lexicon::{
+    compiled_shape_dir_scale, glide_turn_arc_cap, glide_turn_arc_discount, glide_turn_arc_mode,
+    set_glide_turn_arc_cap, set_glide_turn_arc_discount, set_glide_turn_arc_mode,
+    with_glide_turn_arc_trial, GlideLexiconEntry, GlideMatcher, TurnArcMode,
+};
 
 /// 样本结构版本：新增字段时递增；宿主据此区分“引擎未采集”与“实测为零”（F1）。
 /// v2 = E1/E2 字段；v3 = 增加 schema、候选路径与各段执行标记、Beam 精确计数。
@@ -183,6 +187,37 @@ pub fn take_glide_profile() -> GlideProfileSample {
         sample
     })
 }
+
+std::thread_local! {
+    /// 当前线程正在处理的请求是否显式允许无效尾键恢复；按嵌套深度恢复，绝不跨请求或跨线程残留。
+    static GLIDE_TAIL_RECOVERY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct GlideTailRecoveryGuard;
+
+impl Drop for GlideTailRecoveryGuard {
+    fn drop(&mut self) {
+        GLIDE_TAIL_RECOVERY_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
+
+/// 在当前线程同步执行 `f`，期间仅本次请求允许全拼滑行无效尾键的前缀恢复；支持嵌套，
+/// 正常返回或 panic 展开都会恢复进入前的线程状态。
+#[inline]
+pub fn with_glide_tail_recovery<R>(f: impl FnOnce() -> R) -> R {
+    GLIDE_TAIL_RECOVERY_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _guard = GlideTailRecoveryGuard;
+    f()
+}
+
+/// 当前线程是否处于显式 `tail_recovery` 请求作用域内。
+#[inline]
+pub(crate) fn glide_tail_recovery_enabled() -> bool {
+    GLIDE_TAIL_RECOVERY_DEPTH.with(|depth| depth.get() > 0)
+}
+
 pub use shuangpin::{
     rank_shuangpin_by_dictionary_with_prefix, ShuangpinGlideLexiconEntry, ShuangpinGlideMatcher,
     ShuangpinGlideTable,
@@ -807,12 +842,281 @@ fn syllable_trie() -> &'static SyllableTrie {
 /// 一个前缀在音节前缀树里同时活跃的状态上限：长度 1..=5 的后缀各至多 1 个节点，加上根节点 0，最多 6 个。
 const MAX_TRIE_STATES: usize = 6;
 
+/// 父前缀为延伸新字母预先算好的一个合法音节起点，`node` 是 `letters[start..p_len]` 在前缀树里走到的节点；
+/// `start == p_len` 表示新单字母音节从根节点（0）起步。
+#[derive(Clone, Copy)]
+struct PriorStart {
+    start: usize,
+    base: f32,
+    prev_syl: u16,
+    node: u16,
+}
+
+/// 单笔解码的局部短语直映缓存槽数（每槽 16 字节，合计约 32 KB）。
+const DECODE_PHRASE_CACHE_SLOTS: usize = 2048;
+
+/// 将 1..=6 个 `< 512` 的音节 ID 与 `complete_end` 无损打包为唯一非零 `u64` 键：
+/// 高位哨兵 1 后每音节 9 bit，末位 1 bit 记录完整/未完结尾；超过 6 音节或 `id >= 512` 返回 `None`。
+fn phrase_cache_key(ids: &[u16], complete_end: bool) -> Option<u64> {
+    if ids.is_empty() || ids.len() > 6 {
+        return None;
+    }
+    let mut key = 1u64;
+    for &id in ids {
+        if id >= 512 {
+            return None;
+        }
+        key = (key << 9) | u64::from(id);
+    }
+    Some((key << 1) | u64::from(complete_end))
+}
+
+#[inline]
+fn phrase_cache_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> (u64::BITS - DECODE_PHRASE_CACHE_SLOTS.ilog2())) as usize
+}
+
+#[cfg(test)]
+fn unpack_phrase_cache_key(mut key: u64) -> Option<([u16; 6], usize, bool)> {
+    if key == 0 {
+        return None;
+    }
+    let complete_end = (key & 1) != 0;
+    key >>= 1;
+    let bits = u64::BITS as usize - key.leading_zeros() as usize;
+    if bits == 0 || (bits - 1) % 9 != 0 {
+        return None;
+    }
+    let count = (bits - 1) / 9;
+    if !(1..=6).contains(&count) || (key >> (bits - 1)) != 1 {
+        return None;
+    }
+    let mut ids = [0u16; 6];
+    for pos in (0..count).rev() {
+        ids[pos] = (key & 0x1ff) as u16;
+        key >>= 9;
+    }
+    (key == 1).then_some((ids, count, complete_end))
+}
+
+/// 单笔解码内复用的无原子短语缓存：只在词前缀树存在时分配，解码结束即释放。
+struct DecodePhraseCache {
+    slots: Vec<(u64, f32)>,
+}
+
+impl DecodePhraseCache {
+    fn new(enabled: bool) -> Self {
+        Self {
+            slots: if enabled {
+                vec![(0, 0.0); DECODE_PHRASE_CACHE_SLOTS]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[inline]
+    fn bonus(
+        &mut self,
+        bigram: &GlideLexiconBin,
+        syl_ids: &[u16],
+        complete_end: bool,
+    ) -> f32 {
+        let Some(key) = phrase_cache_key(syl_ids, complete_end) else {
+            return bigram.word_trie_phrase_bonus(syl_ids, complete_end);
+        };
+        if self.slots.is_empty() {
+            return bigram.word_trie_phrase_bonus_direct(syl_ids, complete_end);
+        }
+        let slot = &mut self.slots[phrase_cache_slot(key)];
+        if slot.0 == key {
+            return slot.1;
+        }
+        let value = bigram.word_trie_phrase_bonus_direct(syl_ids, complete_end);
+        *slot = (key, value);
+        value
+    }
+}
+
+const EMPTY_PRIOR_START: PriorStart = PriorStart {
+    start: 0,
+    base: 0.0,
+    prev_syl: u16::MAX,
+    node: 0,
+};
+
 impl SyllableTrie {
     /// `states` 里某种切分后面可以接的字母。
     fn followers(&self, states: &[u16]) -> u32 {
         states
             .iter()
             .fold(0, |mask, &state| mask | self.masks[usize::from(state)])
+    }
+
+    /// 父前缀一次预计算延伸新字母会用到的所有合法音节起点，内层对多个后继字母复用同一份结果（栈上定长数组，零堆分配）。
+    /// 起点范围与 `extend_segmentation_prior_cached` 的 `min_start..len` 精确对应：`min_start = (p_len + 1).saturating_sub(MAX_SYLLABLE_LENGTH)`。
+    fn collect_prior_starts(
+        &self,
+        letters: &[u8],
+        parent_dp: &[(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
+    ) -> ([PriorStart; MAX_SYLLABLE_LENGTH], usize) {
+        let p_len = letters.len();
+        let min_start = (p_len + 1).saturating_sub(MAX_SYLLABLE_LENGTH);
+        let mut starts = [EMPTY_PRIOR_START; MAX_SYLLABLE_LENGTH];
+        let mut count = 0usize;
+        for start in min_start..=p_len {
+            let (base, prev_syl, _) = parent_dp[start];
+            if !base.is_finite() {
+                continue;
+            }
+            let node = if start == p_len {
+                // 新单字母音节从根节点起步，根节点记作 0。
+                0
+            } else {
+                let mut node = 0usize;
+                for &letter in &letters[start..p_len] {
+                    let child = self.children[node][usize::from(letter)];
+                    if child == 0 {
+                        node = 0;
+                        break;
+                    }
+                    node = usize::from(child);
+                }
+                if node == 0 {
+                    continue;
+                }
+                u16::try_from(node).expect("the syllable trie is small")
+            };
+            starts[count] = PriorStart {
+                start,
+                base,
+                prev_syl,
+                node,
+            };
+            count += 1;
+        }
+        (starts, count)
+    }
+
+    /// 基于父前缀预计算起点的单字母增量音节先验：对每个合法起点只查一次 `children[parent_node][letter]`，
+    /// 输出 `(dp_next, exact_prior, next_astar_cache)`，结果与 `extend_segmentation_prior_cached` 逐位一致。
+    fn extend_segmentation_prior_from_parent(
+        &self,
+        parent_dp: &[(f32, u16, u8); MAX_GLIDE_LETTERS + 1],
+        p_len: usize,
+        starts: &[PriorStart],
+        letter: u8,
+        bigram: Option<&GlideLexiconBin>,
+        phrase_cache: &mut DecodePhraseCache,
+        parent_incomplete_bonus: &mut Option<f32>,
+        astar_cache: &mut (u8, bool, f32),
+    ) -> ((f32, u16, u8), f32) {
+        let len = p_len + 1;
+        if len == 0 || len > MAX_GLIDE_LETTERS {
+            return ((f32::INFINITY, u16::MAX, 0), 0.0);
+        }
+        let mut dp_next = (f32::INFINITY, u16::MAX, 0u8);
+        let mut best_partial = f32::INFINITY;
+        let mut best_partial_start = 0usize;
+        for start in starts {
+            let child = self.children[usize::from(start.node)][usize::from(letter)];
+            if child == 0 {
+                continue;
+            }
+            let node = usize::from(child);
+            if self.intact[node] {
+                let mut step = self.intact_prior[node];
+                if start.start > 0 && len - start.start == 1 {
+                    step += SINGLE_VOWEL_TAIL_PENALTY;
+                }
+                let next_syl = self.syl_id[node];
+                if let Some(bg) = bigram {
+                    if start.prev_syl != u16::MAX && next_syl != u16::MAX {
+                        step += bg.syllable_bigram_penalty(
+                            usize::from(start.prev_syl),
+                            usize::from(next_syl),
+                        );
+                    }
+                }
+                let next_cost = start.base + step;
+                if next_cost < dp_next.0 {
+                    dp_next = (next_cost, next_syl, start.start as u8);
+                }
+            }
+            let mut partial = self.min_subtree_prior[node];
+            if start.start > 0
+                && len - start.start == 1
+                && self.intact[node]
+                && self.masks[node] == 0
+            {
+                partial += SINGLE_VOWEL_TAIL_PENALTY;
+            }
+            let next_cost = start.base + partial;
+            if next_cost < best_partial {
+                best_partial = next_cost;
+                best_partial_start = start.start;
+            }
+        }
+        let complete_wins = dp_next.0 <= best_partial;
+        let result = dp_next.0.min(best_partial);
+        if !result.is_finite() {
+            return (dp_next, 0.0);
+        }
+        if let Some(bg) = bigram.filter(|b| b.has_word_trie()) {
+            let start_cursor = if complete_wins {
+                len
+            } else {
+                best_partial_start
+            };
+            if start_cursor == 0 {
+                *astar_cache = (0, complete_wins, 0.0);
+                return (dp_next, result);
+            }
+            if start_cursor < len
+                && start_cursor as u8 == astar_cache.0
+                && complete_wins == astar_cache.1
+            {
+                return (dp_next, result - astar_cache.2);
+            }
+            // 父前缀以完整音节结尾而新字母开启未完成音节时，同一父前缀下所有此类后继共享同一份
+            // `(parent_syls, false)` 奖励，只算一次并复用给其余后继字母。
+            let share_parent_incomplete = !complete_wins && start_cursor == p_len;
+            if share_parent_incomplete {
+                if let Some(bonus) = *parent_incomplete_bonus {
+                    *astar_cache = (start_cursor as u8, complete_wins, bonus);
+                    return (dp_next, result - bonus);
+                }
+            }
+            let mut syl_rev = [0u16; 16];
+            let mut count = 0usize;
+            let mut cursor = start_cursor;
+            while cursor > 0 && count < syl_rev.len() {
+                let (_, syl_id, prev) = if cursor == len {
+                    dp_next
+                } else {
+                    parent_dp[cursor]
+                };
+                if syl_id == u16::MAX {
+                    break;
+                }
+                syl_rev[count] = syl_id;
+                count += 1;
+                cursor = usize::from(prev);
+            }
+            let astar_bonus = if count > 0 {
+                syl_rev[..count].reverse();
+                phrase_cache.bonus(bg, &syl_rev[..count], complete_wins)
+            } else {
+                0.0
+            };
+            if share_parent_incomplete {
+                *parent_incomplete_bonus = Some(astar_bonus);
+            }
+            *astar_cache = (start_cursor as u8, complete_wins, astar_bonus);
+            return (dp_next, result - astar_bonus);
+        }
+        (dp_next, result)
     }
 
     /// 把在 `states` 所示切分的前缀后面接上 `letter` 之后、每种合法切分的状态写进栈缓冲区并返回数量。
@@ -1612,6 +1916,10 @@ impl Decoder {
         let mut level: Vec<BeamPrefix> = Vec::new();
         let mut next: Vec<BeamPrefix> = Vec::new();
         let mut order: Vec<(f32, usize)> = Vec::new();
+        // 几何扫描与精确先验复评共用的候选位置缓冲；只有存活候选才与回收的 `Prefix` 交换所有权。
+        let mut scratch_costs: Vec<(usize, f32)> = Vec::with_capacity(count);
+        // 单笔解码内无原子短语直映缓存：只在词前缀树存在时分配，解码结束立即释放。
+        let mut decode_phrase_cache = DecodePhraseCache::new(bigram.is_some_and(|b| b.has_word_trie()));
         for &letter in &near {
             // 第一个字母在第一个采样点上。
             if self.reach[usize::from(letter)].first() != Some(&0) {
@@ -1682,6 +1990,7 @@ impl Decoder {
             for &(_, p_idx) in &order {
                 let prefix = &level[p_idx];
                 let p_letters = prefix.letters_slice();
+                let p_len = p_letters.len();
                 let p_states = prefix.states_slice();
                 let from = usize::from(*p_letters.last().expect("prefixes are never empty"));
                 let followers = trie.followers(p_states);
@@ -1692,6 +2001,11 @@ impl Decoder {
                 } else {
                     (prefix.prior - max_step_prior_drop).max(0.0)
                 };
+                // 每个父前缀只算一次所有合法音节起点，后面每个存活后继字母复用同一份父节点缓存。
+                let (parent_starts, parent_start_count) =
+                    trie.collect_prior_starts(p_letters, &prefix.seg_dp);
+                let parent_starts = &parent_starts[..parent_start_count];
+                let mut parent_incomplete_bonus: Option<f32> = None;
                 let mut allowed = followers & near_mask;
                 while allowed != 0 {
                     let letter = allowed.trailing_zeros() as u8;
@@ -1716,7 +2030,121 @@ impl Decoder {
                         }
                         continue;
                     }
+                    let lines = self
+                        .line(from, usize::from(letter))
+                        .expect("lines are filled for every pair of near letters");
+                    let align = self.align[usize::from(letter)].as_deref().expect("near");
+                    let reach_to = &self.reach[usize::from(letter)];
+                    let start_idx = if boundary_consonant_repeat {
+                        reach_to.partition_point(|&j| j < earliest)
+                    } else {
+                        reach_to.partition_point(|&j| j <= earliest)
+                    };
+                    // 先跑轻量几何扫描，以数学严格可容许下界 `prior_lb` 筛掉绝不可能进束的分支，仅对存活分支计算精确先验并借用回收对象。
+                    let mut best = f32::INFINITY;
+                    let mut taken = 0usize;
+                    scratch_costs.clear();
+                    if boundary_consonant_repeat {
+                        let step = LETTER_COST + BOUNDARY_CONSONANT_REPEAT_COST;
+                        for &j in &reach_to[start_idx..] {
+                            while taken < prefix.costs.len() && prefix.costs[taken].0 < j {
+                                let (i, cost) = prefix.costs[taken];
+                                best = best.min(cost - lines[i]);
+                                taken += 1;
+                            }
+                            let mut cost = if best.is_finite() {
+                                best + lines[j - 1] + align[j] + step
+                            } else {
+                                f32::INFINITY
+                            };
+                            // 音节边界同辅音（如 `dian'nao`、`zhong'guo`）允许在同一点完成一次滑过，不再重复收取 `align[j]` 与 `LETTER_COST`。
+                            if taken < prefix.costs.len() && prefix.costs[taken].0 == j {
+                                cost = cost
+                                    .min(prefix.costs[taken].1 + BOUNDARY_CONSONANT_REPEAT_COST);
+                            }
+                            if !cost.is_finite() {
+                                continue;
+                            }
+                            if cost + prior_lb <= floors[j] + beam {
+                                scratch_costs.push((j, cost));
+                            } else if beam_profile_on {
+                                beam_pruned += 1;
+                                beam_positions_lower_filtered += 1;
+                            }
+                        }
+                    } else {
+                        let step = if is_repeat {
+                            LETTER_COST + REPEAT_COST
+                        } else {
+                            LETTER_COST
+                        };
+                        for &j in &reach_to[start_idx..] {
+                            while taken < prefix.costs.len() && prefix.costs[taken].0 < j {
+                                let (i, cost) = prefix.costs[taken];
+                                best = best.min(cost - lines[i]);
+                                taken += 1;
+                            }
+                            let cost = if best.is_finite() {
+                                best + lines[j - 1] + align[j] + step
+                            } else {
+                                f32::INFINITY
+                            };
+                            if !cost.is_finite() {
+                                continue;
+                            }
+                            if cost + prior_lb <= floors[j] + beam {
+                                scratch_costs.push((j, cost));
+                            } else if beam_profile_on {
+                                beam_pruned += 1;
+                                beam_positions_lower_filtered += 1;
+                            }
+                        }
+                    }
+                    if scratch_costs.is_empty() {
+                        if beam_profile_on {
+                            // `followers` 保证该字母至少有一条有效 Trie 延伸；几何为空后无需再调用 `trie.extend`。
+                            beam_candidate_prefixes += 1;
+                            beam_pruned += 1;
+                            beam_prefixes_dropped_geometry += 1;
+                        }
+                        continue;
+                    }
+                    let mut astar_cache = (
+                        prefix.astar_cursor,
+                        prefix.astar_complete,
+                        prefix.astar_bonus,
+                    );
+                    let (dp_next, exact_prior) = trie.extend_segmentation_prior_from_parent(
+                        &prefix.seg_dp,
+                        p_len,
+                        parent_starts,
+                        letter,
+                        bigram,
+                        &mut decode_phrase_cache,
+                        &mut parent_incomplete_bonus,
+                        &mut astar_cache,
+                    );
+                    scratch_costs.retain(|&(j, cost)| {
+                        let ranked_cost = cost + exact_prior;
+                        if ranked_cost <= floors[j] + beam {
+                            true
+                        } else {
+                            if beam_profile_on {
+                                beam_positions_prior_filtered += 1;
+                            }
+                            false
+                        }
+                    });
+                    if scratch_costs.is_empty() {
+                        if beam_profile_on {
+                            beam_candidate_prefixes += 1;
+                            beam_prefixes_dropped_prior += 1;
+                        }
+                        continue;
+                    }
+                    // 精确先验命中后才做 Trie 延伸；`allowed = followers & near_mask` 保证至少存在一条有效延伸。
                     let states_len = trie.extend(p_states, letter, &mut states);
+                    debug_assert!(states_len > 0);
                     if states_len == 0 {
                         if beam_profile_on {
                             beam_trie_filtered += 1;
@@ -1726,108 +2154,25 @@ impl Decoder {
                     if beam_profile_on {
                         beam_candidate_prefixes += 1;
                     }
-                    let lines = self
-                        .line(from, usize::from(letter))
-                        .expect("lines are filled for every pair of near letters");
-                    let align = self.align[usize::from(letter)].as_deref().expect("near");
-                    let step = if boundary_consonant_repeat {
-                        LETTER_COST + BOUNDARY_CONSONANT_REPEAT_COST
-                    } else if is_repeat {
-                        LETTER_COST + REPEAT_COST
-                    } else {
-                        LETTER_COST
-                    };
+                    for &(j, cost) in &scratch_costs {
+                        let ranked_cost = cost + exact_prior;
+                        if ranked_cost < floors[j] {
+                            floors[j] = ranked_cost;
+                        }
+                    }
                     let mut candidate = recycled
                         .pop()
                         .unwrap_or_else(|| Box::new(Prefix::empty()));
-                    candidate.costs.clear();
-                    let reach_to = &self.reach[usize::from(letter)];
-                    let start_idx = reach_to.partition_point(|&j| {
-                        if boundary_consonant_repeat {
-                            j < earliest
-                        } else {
-                            j <= earliest
-                        }
-                    });
-                    // 先跑轻量几何扫描，以数学严格可容许下界 `prior_lb` 筛掉绝不可能进束的分支，仅对存活分支计算增量 `extend_segmentation_prior`。
-                    let mut best = f32::INFINITY;
-                    let mut taken = 0;
-                    for &j in &reach_to[start_idx..] {
-                        while taken < prefix.costs.len() && prefix.costs[taken].0 < j {
-                            let (i, cost) = prefix.costs[taken];
-                            best = best.min(cost - lines[i]);
-                            taken += 1;
-                        }
-                        let mut cost = if best.is_finite() {
-                            best + lines[j - 1] + align[j] + step
-                        } else {
-                            f32::INFINITY
-                        };
-                        // 音节边界同辅音（如 `dian'nao`、`zhong'guo`）允许在同一点完成一次滑过，不再重复收取 `align[j]` 与 `LETTER_COST`。
-                        if boundary_consonant_repeat
-                            && taken < prefix.costs.len()
-                            && prefix.costs[taken].0 == j
-                        {
-                            cost = cost.min(prefix.costs[taken].1 + BOUNDARY_CONSONANT_REPEAT_COST);
-                        }
-                        if !cost.is_finite() {
-                            continue;
-                        }
-                        if cost + prior_lb <= floors[j] + beam {
-                            candidate.costs.push((j, cost));
-                        } else if beam_profile_on {
-                            beam_pruned += 1;
-                            beam_positions_lower_filtered += 1;
-                        }
-                    }
-                    if candidate.costs.is_empty() {
-                        if beam_profile_on {
-                            beam_pruned += 1;
-                            beam_prefixes_dropped_geometry += 1;
-                        }
-                        recycled.push(candidate);
-                        continue;
-                    }
-                    let next_len = p_letters.len() + 1;
-                    candidate.letters[..p_letters.len()].copy_from_slice(p_letters);
-                    candidate.letters[p_letters.len()] = letter;
-                    candidate.letters_len = next_len as u8;
-                    candidate.seg_dp[..=p_letters.len()]
-                        .copy_from_slice(&prefix.seg_dp[..=p_letters.len()]);
-                    let mut astar_cache = (
-                        prefix.astar_cursor,
-                        prefix.astar_complete,
-                        prefix.astar_bonus,
-                    );
-                    let exact_prior = trie.extend_segmentation_prior_cached(
-                        &candidate.letters[..next_len],
-                        &mut candidate.seg_dp,
-                        bigram,
-                        &mut astar_cache,
-                    );
+                    candidate.letters[..p_len].copy_from_slice(p_letters);
+                    candidate.letters[p_len] = letter;
+                    candidate.letters_len = (p_len + 1) as u8;
+                    candidate.seg_dp[..=p_len].copy_from_slice(&prefix.seg_dp[..=p_len]);
+                    candidate.seg_dp[p_len + 1] = dp_next;
                     candidate.prior = exact_prior;
                     candidate.astar_cursor = astar_cache.0;
                     candidate.astar_complete = astar_cache.1;
                     candidate.astar_bonus = astar_cache.2;
-                    candidate.costs.retain(|&(j, cost)| {
-                        let ranked_cost = cost + exact_prior;
-                        if ranked_cost <= floors[j] + beam {
-                            floors[j] = floors[j].min(ranked_cost);
-                            true
-                        } else {
-                            if beam_profile_on {
-                                beam_positions_prior_filtered += 1;
-                            }
-                            false
-                        }
-                    });
-                    if candidate.costs.is_empty() {
-                        if beam_profile_on {
-                            beam_prefixes_dropped_prior += 1;
-                        }
-                        recycled.push(candidate);
-                        continue;
-                    }
+                    std::mem::swap(&mut candidate.costs, &mut scratch_costs);
                     candidate.states = states;
                     candidate.states_len = states_len as u8;
                     next.push(candidate);
@@ -1835,10 +2180,11 @@ impl Decoder {
             }
             recycled.append(&mut level);
             let before_prune = next.len();
-            prune(
+            prune_with_floors(
                 &mut next,
                 &mut prune_scratch,
                 &mut recycled,
+                &floors,
                 tokens_per_sample,
                 beam,
             );
@@ -1937,10 +2283,11 @@ impl Decoder {
 
 /// 在每个采样点上只保留 `tokens_per_sample` 个综合几何与音节先验最便宜、且与最便宜者相差不超过 `beam` 的前缀；哪里都没保留的前缀丢掉。
 #[allow(clippy::vec_box)]
-fn prune(
+fn prune_with_floors(
     prefixes: &mut Vec<BeamPrefix>,
     scratch: &mut PruneScratch,
     recycled: &mut Vec<BeamPrefix>,
+    floors: &[f32],
     tokens_per_sample: usize,
     beam: f32,
 ) {
@@ -1953,8 +2300,14 @@ fn prune(
         let prior = prefix.prior;
         debug_assert!(prefix.costs.len() <= MAX_SAMPLES);
         for (entry, &(j, cost)) in prefix.costs.iter().enumerate() {
+            let ranked_cost = cost + prior;
+            // 当层所有进入 `next` 的 `(j, cost)` 都在精确先验后更新过 `floors[j]`，
+            // 因此该采样点处全局最小 floor 就是 `floors[j]`；超过 `floors[j] + beam` 的令牌不可能被保留，直接跳过写入。
+            if ranked_cost > floors[j] + beam {
+                continue;
+            }
             scratch.at[j].push(PruneToken {
-                cost: cost + prior,
+                cost: ranked_cost,
                 prefix: p as u16,
                 entry: entry as u8,
             });
@@ -2000,6 +2353,33 @@ fn prune(
         write += 1;
     }
     recycled.extend(prefixes.drain(write..));
+}
+
+/// 兼容既有剪枝单测的五参数入口：按当前前缀集合算出每个采样点的最小综合代价作为 `floors`，再走热路径的预滤剪枝。
+#[cfg(test)]
+#[allow(clippy::vec_box)]
+fn prune(
+    prefixes: &mut Vec<BeamPrefix>,
+    scratch: &mut PruneScratch,
+    recycled: &mut Vec<BeamPrefix>,
+    tokens_per_sample: usize,
+    beam: f32,
+) {
+    let mut floors = vec![f32::INFINITY; scratch.at.len()];
+    for prefix in prefixes.iter() {
+        for &(j, cost) in &prefix.costs {
+            let ranked_cost = cost + prefix.prior;
+            floors[j] = floors[j].min(ranked_cost);
+        }
+    }
+    prune_with_floors(
+        prefixes,
+        scratch,
+        recycled,
+        &floors,
+        tokens_per_sample,
+        beam,
+    );
 }
 
 /// 把 `letters` 切成完整音节的各种切法，至多 `limit` 种。

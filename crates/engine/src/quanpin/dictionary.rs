@@ -330,6 +330,9 @@ pub struct QuanpinDictionary {
     glide_lexicon_cache: RefCell<[Option<Vec<crate::pinyin::glide::GlideLexiconEntry>>; 26]>,
     /// 滑行解码批量查权缓存（含 `data_version` + `local_write_epoch` 失效校验）。
     glide_weight_cache: RefCell<GlideWeightCache>,
+    /// 26 键滑行提交作用域内的轻量词网格开关：跳过逐列 ONNX `BeamModel`、点按纠错整句与 `sentence_pool` 超宽 N-best 膨胀，
+    /// 并以独立缓存槽位与普通逐键点按完全隔离（不清空、不污染既有缓存）。
+    glide_fast_lattice: bool,
     touch_signature: Option<String>,
 }
 
@@ -395,6 +398,7 @@ impl QuanpinDictionary {
             key_geometry: None,
             glide_lexicon_cache: RefCell::new(std::array::from_fn(|_| None)),
             glide_weight_cache: RefCell::new(GlideWeightCache::new()),
+            glide_fast_lattice: false,
             touch_tuning: TouchTuning::default(),
             touch_signature: None,
         };
@@ -439,14 +443,16 @@ impl QuanpinDictionary {
             &self.pinyin_segmentation,
             &self.alternative_segmentations,
         );
-        super::cross_syllable::merge_cross_syllable_transpositions(
-            &self.database,
-            &self.typo_profile,
-            raw,
-            segmentation,
-            autocorrect_types,
-            &mut result,
-        );
+        if !self.glide_fast_lattice {
+            super::cross_syllable::merge_cross_syllable_transpositions(
+                &self.database,
+                &self.typo_profile,
+                raw,
+                segmentation,
+                autocorrect_types,
+                &mut result,
+            );
+        }
         result
     }
 
@@ -1158,6 +1164,11 @@ impl QuanpinDictionary {
         self.beam_prefixes.clear();
     }
 
+    /// 切换滑行提交作用域内的轻量词网格开关：仅切缓存槽位，不清空点按既有缓存。
+    pub fn set_glide_fast_lattice(&mut self, enabled: bool) {
+        self.glide_fast_lattice = enabled;
+    }
+
     /// 整句读法条数下限（[`crate::Session::set_sentence_pool`]）。改了就清掉按旧条数解出、拼好的整句和整条答案，同 `set_sentence_alternatives`；按切分查出的词库行与它无关，留着。
     pub fn set_sentence_pool(&mut self, paths: usize) {
         if self.sentence_pool == paths {
@@ -1275,9 +1286,13 @@ impl QuanpinDictionary {
         let mut slot = series_slot_key(
             cache_key,
             &self.sentence_association,
-            !self.rerankers.is_empty() || self.sentence_scorer.0.is_some(),
+            !self.rerankers.is_empty()
+                || (!self.glide_fast_lattice && self.sentence_scorer.0.is_some()),
             &self.rescoring_context,
         );
+        if self.glide_fast_lattice {
+            slot.push_str("\u{1f}G");
+        }
         if let Some(signature) = &self.touch_signature {
             slot.push_str(signature);
         }
@@ -1404,7 +1419,9 @@ impl QuanpinDictionary {
         } else {
             let segmentation_cache = &mut self.segmentation_cache;
             let association = self.sentence_association.clone();
-            let has_rerankers = !self.rerankers.is_empty() || self.sentence_scorer.0.is_some();
+            let glide_fast_lattice = self.glide_fast_lattice;
+            let has_rerankers = !self.rerankers.is_empty()
+                || (!glide_fast_lattice && self.sentence_scorer.0.is_some());
             let context = &self.rescoring_context;
             let pinyin_segmentation = &mut self.pinyin_segmentation;
             project_cached_resolution_with(
@@ -1427,12 +1444,15 @@ impl QuanpinDictionary {
                         .chain(&resolution.costlier_corrected_cuts)
                         .map(|cut| join_segments(cut))
                         .collect();
-                    let slot = series_slot_key(
+                    let mut slot = series_slot_key(
                         &resolution.cache_key,
                         &association,
                         has_rerankers,
                         context,
                     );
+                    if glide_fast_lattice {
+                        slot.push_str("\u{1f}G");
+                    }
                     let owned = match resolution {
                         Cow::Borrowed(_) => None,
                         Cow::Owned(resolution) => Some(resolution),
@@ -1469,8 +1489,8 @@ impl QuanpinDictionary {
         self.validate_row_caches();
         let alternatives = alternative_segmentations(raw, &segments, &resolution, types);
         let primary_segmentation = resolution.segmentation.as_str();
-        // 不挂整句打分器时不记，冷查询的分配次数与以前相同。
-        if self.sentence_scorer.0.is_some() {
+        // 不挂整句打分器或滑行轻量词网格时不记，冷查询的分配次数与以前相同。
+        if !self.glide_fast_lattice && self.sentence_scorer.0.is_some() {
             self.beam_model_segments
                 .clone_from(if resolution.corrected_input {
                     &resolution.corrected
@@ -1605,7 +1625,7 @@ impl QuanpinDictionary {
         }
         if !supplemental.is_empty() {
             merge_series_by_coverage(&mut result, supplemental);
-            if self.sentence_pool > SENTENCE_PATHS {
+            if !self.glide_fast_lattice && self.sentence_pool > SENTENCE_PATHS {
                 defer_pooled_sentences(&mut result, raw, SENTENCE_PATHS);
             }
         }
@@ -1826,19 +1846,26 @@ impl QuanpinDictionary {
         if !self.rerankers.is_empty() {
             options.nbest = MAX_RERANK_PATHS;
         }
-        options.nbest = options.nbest.max(self.sentence_pool);
+        // 滑行提交路径已在 `run_cross_pinyin_rerank` 中独立使用带几何护栏的 `SentenceScorer`，
+        // 且 `runtime` 对 `Action::Glide` 跳过无几何逐键重排，无需按 `sentence_pool`（24/32）膨胀整句 N-best 或逐列冷跑 `BeamModel`。
+        if !self.glide_fast_lattice {
+            options.nbest = options.nbest.max(self.sentence_pool);
+        }
         options.include_lattice_best = association.word_lattice;
         options.include_collocation_best = include_collocation_best;
         options.show_next_on_duplicate = association.show_next_on_duplicate;
         options.personal = Some(&*model);
         options.bigram_memo = Some(&self.bigram_memo);
         options.opens_sentence = crate::lattice::decode::opens_sentence(&self.rescoring_context);
-        // 挂着整句打分器时，束搜索里每一列都让模型打分，见 `lattice::decode::BeamModel`。
-        let sentence_scorer = self
-            .sentence_scorer
-            .0
-            .clone()
-            .filter(|_| segments == self.beam_model_segments.as_slice());
+        // 挂着整句打分器且非滑行轻量路径时，束搜索里每一列都让模型打分，见 `lattice::decode::BeamModel`。
+        let sentence_scorer = if self.glide_fast_lattice {
+            None
+        } else {
+            self.sentence_scorer
+                .0
+                .clone()
+                .filter(|_| segments == self.beam_model_segments.as_slice())
+        };
         let model_context = self.rescoring_context.clone();
         options.beam_model =
             sentence_scorer
@@ -1868,7 +1895,10 @@ impl QuanpinDictionary {
             segmentation
         };
         let types = self.current_autocorrect_types;
-        let typo_eligible = include_typos && types & TYPO_EDGE_TYPES != 0 && !raw.contains('\'');
+        let typo_eligible = !self.glide_fast_lattice
+            && include_typos
+            && types & TYPO_EDGE_TYPES != 0
+            && !raw.contains('\'');
         let span_limit = options.span_limit;
         let database = &self.database;
         let span_cache = &mut self.typo_span_cache;
@@ -1923,6 +1953,9 @@ impl QuanpinDictionary {
             options.opens_sentence,
             options.beam_model.map(|model| model.context),
         );
+        if self.glide_fast_lattice {
+            decode_key.push_str("\u{1f}g");
+        }
         if touched.is_some() {
             if let Some(signature) = &self.touch_signature {
                 decode_key.push_str(signature);

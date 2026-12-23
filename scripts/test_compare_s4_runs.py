@@ -112,6 +112,7 @@ def main() -> int:
         code, out = run_compare(left, right)
         assert code == 0, f"正确配对应通过: {out}"
         assert "Top1: 204/217" in out and "-> 206/217" in out, f"历史首选数字应复现: {out[:400]}"
+        assert "turn=0" in out and "mode=raw" in out and "cap=null" in out, f"缺 turn_arc_discount/turn_arc_mode/turn_arc_cap 的旧档应按 0/raw/null 兼容并报告: {out[:400]}"
 
         # ①b 同一可执行文件、仅切角实验开关不同（H1）：通过并标明两侧 turn 值。
         h1_left = root / "h1-base.jsonl"
@@ -137,6 +138,219 @@ def main() -> int:
         write_run(same_right, same_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
         code, out = run_compare(same_left, same_right)
         assert code != 0 and "两次运行的程序完全相同" in out, f"相同程序同开关应拒绝: {out}"
+
+        # ①c2 同一可执行文件、同一非零折减只切 mode（raw → runs/multi）：通过并标明两侧 mode。
+        for cand_mode in ("runs", "multi"):
+            mode_left = root / f"mode-{cand_mode}-base.jsonl"
+            mode_right = root / f"mode-{cand_mode}-cand.jsonl"
+            mode_base_att = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            mode_cand_att = dict(mode_base_att)
+            mode_base_att.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw"})
+            mode_cand_att.update({"turn_arc_discount": 0.35, "turn_arc_mode": cand_mode})
+            write_run(mode_left, mode_base_att, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(mode_right, mode_cand_att, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(mode_left, mode_right)
+            assert code == 0, f"同折减只切 mode 到 {cand_mode} 应通过: {out}"
+            assert "mode=raw" in out and f"mode={cand_mode}" in out, f"应报告两侧 mode: {out[:400]}"
+
+        # ①c3 同程序同非零折减同 mode 仍拒绝；两侧折减均为 0 时仅换 mode 拒绝；同时换折减和 mode 拒绝。
+        for label, att_l, att_r, needle in [
+            (
+                "同参数非零折减",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "runs"},
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "runs"},
+                "两次运行的程序完全相同",
+            ),
+            (
+                "两侧折减为 0 仅换 mode",
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "raw"},
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "runs"},
+                "turn_arc_mode",
+            ),
+            (
+                "同时换折减与 mode",
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "raw"},
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "runs"},
+                "turn_arc_discount",
+            ),
+        ]:
+            bad_left = root / "mode-bad-base.jsonl"
+            bad_right = root / "mode-bad-cand.jsonl"
+            l_att = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            r_att = dict(l_att)
+            l_att.update(att_l)
+            r_att.update(att_r)
+            write_run(bad_left, l_att, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, r_att, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and needle in out, f"{label} 应拒绝: {out}"
+
+        # ①c4 turn_arc_mode 非法（非字符串/空/未知/大写/None/bool）：任何一侧都拒绝，不能静默回落。
+        for bad_mode in ["", "RAW", "MULTI", "merge", "raw ", None, True, 0, ["raw"]]:
+            bad_left = root / "bad-mode-base.jsonl"
+            bad_right = root / "bad-mode-cand.jsonl"
+            att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            att_r = dict(att_l)
+            att_l.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw"})
+            att_r.update({"turn_arc_discount": 0.35, "turn_arc_mode": bad_mode})
+            write_run(bad_left, att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_mode" in out, f"candidate 非法 mode={bad_mode!r} 应拒绝: {out}"
+            att_l["turn_arc_mode"] = bad_mode
+            att_r["turn_arc_mode"] = "raw"
+            write_run(bad_left, att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_mode" in out, f"baseline 非法 mode={bad_mode!r} 应拒绝: {out}"
+
+
+        # ①d turn_arc_discount 非法（字符串/空/null/bool/非有限/越界）：任何一侧都拒绝，不能静默回落或夹取。
+        for bad_turn in ["", "abc", None, True, False, float("nan"), float("inf"), float("-inf"), -0.01, 1.01, 10**400]:
+            bad_left = root / "bad-turn-base.jsonl"
+            bad_right = root / "bad-turn-cand.jsonl"
+            bad_att_l = make_attestation("glide26_p2_baseline", 4.0, "a" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            bad_att_l["turn_arc_discount"] = 0.0
+            bad_att_r = make_attestation("glide26_p2_baseline", 10.0, "b" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            bad_att_r["turn_arc_discount"] = bad_turn
+            write_run(bad_left, bad_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, bad_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_discount" in out, f"非法 turn_arc_discount={bad_turn!r} 应拒绝: {out}"
+            bad_att_l["turn_arc_discount"] = bad_turn
+            bad_att_r["turn_arc_discount"] = 0.0
+            write_run(bad_left, bad_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, bad_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_discount" in out, f"baseline 非法 turn_arc_discount={bad_turn!r} 应拒绝: {out}"
+
+        # ①e 同一可执行文件、同折减仅改 cap：通过并标明两侧 cap；显式 null 表示无上限。
+        for cap_base, cap_cand in [
+            (None, 0.5),
+            (0.0, 0.5),
+            (0.2, None),
+            (0.0, 1e-10),
+            (0.2, 3.4028235e38),
+        ]:
+            cap_left = root / "cap-base.jsonl"
+            cap_right = root / "cap-cand.jsonl"
+            cap_att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            cap_att_r = dict(cap_att_l)
+            cap_att_l.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": cap_base})
+            cap_att_r.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": cap_cand})
+            write_run(cap_left, cap_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(cap_right, cap_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(cap_left, cap_right)
+            assert code == 0, f"同折减仅改 cap {cap_base!r}→{cap_cand!r} 应通过: {out}"
+            base_label = "cap=null" if cap_base is None else f"cap={cap_base:g}"
+            cand_label = "cap=null" if cap_cand is None else f"cap={cap_cand:g}"
+            assert base_label in out and cand_label in out, f"应报告两侧 cap: {out[:400]}"
+
+        # ①e2 同程序多开关同时改（cap+折减、cap+mode、三者同改）一律拒绝。
+        for label, att_l, att_r, needles in [
+            (
+                "同时改 cap 与折减",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": None},
+                {"turn_arc_discount": 0.4, "turn_arc_mode": "raw", "turn_arc_cap": 0.2},
+                ("同时改变", "turn_arc_discount", "turn_arc_cap"),
+            ),
+            (
+                "同时改 cap 与 mode",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.2},
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "runs", "turn_arc_cap": 0.5},
+                ("同时改变", "turn_arc_mode", "turn_arc_cap"),
+            ),
+            (
+                "三者同改",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.2},
+                {"turn_arc_discount": 0.4, "turn_arc_mode": "multi", "turn_arc_cap": 0.5},
+                ("同时改变", "turn_arc_discount", "turn_arc_mode", "turn_arc_cap"),
+            ),
+            (
+                "cap 从 0 到 1e-10 同时改折减",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.0},
+                {"turn_arc_discount": 0.3, "turn_arc_mode": "raw", "turn_arc_cap": 1e-10},
+                ("同时改变", "turn_arc_discount", "turn_arc_cap"),
+            ),
+        ]:
+            multi_left = root / "cap-multi-base.jsonl"
+            multi_right = root / "cap-multi-cand.jsonl"
+            multi_att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            multi_att_r = dict(multi_att_l)
+            multi_att_l.update(att_l)
+            multi_att_r.update(att_r)
+            write_run(multi_left, multi_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(multi_right, multi_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(multi_left, multi_right)
+            assert code != 0 and all(n in out for n in needles), f"{label} 应拒绝并点名全部开关: {out}"
+
+        # ①e3 折减为 0 时仅改 cap 无效，拒绝；cap 为 0 时仅换 mode 也无效。
+        for label, att_l, att_r, needle in [
+            (
+                "折减为 0 仅改 cap",
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "raw", "turn_arc_cap": None},
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "raw", "turn_arc_cap": 0.2},
+                "turn_arc_cap",
+            ),
+            (
+                "cap 为 0 仅换 mode",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.0},
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "runs", "turn_arc_cap": 0.0},
+                "turn_arc_mode",
+            ),
+            (
+                "两侧 cap 为 0 仅改折减",
+                {"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.0},
+                {"turn_arc_discount": 0.0, "turn_arc_mode": "raw", "turn_arc_cap": 0.0},
+                "turn_arc_discount",
+            ),
+        ]:
+            inert_left = root / "cap-inert-base.jsonl"
+            inert_right = root / "cap-inert-cand.jsonl"
+            inert_att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            inert_att_r = dict(inert_att_l)
+            inert_att_l.update(att_l)
+            inert_att_r.update(att_r)
+            write_run(inert_left, inert_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(inert_right, inert_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(inert_left, inert_right)
+            assert code != 0 and needle in out, f"{label} 应拒绝: {out}"
+
+        # ①e4 turn_arc_cap 非法（字符串/空/bool/非有限/负数/超 f32 上限/非零下溢/溢出/容器）：任何一侧都拒绝；null 合法。
+        for bad_cap in [
+            "",
+            "0.5",
+            "abc",
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.01,
+            1e41,
+            1e-50,
+            -1e-50,
+            1e-45 / 16,
+            10**400,
+            [],
+            {},
+        ]:
+            bad_left = root / "bad-cap-base.jsonl"
+            bad_right = root / "bad-cap-cand.jsonl"
+            cap_att_l = make_attestation("glide26_p2_baseline", 10.0, "e" * 64, dataset_sha, 217, 217, "f44ccf99b6aaaa", resources)
+            cap_att_r = dict(cap_att_l)
+            cap_att_l.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": bad_cap})
+            cap_att_r.update({"turn_arc_discount": 0.35, "turn_arc_mode": "raw", "turn_arc_cap": 0.2})
+            write_run(bad_left, cap_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, cap_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_cap" in out, f"baseline 非法 cap={bad_cap!r} 应拒绝: {out}"
+            cap_att_l["turn_arc_cap"] = 0.2
+            cap_att_r["turn_arc_cap"] = bad_cap
+            write_run(bad_left, cap_att_l, [make_result(i, i not in baseline_miss) for i in dataset_ids])
+            write_run(bad_right, cap_att_r, [make_result(i, i not in candidate_miss) for i in dataset_ids])
+            code, out = run_compare(bad_left, bad_right)
+            assert code != 0 and "turn_arc_cap" in out, f"candidate 非法 cap={bad_cap!r} 应拒绝: {out}"
 
         # ② 误混内置与 ONNX：程序类型不同，默认拒绝。
         mixed = root / "mixed-onnx.jsonl"

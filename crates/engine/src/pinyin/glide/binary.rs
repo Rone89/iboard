@@ -27,6 +27,8 @@ use super::nine_key_index::{
     NK_ENTRY_BYTES, NK_PATH_BYTES,
 };
 use super::word_trie::{build_word_trie, WordTrieLayout};
+#[path = "nine_key_four_char.rs"]
+mod nine_key_four_char;
 use crate::assets;
 use crate::paths::RuntimePaths;
 use crate::pinyin::syllables::{
@@ -97,6 +99,8 @@ pub struct GlideLexiconBin {
     en_arena_bytes: usize,
     en_the_weight: i64,
     word_trie: Option<WordTrieLayout>,
+    /// 加载期从词前缀树根节点出边一次性构建的 `syl_id -> 子节点` 直查表（缺边为 `u32::MAX`）。
+    word_trie_root_children: Option<Box<[u32]>>,
     nine_key_index: Option<NineKeyIndexLayout>,
 }
 
@@ -354,6 +358,8 @@ impl GlideLexiconBin {
                 return None;
             }
         }
+        let word_trie_root_children =
+            word_trie.map(|wt| wt.root_children(&bytes, syllable_count));
         Some(Self {
             bytes,
             syllable_count,
@@ -373,6 +379,7 @@ impl GlideLexiconBin {
             #[cfg(target_has_atomic = "64")]
             phrase_cache: word_trie.map(|_| phrase_cache::PhraseCache::new()),
             word_trie,
+            word_trie_root_children,
             nine_key_index,
         })
     }
@@ -540,12 +547,41 @@ impl GlideLexiconBin {
         let Some(trie) = self.word_trie else {
             return 0.0;
         };
-        let compute = || trie.phrase_astar_bonus(&self.bytes, syl_ids, complete_end);
+        let compute = || match self.word_trie_root_children.as_deref() {
+            Some(root_children) => trie.phrase_astar_bonus_with_root(
+                &self.bytes,
+                Some(root_children),
+                syl_ids,
+                complete_end,
+            ),
+            None => trie.phrase_astar_bonus(&self.bytes, syl_ids, complete_end),
+        };
         #[cfg(target_has_atomic = "64")]
         if let Some(cache) = &self.phrase_cache {
             return cache.get(syl_ids, complete_end, compute);
         }
         compute()
+    }
+
+    /// 绕过跨请求共享的原子短语缓存，直接用本实例加载期根表计算 A* 引导减免值（供单笔解码的局部直映缓存未命中时调用）。
+    #[inline]
+    pub(crate) fn word_trie_phrase_bonus_direct(
+        &self,
+        syl_ids: &[u16],
+        complete_end: bool,
+    ) -> f32 {
+        let Some(trie) = self.word_trie else {
+            return 0.0;
+        };
+        match self.word_trie_root_children.as_deref() {
+            Some(root_children) => trie.phrase_astar_bonus_with_root(
+                &self.bytes,
+                Some(root_children),
+                syl_ids,
+                complete_end,
+            ),
+            None => trie.phrase_astar_bonus(&self.bytes, syl_ids, complete_end),
+        }
     }
 
     /// 零拷贝在词前缀树中从 `node` 沿 `syl_id` 步进到子节点（无词前缀树或无出边时返回 `None`）。
@@ -723,6 +759,7 @@ impl GlideLexiconBin {
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶中满足 `syms >= min_syms` 且 `l_len >= min_len` 的长词条目，
     /// 供长笔画直扫 3–4 字常用词而不受桶前段 2 字词 `per_bucket_cap` 截断影响。
+    #[allow(dead_code)]
     pub(crate) fn for_each_quanpin_bucket_long_words<'a>(
         &'a self,
         first: usize,
@@ -777,6 +814,7 @@ impl GlideLexiconBin {
 
     /// 零拷贝遍历全拼 `(first, last)` 双端分桶中音节数 `<= max_syms` 的高频词，
     /// 向回调提供 `(letters, weight_q, syms)`，供长笔画双段组合桥接器零分配检索前后半词。
+    #[allow(dead_code)]
     pub(crate) fn for_each_quanpin_bucket_by_syms<'a>(
         &'a self,
         first: usize,
@@ -827,6 +865,159 @@ impl GlideLexiconBin {
                 continue;
             };
             f(letters, weight_q, syms);
+            matched += 1;
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+        }
+    }
+
+    /// 与 `for_each_quanpin_bucket_len_filtered_budgeted` 语义完全一致，但直接回调 `arena` 字节切片，
+    /// 热路径零 `from_utf8` 校验成本，保留给需要纯字节解析的词典计分调用方。
+    pub(crate) fn for_each_quanpin_bucket_len_filtered_budgeted_bytes<'a>(
+        &'a self,
+        first: usize,
+        last: usize,
+        near_mask: u32,
+        min_len: usize,
+        max_len: &mut usize,
+        max_matched: usize,
+        mut f: impl FnMut(&'a [u8], &mut usize) -> bool,
+    ) -> bool {
+        if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
+            return true;
+        }
+        let bucket = first * 26 + last;
+        let b_off = self.qp_buckets_offset + bucket * 4;
+        let start = read_u32(&self.bytes, b_off) as usize;
+        let end = read_u32(&self.bytes, b_off + 4) as usize;
+        let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
+        let mut matched = 0usize;
+        for idx in start..end {
+            let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            if (self.bytes[e_off + 9] & QP_SYMS_EXTENDED_LONG_BIT) != 0 {
+                break;
+            }
+            let mask = read_u32(&self.bytes, e_off + 4);
+            if (mask & !near_mask) != 0 {
+                continue;
+            }
+            let l_len = usize::from(self.bytes[e_off + 8]);
+            if l_len < min_len || (*max_len > 0 && l_len > *max_len) {
+                continue;
+            }
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+            matched += 1;
+            let l_off = read_u32(&self.bytes, e_off) as usize;
+            let Some(slice) = arena.get(l_off..l_off + l_len) else {
+                continue;
+            };
+            if !f(slice, max_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 与 `for_each_quanpin_bucket_long_words` 语义一致，直接回调 `arena` 字节切片。
+    pub(crate) fn for_each_quanpin_bucket_long_words_bytes<'a>(
+        &'a self,
+        first: usize,
+        last: usize,
+        near_mask: u32,
+        min_syms: u8,
+        min_len: usize,
+        max_len: &mut usize,
+        max_matched: usize,
+        mut f: impl FnMut(&'a [u8], &mut usize) -> bool,
+    ) -> bool {
+        if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
+            return true;
+        }
+        let bucket = first * 26 + last;
+        let b_off = self.qp_buckets_offset + bucket * 4;
+        let start = read_u32(&self.bytes, b_off) as usize;
+        let end = read_u32(&self.bytes, b_off + 4) as usize;
+        let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
+        let mut matched = 0usize;
+        for idx in start..end {
+            let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            let syms = self.bytes[e_off + 9] & QP_SYMS_COUNT_MASK;
+            if syms < min_syms {
+                continue;
+            }
+            let l_len = usize::from(self.bytes[e_off + 8]);
+            if l_len < min_len || (*max_len > 0 && l_len > *max_len) {
+                continue;
+            }
+            let mask = read_u32(&self.bytes, e_off + 4);
+            if (mask & !near_mask) != 0 {
+                continue;
+            }
+            if max_matched > 0 && matched >= max_matched {
+                break;
+            }
+            matched += 1;
+            let l_off = read_u32(&self.bytes, e_off) as usize;
+            let Some(slice) = arena.get(l_off..l_off + l_len) else {
+                continue;
+            };
+            if !f(slice, max_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 与 `for_each_quanpin_bucket_by_syms` 语义一致，回调 `(arena 字节切片, weight_q, syms)`。
+    pub(crate) fn for_each_quanpin_bucket_by_syms_bytes<'a>(
+        &'a self,
+        first: usize,
+        last: usize,
+        near_mask: u32,
+        max_syms: u8,
+        min_weight_q: u16,
+        max_matched: usize,
+        mut f: impl FnMut(&'a [u8], u16, u8),
+    ) {
+        if first >= 26 || last >= 26 || self.qp_entry_count == 0 {
+            return;
+        }
+        let bucket = first * 26 + last;
+        let b_off = self.qp_buckets_offset + bucket * 4;
+        let start = read_u32(&self.bytes, b_off) as usize;
+        let end = read_u32(&self.bytes, b_off + 4) as usize;
+        let arena = &self.bytes[self.qp_arena_offset..self.qp_arena_offset + self.qp_arena_bytes];
+        let mut matched = 0usize;
+        for idx in start..end {
+            let e_off = self.qp_entries_offset + idx * QP_ENTRY_BYTES;
+            let raw_syms = self.bytes[e_off + 9];
+            if (raw_syms & QP_SYMS_EXTENDED_LONG_BIT) != 0 {
+                break;
+            }
+            let weight_q = read_u16(&self.bytes, e_off + 10);
+            if weight_q < min_weight_q {
+                break;
+            }
+            let syms = raw_syms & QP_SYMS_COUNT_MASK;
+            if syms == 0 || syms > max_syms {
+                continue;
+            }
+            let mask = read_u32(&self.bytes, e_off + 4);
+            if (mask & !near_mask) != 0 {
+                continue;
+            }
+            let l_len = usize::from(self.bytes[e_off + 8]);
+            if l_len < 2 {
+                continue;
+            }
+            let l_off = read_u32(&self.bytes, e_off) as usize;
+            let Some(slice) = arena.get(l_off..l_off + l_len) else {
+                continue;
+            };
+            f(slice, weight_q, syms);
             matched += 1;
             if max_matched > 0 && matched >= max_matched {
                 break;
@@ -1218,7 +1409,15 @@ pub fn build_glide_lexicon_bin(
     let mut trie_entries: Vec<(String, i64)> = trie_dedup.into_iter().collect();
     trie_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let built_trie = build_word_trie(&trie_entries, &syl_index);
-    let built_nk = build_nine_key_index(&trie_entries);
+    let built_nk = if has_metadata_table {
+        nine_key_four_char::build_nine_key_index_with_four_char_extras(
+            &py_conn,
+            &existing_tables,
+            &trie_entries,
+        )
+    } else {
+        build_nine_key_index(&trie_entries)
+    };
 
     let mut qp_by_bucket: Vec<Vec<(String, u32, u8, u16)>> =
         (0..BUCKET_COUNT).map(|_| Vec::new()).collect();
@@ -1593,6 +1792,81 @@ mod tests {
             reloaded_a.word_trie_phrase_bonus(&[ni, hao], true).to_bits(),
             a_score.to_bits()
         );
+    }
+
+    #[test]
+    fn phrase_astar_bonus_with_root_matches_unrooted_bit_exact_across_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("root_children.db");
+        let bin_path = dir.path().join("root_children.bin");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tbl_1_z (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_1_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_2_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_3_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_4_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 CREATE TABLE tbl_5_n (key TEXT, jp TEXT, value TEXT, weight INTEGER);\
+                 INSERT INTO tbl_1_z VALUES ('zi', 'z', '子', 900000);\
+                 INSERT INTO tbl_1_n VALUES ('ni', 'n', '你', 700000);\
+                 INSERT INTO tbl_2_n VALUES ('ni''hao', 'nh', '你好', 500000);\
+                 INSERT INTO tbl_3_n VALUES ('ni''hao''ma', 'nhm', '你好吗', 300000);\
+                 INSERT INTO tbl_4_n VALUES ('ni''hao''ma''ni', 'nhmn', '你好吗你', 200000);\
+                 INSERT INTO tbl_5_n VALUES ('ni''hao''ma''ni''hao', 'nhmnh', '你好吗你好', 100000);",
+            )
+            .unwrap();
+        }
+        build_glide_lexicon_bin(&db, None, &bin_path).unwrap();
+        let bin = GlideLexiconBin::load(&bin_path).unwrap();
+        let trie = bin.word_trie.expect("word trie");
+        let root_children = bin
+            .word_trie_root_children
+            .as_deref()
+            .expect("root children");
+        assert_eq!(root_children.len(), bin.syllable_count);
+        let zi = syl_id("zi");
+        let ni = syl_id("ni");
+        let hao = syl_id("hao");
+        let ma = syl_id("ma");
+        let he = syl_id("he");
+        let di = syl_id("di");
+        assert_ne!(root_children[usize::from(ni)], u32::MAX);
+        assert_eq!(root_children[usize::from(he)], u32::MAX);
+
+        let sequences: [&[u16]; 7] = [
+            &[zi],
+            &[ni],
+            &[ni, hao],
+            &[ni, hao, ma],
+            &[ni, hao, ma, ni],
+            &[ni, hao, ma, ni, hao],
+            &[ni, hao, ma, ni, hao, hao],
+        ];
+        for seq in sequences {
+            for complete in [false, true] {
+                let old = trie.phrase_astar_bonus(&bin.bytes, seq, complete);
+                let none = trie.phrase_astar_bonus_with_root(&bin.bytes, None, seq, complete);
+                let rooted =
+                    trie.phrase_astar_bonus_with_root(&bin.bytes, Some(root_children), seq, complete);
+                let cached = bin.word_trie_phrase_bonus(seq, complete);
+                let direct = bin.word_trie_phrase_bonus_direct(seq, complete);
+                assert_eq!(none.to_bits(), old.to_bits(), "{seq:?} {complete}");
+                assert_eq!(rooted.to_bits(), old.to_bits(), "{seq:?} {complete}");
+                assert_eq!(cached.to_bits(), old.to_bits(), "{seq:?} {complete}");
+                assert_eq!(direct.to_bits(), old.to_bits(), "{seq:?} {complete}");
+            }
+        }
+        for complete in [false, true] {
+            let old = trie.phrase_astar_bonus(&bin.bytes, &[he, di], complete);
+            let rooted = trie.phrase_astar_bonus_with_root(
+                &bin.bytes,
+                Some(root_children),
+                &[he, di],
+                complete,
+            );
+            assert_eq!(rooted.to_bits(), old.to_bits());
+        }
     }
 
     #[test]

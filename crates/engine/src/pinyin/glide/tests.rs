@@ -2481,10 +2481,12 @@ fn turn_arc_discount_reduces_only_excess_arc_penalty_on_turning_traces() {
         0.90f32.ln().abs() * 5.0,
         "未超长轨迹不享受弧长折减"
     );
-    // 默认产品值 0.35 开启折减，0 才回到原版；本用例使用显式参数保持确定性。
-    assert_eq!(super::glide_turn_arc_discount(), 0.35);
-    assert!(
-        cut_matcher.effective_arc_penalty_default_for_test(1.25) < 1.25f32.ln().abs() * 5.0
+    // 默认关闭折减（0.0），保持原版几何；只有显式设为 0.35 才折减超额弧长罚分。
+    assert_eq!(super::glide_turn_arc_discount(), 0.0);
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_default_for_test(1.25),
+        1.25f32.ln().abs() * 5.0,
+        "默认未开实验时弧长罚分必须与原版几何完全一致"
     );
 }
 
@@ -2553,4 +2555,1006 @@ fn glide_profile_sample_accumulates_only_when_enabled_and_resets_on_take() {
     assert_eq!(cleared.lex_buckets, 0);
     assert!(!cleared.beam_hit_hard);
     super::set_glide_profile_enabled(false);
+}
+
+
+#[test]
+fn turn_arc_modes_dedupe_resampled_hits_by_raw_interval() {
+    let kb = keyboard();
+    let original = 1.25f32.ln().abs() * 5.0;
+    // 无命中轨迹在各 mode 下都为 0，折减 0 与原版完全一致。
+    let straight = corner_cut_stroke_with_turn_slowdown("weizhi", 0.0);
+    let straight_matcher = GlideMatcher::new(&kb, &straight).expect("straight matcher");
+    assert_eq!(straight_matcher.turn_arc_count_for_test(), 0);
+    assert_eq!(straight_matcher.turn_arc_run_count_for_test(), 0);
+    for mode in [TurnArcMode::Raw, TurnArcMode::Runs, TurnArcMode::Multi] {
+        assert_eq!(
+            straight_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, mode),
+            original
+        );
+    }
+
+    // 同一原始急转区间的两个相邻重采样命中只折减一次。
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let cut_matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    assert_eq!(cut_matcher.turn_arc_count_for_test(), 2);
+    assert_eq!(cut_matcher.turn_arc_run_count_for_test(), 1);
+    let expected_raw = (1.0f32 + 0.25 * (1.0 - 0.35 * 2.0)).ln().abs() * 5.0;
+    let expected_runs = (1.0f32 + 0.25 * (1.0 - 0.35)).ln().abs() * 5.0;
+    let raw_penalty = cut_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Raw);
+    let runs_penalty = cut_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Runs);
+    let multi_penalty = cut_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Multi);
+    assert!((raw_penalty - expected_raw).abs() < 1e-5, "raw={raw_penalty} expected={expected_raw}");
+    assert!((runs_penalty - expected_runs).abs() < 1e-5, "runs={runs_penalty} expected={expected_runs}");
+    assert_eq!(multi_penalty, raw_penalty, "multi 在命中数 >= 2 时保持 raw 计数");
+    assert!(raw_penalty < original && runs_penalty > raw_penalty);
+    for mode in [TurnArcMode::Raw, TurnArcMode::Runs, TurnArcMode::Multi] {
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_mode_test(1.25, 0.0, mode),
+            original,
+            "折减为 0 时各 mode 都必须与原版一致"
+        );
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_mode_test(0.90, 0.35, mode),
+            0.90f32.ln().abs() * 5.0
+        );
+    }
+
+    // 单点原始命中在 multi 下保护为 0（不折减），raw/runs 仍按 1 计。
+    let single = corner_cut_stroke_with_turn_slowdown("zuode", 0.36);
+    let single_matcher = GlideMatcher::new(&kb, &single).expect("single matcher");
+    assert_eq!(single_matcher.turn_arc_count_for_test(), 1);
+    assert_eq!(
+        single_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Multi),
+        original
+    );
+    assert!(single_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Raw) < original);
+
+    // 两个分离的原始急转区间各计一次：raw=4（3 来自同一区间），runs=2；multi 仍用 raw=4。
+    let separate = corner_cut_stroke_with_turn_slowdown("jinnian", 0.36);
+    let separate_matcher = GlideMatcher::new(&kb, &separate).expect("separate matcher");
+    assert_eq!(separate_matcher.turn_arc_count_for_test(), 4);
+    assert_eq!(separate_matcher.turn_arc_run_count_for_test(), 2);
+    let raw_four = separate_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Raw);
+    let runs_two = separate_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Runs);
+    let multi_four = separate_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Multi);
+    assert_eq!(raw_four, 0.0);
+    assert!((runs_two - (1.0f32 + 0.25 * 0.3).ln() * 5.0).abs() < 1e-5);
+    assert_eq!(multi_four, raw_four, "multi 命中数 >= 2 时使用 raw 计数而非 runs");
+}
+
+#[test]
+fn turn_arc_diagnostics_report_raw_hits_indices_and_merged_counts() {
+    let _cap_lock = TURN_ARC_CAP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(super::glide_turn_arc_discount(), 0.0);
+    assert_eq!(super::glide_turn_arc_mode(), TurnArcMode::Raw);
+    assert_eq!(super::glide_turn_arc_cap(), None);
+    let kb = keyboard();
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    let diag = matcher
+        .geometry_diag("weizhi", GlideDecodeMode::Final)
+        .expect("geometry diag");
+    let turn_arc = &diag["turn_arc"];
+    assert_eq!(turn_arc["mode"], "raw");
+    assert_eq!(turn_arc["discount"], 0.0);
+    assert_eq!(turn_arc["cap"], serde_json::Value::Null);
+    assert_eq!(turn_arc["raw_hit_count"], 2);
+    assert_eq!(turn_arc["raw_hit_indices"], serde_json::json!([8, 9]));
+    assert_eq!(turn_arc["merged_turn_count"], 1);
+    assert_eq!(turn_arc["selected_turn_count"], 2);
+    assert_eq!(turn_arc["discount_turn_count"], 0);
+}
+
+static TURN_ARC_CAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct TurnArcCapReset;
+
+impl Drop for TurnArcCapReset {
+    fn drop(&mut self) {
+        super::set_glide_turn_arc_cap(None);
+    }
+}
+
+#[test]
+fn turn_arc_cap_limits_reduction_by_max_of_raw_minus_cap_and_discounted() {
+    let kb = keyboard();
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let cut_matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    let raw = 1.25f32.ln().abs() * 5.0;
+    let discounted_raw = (1.0f32 + 0.25 * (1.0 - 0.35 * 2.0)).ln().abs() * 5.0;
+    let discounted_runs = (1.0f32 + 0.25 * (1.0 - 0.35)).ln().abs() * 5.0;
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.35, TurnArcMode::Raw, None),
+        cut_matcher.effective_arc_penalty_for_mode_test(1.25, 0.35, TurnArcMode::Raw),
+        "未设置 cap 时必须精确保留旧折减结果"
+    );
+
+    // cap=None 无上限：各模式沿用原已折减罚分。
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.35, TurnArcMode::Raw, None),
+        discounted_raw
+    );
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.35, TurnArcMode::Runs, None),
+        discounted_runs
+    );
+    // cap=0 不允许降分：任何模式都退回原始弧长罚分。
+    for mode in [TurnArcMode::Raw, TurnArcMode::Runs, TurnArcMode::Multi] {
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.35, mode, Some(0.0)),
+            raw,
+            "cap=0 必须禁止任何降分 ({mode:?})"
+        );
+    }
+    // 极大有限值与无上限等价；超过可降空间时取下界即已折减罚分。
+    for huge in [1.0f32, 1e6, f32::MAX] {
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.35, TurnArcMode::Raw, Some(huge)),
+            discounted_raw,
+            "cap={huge} 不应改动已折减结果"
+        );
+    }
+    // 降幅上限在 0 与原始-折减差额之间：取 max(raw-cap, discounted)，结果随 cap 增大而降低。
+    let reduction = raw - discounted_raw;
+    let capped = cut_matcher.effective_arc_penalty_for_config_test(
+        1.25,
+        0.35,
+        TurnArcMode::Raw,
+        Some(0.2),
+    );
+    assert!((capped - (raw - 0.2)).abs() < 1e-6, "capped={capped} expected={}", raw - 0.2);
+    assert!(discounted_raw < capped && capped < raw);
+    assert!(
+        (cut_matcher.effective_arc_penalty_for_config_test(
+            1.25,
+            0.35,
+            TurnArcMode::Raw,
+            Some(reduction),
+        ) - discounted_raw)
+            .abs()
+            < 1e-6,
+        "cap 恰好等于可降幅度时等于已折减罚分"
+    );
+    // runs 模式的降分空间不同，cap 与对应 mode 的折减结果比较。
+    let runs_reduction = raw - discounted_runs;
+    assert!(
+        (cut_matcher.effective_arc_penalty_for_config_test(
+            1.25,
+            0.35,
+            TurnArcMode::Runs,
+            Some(runs_reduction * 0.5),
+        ) - (raw - runs_reduction * 0.5))
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        cut_matcher.effective_arc_penalty_for_config_test(
+            1.25,
+            0.35,
+            TurnArcMode::Runs,
+            Some(runs_reduction),
+        ),
+        discounted_runs
+    );
+
+    // 未超长弧长、无急转或折减为 0：cap 不改变原版罚分，且未设置 cap 不走额外分支。
+    for cap in [None, Some(0.0), Some(0.2), Some(f32::MAX)] {
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_config_test(0.90, 0.35, TurnArcMode::Raw, cap),
+            0.90f32.ln().abs() * 5.0
+        );
+        assert_eq!(
+            cut_matcher.effective_arc_penalty_for_config_test(1.25, 0.0, TurnArcMode::Raw, cap),
+            raw
+        );
+    }
+    let straight = corner_cut_stroke_with_turn_slowdown("weizhi", 0.0);
+    let straight_matcher = GlideMatcher::new(&kb, &straight).expect("straight matcher");
+    assert_eq!(
+        straight_matcher.effective_arc_penalty_for_config_test(
+            1.25,
+            0.35,
+            TurnArcMode::Raw,
+            Some(0.2),
+        ),
+        raw
+    );
+
+    // 分离急转区间上 raw/runs/multi 的折减不同，cap 对每条模板与各模式都取 max(raw-cap, 已折减)。
+    let separate = corner_cut_stroke_with_turn_slowdown("jinnian", 0.36);
+    let separate_matcher = GlideMatcher::new(&kb, &separate).expect("separate matcher");
+    let multi_capped = separate_matcher.effective_arc_penalty_for_config_test(
+        1.25,
+        0.35,
+        TurnArcMode::Multi,
+        Some(0.5),
+    );
+    assert!((multi_capped - (raw - 0.5)).abs() < 1e-6);
+    let runs_discounted = separate_matcher.effective_arc_penalty_for_mode_test(
+        1.25,
+        0.35,
+        TurnArcMode::Runs,
+    );
+    let small_cap = raw - runs_discounted - 0.05;
+    let runs_capped = separate_matcher.effective_arc_penalty_for_config_test(
+        1.25,
+        0.35,
+        TurnArcMode::Runs,
+        Some(small_cap),
+    );
+    assert!((runs_capped - (raw - small_cap)).abs() < 1e-6, "小于差额时只能降到 raw-cap");
+    let big_cap = raw - runs_discounted + 0.05;
+    let runs_limited = separate_matcher.effective_arc_penalty_for_config_test(
+        1.25,
+        0.35,
+        TurnArcMode::Runs,
+        Some(big_cap),
+    );
+    assert!((runs_limited - runs_discounted).abs() < 1e-6, "大于差额时保留已折减罚分");
+}
+
+#[test]
+fn turn_arc_diagnostics_report_effective_cap_configuration() {
+    let _cap_lock = TURN_ARC_CAP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _reset = TurnArcCapReset;
+    super::set_glide_turn_arc_cap(Some(0.2));
+    assert_eq!(super::glide_turn_arc_cap(), Some(0.2));
+    let kb = keyboard();
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    let diag = matcher
+        .geometry_diag("weizhi", GlideDecodeMode::Final)
+        .expect("geometry diag");
+    let turn_arc = &diag["turn_arc"];
+    assert_eq!(turn_arc["mode"], "raw");
+    assert_eq!(turn_arc["discount"], 0.0);
+    assert!((turn_arc["cap"].as_f64().expect("cap") - 0.2).abs() < 1e-6);
+    for name in ["sharp", "rounded"] {
+        let template = &diag[name];
+        if template.is_null() {
+            continue;
+        }
+        let arc_ratio = template["arc_ratio"].as_f64().expect("arc_ratio") as f32;
+        let expected = matcher.effective_arc_penalty_for_config_test(
+            arc_ratio,
+            0.0,
+            TurnArcMode::Raw,
+            Some(0.2),
+        );
+        let actual = template["arc_penalty"].as_f64().expect("arc_penalty") as f32;
+        assert!((actual - expected).abs() < 1e-6, "{name} arc_penalty={actual} expected={expected}");
+        assert!(template["cost"].as_f64().unwrap() >= template["base_lb"].as_f64().unwrap());
+    }
+}
+
+#[test]
+fn turn_arc_trial_closure_overrides_only_current_thread_and_restores() {
+    let _cap_lock = TURN_ARC_CAP_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kb = keyboard();
+    let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+    let matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+    let original = 1.25f32.ln().abs() * 5.0;
+    let trial_penalty = matcher.effective_arc_penalty_for_config_test(
+        1.25,
+        0.35,
+        TurnArcMode::Multi,
+        Some(0.50),
+    );
+
+    let check_default = |matcher: &GlideMatcher| {
+        assert_eq!(super::glide_turn_arc_mode(), TurnArcMode::Raw);
+        assert_eq!(super::glide_turn_arc_discount(), 0.0);
+        assert_eq!(super::glide_turn_arc_cap(), None);
+        assert_eq!(matcher.effective_arc_penalty_default_for_test(1.25), original);
+        let diag = matcher
+            .geometry_diag("weizhi", GlideDecodeMode::Final)
+            .expect("geometry diag");
+        let turn_arc = &diag["turn_arc"];
+        assert_eq!(turn_arc["mode"], "raw");
+        assert_eq!(turn_arc["discount"], 0.0);
+        assert_eq!(turn_arc["cap"], serde_json::Value::Null);
+        assert_eq!(turn_arc["discount_turn_count"], 0);
+    };
+    check_default(&matcher);
+
+    let result = super::with_glide_turn_arc_trial(|| {
+        let check_trial = |matcher: &GlideMatcher| {
+            // 进程全局仍是默认关闭，只改当前线程的有效配置。
+            assert_eq!(super::glide_turn_arc_mode(), TurnArcMode::Raw);
+            assert_eq!(super::glide_turn_arc_discount(), 0.0);
+            assert_eq!(super::glide_turn_arc_cap(), None);
+            assert_eq!(
+                matcher.effective_arc_penalty_default_for_test(1.25),
+                trial_penalty
+            );
+            let diag = matcher
+                .geometry_diag("weizhi", GlideDecodeMode::Final)
+                .expect("geometry diag");
+            let turn_arc = &diag["turn_arc"];
+            assert_eq!(turn_arc["mode"], "multi");
+            assert!((turn_arc["discount"].as_f64().expect("discount") - 0.35).abs() < 1e-6);
+            assert!((turn_arc["cap"].as_f64().expect("cap") - 0.50).abs() < 1e-6);
+            assert_eq!(turn_arc["discount_turn_count"], 2);
+        };
+        check_trial(&matcher);
+
+        // 嵌套调用返回后仍处于外层闭包的实验覆盖中。
+        assert_eq!(super::with_glide_turn_arc_trial(|| 7u8), 7);
+        check_trial(&matcher);
+
+        // 同一时刻另一线程不受当前线程闭包影响。
+        let other_thread = std::thread::spawn(|| {
+            let kb = keyboard();
+            let cut = corner_cut_stroke_with_turn_slowdown("weizhi", 0.36);
+            let matcher = GlideMatcher::new(&kb, &cut).expect("cut matcher");
+            let diag = matcher
+                .geometry_diag("weizhi", GlideDecodeMode::Final)
+                .expect("geometry diag");
+            let turn_arc = &diag["turn_arc"];
+            (
+                matcher.effective_arc_penalty_default_for_test(1.25),
+                turn_arc["mode"].as_str().map(str::to_owned),
+                turn_arc["discount"].as_f64(),
+                turn_arc["cap"].is_null(),
+            )
+        })
+        .join()
+        .expect("other thread");
+        assert_eq!(other_thread.0, original);
+        assert_eq!(other_thread.1.as_deref(), Some("raw"));
+        assert_eq!(other_thread.2, Some(0.0));
+        assert!(other_thread.3);
+        9u8
+    });
+    assert_eq!(result, 9);
+    check_default(&matcher);
+
+    // 闭包内 panic 展开时 guard 的 Drop 也必须恢复，随后再次进入仍正常。
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::with_glide_turn_arc_trial(|| {
+            assert_eq!(
+                matcher.effective_arc_penalty_default_for_test(1.25),
+                trial_penalty
+            );
+            std::panic::resume_unwind(Box::new("turn_arc_trial_test_unwind"));
+        })
+    }));
+    assert!(unwound.is_err());
+    check_default(&matcher);
+    super::with_glide_turn_arc_trial(|| {
+        assert_eq!(
+            matcher.effective_arc_penalty_default_for_test(1.25),
+            trial_penalty
+        );
+    });
+    check_default(&matcher);
+}
+
+#[test]
+fn precomputed_parent_prior_matches_cached_extension_bit_exact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let py_path = dir.path().join("pinyin.db");
+    let bin_path = dir.path().join("msime-glide.bin");
+    {
+        let conn = rusqlite::Connection::open(&py_path).expect("open sqlite");
+        conn.execute_batch(
+            "CREATE TABLE tbl_2_z (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_3_z (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             INSERT INTO tbl_2_z VALUES ('zhao''shang', 'zs', '招商', 500000);
+             INSERT INTO tbl_3_z VALUES ('zhao''shang''ju', 'zsj', '招商局', 300000);",
+        )
+        .expect("seed sqlite");
+    }
+    build_glide_lexicon_bin(&py_path, None, &bin_path).expect("build glide bin");
+    let bin = GlideLexiconBin::load(&bin_path).expect("load glide bin");
+    let trie = syllable_trie();
+
+    for word in [
+        "zhaoshangju",
+        "gugeyouxiang",
+        "zhonghuarenmingongheguo",
+        "shuangpin",
+        "xian",
+        "a",
+    ] {
+        let bytes: Vec<u8> = word.bytes().map(|b| b - b'a').collect();
+        for bg in [None, Some(&bin)] {
+            let initial = {
+                let mut dp = [(f32::INFINITY, u16::MAX, 0u8); MAX_GLIDE_LETTERS + 1];
+                dp[0] = (0.0, u16::MAX, 0);
+                dp
+            };
+            let mut dp_cached = initial;
+            let mut astar_cached = (u8::MAX, false, 0.0f32);
+            let mut dp_precomputed = initial;
+            let mut astar_precomputed = (u8::MAX, false, 0.0f32);
+            let mut phrase_cache =
+                super::DecodePhraseCache::new(bg.is_some_and(|b| b.has_word_trie()));
+            for len in 1..=bytes.len() {
+                let old_prior = trie.extend_segmentation_prior_cached(
+                    &bytes[..len],
+                    &mut dp_cached,
+                    bg,
+                    &mut astar_cached,
+                );
+                let p_len = len - 1;
+                let parent_dp = dp_precomputed;
+                let (starts, count) = trie.collect_prior_starts(&bytes[..p_len], &parent_dp);
+                let mut next_cache = astar_precomputed;
+                let mut parent_incomplete_bonus = None;
+                let (dp_next, new_prior) = trie.extend_segmentation_prior_from_parent(
+                    &parent_dp,
+                    p_len,
+                    &starts[..count],
+                    bytes[p_len],
+                    bg,
+                    &mut phrase_cache,
+                    &mut parent_incomplete_bonus,
+                    &mut next_cache,
+                );
+                dp_precomputed[len] = dp_next;
+                astar_precomputed = next_cache;
+                assert_eq!(
+                    new_prior.to_bits(),
+                    old_prior.to_bits(),
+                    "预计算父节点先验必须与缓存扩展逐位一致: {word} len={len} bg={}",
+                    bg.is_some()
+                );
+                assert_eq!(
+                    dp_next.0.to_bits(),
+                    dp_cached[len].0.to_bits(),
+                    "dp 代价必须逐位一致: {word} len={len}"
+                );
+                assert_eq!(dp_next.1, dp_cached[len].1);
+                assert_eq!(dp_next.2, dp_cached[len].2);
+                assert_eq!(astar_precomputed.0, astar_cached.0);
+                assert_eq!(astar_precomputed.1, astar_cached.1);
+                assert_eq!(
+                    astar_precomputed.2.to_bits(),
+                    astar_cached.2.to_bits(),
+                    "A* 奖励缓存必须逐位一致: {word} len={len}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn beam_hot_path_keeps_f2_counters_conserved() {
+    let _profile_guard = super::lock_glide_profile_for_test();
+    let kb = keyboard();
+    for word in ["shurufa", "huanying", "zhonghuarenmingongheguo"] {
+        for mode in [GlideDecodeMode::Final, GlideDecodeMode::Preview] {
+            let pts = stroke(word, 0.0, &[]);
+            let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+            super::set_glide_profile_enabled(true);
+            super::reset_glide_profile();
+            let hyps = matcher.decoder.run_with_mode_and_budget(
+                16,
+                mode,
+                None,
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(30),
+            );
+            let sample = super::take_glide_profile();
+            super::set_glide_profile_enabled(false);
+            assert!(
+                sample.beam_expand_attempts > 0,
+                "Beam 尝试未记录: {word} {mode:?} {sample:?}"
+            );
+            assert_eq!(
+                sample.beam_expand_attempts,
+                sample.beam_reach_filtered
+                    + sample.beam_trie_filtered
+                    + sample.beam_candidate_prefixes,
+                "Beam 尝试守恒失败: {word} {mode:?} {sample:?}"
+            );
+            let dropped_prefixes = sample.beam_prefixes_dropped_geometry
+                + sample.beam_prefixes_dropped_prior
+                + sample.beam_prefixes_dropped_prune
+                + sample.beam_prefixes_dropped_ceiling;
+            assert_eq!(
+                sample.beam_candidate_prefixes,
+                dropped_prefixes + sample.beam_prefixes_kept,
+                "Beam 前缀淘汰守恒失败: {word} {mode:?} {sample:?}"
+            );
+            assert!(
+                !hyps.is_empty(),
+                "无损加速后仍应产出候选: {word} {mode:?}"
+            );
+            if mode == GlideDecodeMode::Final && word != "zhonghuarenmingongheguo" {
+                assert_eq!(
+                    hyps.first().map(|h| h.letters.as_str()),
+                    Some(word),
+                    "无噪笔画解码不得回归: {word} {mode:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_phrase_cache_key_round_trips_boundaries() {
+    use super::{phrase_cache_key, unpack_phrase_cache_key};
+
+    let cases: Vec<Vec<u16>> = vec![
+        vec![0],
+        vec![511],
+        vec![0, 0],
+        vec![511, 0, 1, 2, 3, 511],
+        vec![0; 6],
+        vec![511; 6],
+        vec![1, 2, 3, 4, 5, 6],
+    ];
+    let mut keys = std::collections::HashSet::new();
+    for ids in &cases {
+        for complete in [false, true] {
+            let key = phrase_cache_key(ids, complete).expect("1..=6 个合法 id 必须可编码");
+            assert_ne!(key, 0, "哨兵保证键非零");
+            assert!(keys.insert(key), "不同序列/结束标记不得共享键: {ids:?} {complete}");
+            let (decoded, len, decoded_complete) =
+                unpack_phrase_cache_key(key).expect("合法键必须可解码");
+            assert_eq!(&decoded[..len], ids.as_slice());
+            assert_eq!(len, ids.len());
+            assert_eq!(decoded_complete, complete);
+        }
+    }
+    assert_eq!(phrase_cache_key(&[], true), None);
+    assert_eq!(phrase_cache_key(&[512], false), None);
+    assert_eq!(phrase_cache_key(&[0, 512], true), None);
+    assert_eq!(phrase_cache_key(&[1, 2, 3, 4, 5, 6, 7], false), None);
+    assert_ne!(
+        phrase_cache_key(&[0, 1], true),
+        phrase_cache_key(&[0, 1], false)
+    );
+    assert_eq!(unpack_phrase_cache_key(0), None);
+}
+
+#[test]
+fn compositional_cached_dp_matches_uncached_reference_on_skips_and_boundaries() {
+    use super::compositional::InteriorDpCache;
+
+    let kb = keyboard();
+    for trace in [
+        "gugeyouxiang",
+        "zhaoshangyinhang",
+        "kuaididanhao",
+        "shuangpinyouxiang",
+    ] {
+        let pts = stroke(trace, 0.0, &[]);
+        let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+        let count = matcher.decoder.count;
+        let last = count - 1;
+        let min_split = (count * 12 / 100).max(3);
+        let max_split = (count * 88 / 100).min(last.saturating_sub(3));
+        if min_split >= max_split || count < 56 || matcher.stroke_arc_len < 28.0 {
+            continue;
+        }
+        let mut cum_arc = [0.0f32; MAX_SAMPLES];
+        for i in 1..count {
+            let a = matcher.decoder.samples_xy[i - 1];
+            let b = matcher.decoder.samples_xy[i];
+            cum_arc[i] =
+                cum_arc[i - 1] + ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        }
+        let total_arc = cum_arc[last].max(1.0);
+        let mut first_pos_after_0 = [usize::MAX; 26];
+        let mut last_pos_before_last = [usize::MAX; 26];
+        for letter in 0..26usize {
+            if let Some(&idx) = matcher.decoder.reach[letter].iter().find(|&&j| j > 0) {
+                first_pos_after_0[letter] = idx;
+            }
+            if let Some(&idx) = matcher.decoder.reach[letter].iter().rev().find(|&&j| j < last) {
+                last_pos_before_last[letter] = idx;
+            }
+        }
+        let absent = (0..26usize)
+            .find(|&letter| matcher.decoder.reach[letter].is_empty())
+            .map(|letter| char::from(b'a' + letter as u8))
+            .unwrap_or('z');
+        let anchored_last = (0..26usize)
+            .find(|&letter| matcher.decoder.reach[letter].last() == Some(&last))
+            .map(|letter| char::from(b'a' + letter as u8))
+            .unwrap_or('g');
+        let mut prefix_words: Vec<String> = vec![
+            "guge".to_owned(),
+            "gugeyou".to_owned(),
+            "gugeyouxiang".to_owned(),
+            "gugeyouxia".to_owned(),
+            "gugeyouxiang".to_owned(),
+            format!("g{absent}uge"),
+            format!("gu{absent}ge"),
+            format!("g{absent}u{absent}ge"),
+            format!("g{absent}u{absent}g{absent}e"),
+            format!("gugey{absent}ou"),
+            format!("gugey{absent}{absent}u"),
+            format!("gug{absent}u{absent}e"),
+        ];
+        let mut suffix_words: Vec<String> = vec![
+            "youxiang".to_owned(),
+            "xiang".to_owned(),
+            "gugeyouxiang".to_owned(),
+            "kuaididanhao".to_owned(),
+            format!("you{absent}xiang"),
+            format!("you{absent}xia{absent}ng"),
+            format!("{anchored_last}{absent}ouxiang"),
+            format!("yo{absent}xiang"),
+            format!("y{absent}{absent}xiang"),
+            format!("youx{absent}a{absent}ng"),
+        ];
+        if anchored_last != 'g' {
+            suffix_words.push(format!("{anchored_last}ouxiang"));
+            suffix_words.push("gugeyouxiang".replace('g', &anchored_last.to_string()));
+        }
+        prefix_words.shrink_to_fit();
+        suffix_words.shrink_to_fit();
+
+        let prefix_bounds =
+            matcher.compute_step_bounds(1, max_split.saturating_sub(1), min_split, max_split);
+        let suffix_bounds =
+            matcher.compute_step_bounds(min_split + 1, last.saturating_sub(1), min_split, max_split);
+        let mut prefix_cache = InteriorDpCache::new();
+        let mut suffix_cache = InteriorDpCache::new();
+        let mut rows = [[f32::INFINITY; MAX_SAMPLES]; 2];
+        let mut prefix_cases = 0usize;
+        let mut suffix_cases = 0usize;
+
+        for first in 0..26usize {
+            if matcher.decoder.reach[first].first() != Some(&0) {
+                continue;
+            }
+            if !prefix_cache.reset_forward(&matcher.decoder, first) {
+                continue;
+            }
+            let first_char = char::from(b'a' + first as u8);
+            for word in prefix_words.iter().filter(|w| w.starts_with(first_char)) {
+                for max_end_at in min_split..=max_split {
+                    let cached = matcher.score_prefix_to_interior_cached_for_test(
+                        word.as_bytes(),
+                        min_split,
+                        max_end_at,
+                        max_split,
+                        &cum_arc,
+                        &mut rows,
+                        &first_pos_after_0,
+                        &mut prefix_cache,
+                        &prefix_bounds,
+                        &[f32::INFINITY; 5],
+                        0.0,
+                    );
+                    let uncached =
+                        matcher.score_prefix_to_interior(word, min_split, max_end_at, &cum_arc);
+                    match (cached, uncached) {
+                        (Some((pa, ca)), Some((pb, cb))) => {
+                            assert_eq!(pa, pb, "prefix pos mismatch trace={trace} word={word} end={max_end_at}");
+                            assert_eq!(
+                                ca.to_bits(),
+                                cb.to_bits(),
+                                "prefix cost mismatch trace={trace} word={word} end={max_end_at}"
+                            );
+                        }
+                        (None, None) => {}
+                        (a, b) => panic!(
+                            "prefix cached/uncached mismatch trace={trace} word={word} max_end_at={max_end_at}: {a:?} vs {b:?}"
+                        ),
+                    }
+                    prefix_cases += 1;
+                }
+            }
+        }
+
+        for last_letter in 0..26usize {
+            if matcher.decoder.reach[last_letter].last() != Some(&last) {
+                continue;
+            }
+            if !suffix_cache.reset_suffix(&matcher.decoder, last_letter, last) {
+                continue;
+            }
+            let last_char = char::from(b'a' + last_letter as u8);
+            for word in suffix_words.iter().filter(|w| w.ends_with(last_char)) {
+                for min_start_at in min_split..=max_split {
+                    let cached = matcher.score_suffix_from_interior_cached_for_test(
+                        word.as_bytes(),
+                        min_start_at,
+                        max_split,
+                        min_split,
+                        &cum_arc,
+                        total_arc,
+                        &mut rows,
+                        &last_pos_before_last,
+                        &mut suffix_cache,
+                        &suffix_bounds,
+                        &[f32::INFINITY; 5],
+                        0.0,
+                    );
+                    let uncached = matcher.score_suffix_from_interior(
+                        word,
+                        min_start_at,
+                        max_split,
+                        &cum_arc,
+                        total_arc,
+                    );
+                    match (cached, uncached) {
+                        (Some((pa, ca)), Some((pb, cb))) => {
+                            assert_eq!(pa, pb, "suffix pos mismatch trace={trace} word={word} start={min_start_at}");
+                            assert_eq!(
+                                ca.to_bits(),
+                                cb.to_bits(),
+                                "suffix cost mismatch trace={trace} word={word} start={min_start_at}"
+                            );
+                        }
+                        (None, None) => {}
+                        (a, b) => panic!(
+                            "suffix cached/uncached mismatch trace={trace} word={word} min_start_at={min_start_at}: {a:?} vs {b:?}"
+                        ),
+                    }
+                    suffix_cases += 1;
+                }
+            }
+        }
+        assert!(prefix_cases > 0 || suffix_cases > 0);
+    }
+}
+
+#[test]
+fn compositional_cached_pruned_matches_uncached_reference_bit_exact() {
+    let kb = keyboard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let py_path = dir.path().join("pinyin.db");
+    let bin_path = dir.path().join("msime-glide.bin");
+    {
+        let conn = rusqlite::Connection::open(&py_path).expect("open sqlite");
+        let syllables = [
+            "gu", "ge", "ga", "gai", "gan", "gao", "gou", "guo", "gui", "ya", "ye", "yi",
+            "yo", "yong", "you", "yu", "yuan", "yue", "yun", "wo", "wa", "wai", "wan", "wang",
+            "wei", "wen", "wu", "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing",
+            "xiu", "xu", "na", "nai", "nan", "nao", "ne", "ni", "nian", "niao", "ning", "niu",
+            "nong", "nu", "nuo", "o", "ou", "e", "a", "ai", "an", "ang", "en", "eng", "er",
+            "kuai", "di", "dan", "hao", "zhao", "shang", "yin", "hang", "zao", "ming", "tian",
+            "jian", "shuang", "pin", "zai", "ma", "qu", "de", "le", "shi", "zhong", "guo",
+            "jing", "hai", "bei", "lu", "lv", "lve", "nve", "nuan",
+        ];
+        let mut sql = String::from(
+            "CREATE TABLE tbl_2_a (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             CREATE TABLE tbl_4_a (key TEXT, jp TEXT, value TEXT, weight INTEGER);
+             INSERT INTO tbl_2_a VALUES ('gu''ge', 'gg', '谷歌', 9000000);
+             INSERT INTO tbl_2_a VALUES ('you''xiang', 'yx', '邮箱', 9000000);
+             INSERT INTO tbl_2_a VALUES ('kuai''di', 'kd', '快递', 9000000);
+             INSERT INTO tbl_2_a VALUES ('dan''hao', 'dh', '单号', 9000000);
+             INSERT INTO tbl_2_a VALUES ('zhao''shang', 'zs', '招商', 9000000);
+             INSERT INTO tbl_2_a VALUES ('yin''hang', 'yh', '银行', 9000000);
+             INSERT INTO tbl_2_a VALUES ('zao''shang', 'zs', '早上', 9000000);
+             INSERT INTO tbl_4_a VALUES ('gu''ge''you''xiang', 'ggyx', '谷歌邮箱', 3000000);
+             INSERT INTO tbl_4_a VALUES ('kuai''di''dan''hao', 'kddh', '快递单号', 3000000);
+             INSERT INTO tbl_4_a VALUES ('zhao''shang''yin''hang', 'zsyh', '招商银行', 3000000);",
+        );
+        let mut weight = 900_000i64;
+        for first in &syllables {
+            for second in &syllables {
+                weight -= 1;
+                if weight <= 0 {
+                    break;
+                }
+                sql.push_str(&format!(
+                    "INSERT INTO tbl_2_a VALUES ('{}''{}', '', '', {});\n",
+                    first, second, weight
+                ));
+            }
+        }
+        conn.execute_batch(&sql).expect("seed rich sqlite");
+    }
+    build_glide_lexicon_bin(&py_path, None, &bin_path).expect("build glide bin");
+    let bin = GlideLexiconBin::load(&bin_path).expect("load glide bin");
+
+    let mut saw_nonempty = false;
+    let mut saw_bucket_full = false;
+    let mut saw_cutoff_prune = false;
+    let mut saw_partial_cache = false;
+    let mut saw_direct_final = false;
+    for trace in [
+        "gugeyouxiang",
+        "kuaididanhao",
+        "zhaoshangyinhang",
+        "zaoshanghao",
+        "shuangpinyouxiang",
+    ] {
+        for pts in [
+            stroke(trace, 0.0, &[]),
+            stroke(trace, 0.12, &[1, 3]),
+            human_curved_stroke(trace, 0.4, 0.16, 0.12),
+        ] {
+            let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+            if matcher.decoder.count < 56 || matcher.stroke_arc_len < 28.0 {
+                continue;
+            }
+            for limit in [1usize, 4, 16] {
+                for cutoff in [f32::INFINITY, 1e6f32, 12.0f32] {
+                    super::compositional::reset_compositional_prune_stats_for_test();
+                    let optimized = matcher.score_compositional_two_part(
+                        &bin,
+                        limit,
+                        GlideDecodeMode::Final,
+                        cutoff,
+                    );
+                    let (full_buckets, cutoff_prunes, partial_cache, direct_final) =
+                        super::compositional::compositional_prune_stats_for_test();
+                    saw_bucket_full |= full_buckets > 0;
+                    saw_cutoff_prune |= cutoff_prunes > 0;
+                    saw_partial_cache |= partial_cache > 0;
+                    saw_direct_final |= direct_final > 0;
+                    let reference = matcher.score_compositional_two_part_reference(
+                        &bin,
+                        limit,
+                        GlideDecodeMode::Final,
+                        cutoff,
+                    );
+                    if !reference.is_empty() {
+                        saw_nonempty = true;
+                    }
+                    assert_eq!(
+                        optimized.len(),
+                        reference.len(),
+                        "trace={trace} limit={limit} cutoff={cutoff}: 候选数量不一致\nopt={optimized:?}\nref={reference:?}"
+                    );
+                    for (a, b) in optimized.iter().zip(&reference) {
+                        assert_eq!(
+                            a.letters, b.letters,
+                            "trace={trace} limit={limit} cutoff={cutoff}: 候选顺序/读音不一致"
+                        );
+                        assert_eq!(
+                            a.cost.to_bits(),
+                            b.cost.to_bits(),
+                            "trace={trace} limit={limit} cutoff={cutoff} word={}: 代价必须逐位一致",
+                            a.letters
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_nonempty, "富词库长轨迹应至少产生一个组合词候选");
+    assert!(saw_bucket_full, "富词库长轨迹应覆盖逐词分带满窗的剪枝启用路径");
+    assert!(saw_cutoff_prune, "富词库长轨迹应覆盖分带下界剪枝实际命中");
+    assert!(saw_partial_cache, "长词应覆盖部分缓存命中保留最深有效节点路径");
+    assert!(saw_direct_final, "短词应覆盖缓存直读融合末步路径");
+}
+
+#[test]
+fn compositional_fused_final_step_and_legal_arc_intervals_match_reference() {
+    use super::compositional::{
+        prefix_legal_split_interval, suffix_legal_split_interval,
+    };
+
+    let kb = keyboard();
+    let mut state = 0x1357_9bdf_2468_ace0u64;
+    for trace in ["gugeyouxiang", "zhaoshangyinhang", "shuangpin"] {
+        for pts in [
+            stroke(trace, 0.0, &[]),
+            human_curved_stroke(trace, 0.4, 0.18, 0.12),
+        ] {
+            let matcher = GlideMatcher::new(&kb, &pts).expect("matcher");
+            let count = matcher.decoder.count;
+            let last = count - 1;
+            let min_split = (count * 12 / 100).max(3);
+            let max_split = (count * 88 / 100).min(last.saturating_sub(3));
+            if min_split >= max_split {
+                continue;
+            }
+            let mut cum_arc = [0.0f32; MAX_SAMPLES];
+            for i in 1..count {
+                let a = matcher.decoder.samples_xy[i - 1];
+                let b = matcher.decoder.samples_xy[i];
+                cum_arc[i] = cum_arc[i - 1]
+                    + ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            }
+            let total_arc = cum_arc[last].max(1.0);
+
+            // 合法切点区间二分实现与逐点暴力扫描完全一致。
+            for step in 0..64usize {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let word_arc = 0.4 + (state >> 40) as f32 / (1u64 << 24) as f32 * 12.0;
+                let expected_prefix: Vec<usize> = (min_split..=max_split)
+                    .filter(|&at| {
+                        let ratio = word_arc / cum_arc[at].max(0.5);
+                        (0.60..=2.80).contains(&ratio)
+                    })
+                    .collect();
+                let got_prefix = prefix_legal_split_interval(
+                    word_arc,
+                    min_split,
+                    max_split,
+                    &cum_arc,
+                );
+                match (expected_prefix.first(), expected_prefix.last()) {
+                    (Some(&lo), Some(&hi)) => {
+                        assert_eq!(got_prefix, Some((lo, hi)), "step={step} trace={trace}")
+                    }
+                    _ => assert!(got_prefix.is_none(), "step={step} trace={trace}"),
+                }
+                let expected_suffix: Vec<usize> = (min_split..=max_split)
+                    .filter(|&at| {
+                        let ratio = word_arc / (total_arc - cum_arc[at]).max(0.5);
+                        (0.60..=2.80).contains(&ratio)
+                    })
+                    .collect();
+                let got_suffix = suffix_legal_split_interval(
+                    word_arc,
+                    min_split,
+                    max_split,
+                    total_arc,
+                    &cum_arc,
+                );
+                match (expected_suffix.first(), expected_suffix.last()) {
+                    (Some(&lo), Some(&hi)) => {
+                        assert_eq!(got_suffix, Some((lo, hi)), "step={step} trace={trace}")
+                    }
+                    _ => assert!(got_suffix.is_none(), "step={step} trace={trace}"),
+                }
+            }
+
+            // 融合末步 vs 原两趟参考：随机上一层代价（含 INF 与等代价）逐位对比。
+            let mut prev = [f32::INFINITY; MAX_SAMPLES];
+            for step in 0..24usize {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                for slot in &mut prev {
+                    *slot = f32::INFINITY;
+                }
+                for letter in 0..26usize {
+                    if let Some(align) = matcher.decoder.align[letter].as_ref() {
+                        for &at in &matcher.decoder.reach[letter] {
+                            if (state >> (at % 32)) & 1 == 0 {
+                                prev[at] = (state >> 33) as f32 / (1u64 << 20) as f32
+                                    + align[at]
+                                    + (step % 3) as f32 * 0.25;
+                            }
+                        }
+                    }
+                }
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let from = (state >> 8) as usize % 26;
+                let end_letter = (state >> 16) as usize % 26;
+                let start_letter = (state >> 24) as usize % 26;
+                let to = (state >> 32) as usize % 26;
+                let min_start_at = min_split + step % (max_split - min_split + 1);
+                let max_end_at = min_split + step % (max_split - min_split + 1);
+                let word_arc = 1.0 + (state >> 40) as f32 / (1u64 << 24) as f32 * 6.0;
+                let (fused_p, ref_p) = matcher.prefix_final_fused_vs_reference_for_test(
+                    from,
+                    end_letter,
+                    word_arc,
+                    min_split,
+                    max_end_at,
+                    &cum_arc,
+                    &prev,
+                );
+                assert_eq!(
+                    fused_p.map(|(p, c)| (p, c.to_bits())),
+                    ref_p.map(|(p, c)| (p, c.to_bits())),
+                    "prefix fused final mismatch trace={trace} step={step}"
+                );
+                let (fused_s, ref_s) = matcher.suffix_final_fused_vs_reference_for_test(
+                    start_letter,
+                    to,
+                    word_arc,
+                    min_start_at,
+                    max_split,
+                    total_arc,
+                    &cum_arc,
+                    &prev,
+                );
+                assert_eq!(
+                    fused_s.map(|(p, c)| (p, c.to_bits())),
+                    ref_s.map(|(p, c)| (p, c.to_bits())),
+                    "suffix fused final mismatch trace={trace} step={step}"
+                );
+            }
+        }
+    }
 }

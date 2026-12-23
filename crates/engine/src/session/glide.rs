@@ -4,8 +4,10 @@ mod composition;
 mod contractions;
 mod lattice;
 mod ranking;
+mod recover_candidates;
 mod rerank;
 mod segments;
+mod tail_recovery;
 mod user_words;
 
 use std::sync::Arc;
@@ -18,10 +20,10 @@ pub(super) use user_words::UserGlideLexiconCache;
 
 use super::input::InputSession;
 use crate::pinyin::glide::{
-    canonical_matches_spelling_fuzzy, quanpin_syllable_keys, rank_by_dictionary_with_options,
-    rank_shuangpin_by_dictionary_with_prefix, GlideDecodeMode, GlideHypothesis, GlideKeyboard,
-    GlideLexiconBin, GlideMatcher, GlidePoint, GlideRankOptions, GlideRankSource,
-    ShuangpinGlideMatcher, MAX_GLIDE_LETTERS,
+    canonical_matches_spelling_fuzzy, quanpin_syllable_keys,
+    rank_by_dictionary_with_options, rank_shuangpin_by_dictionary_with_prefix, GlideDecodeMode,
+    GlideHypothesis, GlideKeyboard, GlideLexiconBin, GlideMatcher, GlidePoint, GlideRankOptions,
+    GlideRankSource, ShuangpinGlideMatcher, MAX_GLIDE_LETTERS,
 };
 use crate::pinyin::syllables::canonical_lattice_syllable;
 use crate::types::{
@@ -1005,18 +1007,36 @@ impl InputSession {
         let mut lexicon_hits = Vec::new();
         if let Some(bin_ref) = bin.as_deref().filter(|b| b.quanpin_entry_count() > 0) {
             lexicon_hits.extend(matcher.score_binary_lexicon(bin_ref, limit, mode));
-            let best_lex_cost = lexicon_hits
-                .iter()
-                .map(|h| h.cost)
-                .fold(f32::INFINITY, f32::min);
-            // 当词典直评已拿到紧致低代价实词匹配（<= 7.0）时，无需再跑双段组合合成；
-            // 其余情况以 `best_lex_cost + 11.5` 真实上界启动双段组合召回。
-            // 当词典直评已拿到相对笔画弧长足够紧致的实词匹配（`<= max(7.0, 0.40 * arc_len)`）时，
-            // 跳过双段组合合成，避免真机长轨迹逐笔空耗 2.5–4 ms；其余情况仍以 `best_lex_cost + 11.5` 兜底召回。
-            let comp_skip = 7.0f32.max(matcher.stroke_arc_len * 0.40);
-            if !(best_lex_cost <= comp_skip) {
+            // 超长轨迹（>= 28 键）词典直评初筛走 24 点，60+ 键上无关 Tier-1 词可能因 24 点混叠产出假低分而误触 `comp_skip`；
+            // 用 48 点高分辨率通道核验前 4 条最优直评词的真实代价：
+            // - `best_lex_cost <= 13.5`：高置信整词直中，0 ms 跳过双段；
+            // - `13.5 < best_lex_cost <= 15.5`：中等模糊整词带（如 Tier-1 邻词「卫星消息」遮蔽非整词「微信消息」），
+            //   按整词先验原则放行双段，但仅接纳 48 点几何严格领先至少 `1.5` 分的压倒性组合候选，杜绝平庸拼接词反杀真实整词；
+            // - `best_lex_cost > 15.5`：整词无合理命中，保持原全量双段自由召回（`best_lex_cost + 11.5`）。
+            const LONG_COMP_SKIP_CAP: f32 = 15.5;
+            const LONG_COMP_AMBIGUOUS_FLOOR: f32 = 13.5;
+            const LONG_COMP_SUPERIOR_MARGIN: f32 = 1.5;
+            let best_lex_cost = if matcher.has_long_shape() {
+                lexicon_hits
+                    .iter()
+                    .take(4)
+                    .filter_map(|h| matcher.score_pinyin_dual_hd48(&h.letters, mode))
+                    .fold(f32::INFINITY, f32::min)
+            } else {
+                lexicon_hits
+                    .iter()
+                    .map(|h| h.cost)
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let comp_skip = 7.0f32.max((matcher.stroke_arc_len * 0.40).min(LONG_COMP_SKIP_CAP));
+            let in_ambiguous_band = matcher.has_long_shape()
+                && best_lex_cost > LONG_COMP_AMBIGUOUS_FLOOR
+                && best_lex_cost <= comp_skip;
+            if !(best_lex_cost <= comp_skip) || in_ambiguous_band {
                 let comp_t0 = profile_on.then(std::time::Instant::now);
-                let comp_cutoff = if best_lex_cost.is_finite() {
+                let comp_cutoff = if in_ambiguous_band {
+                    (best_lex_cost - LONG_COMP_SUPERIOR_MARGIN).max(0.0)
+                } else if best_lex_cost.is_finite() {
                     best_lex_cost + 11.5
                 } else {
                     f32::INFINITY
@@ -1054,11 +1074,11 @@ impl InputSession {
         if !user_entries.is_empty() {
             lexicon_hits.extend(matcher.score_lexicon_with_mode(user_entries, 12, mode));
         }
-        // 对纯由束搜索产出的 Top-16 超长假设（>= 11 字母，3–4 字词）以及全部含 `lue`/`nue` ü 别名的假设
+        // 对纯由束搜索产出的前 32 条超长假设（>= 11 字母，3–4 字词）以及全部含 `lue`/`nue` ü 别名的假设
         // （离线词表与 `msime-glide.bin` 按 `lve`/`nve` 建桶，直评扫不到 `u` 别名）补做 SHARK2 双通道同尺度重标定，
         // 避免其停留在含音节先验的纯位置 DP 高代价而被词典直评的次优词（如 `lie`/`lijie`）反超。
         for (idx, hyp) in hypotheses.iter_mut().enumerate() {
-            let is_long = idx < 16 && hyp.letters.len() >= 11;
+            let is_long = idx < 32 && hyp.letters.len() >= 11;
             let is_umlaut_alias = hyp.letters.contains("lue") || hyp.letters.contains("nue");
             if is_long || is_umlaut_alias {
                 if let Some(dual) = matcher.score_pinyin_dual_bounded(&hyp.letters, mode, hyp.cost) {
@@ -1073,26 +1093,40 @@ impl InputSession {
                 hypotheses.push(hit);
             }
         }
-        hypotheses.sort_by(|a, b| {
-            a.cost
-                .total_cmp(&b.cost)
-                .then_with(|| a.letters.cmp(&b.letters))
-        });
-        if let Some(best_geom) = hypotheses.first().map(|h| h.cost) {
-            let (max_keep, min_keep, margin) = match mode {
-                GlideDecodeMode::Preview => (limit, 10usize, 12.0f32),
-                GlideDecodeMode::Final => (limit * 2, 32usize, 18.0f32),
-            };
-            let mut keep = 0usize;
-            for h in &hypotheses {
-                if keep >= max_keep || (keep >= min_keep && h.cost > best_geom + margin) {
-                    break;
+        let finalize_hypotheses = |hyps: &mut Vec<GlideHypothesis>| {
+            hyps.sort_by(|a, b| {
+                a.cost
+                    .total_cmp(&b.cost)
+                    .then_with(|| a.letters.cmp(&b.letters))
+            });
+            if let Some(best_geom) = hyps.first().map(|h| h.cost) {
+                let (max_keep, min_keep, margin) = match mode {
+                    GlideDecodeMode::Preview => (limit, 10usize, 12.0f32),
+                    GlideDecodeMode::Final => (limit * 2, 32usize, 18.0f32),
+                };
+                let mut keep = 0usize;
+                for h in hyps.iter() {
+                    if keep >= max_keep || (keep >= min_keep && h.cost > best_geom + margin) {
+                        break;
+                    }
+                    keep += 1;
                 }
-                keep += 1;
+                hyps.truncate(keep);
+            } else {
+                hyps.truncate(limit * 2);
             }
-            hypotheses.truncate(keep);
-        } else {
-            hypotheses.truncate(limit * 2);
+        };
+        finalize_hypotheses(&mut hypotheses);
+        // H2 两阶段模式（超长轨迹）：词典直评与初排仍走 24 点，
+        // 对初排保留的候选池（最多 64 条）逐条以 48 点高分辨率通道重算几何代价，再按原 margin 重排截断。
+        if matcher.has_long_shape() {
+            hypotheses.truncate(hypotheses.len().min(64));
+            for hyp in &mut hypotheses {
+                if let Some(cost) = matcher.score_pinyin_dual_hd48(&hyp.letters, mode) {
+                    hyp.cost = cost;
+                }
+            }
+            finalize_hypotheses(&mut hypotheses);
         }
         hypotheses
     }
@@ -2529,6 +2563,21 @@ impl InputSession {
         external_readings: &[String],
         external_scores: &[f32],
     ) -> KeyResult {
+        // 滑行整笔提交期间启用轻量词网格（不逐列冷跑 ONNX BeamModel、不按 sentence_pool 膨胀 N-best、不跑点按纠错整句），
+        // 退出时无条件恢复，确保普通逐键点按行为与缓存 100% 不受影响。
+        self.engine.set_glide_fast_lattice(true);
+        let result = self.glide_inner(keyboard, points, external_readings, external_scores);
+        self.engine.set_glide_fast_lattice(false);
+        result
+    }
+
+    fn glide_inner(
+        &mut self,
+        keyboard: &GlideKeyboard,
+        points: &[GlidePoint],
+        external_readings: &[String],
+        external_scores: &[f32],
+    ) -> KeyResult {
         self.glide_preview_cache.clear();
         self.exit_date_time_menu();
         if self.local_mode != LocalInputMode::None {
@@ -2580,7 +2629,8 @@ impl InputSession {
         let (extra_context, prefix_syllables) = self.active_glide_context();
         let has_context = !self.engine.rescoring_context().trim().is_empty() || extra_context.is_some();
         let prefix_before_glide = had_composition.then(|| self.raw_with_cases().to_owned());
-        let (geom_costs, mut ranked, external_scored) = if scheme == SchemeType::Shuangpin {
+        let mut effective_points = points;
+        let (mut geom_costs, mut ranked, external_scored) = if scheme == SchemeType::Shuangpin {
             if let Some(matcher) = ShuangpinGlideMatcher::new(&calibrated, points) {
                 let hypotheses = self.decode_shuangpin_merged(&matcher, GlideDecodeMode::Final);
                 let geom_costs: std::collections::HashMap<String, f32> = hypotheses
@@ -2744,10 +2794,32 @@ impl InputSession {
             .as_deref()
             .and_then(GlideStrokeLattice::last_stroke)
             .map(|s| s.chosen_spelling.clone());
+        if ranked.is_empty()
+            && crate::pinyin::glide::glide_tail_recovery_enabled()
+            && scheme == SchemeType::Quanpin
+            && !had_composition
+            && external_readings.is_empty()
+            && keyboard.semicolon.is_none()
+        {
+            if let Some((end, recovered_ranked, recovered_geom_costs)) = self
+                .recover_glide_tail_candidates(
+                    &calibrated,
+                    keyboard,
+                    points,
+                    extra_context.as_deref(),
+                    prefix_syllables.as_deref(),
+                )
+            {
+                ranked = recovered_ranked;
+                geom_costs = recovered_geom_costs;
+                effective_points = &points[..end];
+            }
+        }
         self.apply_rejected_penalties(&mut ranked, prev_stroke_spelling.as_deref());
         if ranked.is_empty() {
             return KeyResult::unhandled();
         }
+        let points = effective_points;
         let post_t0 = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
         let (mut single_stroke_batches, single_stroke_rerank) = if !had_composition {
             crate::pinyin::glide::with_glide_profile_mut(|p| {
@@ -3092,6 +3164,30 @@ impl InputSession {
             return KeyResult::unhandled();
         };
         if !self.has_composition() {
+            // 空组字常规全拼/双拼多字母滑行直走 `replace_editing_text`，跳过先用首字母跑一次完整单字母 SQLite 查询再被立刻覆盖的浪费；
+            // 仅同步完成与 `handle_character` 等价的前置状态清理。
+            let can_fast_insert = !rest.is_empty()
+                && !self.dedicated_english
+                && self.local_mode == LocalInputMode::None
+                && self.conversion.is_none()
+                && self.caret.is_none()
+                && self.helpcode_entry.is_none()
+                && self.helpcode_trigger_key != Some(first)
+                && matches!(self.scheme(), SchemeType::Quanpin | SchemeType::Shuangpin)
+                && letters.bytes().all(|b| b.is_ascii_lowercase() || b == b';')
+                && (self.scheme() == SchemeType::Quanpin
+                    || !letters.contains(';')
+                    || self.profile.uses_semicolon_key());
+            if can_fast_insert {
+                self.punctuation.clear_quote_undo();
+                self.exit_date_time_menu();
+                self.pending_touch = None;
+                self.uppercase_passthrough = false;
+                if self.chain.previous.is_some() && self.chain.paused(self.steady_now()) {
+                    self.chain.reset();
+                }
+                return self.replace_editing_text(letters, letters.len());
+            }
             let typed = self.handle_character(first, false);
             if !typed.handled || rest.is_empty() {
                 return typed;

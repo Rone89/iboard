@@ -1113,6 +1113,16 @@ impl ImeSession {
         self.registry.find_candidate(scheme, key, value)
     }
 
+    /// 切换滑行提交作用域内的轻量词网格开关，透传给全拼词典（不清空既有缓存）。
+    pub(crate) fn set_glide_fast_lattice(&mut self, enabled: bool) {
+        self.registry.set_glide_fast_lattice(enabled);
+    }
+
+    /// 仅当全拼 provider 已加载时释放其查询与词典缓存；不改组字、候选快照或当前方案。
+    pub(crate) fn trim_quanpin_cache(&mut self) {
+        self.registry.trim_quanpin_cache();
+    }
+
     /// Resets the current scheme's provider, and quanpin's too while mixed wubi is on.
     pub fn reset_cache(&mut self) {
         let scheme = self.current_scheme_type();

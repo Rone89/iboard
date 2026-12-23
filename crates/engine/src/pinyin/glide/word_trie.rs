@@ -231,7 +231,23 @@ impl WordTrieLayout {
         prev == self.edge_count
     }
 
-    /// 零拷贝在节点 `node` 的有序出边中二分查找音节 `syl_id` 的子节点索引。
+    /// 从根节点构建按 `syl_id` 直查的子节点表（缺边填 `u32::MAX`），供加载期一次性构建 O(1) 根出边缓存。
+    pub(crate) fn root_children(&self, bytes: &[u8], syllable_count: usize) -> Box<[u32]> {
+        let mut children = vec![u32::MAX; syllable_count].into_boxed_slice();
+        if self.node_count > 0 {
+            let start = read_u32(bytes, self.first_edge_offset) as usize;
+            let end = read_u32(bytes, self.first_edge_offset + 4) as usize;
+            for edge in start..end {
+                let syl = usize::from(read_u16(bytes, self.edge_syl_offset + edge * 2));
+                if syl < children.len() {
+                    children[syl] = read_u32(bytes, self.edge_child_offset + edge * 4);
+                }
+            }
+        }
+        children
+    }
+
+    /// 零拷贝在节点 `node` 的有序出边中步进音节 `syl_id` 的子节点索引：小度数节点顺序扫描，大度数节点二分查找。
     #[inline]
     pub(crate) fn step(&self, bytes: &[u8], node: u32, syl_id: u16) -> Option<u32> {
         let idx = node as usize;
@@ -241,6 +257,18 @@ impl WordTrieLayout {
         let start = read_u32(bytes, self.first_edge_offset + idx * 4) as usize;
         let end = read_u32(bytes, self.first_edge_offset + (idx + 1) * 4) as usize;
         if start >= end {
+            return None;
+        }
+        if end - start <= 16 {
+            for edge in start..end {
+                let edge_syl = read_u16(bytes, self.edge_syl_offset + edge * 2);
+                if edge_syl == syl_id {
+                    return Some(read_u32(bytes, self.edge_child_offset + edge * 4));
+                }
+                if edge_syl > syl_id {
+                    return None;
+                }
+            }
             return None;
         }
         let mut lo = start;
@@ -281,11 +309,29 @@ impl WordTrieLayout {
         (q != NO_WORD_COST_Q).then(|| f32::from(q) / COST_SCALE)
     }
 
+    /// 评估一段连续音节序列在前缀树中的 A* 词级先验减免值（`root_children` 为 `None` 时每一步走 `step` 查找）。
+    #[inline]
+    pub(crate) fn phrase_astar_bonus(
+        &self,
+        bytes: &[u8],
+        syl_ids: &[u16],
+        complete_end: bool,
+    ) -> f32 {
+        self.phrase_astar_bonus_with_root(bytes, None, syl_ids, complete_end)
+    }
+
     /// 评估一段连续音节序列在前缀树中的 A* 词级先验减免值（越大代表越吻合真实高频整词/高频词前缀，支持在词边界重回根节点组合成多词短语）。
     ///
     /// 返回非负减免值，供束搜索在剪枝阶段从 `segmentation_prior` 中扣除，引导束宽优先保留真实多音节词与短语，不改动最终几何代价标尺。
+    /// 传入加载期预计算的根节点直查表 `root_children` 时，`len == 1` 的根出边查找为 O(1)，其余步进与无根表版本逐位一致。
     #[inline]
-    pub(crate) fn phrase_astar_bonus(&self, bytes: &[u8], syl_ids: &[u16], complete_end: bool) -> f32 {
+    pub(crate) fn phrase_astar_bonus_with_root(
+        &self,
+        bytes: &[u8],
+        root_children: Option<&[u32]>,
+        syl_ids: &[u16],
+        complete_end: bool,
+    ) -> f32 {
         let n = syl_ids.len();
         if n == 0 {
             return 0.0;
@@ -295,43 +341,61 @@ impl WordTrieLayout {
         let limit = n.min(15);
         for start in 0..limit {
             let base = dp[start];
-            let mut node = 0u32;
-            for len in 1..=5.min(limit - start) {
-                let Some(next) = self.step(bytes, node, syl_ids[start + len - 1]) else {
-                    break;
-                };
-                node = next;
-                let end = start + len;
-                if let Some(word_cost) = self.word_cost(bytes, node) {
-                    // 完整命中 2..=5 音节词时按词频与音节跨度给予温和 A* 引导奖励；单音节不额外奖励，保持短词与长词平衡。
-                    if len >= 2 {
-                        let freq_quality = (1.35 - word_cost * 0.28).clamp(0.15, 1.35);
-                        let span_factor = (len - 1).min(4) as f32 * 0.65;
-                        let candidate = base + freq_quality * span_factor;
-                        if candidate > dp[end] {
-                            dp[end] = candidate;
+            let first_syl = syl_ids[start];
+            let first_node = match root_children {
+                Some(children) => children
+                    .get(usize::from(first_syl))
+                    .copied()
+                    .filter(|&child| child != u32::MAX),
+                None => self.step(bytes, 0, first_syl),
+            };
+            if let Some(node) = first_node {
+                let end_one = start + 1;
+                // len == 1 时原 `word_cost` 分支只做 `dp[end].max(base)`，与循环尾 `dp[start + 1]` 的兜底完全冗余；仅保留末尾前瞻。
+                if end_one == limit {
+                    if let Some(lookahead) =
+                        self.astar_lookahead(bytes, base, node, 1, complete_end)
+                    {
+                        if lookahead > dp[end_one] {
+                            dp[end_one] = lookahead;
                         }
-                    } else if base > dp[end] {
-                        dp[end] = base;
                     }
                 }
-                // 到达当前前缀末尾且后方仍有更长真实高频词（例如 `mei'guan` -> `mei'guan'xi`、`bu'hao` -> `bu'hao'yi'si`），
-                // 利用子树最小代价 `best_cost` 作为 A* 下界给予前瞻保留分，防止长词在中间步被短词挤出束宽。
-                if end == limit {
-                    if let Some(best_cost) = self.best_cost(bytes, node) {
-                        let has_longer_child = {
-                            let u = node as usize;
-                            let s = read_u32(bytes, self.first_edge_offset + u * 4);
-                            let e = read_u32(bytes, self.first_edge_offset + (u + 1) * 4);
-                            e > s
-                        };
-                        if has_longer_child {
-                            let quality = (1.15 - best_cost * 0.25).clamp(0.08, 1.15);
-                            let depth_scale = if complete_end { 0.36 } else { 0.44 };
-                            let depth_factor = len.min(3) as f32 * depth_scale;
-                            let lookahead = base + quality * depth_factor;
-                            if lookahead > dp[end] {
-                                dp[end] = lookahead;
+                if end_one < limit {
+                    let has_children = {
+                        let u = node as usize;
+                        let s = read_u32(bytes, self.first_edge_offset + u * 4);
+                        let e = read_u32(bytes, self.first_edge_offset + (u + 1) * 4);
+                        e > s
+                    };
+                    if has_children {
+                        let mut node = node;
+                        for len in 2..=5.min(limit - start) {
+                            let Some(next) = self.step(bytes, node, syl_ids[start + len - 1])
+                            else {
+                                break;
+                            };
+                            node = next;
+                            let end = start + len;
+                            if let Some(word_cost) = self.word_cost(bytes, node) {
+                                // 完整命中 2..=5 音节词时按词频与音节跨度给予温和 A* 引导奖励；单音节不额外奖励，保持短词与长词平衡。
+                                let freq_quality = (1.35 - word_cost * 0.28).clamp(0.15, 1.35);
+                                let span_factor = (len - 1).min(4) as f32 * 0.65;
+                                let candidate = base + freq_quality * span_factor;
+                                if candidate > dp[end] {
+                                    dp[end] = candidate;
+                                }
+                            }
+                            // 到达当前前缀末尾且后方仍有更长真实高频词（例如 `mei'guan` -> `mei'guan'xi`、`bu'hao` -> `bu'hao'yi'si`），
+                            // 利用子树最小代价 `best_cost` 作为 A* 下界给予前瞻保留分，防止长词在中间步被短词挤出束宽。
+                            if end == limit {
+                                if let Some(lookahead) =
+                                    self.astar_lookahead(bytes, base, node, len, complete_end)
+                                {
+                                    if lookahead > dp[end] {
+                                        dp[end] = lookahead;
+                                    }
+                                }
                             }
                         }
                     }
@@ -343,5 +407,28 @@ impl WordTrieLayout {
         }
         // 封顶保护：确保词级先验只影响束搜索剪枝排序，不会淹没明显偏离键位的几何代价。
         dp[limit].min(4.2)
+    }
+
+    /// 计算到达序列末尾时的 A* 前瞻保留分；节点无完整词子树或没有更长出边时返回 `None`。
+    #[inline]
+    fn astar_lookahead(
+        &self,
+        bytes: &[u8],
+        base: f32,
+        node: u32,
+        len: usize,
+        complete_end: bool,
+    ) -> Option<f32> {
+        let best_cost = self.best_cost(bytes, node)?;
+        let u = node as usize;
+        let s = read_u32(bytes, self.first_edge_offset + u * 4);
+        let e = read_u32(bytes, self.first_edge_offset + (u + 1) * 4);
+        if e <= s {
+            return None;
+        }
+        let quality = (1.15 - best_cost * 0.25).clamp(0.08, 1.15);
+        let depth_scale = if complete_end { 0.36 } else { 0.44 };
+        let depth_factor = len.min(3) as f32 * depth_scale;
+        Some(base + quality * depth_factor)
     }
 }

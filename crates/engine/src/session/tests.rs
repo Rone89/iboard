@@ -13814,6 +13814,82 @@ fn a_glide_is_left_to_the_host_outside_quanpin_composition() {
     assert!(session.snapshot().editing_text.is_empty());
 }
 
+#[test]
+fn glide_fast_lattice_skips_beam_model_and_isolates_typing_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingScorer(AtomicUsize);
+    impl crate::ordering::SentenceScorer for CountingScorer {
+        fn log_probabilities(&self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            vec![-1.0; candidates.len()]
+        }
+    }
+
+    let fixture = Fixture::new(QUANPIN_FIXTURE);
+    let mut session = fixture.session();
+    let scorer = Arc::new(CountingScorer(AtomicUsize::new(0)));
+    session.set_sentence_pool(24);
+    session.set_sentence_scorer(Some(Arc::clone(&scorer) as Arc<dyn crate::ordering::SentenceScorer>));
+
+    // 无前文单笔滑行：词网格不应逐列冷跑 BeamModel，且退出后自动恢复普通点按状态。
+    let kb = crate::pinyin::glide::tests::keyboard();
+    let pts = crate::pinyin::glide::tests::stroke("nihao", 0.0, &[]);
+    let res = session.glide(&kb, &pts);
+    assert!(res.handled);
+    assert_eq!(session.snapshot().editing_text, "nihao");
+    assert!(words(&session).contains(&"你好".to_owned()));
+    assert_eq!(
+        scorer.0.load(Ordering::Relaxed),
+        0,
+        "无前文滑行期间不应触发逐列词网格 BeamModel 推理"
+    );
+
+    // 取消后逐键点按同一拼音串：必须独立命中点按路径并正常触发 BeamModel，不受滑行轻量缓存污染。
+    session.command(Command::Cancel);
+    type_text(&mut session, "nihao");
+    assert!(words(&session).contains(&"你好".to_owned()));
+    assert!(
+        scorer.0.load(Ordering::Relaxed) > 0,
+        "滑行结束后普通逐键点按应正常触发 BeamModel 且不被滑行缓存槽位污染"
+    );
+}
+
+#[test]
+fn glide_fast_insert_preserves_state_and_context_neural_rerank() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ContextCountingScorer(AtomicUsize);
+    impl crate::ordering::SentenceScorer for ContextCountingScorer {
+        fn log_probabilities(&self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            vec![-0.5; candidates.len()]
+        }
+    }
+
+    let fixture = Fixture::new(QUANPIN_FIXTURE);
+    let mut session = fixture.session();
+    let scorer = Arc::new(ContextCountingScorer(AtomicUsize::new(0)));
+    session.set_sentence_pool(24);
+    session.set_sentence_scorer(Some(Arc::clone(&scorer) as Arc<dyn crate::ordering::SentenceScorer>));
+    session.set_rescoring_context("请问");
+
+    // 有前文语境下空组字多字母滑行：既能直插完整组字与正确光标，又保留跨拼音联合重排的共享 SentenceScorer 语境打分。
+    let kb = crate::pinyin::glide::tests::keyboard();
+    let pts = crate::pinyin::glide::tests::stroke("nihao", 0.0, &[]);
+    let res = session.glide(&kb, &pts);
+    assert!(res.handled);
+    assert_eq!(session.snapshot().editing_text, "nihao");
+    assert_eq!(session.input.caret_position(), 5);
+    assert!(words(&session).contains(&"你好".to_owned()));
+    assert!(
+        scorer.0.load(Ordering::Relaxed) > 0,
+        "有前文滑行应继续保留跨拼音联合重排的共享 SentenceScorer 语境消歧"
+    );
+}
+
 /// 只出单字：全拼列表里只剩单字（不含汉字的 `GitHub` 照旧），选一个字上屏一个字，剩下的拼写接着出单字；九宫格从同一个选项拿到开关。
 #[test]
 fn single_character_only_offers_one_character_at_a_time() {
@@ -15720,4 +15796,116 @@ fn resetting_lookup_cache_after_nine_key_commit_releases_only_idle_rows() {
     );
     type_text(&mut session, "64426");
     assert_eq!(session.nine_key.snapshot(), before);
+}
+
+#[test]
+fn trim_memory_clears_loaded_quanpin_cache_only_when_idle() {
+    use crate::ime::personal_rerank::allocations;
+
+    let words_of = |rows: &[crate::types::WordItem]| -> Vec<String> {
+        rows.iter().map(|row| row.word.to_string()).collect()
+    };
+    let fixture = Fixture::new(QUANPIN_FIXTURE);
+    let mut session = fixture.session_with(|options| options.learning = false);
+    type_text(&mut session, "nih");
+    let (first_rows, _) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao")
+    });
+    let expected_words = words_of(&first_rows);
+    drop(first_rows);
+    let (_, warm) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao");
+    });
+
+    let active_before = session.snapshot();
+    session.trim_memory(2);
+    session.trim_memory(3);
+    assert_eq!(session.snapshot(), active_before);
+    assert!(session.input.has_composition());
+    let (active_rows, after_active_allocations) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao")
+    });
+    assert_eq!(words_of(&active_rows), expected_words);
+    drop(active_rows);
+    assert_eq!(
+        after_active_allocations, warm,
+        "trim under active composition must keep loaded quanpin cache"
+    );
+
+    type_text(&mut session, "ao");
+    let composed = words(&session);
+    assert_eq!(composed.first().map(String::as_str), Some("你好"));
+
+    session.command(Command::Cancel);
+    assert!(!session.input.has_composition());
+    let idle_before = session.snapshot();
+    let (_, idle_warm) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao");
+    });
+    session.trim_memory(1);
+    let (light_rows, light_allocations) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao")
+    });
+    assert_eq!(words_of(&light_rows), expected_words);
+    drop(light_rows);
+    assert_eq!(
+        light_allocations, idle_warm,
+        "light pressure must keep loaded quanpin cache"
+    );
+    let ((), release) = allocations::measure(|| session.trim_memory(2));
+    assert_eq!(session.snapshot(), idle_before);
+    assert!(
+        release.remaining_bytes < 0,
+        "idle trim should release cached pinyin rows: {}",
+        release.remaining_bytes
+    );
+    let (idle_rows, after_idle_allocations) = allocations::count(|| {
+        session.input.engine.query_raw_candidates("nihao", "nihao")
+    });
+    assert_eq!(words_of(&idle_rows), expected_words);
+    drop(idle_rows);
+    assert!(
+        after_idle_allocations > idle_warm,
+        "idle trim should drop warm quanpin cache: warm={idle_warm}, after={after_idle_allocations}"
+    );
+
+    type_text(&mut session, "nihao");
+    assert_eq!(words(&session), composed);
+}
+
+#[test]
+fn replace_editing_text_matches_caret_commands_at_end_and_in_sentence() {
+    let fixture = Fixture::new(CARET_PREFIX_FIXTURE);
+    for (text, caret) in [
+        ("nihao", 5),
+        ("nihao", 0),
+        ("nihao", 2),
+        ("nihao", 3),
+        ("nihaoma", 3),
+        ("nhaoma", 1),
+    ] {
+        let mut direct = fixture.session();
+        let result = direct.input.replace_editing_text(text, caret);
+        assert!(result.handled, "{text}@{caret}");
+
+        let mut typed = fixture.session();
+        type_text(&mut typed, text);
+        typed.set_caret(Some(caret));
+
+        assert_eq!(
+            direct.input.editing_text(),
+            typed.input.editing_text(),
+            "编辑文本不一致: {text}@{caret}"
+        );
+        assert_eq!(
+            direct.snapshot(),
+            typed.snapshot(),
+            "替换编辑文字与键入后移动光标的结果必须一致: {text}@{caret}"
+        );
+        assert_eq!(direct.prefix_end(), typed.prefix_end(), "{text}@{caret}");
+        assert_eq!(
+            direct.input.prefix_active, typed.input.prefix_active,
+            "光标前缀状态不一致: {text}@{caret}"
+        );
+    }
 }

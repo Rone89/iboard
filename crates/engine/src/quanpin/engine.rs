@@ -32,6 +32,11 @@ impl QuanpinEngine {
     }
 
     /// 全拼词库的粗俗词表，见 `QuanpinDictionary::offensive_words`。
+    /// 切换滑行提交作用域内的轻量词网格开关，透传给底层词典且不清空既有缓存。
+    pub(crate) fn set_glide_fast_lattice(&mut self, enabled: bool) {
+        self.dictionary.set_glide_fast_lattice(enabled);
+    }
+
     pub(crate) fn offensive_words(&self) -> &crate::lattice::offensive::OffensiveWords {
         self.dictionary.offensive_words()
     }

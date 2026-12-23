@@ -12,7 +12,7 @@ S4 开发集 `dev_26key.jsonl`（n=217）在方向权重 `SHAPE_DIR_SCALE=10.0` 
 
 1. **局部急转弧长罚分修正（[lexicon.rs](../../../../crates/engine/src/pinyin/glide/lexicon.rs)）**：
    - 在 `GlideMatcher` 构建时把 24 个重采样点各自映射回最近采样点的 `turn`，并预计算其中 `turn >= TURN_ARC_TURN_THRESHOLD (0.45)` 的点数 `turn_arc_count`，仅依赖轨迹局部转角与候选几何，不读取目标词、类别或用例编号。
-   - `effective_arc_penalty` 仅对 `arc_ratio > 1` 的超额部分按 `1 - 0.35 * turn_arc_count` 折减（下限 0），弧长比 `<= 1` 或无急转采样点时与原版完全一致。参数 `TURN_ARC_DISCOUNT = 0.35` 为开发集和 480 条新样本上 0.35–0.40 的同一平台；`H1_TURN_ARC_DISCOUNT` 环境变量仅由离线评测程序覆盖，默认 0.35。
+   - `effective_arc_penalty` 仅对 `arc_ratio > 1` 的超额部分按 `1 - 0.35 * turn_arc_count` 折减（下限 0），弧长比 `<= 1` 或无急转采样点时与原版完全一致。实验值 `0.35` 来自开发集和 480 条新样本上 0.35–0.40 的平台；H1 原计划仅限离线实验，且验证集存在首选退位，因此运行默认值已由最初的 `0.35` 改回 `0.0`（无环境变量时完全保持原版几何）。实验本身保留，仅离线评测显式传入 `H1_TURN_ARC_DISCOUNT=0.35` 时开启并写入 attestation。
    - 不扩 Beam、不改全局词频/词典权重/方向权重，不增设候选或重排分支。
 2. **只读评测诊断（[glide26_p2_baseline.rs](../../../../crates/engine/examples/glide26_p2_baseline.rs)、[session/glide.rs](../../../../crates/engine/src/session/glide.rs)、[session/mod.rs](../../../../crates/engine/src/session/mod.rs)、[host/session.rs](../../../../crates/engine/src/host/session.rs)、[lexicon.rs](../../../../crates/engine/src/pinyin/glide/lexicon.rs)）**：
    - `eval_quanpin_pool_features` / `eval_quanpin_stroke_diagnostics` 输出读音池各候选的 `geom_cost`、`ranked_cost`、`dict_discount`、目标/首选对齐（`align_source`: `dp` 或 `nearest_fallback`）、模板分量（`base_lb`、`arc_ratio`/`arc_penalty`、`shape_mse`、`loc_mse`、`peak_excess`、`dir_mean`、`loc_turn_mse` 等），并分别落盘 `reading_rank`、`pre_merge_hanzi_rank`、`post_merge_hanzi_rank` 及合并前后词表；`nearest_fallback` 仅用于严格通道 `OutOfReach` 无法反推对齐的切角候选，不参与生产打分。
@@ -29,10 +29,10 @@ S4 开发集 `dev_26key.jsonl`（n=217）在方向权重 `SHAPE_DIR_SCALE=10.0` 
 ## Consequences
 
 - **S4 开发集**（[h1-s4-candidate.jsonl](../../../../glide-review-2026-12-22-f/)）：Top1 206→**209/217**，Top3 216→**217/217**，Top5 217/217 不变；逐 ID 仅 `d26_0161` 5→1、`d26_0182` 3→1、`d26_0185` 2→1，其余 ID 名次不变（15 条非名次 Top5 顺序变化已记录）。Top1 分层 `corner_cut` 35→38/40；`low_freq` 37/39 与 35 条命中切角样本零回退。延迟 P50 6.90→6.67 ms、P95 15.99→16.45 ms（217 条同机 Release 单次，噪声范围内）。
-- **新增 480 条样本**（[h1-turn-samples.jsonl](../../../../glide-review-2026-12-22-f/)、baseline/candidate 文件同目录）：全量 Top1 431→434、Top3 464→465、Top5 468→470；`dev` 204→207、`validation` 227→227（无回退）；`light` 111→112、`medium` 108→110、`heavy` 97→97、`clean` 115→115。4 条新 Top1 胜、1 条新 Top1 失（`h1_validation_044_heavy 适合` 1→2）；无 Top3 损失。
+- **新增 480 条样本**（[h1-turn-samples.jsonl](../../../../glide-review-2026-12-22-f/)、baseline/candidate 文件同目录）：全量 Top1 431→434、Top3 464→465、Top5 468→470；`dev` 204→207、`validation` Top1 227/252 持平（并非无损失：`h1_validation_031_medium` 首选升位，`h1_validation_044_heavy` 首选退位）；`light` 111→112、`medium` 108→110、`heavy` 97→97、`clean` 115→115。4 条新 Top1 胜、1 条新 Top1 失（`h1_validation_044_heavy 适合` 1→2）；无 Top3 损失。
 - **固定读音池对照**：S4 读音 Top1 201→204 / Top3 207→208，`d26_0161` 4→1、`d26_0182` 2→1、`d26_0185` 2→1；`d26_0166`、`d26_0187` 固定池读音名次不变。480 新样本固定读数 Top1 447→448、Top3 471→473，无 Top3 损失。
 - **同音错例 4 组对照**：无上下文时目标与对手的排序为：`胡斌/湖滨` 目标第 2，`曾毅/增益` 目标第 2，`大连/打脸` 目标第 1，`吃晚饭/吃完饭` 目标第 2；加入短前文后 `大连`、`吃晚饭` 两组翻为目标第 1，`胡斌`、`曾毅` 仍第 2（内置小模型未覆盖人名语境）；该组仅作后续语境研究入口，不纳入本轮切角收益。
-- 预计算 `turn_arc_count` 每笔只多一趟 24 点最近采样扫描，产品默认打开 0.35；未来若产品不采纳可把常量设 0 恢复原版。
+- 预计算 `turn_arc_count` 每笔只多一趟 24 点最近采样扫描。历史实现曾把运行默认值设为 `0.35`，现已改回默认 `0.0`：未设置 `H1_TURN_ARC_DISCOUNT` 时完全走原版几何，只有离线评测显式设 `H1_TURN_ARC_DISCOUNT=0.35` 才启用该实验；非法显式参数直接报错，attestation 记录引擎实际生效值。此前 0.35 的实验结果保留如上，供离线复跑对照，不代表当前产品默认行为。
 
 ### 验收记录
 

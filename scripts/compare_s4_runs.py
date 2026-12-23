@@ -10,6 +10,7 @@
 import json
 import math
 import random
+import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -107,6 +108,86 @@ def check_row_counts(att: dict, rows: list[dict], label: str) -> None:
         )
 
 
+def parse_turn_arc_discount(att: dict, label: str) -> float:
+    """旧档缺键按 0 兼容；显式值必须是 [0, 1] 内的有限数值（拒绝 bool、字符串、NaN/Inf 与越界）。"""
+    if "turn_arc_discount" not in att:
+        return 0.0
+    raw = att["turn_arc_discount"]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise SystemExit(f"{label} attestation 的 turn_arc_discount 不是有效数值: {raw!r}")
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError):
+        raise SystemExit(f"{label} attestation 的 turn_arc_discount 不是有效数值: {raw!r}")
+    if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_discount 必须是 [0, 1] 内的有限数值: {raw!r}"
+        )
+    return value
+
+
+def parse_turn_arc_mode(att: dict, label: str) -> str:
+    """旧档缺键按 raw 兼容；显式值必须是字符串 raw、runs 或 multi，不做静默回落。"""
+    if "turn_arc_mode" not in att:
+        return "raw"
+    raw = att["turn_arc_mode"]
+    if not isinstance(raw, str) or raw not in ("raw", "runs", "multi"):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_mode 必须是 raw、runs 或 multi: {raw!r}"
+        )
+    return raw
+
+
+def parse_turn_arc_cap(att: dict, label: str) -> float | None:
+    """旧档缺键与显式 null 均按无上限（None）兼容；显式值必须能表示为有限非负 f32，
+    非零值不得下溢为 f32 零（拒绝 bool、字符串、NaN/Inf、负数、超 f32 上限与小到下溢为 0 的值）。"""
+    if "turn_arc_cap" not in att:
+        return None
+    raw = att["turn_arc_cap"]
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 必须是可表示为有限非负 f32 的数值或 null: {raw!r}"
+        )
+    try:
+        value = float(raw)
+    except (OverflowError, ValueError):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 必须是可表示为有限非负 f32 的数值或 null: {raw!r}"
+        )
+    if not math.isfinite(value) or value < 0.0:
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 必须是可表示为有限非负 f32 的数值或 null: {raw!r}"
+        )
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", value))[0]
+    except (OverflowError, struct.error):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 超出有限 f32 范围: {raw!r}"
+        )
+    if not math.isfinite(f32):
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 超出有限 f32 范围: {raw!r}"
+        )
+    if value != 0.0 and f32 == 0.0:
+        raise SystemExit(
+            f"{label} attestation 的 turn_arc_cap 非零数值下溢为 f32 零: {raw!r}"
+        )
+    return 0.0 if f32 == 0.0 else f32
+
+
+def format_turn_arc_cap(cap: float | None) -> str:
+    return "null" if cap is None else f"{cap:g}"
+
+
+def turn_arc_cap_differs(base: float | None, cand: float | None) -> bool:
+    """cap 已归一为 f32 生效值，按生效值精确比较，避免容差吞掉 0→1e-10 之类的单独变化。"""
+    if base is None or cand is None:
+        return base is not cand
+    return base != cand
+
+
 def check_attestations(
     base_att: dict | None,
     cand_att: dict | None,
@@ -123,21 +204,78 @@ def check_attestations(
         for key in ("program", "shape_dir_scale", "exe_sha256", "rerank_enabled", "dataset_sha256"):
             if key not in att:
                 raise SystemExit(f"{side} attestation 缺少 {key} 字段")
-    # H1 离线切角实验：同一可执行文件以环境变量切换局部急转弧长修正（attestation 记录 turn_arc_discount），
-    # 两侧唯一权重差异是该项。没有该字段的旧归档按 0.0 处理。
-    try:
-        base_turn = float(base_att.get("turn_arc_discount", 0.0))
-        cand_turn = float(cand_att.get("turn_arc_discount", 0.0))
-    except (TypeError, ValueError):
-        raise SystemExit("attestation 的 turn_arc_discount 不是数值")
+    # H1 离线切角实验：同一可执行文件以环境变量切换局部急转弧长修正
+    # （attestation 记录 turn_arc_discount、turn_arc_mode 与 turn_arc_cap），两侧唯一权重差异是该项。
+    # 没有 turn_arc_discount 的旧档按 0.0、没有 turn_arc_mode 的旧档按 raw、没有 turn_arc_cap 的旧档按 null（无上限）处理。
+    base_turn = parse_turn_arc_discount(base_att, "baseline")
+    cand_turn = parse_turn_arc_discount(cand_att, "candidate")
+    base_turn_mode = parse_turn_arc_mode(base_att, "baseline")
+    cand_turn_mode = parse_turn_arc_mode(cand_att, "candidate")
+    base_turn_cap = parse_turn_arc_cap(base_att, "baseline")
+    cand_turn_cap = parse_turn_arc_cap(cand_att, "candidate")
     turn_discount_differs = abs(base_turn - cand_turn) > 1e-9
-    same_exe = base_att["exe_sha256"] == cand_att["exe_sha256"]
-    if same_exe and not turn_discount_differs:
-        raise SystemExit(
-            f"两次运行的程序完全相同（exe_sha256 相同且 turn_arc_discount 相同），不是两个版本的对照；"
-            f"请用不同权重/实验开关的程序重跑并为不同版本固定独立输出路径"
+    turn_mode_differs = base_turn_mode != cand_turn_mode
+    turn_cap_differs = turn_arc_cap_differs(base_turn_cap, cand_turn_cap)
+    changed_switches = [
+        name
+        for name, differs in (
+            ("turn_arc_discount", turn_discount_differs),
+            ("turn_arc_mode", turn_mode_differs),
+            ("turn_arc_cap", turn_cap_differs),
         )
-    if base_att["shape_dir_scale"] == cand_att["shape_dir_scale"] and not turn_discount_differs and not allow_same_weights:
+        if differs
+    ]
+    discount_stays_zero = base_turn <= 1e-9 and cand_turn <= 1e-9
+    both_cap_zero = base_turn_cap == 0.0 and cand_turn_cap == 0.0
+    same_exe = base_att["exe_sha256"] == cand_att["exe_sha256"]
+    if same_exe:
+        if not changed_switches:
+            raise SystemExit(
+                f"两次运行的程序完全相同（exe_sha256 相同且 turn_arc_discount/turn_arc_mode/turn_arc_cap 相同），"
+                f"不是两个版本的对照；请用不同权重/实验开关的程序重跑并为不同版本固定独立输出路径"
+            )
+        if len(changed_switches) > 1:
+            raise SystemExit(
+                f"两次运行程序相同且同时改变 {'、'.join(changed_switches)}，无法归因；一次只比较一个实验开关"
+            )
+    # 折减为 0 时 mode/cap 都不改变结果；cap 为 0 不允许任何降分，mode 也不改变结果。
+    if not turn_discount_differs and discount_stays_zero and turn_mode_differs:
+        raise SystemExit(
+            "两侧 turn_arc_discount 均为 0 且仅 turn_arc_mode 不同：0 折减下 mode 不改变结果，不是有效对照"
+        )
+    if not turn_discount_differs and discount_stays_zero and turn_cap_differs:
+        raise SystemExit(
+            "两侧 turn_arc_discount 均为 0 且仅 turn_arc_cap 不同：0 折减下 cap 不改变结果，不是有效对照"
+        )
+    if not turn_discount_differs and not turn_cap_differs and both_cap_zero and turn_mode_differs:
+        raise SystemExit(
+            "两侧 turn_arc_cap 均为 0 且仅 turn_arc_mode 不同：0 上限不允许降分，mode 不改变结果，不是有效对照"
+        )
+    if (
+        same_exe
+        and turn_discount_differs
+        and not turn_mode_differs
+        and not turn_cap_differs
+        and both_cap_zero
+    ):
+        raise SystemExit(
+            "两侧 turn_arc_cap 均为 0 且仅 turn_arc_discount 不同：0 上限不允许任何降分，折减系数不改变结果，不是有效对照"
+        )
+    # 非零折减且上限非 0 时切换 mode、或非零折减下改变 cap，才是有意义的实验差异。
+    turn_arc_active = lambda turn, cap: turn > 1e-9 and cap != 0.0
+    mode_effective_differs = turn_mode_differs and (
+        turn_arc_active(base_turn, base_turn_cap) or turn_arc_active(cand_turn, cand_turn_cap)
+    )
+    cap_effective_differs = turn_cap_differs and (
+        turn_arc_active(base_turn, base_turn_cap) or turn_arc_active(cand_turn, cand_turn_cap)
+    )
+    if (
+        base_att["shape_dir_scale"] == cand_att["shape_dir_scale"]
+        and not turn_discount_differs
+        and not mode_effective_differs
+        and not cap_effective_differs
+        and not allow_same_weights
+    ):
         raise SystemExit(
             f"两侧权重相同（shape_dir_scale={cand_att['shape_dir_scale']}）：如确需比较同权重两次运行，"
             f"加 --allow-same-weights；否则请检查是否拿错了程序"
@@ -181,10 +319,12 @@ def check_attestations(
             print(f"[cross-config] {side} 构建提交号 unknown（已声明跳过）")
     print(
         f"[attested] baseline {base_att['program']} scale={base_att['shape_dir_scale']} "
-        f"turn={base_turn:g} rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
+        f"turn={base_turn:g} mode={base_turn_mode} cap={format_turn_arc_cap(base_turn_cap)} "
+        f"rerank={base_att['rerank_enabled']} exe={base_att['exe_sha256'][:12]} "
         f"commit={str(base_att.get('build_commit'))[:12]} "
         f"| candidate {cand_att['program']} scale={cand_att['shape_dir_scale']} "
-        f"turn={cand_turn:g} rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]} "
+        f"turn={cand_turn:g} mode={cand_turn_mode} cap={format_turn_arc_cap(cand_turn_cap)} "
+        f"rerank={cand_att['rerank_enabled']} exe={cand_att['exe_sha256'][:12]} "
         f"commit={str(cand_att.get('build_commit'))[:12]}"
     )
 

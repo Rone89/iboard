@@ -284,16 +284,17 @@ impl InputSession {
             self.local_preedit = text.to_owned();
             diagnostic = self.update_local_candidates();
         } else {
-            let payload = if self.local_mode == LocalInputMode::TemporaryJapanese {
-                &text[1..]
-            } else {
-                text
-            };
+            let temporary_japanese = self.local_mode == LocalInputMode::TemporaryJapanese;
+            let payload = if temporary_japanese { &text[1..] } else { text };
             self.pending_sequence = Some(payload.to_ascii_lowercase());
             self.pending_sequence_with_cases = Some(payload.to_owned());
-            self.apply_pending_sequence();
-            if self.local_mode == LocalInputMode::TemporaryJapanese {
+            if temporary_japanese {
+                // 临时日文的 `R` 预编辑与候选先随引擎刷新，保持原来的中间刷新顺序。
+                self.apply_pending_sequence();
                 self.refresh_temporary_japanese();
+            } else {
+                // 普通组字先应用编辑串，等光标落位后由函数末尾唯一一次刷新混排候选。
+                self.apply_pending_sequence_without_refresh();
             }
         }
         self.caret = Some(caret);
