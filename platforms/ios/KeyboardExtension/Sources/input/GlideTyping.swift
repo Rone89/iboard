@@ -103,8 +103,13 @@ enum GlideTyping {
   static let rapidTypingWindow: TimeInterval = 0.24
   /// 平滑衰减起滑曲线（`.smoothDecay`）的点按后保护窗口（秒）：350ms 内从连打峰值余弦回落至常态阈值。
   static let smoothDecayWindow: TimeInterval = 0.35
-  /// 平滑衰减曲线在紧接点按时刻（`t = 0`）的最小按住防抖时长（秒），随衰减因子回落至 0。
+  /// 平滑衰减曲线九键在紧接点按时刻（`t = 0`）的最小按住防抖时长（秒），随衰减因子回落至 0。
   static let smoothDecayPeakMinElapsed: TimeInterval = 0.022
+  /// 平滑衰减曲线 26 键的防蹭键最小按住时长底线与连打峰值（秒）：
+  /// 41ms 底线严格低于 120Hz 5 帧（41.67ms）与全部合法短滑（>=60ms，真机最短 187.5ms），
+  /// 同时全拦截 26–40ms 点按蹭键、快速扫键与双指早滚打误起滑（且不因 1.15W 短扫豁免）。
+  static let twentySixKeySmoothDecayFloorMinElapsed: TimeInterval = 0.041
+  static let twentySixKeySmoothDecayPeakMinElapsed: TimeInterval = 0.055
   /// 时长闸曲线（`.gatedDecay`）的衰减窗口（秒）：最短按住时长与起滑距离都从手开始移动起在这段时间内线性回落。
   static let gatedDecayWindow: TimeInterval = 0.35
   /// 时长闸曲线判定“紧跟点按”的窗口（秒）：按下时距上一次字母点按不足这么久，这一笔就从峰值起算。
@@ -217,11 +222,18 @@ enum GlideTyping {
       } else {
         ratio = decayedRatio
       }
+      let minimumElapsed: TimeInterval
+      if isNineKey {
+        minimumElapsed = smoothDecayPeakMinElapsed * decay
+      } else {
+        minimumElapsed = twentySixKeySmoothDecayFloorMinElapsed
+          + (twentySixKeySmoothDecayPeakMinElapsed - twentySixKeySmoothDecayFloorMinElapsed) * decay
+      }
       return StartThresholdSpec(
         distanceRatio: ratio,
-        minimumElapsed: smoothDecayPeakMinElapsed * decay,
+        minimumElapsed: minimumElapsed,
         fastDeliberateSwipe: fastSwipe,
-        exemptsFarMovesFromMinimumElapsed: true
+        exemptsFarMovesFromMinimumElapsed: isNineKey
       )
 
     case .gatedDecay:

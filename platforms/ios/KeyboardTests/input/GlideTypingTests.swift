@@ -246,7 +246,8 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertEqual(discreteNormal.minimumElapsed, 0)
     XCTAssertEqual(discreteRapid.minimumElapsed, 0)
 
-    // `.smoothDecay` 在 350ms 窗口内单调平滑衰减，两端精准贴合连打峰值与常态阈值（26 键与九键一致）。
+    // `.smoothDecay` 在 350ms 窗口内单调平滑衰减，两端精准贴合连打峰值与常态阈值；
+    // 九键保持 22ms → 0ms 不变，26 键保留 55ms → 41ms 防蹭键时长底线且不因 1.15W 短扫豁免。
     for isNineKey in [false, true] {
       let samples: [TimeInterval] = [0.0, 0.08, 0.175, 0.26, 0.35, 0.50]
       let specs = samples.map {
@@ -254,33 +255,42 @@ final class GlideTypingTests: XCTestCase {
       }
       let peak = isNineKey ? GlideTyping.nineKeyRapidTypingThreshold : GlideTyping.twentySixKeyRapidTypingThreshold
       let base = isNineKey ? GlideTyping.horizontalThreshold : GlideTyping.twentySixKeyStartThreshold
+      let expectedPeakElapsed = isNineKey
+        ? GlideTyping.smoothDecayPeakMinElapsed
+        : GlideTyping.twentySixKeySmoothDecayPeakMinElapsed
+      let expectedFloorElapsed = isNineKey ? 0.0 : GlideTyping.twentySixKeySmoothDecayFloorMinElapsed
       XCTAssertEqual(specs[0].distanceRatio, peak, accuracy: 0.0001)
       XCTAssertEqual(specs[4].distanceRatio, base, accuracy: 0.0001)
       XCTAssertEqual(specs[5].distanceRatio, base, accuracy: 0.0001)
-      XCTAssertGreaterThan(specs[0].minimumElapsed, 0.02)
-      XCTAssertEqual(specs[4].minimumElapsed, 0, accuracy: 0.0001)
+      XCTAssertEqual(specs[0].minimumElapsed, expectedPeakElapsed, accuracy: 0.0001)
+      XCTAssertEqual(specs[4].minimumElapsed, expectedFloorElapsed, accuracy: 0.0001)
+      XCTAssertEqual(specs[0].exemptsFarMovesFromMinimumElapsed, isNineKey)
       for pair in zip(specs, specs.dropFirst()) {
         XCTAssertGreaterThanOrEqual(pair.0.distanceRatio, pair.1.distanceRatio)
         XCTAssertGreaterThanOrEqual(pair.0.minimumElapsed, pair.1.minimumElapsed)
       }
     }
 
-    // 紧接点按（20ms 后）短距跨键：`.smoothDecay` 在 10ms 按住时长内拦截误触；持续到 25ms 且位移足够后放行；
-    // 蓄意整键快滑（g 中心 → h 中心 = 36pt >= 1.15 * 30pt）即使 10ms 也直接豁免防抖窗立即起滑。
+    // 紧接点按（20ms 后）26 键跨键：`.smoothDecay` 在 35ms 蹭键/短扫窗内（含 1.2W）一律拦截防误触；
+    // 持续到 56ms（跨过连打防抖峰值）且位移足够后稳定放行；空闲态 42ms 即放行。
     let downRight = CGPoint(x: frames[g].maxX - 3, y: frames[g].midY)
-    let midTarget = CGPoint(x: downRight.x + 29, y: frames[h].midY) // 0.967 倍键宽，超过连打距离但小于 1.15 豁免距
+    let midTarget = CGPoint(x: downRight.x + 29, y: frames[h].midY) // 0.967 倍键宽
     XCTAssertTrue(frames[h].contains(midTarget))
     XCTAssertFalse(GlideTyping.startsGlide(
       downKey: g, down: downRight, current: midTarget, frames: frames,
-      timeSinceLastTap: 0.02, elapsedSinceDown: 0.010, thresholdCurve: .smoothDecay
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.035, thresholdCurve: .smoothDecay
     ))
     XCTAssertTrue(GlideTyping.startsGlide(
       downKey: g, down: downRight, current: midTarget, frames: frames,
-      timeSinceLastTap: 0.02, elapsedSinceDown: 0.025, thresholdCurve: .smoothDecay
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.056, thresholdCurve: .smoothDecay
+    ))
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: g, down: Self.center("g"), current: Self.center("h"), frames: frames,
+      timeSinceLastTap: 0.02, elapsedSinceDown: 0.035, thresholdCurve: .smoothDecay
     ))
     XCTAssertTrue(GlideTyping.startsGlide(
       downKey: g, down: Self.center("g"), current: Self.center("h"), frames: frames,
-      timeSinceLastTap: 0.02, elapsedSinceDown: 0.010, thresholdCurve: .smoothDecay
+      timeSinceLastTap: 0.50, elapsedSinceDown: 0.042, thresholdCurve: .smoothDecay
     ))
   }
 
@@ -326,9 +336,10 @@ final class GlideTypingTests: XCTestCase {
       GlideTyping.twentySixKeyGapStartThreshold, accuracy: 0.0001
     )
 
-    // 稳态距离低于现行常态；其余两条曲线的豁免规则保持原样。
+    // 稳态距离低于现行常态；26 键 `.smoothDecay` 引入 41–55ms 防蹭键时长底线后不再豁免短扫，九键与 `.discrete` 保持原样。
     XCTAssertLessThan(GlideTyping.gatedDecaySteadyStartThreshold, GlideTyping.twentySixKeyStartThreshold)
-    XCTAssertTrue(GlideTyping.startThresholdSpec(isNineKey: false, curve: .smoothDecay, timeSinceLastTap: 0).exemptsFarMovesFromMinimumElapsed)
+    XCTAssertFalse(GlideTyping.startThresholdSpec(isNineKey: false, curve: .smoothDecay, timeSinceLastTap: 0).exemptsFarMovesFromMinimumElapsed)
+    XCTAssertTrue(GlideTyping.startThresholdSpec(isNineKey: true, curve: .smoothDecay, timeSinceLastTap: 0).exemptsFarMovesFromMinimumElapsed)
     XCTAssertTrue(GlideTyping.startThresholdSpec(isNineKey: false, curve: .discrete).exemptsFarMovesFromMinimumElapsed)
 
     // 九键不套时长闸，沿用 `.smoothDecay`。
@@ -349,10 +360,11 @@ final class GlideTypingTests: XCTestCase {
                               thresholdCurve: curve, elapsedSinceMove: sinceMove)
     }
 
-    // 点按后 40ms 内蹭过 1.2 倍键宽：现行曲线放行，时长闸曲线拦下（时间和距离都还差得远）。
+    // 点按后 40ms 内蹭过 1.2 倍键宽：P4-C 后 26 键 `.smoothDecay`（55ms 连打防抖峰值）与 `.gatedDecay` 均拦下蹭键，`.discrete` 放行。
     let brush = CGPoint(x: down.x + 36, y: down.y)
     XCTAssertTrue(frames[GlideTyping.letters.firstIndex(of: "h")!].contains(brush))
-    XCTAssertTrue(starts(brush, sinceMove: 0.04, curve: .smoothDecay))
+    XCTAssertTrue(starts(brush, sinceMove: 0.04, curve: .discrete))
+    XCTAssertFalse(starts(brush, sinceMove: 0.04, curve: .smoothDecay))
     XCTAssertFalse(starts(brush, sinceMove: 0.04, curve: .gatedDecay))
 
     // 时间够了、距离不够：自移动起 200ms 只走了 1.5 倍键宽，这时要 1.97 倍。
@@ -1484,14 +1496,14 @@ final class GlideTypingTests: XCTestCase {
     let fastTarget = CGPoint(x: frames[h].minX + 5, y: frames[h].midY)
     let fastDown = CGPoint(x: fastTarget.x - 19, y: frames[g].midY) // 0.633 倍键宽，介于快滑 0.56 与常态 0.72 之间
 
-    // 点按后 280ms（decay ≈ 0.095 < 0.25）：慢速滚滑仍拦截，主动快滑平滑切入起滑。
+    // 点按后 280ms（decay ≈ 0.095 < 0.25）且跨过 41ms 防蹭键底线后：慢速滚滑仍拦截，主动快滑平滑切入起滑。
     XCTAssertFalse(GlideTyping.startsGlide(
       downKey: g, down: fastDown, current: fastTarget, frames: frames,
-      velocity: 140, timeSinceLastTap: 0.28, elapsedSinceDown: 0.03, thresholdCurve: .smoothDecay
+      velocity: 140, timeSinceLastTap: 0.28, elapsedSinceDown: 0.045, thresholdCurve: .smoothDecay
     ))
     XCTAssertTrue(GlideTyping.startsGlide(
       downKey: g, down: fastDown, current: fastTarget, frames: frames,
-      velocity: 460, timeSinceLastTap: 0.28, elapsedSinceDown: 0.03, thresholdCurve: .smoothDecay
+      velocity: 460, timeSinceLastTap: 0.28, elapsedSinceDown: 0.045, thresholdCurve: .smoothDecay
     ))
 
     // 通过真实 FFI 桥接验证 26 键两笔连续滑行与按笔撤回（pop_last_glide_stroke）。
