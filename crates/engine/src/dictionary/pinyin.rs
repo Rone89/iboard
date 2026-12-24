@@ -442,6 +442,9 @@ impl PinyinDatabase {
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row.weight));
         super::colloquial::append_exact_rows(self, segmentations, limit, &mut rows);
+        if self.supplement_enabled {
+            super::supplement::append_exact_segmentations(segmentations, &mut rows);
+        }
         rows
     }
 

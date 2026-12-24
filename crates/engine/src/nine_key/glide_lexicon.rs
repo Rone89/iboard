@@ -3098,9 +3098,9 @@ mod tests {
                 geom_cost: 4.0,
             },
             JointCandidateInput {
-                word: "微信消息",
-                canonical_pinyin: "wei'xin'xiao'xi",
-                digits: "934946942694",
+                word: "星河旅途",
+                canonical_pinyin: "xing'he'lv'tu",
+                digits: "9464435888",
                 weight: 5_000,
                 geom_cost: 3.6,
             },
@@ -3139,7 +3139,7 @@ mod tests {
         };
         // 豁免项应刚好少吃 +0.80 树外罚分，未豁免的树外普通词「自装」必须保持原罚分不变。
         assert!(
-            (score_of(&base, "微信消息") - score_of(&exempted, "微信消息") - 0.80).abs() < 1e-4
+            (score_of(&base, "星河旅途") - score_of(&exempted, "星河旅途") - 0.80).abs() < 1e-4
         );
         assert!(
             (score_of(&base, "自装") - score_of(&exempted, "自装")).abs() < 1e-5

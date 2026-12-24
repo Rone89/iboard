@@ -1202,7 +1202,7 @@ pub fn build_glide_lexicon_bin(
     }
 
     // 与 `PinyinDatabase` 对齐：仅在存在 `metadata` 元信息表的真实主词库中并入内置高频补词表，
-    // 使 `si'qing`（司庆）、`ji'jian`（机建）等 19 词的温和权重原生进入 `word_trie`、`nine_key_index` 与 `qp_dedup`，避免干扰微型单测夹具。
+    // 使内置 2–4 字现代高频词按温和分层权重原生进入 `word_trie`、`nine_key_index` 与 `qp_dedup`，避免干扰微型单测夹具。
     let has_metadata_table = py_conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata' LIMIT 1",
@@ -1211,18 +1211,28 @@ pub fn build_glide_lexicon_bin(
         )
         .is_ok();
     if has_metadata_table {
+        let mut by_len_index: [HashMap<String, usize>; 6] = std::array::from_fn(|_| HashMap::new());
+        for syl_len in 2..=5 {
+            let map = &mut by_len_index[syl_len];
+            map.reserve(per_len_rows[syl_len].len());
+            for (idx, (k, _, _)) in per_len_rows[syl_len].iter().enumerate() {
+                map.entry(k.clone()).or_insert(idx);
+            }
+        }
         for entry in crate::dictionary::supplement::all_entries() {
             let syl_len = entry.key.bytes().filter(|&b| b == b'\'').count() + 1;
-            if !(1..=5).contains(&syl_len) {
+            if !(2..=5).contains(&syl_len) {
                 continue;
             }
             let list = &mut per_len_rows[syl_len];
-            if let Some(existing) = list.iter_mut().find(|(k, _, _)| k == entry.key) {
-                if entry.weight > existing.2 {
-                    existing.2 = entry.weight;
+            if let Some(&idx) = by_len_index[syl_len].get(entry.key) {
+                if entry.weight > list[idx].2 {
+                    list[idx].2 = entry.weight;
                 }
             } else {
+                let idx = list.len();
                 list.push((entry.key.to_owned(), syl_len as u8, entry.weight));
+                by_len_index[syl_len].insert(entry.key.to_owned(), idx);
             }
         }
     }
