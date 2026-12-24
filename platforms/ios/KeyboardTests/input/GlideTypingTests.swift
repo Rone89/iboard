@@ -766,21 +766,43 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertFalse(trail.hasTrail)
   }
 
-  /// 回归（轨迹「偶尔丢失」）：抬手淡出动画 `isRemovedOnCompletion = false` +
-  /// `fillMode = .forwards`，不清掉就会把下一笔的展示层永久压在透明度 0 上。
-  /// 新一笔的 draw 必须先摘动画、恢复不透明度（参照 clearStroke 的次序）。
-  func testNewStrokeRevivesTheTrailAfterAFade() {
+  /// 回归（轨迹「偶尔丢失」+ 120Hz 沿曲线收尾淡出）：
+  /// 抬手淡出在 0.16s 内沿原路径收束并把透明度平滑降至 0；
+  /// 无论淡出途中还是淡出完成后开始新一笔，`draw` 必须立刻打断淡出并恢复满不透明度与非空路径。
+  func testNewStrokeRevivesTheTrailAfterAFade() throws {
     let trail = GlideTrailView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
-    let shape = trail.layer.sublayers?.first
+    let shape = try XCTUnwrap(trail.layer.sublayers?.first as? CAShapeLayer)
     let samples = [GlideTyping.Sample(x: 0, y: 0, milliseconds: 0),
                    GlideTyping.Sample(x: 100, y: 0, milliseconds: 100)]
     trail.draw(samples, color: .red)
-    trail.fadeOut()
-    XCTAssertEqual(shape?.opacity ?? -1, 0, accuracy: 0.001, "淡出把模型透明度压到 0")
-    XCTAssertNotNil(shape?.animation(forKey: "fade"), "淡出动画留在层上")
+    XCTAssertTrue(trail.hasTrail)
+    XCTAssertNotNil(shape.path)
+
+    let fadeStart = CACurrentMediaTime()
+    trail.fadeOut(lowPowerMode: false)
+    XCTAssertTrue(trail.isFading, "抬手后进入沿曲线淡出阶段")
+
+    // 推进到淡出中段：尾端应向右（笔尖）收缩，透明度介于 (0, 1)。
+    let initialMinX = shape.path?.boundingBoxOfPath.minX ?? -1
+    trail.stepDisplayFrame(at: fadeStart + 0.08)
+    XCTAssertTrue(trail.isFading)
+    XCTAssertGreaterThan(shape.path?.boundingBoxOfPath.minX ?? -1, initialMinX + 20, "淡出中段尾端应沿曲线向笔尖收拢")
+    XCTAssertGreaterThan(shape.opacity, 0.1)
+    XCTAssertLessThan(shape.opacity, 0.95)
+
+    // 推进至淡出完成：彻底清空路径、透明度归 0、停止显示链路。
+    trail.stepDisplayFrame(at: fadeStart + 0.25)
+    XCTAssertFalse(trail.isFading)
+    XCTAssertFalse(trail.hasTrail)
+    XCTAssertNil(shape.path)
+    XCTAssertEqual(shape.opacity, 0, accuracy: 0.001)
+
+    // 新一笔必须立即恢复不透明度 1 与可见丝带。
     trail.draw(samples, color: .red)
-    XCTAssertNil(shape?.animation(forKey: "fade"), "新的一笔摘走淡出动画")
-    XCTAssertEqual(shape?.opacity ?? -1, 1, accuracy: 0.001, "新的一笔恢复不透明度")
+    XCTAssertFalse(trail.isFading)
+    XCTAssertTrue(trail.hasTrail)
+    XCTAssertEqual(shape.opacity, 1, accuracy: 0.001, "新的一笔恢复不透明度")
+    XCTAssertNotNil(shape.path)
   }
 
   func testTrailViewAppliesAdaptiveColorClampsPredictionAndCapsLowPowerFadeRate() throws {
@@ -823,16 +845,29 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertEqual(appliedWhite, 0.68, accuracy: 0.01)
     XCTAssertEqual(appliedAlpha, 0.32, accuracy: 0.01)
 
+    // 手指停驻推进 195ms（超过 210ms 寿命减去末点 32ms）：尾端应随时间平滑向笔尖移动，而非原地僵死。
+    let startMinX = shape.path?.boundingBoxOfPath.minX ?? -1
+    trail.stepDisplayFrame(at: CACurrentMediaTime() + 0.195)
+    XCTAssertGreaterThan(shape.path?.boundingBoxOfPath.minX ?? -1, startMinX + 5, "停驻期间尾端应按时间连续前移")
+
+    // 低电量模式限制 15–30Hz；常态锁定 ProMotion 80–120Hz。
+    trail.draw(samples, color: KeyboardTheme.system.glideTrailColor)
     trail.fadeOut(lowPowerMode: true)
-    let lowPowerGroup = try XCTUnwrap(shape.animation(forKey: "fade") as? CAAnimationGroup)
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.minimum, 15)
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.maximum, 30)
-    XCTAssertEqual(lowPowerGroup.preferredFrameRateRange.preferred, 30)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.minimum, 15)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.maximum, 30)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.preferred, 30)
 
     trail.draw(samples, color: KeyboardTheme.system.glideTrailColor)
     trail.fadeOut(lowPowerMode: false)
-    let normalGroup = try XCTUnwrap(shape.animation(forKey: "fade") as? CAAnimationGroup)
-    XCTAssertEqual(normalGroup.preferredFrameRateRange, .default)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.minimum, 80)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.maximum, 120)
+    XCTAssertEqual(trail.activePreferredFrameRateRange.preferred, 120)
+
+    // clear 立即停止淡出并归零。
+    trail.clear()
+    XCTAssertFalse(trail.isFading)
+    XCTAssertFalse(trail.hasTrail)
+    XCTAssertFalse(trail.isDisplayLinkRunning)
   }
 
   // MARK: - 会话

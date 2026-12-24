@@ -231,4 +231,125 @@ final class SwipeTrailGeometryTests: XCTestCase {
     XCTAssertEqual(downward.count, 1)
     assertPoint(downward[0], CGPoint(x: 40, y: 23))
   }
+
+  func testContinuousWindowInterpolatesExactArcAndTimeCutoffs() {
+    // 1. 弧长精确子像素插值：3 段共 200pt，截断到 150pt 时尾端必须精确落在 x = 50（不再整点跳到 x = 100）。
+    let samples = [
+      SwipeTrailGeometry.TimedPoint(point: CGPoint(x: 0, y: 0), milliseconds: 0),
+      SwipeTrailGeometry.TimedPoint(point: CGPoint(x: 100, y: 0), milliseconds: 40),
+      SwipeTrailGeometry.TimedPoint(point: CGPoint(x: 200, y: 0), milliseconds: 80),
+    ]
+    let arcClipped = SwipeTrailGeometry.continuousWindow(
+      from: samples,
+      nowMs: 80,
+      maxArcLength: 150,
+      maxAgeMs: 500
+    )
+    XCTAssertEqual(arcClipped.count, 3)
+    assertPoint(arcClipped[0], CGPoint(x: 50, y: 0), accuracy: 1e-6)
+    assertPoint(arcClipped[1], CGPoint(x: 100, y: 0), accuracy: 1e-6)
+    assertPoint(arcClipped[2], CGPoint(x: 200, y: 0), accuracy: 1e-6)
+
+    // 2. 时间存活精确插值：nowMs = 200，maxAgeMs = 180 -> cutoffMs = 20ms，恰好落在首段中点 x = 50。
+    let timeClipped = SwipeTrailGeometry.continuousWindow(
+      from: samples,
+      nowMs: 200,
+      maxArcLength: 500,
+      maxAgeMs: 180
+    )
+    XCTAssertEqual(timeClipped.count, 3)
+    assertPoint(timeClipped[0], CGPoint(x: 50, y: 0), accuracy: 1e-6)
+    assertPoint(timeClipped[2], CGPoint(x: 200, y: 0), accuracy: 1e-6)
+
+    // 3. 完全超时后返回空数组，驻留停手不残留死轨迹。
+    let expired = SwipeTrailGeometry.continuousWindow(
+      from: samples,
+      nowMs: 300,
+      maxArcLength: 500,
+      maxAgeMs: 180
+    )
+    XCTAssertTrue(expired.isEmpty)
+  }
+
+  func testSliceFromTipRetractsAlongCurveWithoutSidewaysSquish() {
+    // L 型曲线总长 100 + 100 = 200pt：保留 0.25（50pt）时必须严格停留在竖直末段 (100, 50) -> (100, 100)。
+    let lCurve = [
+      CGPoint(x: 0, y: 0),
+      CGPoint(x: 100, y: 0),
+      CGPoint(x: 100, y: 100),
+    ]
+    let quarter = SwipeTrailGeometry.sliceFromTip(lCurve, retainedFraction: 0.25)
+    XCTAssertEqual(quarter.count, 2)
+    assertPoint(quarter[0], CGPoint(x: 100, y: 50), accuracy: 1e-6)
+    assertPoint(quarter[1], CGPoint(x: 100, y: 100), accuracy: 1e-6)
+
+    XCTAssertTrue(SwipeTrailGeometry.sliceFromTip(lCurve, retainedFraction: 0).isEmpty)
+  }
+
+  func testSmoothPredictedPointsRampsContinuouslyAndFiltersCornerOvershoot() {
+    // 1. 高速直线：满权重输出到 maxPredictedLead。
+    let fast = [CGPoint(x: 0, y: 0), CGPoint(x: 40, y: 0), CGPoint(x: 80, y: 0)]
+    let fastPred = SwipeTrailGeometry.smoothPredictedPoints([CGPoint(x: 150, y: 0)], after: fast)
+    XCTAssertEqual(fastPred.count, 1)
+    assertPoint(fastPred[0], CGPoint(x: 80 + SwipeTrailGeometry.maxPredictedLead, y: 0), accuracy: 1e-6)
+
+    // 2. 低速滑行（末步 2pt）相比高速（40pt）平滑衰减，既非全量也非直接归零，消除硬阈值回跳。
+    let slowing = [CGPoint(x: 0, y: 0), CGPoint(x: 38, y: 0), CGPoint(x: 40, y: 0)]
+    let slowPred = SwipeTrailGeometry.smoothPredictedPoints([CGPoint(x: 80, y: 0)], after: slowing)
+    XCTAssertEqual(slowPred.count, 1)
+    let slowLead = slowPred[0].x - 40
+    XCTAssertGreaterThan(slowLead, 1.0)
+    XCTAssertLessThan(slowLead, SwipeTrailGeometry.maxPredictedLead * 0.65)
+
+    // 3. 90° 急弯惯性过冲仍被完全过滤。
+    let turned = [CGPoint(x: 0, y: 0), CGPoint(x: 40, y: 0), CGPoint(x: 40, y: 8)]
+    XCTAssertTrue(
+      SwipeTrailGeometry.smoothPredictedPoints([CGPoint(x: 60, y: 8)], after: turned).isEmpty
+    )
+  }
+
+  func testSmoothRibbonPathUsesRoundedCapsuleEnvelopeAndStaysFiniteOnHairpinTurn() {
+    // 1. 少于两点返回空路径。
+    XCTAssertTrue(SwipeTrailGeometry.smoothRibbonPath(points: []).isEmpty)
+    XCTAssertTrue(SwipeTrailGeometry.smoothRibbonPath(points: [CGPoint(x: 10, y: 10)]).isEmpty)
+
+    // 2. 直线满宽检验：默认 22pt 饱满笔尖，高度精确覆盖 22pt 且包含平滑圆弧段。
+    let straight = [CGPoint(x: 10, y: 50), CGPoint(x: 90, y: 50), CGPoint(x: 150, y: 50)]
+    let straightPath = SwipeTrailGeometry.smoothRibbonPath(points: straight)
+    XCTAssertFalse(straightPath.isEmpty)
+    XCTAssertEqual(straightPath.boundingBoxOfPath.height, 22, accuracy: 0.5, "笔尖应达到 22pt 饱满宽度")
+
+    // 3. 弯道轨迹包含连续圆弧包络，且包围盒有限合理。
+    let curve = [
+      CGPoint(x: 10, y: 40),
+      CGPoint(x: 60, y: 40),
+      CGPoint(x: 90, y: 70),
+      CGPoint(x: 90, y: 120),
+    ]
+    let path = SwipeTrailGeometry.smoothRibbonPath(points: curve)
+    XCTAssertFalse(path.isEmpty)
+    var arcCurveCount = 0
+    path.applyWithBlock { element in
+      if element.pointee.type == .addCurveToPoint {
+        arcCurveCount += 1
+      }
+    }
+    XCTAssertGreaterThan(arcCurveCount, 10, "圆盘包络胶囊链应由大量圆弧段平滑衔接")
+    let box = path.boundingBoxOfPath
+    XCTAssertTrue(box.minX.isFinite && box.maxX.isFinite && box.minY.isFinite && box.maxY.isFinite)
+    XCTAssertLessThanOrEqual(box.width, 115)
+
+    // 4. 180° 折返（模拟九键重键回环）：胶囊包络无蝴蝶结自交，包围盒紧凑圆润。
+    let hairpin = [
+      CGPoint(x: 20, y: 50),
+      CGPoint(x: 80, y: 50),
+      CGPoint(x: 81, y: 51),
+      CGPoint(x: 20, y: 52),
+    ]
+    let hairpinPath = SwipeTrailGeometry.smoothRibbonPath(points: hairpin)
+    XCTAssertFalse(hairpinPath.isEmpty)
+    let hairpinBox = hairpinPath.boundingBoxOfPath
+    XCTAssertTrue(hairpinBox.minX.isFinite && hairpinBox.maxX.isFinite)
+    XCTAssertLessThan(hairpinBox.height, 36, "180° 折返不应出现内缘折弯尖刺")
+  }
 }

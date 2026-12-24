@@ -310,4 +310,464 @@ struct SwipeTrailGeometry {
     result.closeSubpath()
     return result
   }
+
+  // MARK: - 120Hz ProMotion 液态丝带渲染管线（纯显示用途，绝不修改解码采样）
+
+  /// 带硬件时间戳的显示采样点。
+  struct TimedPoint: Equatable {
+    let point: CGPoint
+    let milliseconds: Double
+  }
+
+  /// 顺滑丝带的视觉与物理参数（对标 iOS 原生 QuickPath 120Hz 圆润饱满质感）。
+  struct SmoothRibbonStyle: Equatable {
+    /// 笔尖满宽（pt）：22pt 饱满圆润，贴合指腹视觉比例。
+    var maxWidth: CGFloat = 22
+    /// 尾端最小圆角半径（pt）：保持柔和圆润收尾，避免尖刺感。
+    var tailMinRadius: CGFloat = 1.6
+    /// 丝带从 0 长到满宽所需的路径弧长（pt）：更早达到饱满宽度。
+    var growthLength: CGFloat = 34
+    /// 丝带保留的最大弧长窗口（pt）。
+    var maxArcLength: CGFloat = 175
+    /// 轨迹点最大存活时长（ms）：降速或拐角驻留时，尾端沿原曲线顺滑追向笔尖。
+    var lifetimeMs: Double = 210
+    /// 中心线均匀弧长重采样步长（pt）。
+    var resampleSpacing: CGFloat = 3.5
+    /// 宽度收窄指数（<1 呈饱满圆润水滴状，中段更厚实顺滑）。
+    var taperExponent: CGFloat = 0.85
+    /// 抬手沿曲线收尾淡出总时长（秒）。
+    var fadeDuration: CFTimeInterval = 0.18
+
+    static let `default` = SmoothRibbonStyle()
+  }
+
+  /// 平滑 Hermite 插值 `smoothstep(edge0, edge1, x)`，避免硬阈值跳变。
+  private static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+    guard edge1 > edge0 else { return x >= edge1 ? 1 : 0 }
+    let t = min(max((x - edge0) / (edge1 - edge0), 0), 1)
+    return t * t * (3 - 2 * t)
+  }
+
+  /// 从带时间戳的采样中按「弧长上限 + 存活时长」双重窗口截取连续尾迹，
+  /// 并在截断处做精确子像素线性插值，彻底消除高速滑行时的尾部整点跳变。
+  static func continuousWindow(
+    from samples: [TimedPoint],
+    nowMs: Double,
+    maxArcLength: CGFloat = SmoothRibbonStyle.default.maxArcLength,
+    maxAgeMs: Double = SmoothRibbonStyle.default.lifetimeMs
+  ) -> [CGPoint] {
+    guard samples.count >= 2, maxArcLength > 0, maxAgeMs > 0 else { return [] }
+    guard let last = samples.last, last.point.x.isFinite, last.point.y.isFinite else { return [] }
+    let cutoffMs = nowMs - maxAgeMs
+    // 整条轨迹已超过存活时间：直接收净，避免驻留停手后残留死轨迹。
+    if last.milliseconds <= cutoffMs { return [] }
+
+    var reversed: [CGPoint] = [last.point]
+    reversed.reserveCapacity(min(samples.count, 48))
+    var accumulatedArc: CGFloat = 0
+    var nextSample = last
+
+    var index = samples.count - 2
+    while index >= 0 {
+      let prevSample = samples[index]
+      guard prevSample.point.x.isFinite, prevSample.point.y.isFinite else {
+        index -= 1
+        continue
+      }
+      let dx = nextSample.point.x - prevSample.point.x
+      let dy = nextSample.point.y - prevSample.point.y
+      let segLen = hypot(dx, dy)
+
+      let exceedsArc = accumulatedArc + segLen > maxArcLength
+      let exceedsAge = prevSample.milliseconds < cutoffMs
+
+      if exceedsArc || exceedsAge {
+        // 在 prev -> next 线段上计算两个截断比例 t ∈ [0, 1]（越大越靠近 next），取更靠笔尖的一侧。
+        var t: CGFloat = 0
+        if exceedsArc, segLen > normalEpsilon {
+          let arcT = (accumulatedArc + segLen - maxArcLength) / segLen
+          t = max(t, min(max(arcT, 0), 1))
+        }
+        if exceedsAge {
+          let dt = nextSample.milliseconds - prevSample.milliseconds
+          if dt > 1e-6 {
+            let ageT = CGFloat((cutoffMs - prevSample.milliseconds) / dt)
+            t = max(t, min(max(ageT, 0), 1))
+          } else {
+            t = 1
+          }
+        }
+        let clipped = CGPoint(
+          x: prevSample.point.x + dx * t,
+          y: prevSample.point.y + dy * t
+        )
+        if hypot(clipped.x - nextSample.point.x, clipped.y - nextSample.point.y) > 0.05 {
+          reversed.append(clipped)
+        }
+        break
+      }
+
+      if segLen > 0.05 {
+        reversed.append(prevSample.point)
+        accumulatedArc += segLen
+      }
+      nextSample = prevSample
+      index -= 1
+    }
+
+    guard reversed.count >= 2 else { return [] }
+    reversed.reverse()
+    return reversed
+  }
+
+  /// 沿既有曲线从笔尖向回按比例保留尾迹（`retainedFraction ∈ [0, 1]`），并在新尾端做子像素插值。
+  /// 供抬手淡出时让尾端沿原路径顺滑追入落点，避免横向压缩变形。
+  static func sliceFromTip(_ points: [CGPoint], retainedFraction: CGFloat) -> [CGPoint] {
+    guard points.count >= 2 else { return [] }
+    let clamped = min(max(retainedFraction, 0), 1)
+    if clamped <= 0.001 { return [] }
+    if clamped >= 0.999 { return points }
+
+    var total: CGFloat = 0
+    for index in 1..<points.count {
+      total += hypot(points[index].x - points[index - 1].x, points[index].y - points[index - 1].y)
+    }
+    let targetArc = total * clamped
+    guard targetArc >= 0.5 else { return [] }
+
+    var reversed: [CGPoint] = [points[points.count - 1]]
+    reversed.reserveCapacity(points.count)
+    var accumulated: CGFloat = 0
+    var index = points.count - 2
+    while index >= 0 {
+      let prev = points[index]
+      let next = points[index + 1]
+      let dx = next.x - prev.x
+      let dy = next.y - prev.y
+      let segLen = hypot(dx, dy)
+      if accumulated + segLen >= targetArc {
+        if segLen > normalEpsilon {
+          let t = min(max((accumulated + segLen - targetArc) / segLen, 0), 1)
+          let tail = CGPoint(x: prev.x + dx * t, y: prev.y + dy * t)
+          if hypot(tail.x - next.x, tail.y - next.y) > 0.05 {
+            reversed.append(tail)
+          }
+        }
+        break
+      }
+      if segLen > 0.05 {
+        reversed.append(prev)
+        accumulated += segLen
+      }
+      index -= 1
+    }
+    guard reversed.count >= 2 else { return [] }
+    reversed.reverse()
+    return reversed
+  }
+
+  /// 连续平滑加权的系统预测触点过滤：
+  /// 相比硬阈值开关，按末步速度与方向余弦连续渐变缩放最大超前距离，
+  /// 既保持高速滑行 0 延迟跟手，又彻底消除减速/拐角瞬间预测点突然撤回造成的笔尖回跳。
+  static func smoothPredictedPoints(
+    _ predicted: [CGPoint],
+    after realPoints: [CGPoint],
+    maxDistance: CGFloat = maxPredictedLead
+  ) -> [CGPoint] {
+    guard !predicted.isEmpty, realPoints.count >= 2, maxDistance > 0 else { return [] }
+    let anchor = realPoints[realPoints.count - 1]
+    guard anchor.x.isFinite, anchor.y.isFinite else { return [] }
+
+    let immediatePrev = realPoints[realPoints.count - 2]
+    let immediateStep = hypot(anchor.x - immediatePrev.x, anchor.y - immediatePrev.y)
+    let speedWeight = smoothstep(0.6, 4.0, immediateStep)
+    guard speedWeight > 0.02 else { return [] }
+
+    var refIndex = realPoints.count - 2
+    var vx = anchor.x - realPoints[refIndex].x
+    var vy = anchor.y - realPoints[refIndex].y
+    var vLen = hypot(vx, vy)
+    while refIndex > 0, vLen < 6.0 {
+      refIndex -= 1
+      vx = anchor.x - realPoints[refIndex].x
+      vy = anchor.y - realPoints[refIndex].y
+      vLen = hypot(vx, vy)
+    }
+    guard vLen.isFinite, vLen >= predictedMinimumMotionLength else { return [] }
+    let headingX = vx / vLen
+    let headingY = vy / vLen
+
+    var result: [CGPoint] = []
+    result.reserveCapacity(predicted.count)
+    var cursor = anchor
+    var remaining = maxDistance * speedWeight
+
+    for candidate in predicted {
+      guard candidate.x.isFinite, candidate.y.isFinite else { continue }
+      let dx = candidate.x - cursor.x
+      let dy = candidate.y - cursor.y
+      let stepLen = hypot(dx, dy)
+      guard stepLen >= 0.75 else { continue }
+      let alignment = (dx * headingX + dy * headingY) / stepLen
+      let alignWeight = smoothstep(0.42, 0.88, alignment)
+      guard alignWeight > 0.02 else { break }
+
+      let allowed = min(remaining, maxDistance * speedWeight * alignWeight)
+      guard allowed >= 0.75 else { break }
+
+      if stepLen <= allowed {
+        result.append(candidate)
+        cursor = candidate
+        remaining -= stepLen
+        if remaining < 0.75 { break }
+      } else {
+        let ratio = allowed / stepLen
+        result.append(CGPoint(x: cursor.x + dx * ratio, y: cursor.y + dy * ratio))
+        break
+      }
+    }
+    return result
+  }
+
+  /// Centripetal Catmull-Rom 样条单点求值（α = 0.5，数学保证无尖点、无过冲自环）。
+  private static func centripetalCatmullRom(
+    _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint, u: CGFloat
+  ) -> CGPoint {
+    let d01 = max(pow(Double(hypot(p1.x - p0.x, p1.y - p0.y)), 0.5), 1e-4)
+    let d12 = max(pow(Double(hypot(p2.x - p1.x, p2.y - p1.y)), 0.5), 1e-4)
+    let d23 = max(pow(Double(hypot(p3.x - p2.x, p3.y - p2.y)), 0.5), 1e-4)
+
+    let t0 = 0.0
+    let t1 = t0 + d01
+    let t2 = t1 + d12
+    let t3 = t2 + d23
+    let t = t1 + Double(min(max(u, 0), 1)) * (t2 - t1)
+
+    func lerpPoint(_ a: CGPoint, _ b: CGPoint, _ ta: Double, _ tb: Double) -> CGPoint {
+      let denom = max(tb - ta, 1e-6)
+      let wa = CGFloat((tb - t) / denom)
+      let wb = CGFloat((t - ta) / denom)
+      return CGPoint(x: a.x * wa + b.x * wb, y: a.y * wa + b.y * wb)
+    }
+
+    let a1 = lerpPoint(p0, p1, t0, t1)
+    let a2 = lerpPoint(p1, p2, t1, t2)
+    let a3 = lerpPoint(p2, p3, t2, t3)
+    let b1 = lerpPoint(a1, a2, t0, t2)
+    let b2 = lerpPoint(a2, a3, t1, t3)
+    return lerpPoint(b1, b2, t1, t2)
+  }
+
+  /// 对中心线执行「微抖聚簇抽稀 + Centripetal Catmull-Rom 圆润样条 + 均匀重采样 + 4 轮高斯光顺」，
+  /// 彻底抹除 120Hz/240Hz 手指微颤与键间折角，同时精确锁住首尾端点实现零延迟跟手。
+  static func smoothCenterline(
+    _ rawPoints: [CGPoint],
+    resampleSpacing: CGFloat = SmoothRibbonStyle.default.resampleSpacing
+  ) -> [CGPoint] {
+    guard rawPoints.count >= 2 else { return rawPoints }
+
+    // 1. 过滤非有限点并对内部微抖聚簇做 5pt 抽稀（精确保留首尾端点）。
+    var simplified: [CGPoint] = []
+    simplified.reserveCapacity(rawPoints.count)
+    for point in rawPoints {
+      guard point.x.isFinite, point.y.isFinite else { continue }
+      if simplified.isEmpty {
+        simplified.append(point)
+      } else if hypot(point.x - simplified[simplified.count - 1].x, point.y - simplified[simplified.count - 1].y) >= 5.0 {
+        simplified.append(point)
+      }
+    }
+    if let lastRaw = rawPoints.last, lastRaw.x.isFinite, lastRaw.y.isFinite {
+      if simplified.isEmpty {
+        simplified.append(lastRaw)
+      } else if simplified.count == 1 {
+        if hypot(lastRaw.x - simplified[0].x, lastRaw.y - simplified[0].y) >= 0.5 {
+          simplified.append(lastRaw)
+        }
+      } else {
+        // 若倒数第二点距精确笔尖过近（<2.5pt），直接替换避免末端残存短抖动段。
+        let distToLast = hypot(lastRaw.x - simplified[simplified.count - 1].x, lastRaw.y - simplified[simplified.count - 1].y)
+        if distToLast < 2.5 {
+          simplified[simplified.count - 1] = lastRaw
+        } else {
+          simplified.append(lastRaw)
+        }
+      }
+    }
+    guard simplified.count >= 2 else { return [] }
+
+    // 2. Centripetal Catmull-Rom 样条插值，把键间折点自然融成大弧度圆润曲线。
+    let splined: [CGPoint]
+    if simplified.count >= 3 {
+      var curve: [CGPoint] = [simplified[0]]
+      curve.reserveCapacity(simplified.count * 4)
+      let count = simplified.count
+      for i in 0..<(count - 1) {
+        let p1 = simplified[i]
+        let p2 = simplified[i + 1]
+        let p0 = i > 0 ? simplified[i - 1] : CGPoint(x: 2 * p1.x - p2.x, y: 2 * p1.y - p2.y)
+        let p3 = i + 2 < count ? simplified[i + 2] : CGPoint(x: 2 * p2.x - p1.x, y: 2 * p2.y - p1.y)
+        let chord = hypot(p2.x - p1.x, p2.y - p1.y)
+        let subdivisions = max(2, min(10, Int(ceil(chord / max(resampleSpacing, 2.0)))))
+        for step in 1...subdivisions {
+          let u = CGFloat(step) / CGFloat(subdivisions)
+          curve.append(centripetalCatmullRom(p0, p1, p2, p3, u: u))
+        }
+      }
+      splined = curve
+    } else {
+      splined = simplified
+    }
+
+    // 3. 均匀弧长重采样（控制顶点数在 3..52 之间，兼顾极致圆润与每帧低耗时）。
+    var cumulative: [CGFloat] = [0]
+    cumulative.reserveCapacity(splined.count)
+    var total: CGFloat = 0
+    for index in 1..<splined.count {
+      total += hypot(splined[index].x - splined[index - 1].x, splined[index].y - splined[index - 1].y)
+      cumulative.append(total)
+    }
+    guard total >= 0.5 else { return [] }
+
+    let step = max(resampleSpacing, total / 50.0)
+    let segmentCount = max(2, min(50, Int(ceil(total / step))))
+    let actualStep = total / CGFloat(segmentCount)
+
+    var resampled: [CGPoint] = [splined[0]]
+    resampled.reserveCapacity(segmentCount + 1)
+    var srcIndex = 1
+    for stepIdx in 1..<segmentCount {
+      let target = actualStep * CGFloat(stepIdx)
+      while srcIndex < cumulative.count - 1 && cumulative[srcIndex] < target {
+        srcIndex += 1
+      }
+      let prevArc = cumulative[srcIndex - 1]
+      let nextArc = cumulative[srcIndex]
+      let span = max(nextArc - prevArc, normalEpsilon)
+      let frac = min(max((target - prevArc) / span, 0), 1)
+      let a = splined[srcIndex - 1]
+      let b = splined[srcIndex]
+      resampled.append(CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac))
+    }
+    resampled.append(splined[splined.count - 1])
+
+    // 4. 在均匀弧长点上执行 4 轮端点固定高斯光顺 [0.25, 0.5, 0.25]，获得苹果原生级圆润弯道。
+    guard resampled.count >= 4 else { return resampled }
+    var current = resampled
+    var buffer = resampled
+    for _ in 0..<4 {
+      buffer[0] = current[0]
+      buffer[current.count - 1] = current[current.count - 1]
+      for i in 1..<(current.count - 1) {
+        let p0 = current[i - 1]
+        let p1 = current[i]
+        let p2 = current[i + 1]
+        buffer[i] = CGPoint(
+          x: p0.x * 0.25 + p1.x * 0.50 + p2.x * 0.25,
+          y: p0.y * 0.25 + p1.y * 0.50 + p2.y * 0.25
+        )
+      }
+      swap(&current, &buffer)
+    }
+    return current
+  }
+
+  /// 向单一路径追加一个严格同绕向（CG 顺时针）的双圆外公切胶囊子路径：
+  /// 在 `CAShapeLayer.fillRule = .nonZero` 下，所有相邻胶囊自动求数学精确并集，
+  /// 零叠色接缝、零弯道折痕、零蝴蝶结自交，任何急弯与 180° 回环皆保持饱满圆润。
+  private static func appendTaperedCapsule(
+    to path: CGMutablePath,
+    from p0: CGPoint,
+    r0: CGFloat,
+    to p1: CGPoint,
+    r1: CGFloat
+  ) {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let d = hypot(dx, dy)
+    let dr = r1 - r0
+
+    if d <= abs(dr) + 1e-3 {
+      let center = r1 >= r0 ? p1 : p0
+      let radius = max(r0, r1)
+      guard radius > normalEpsilon else { return }
+      path.move(to: CGPoint(x: center.x + radius, y: center.y))
+      path.addArc(center: center, radius: radius, startAngle: 0, endAngle: -2 * .pi, clockwise: true)
+      path.closeSubpath()
+      return
+    }
+
+    let theta = atan2(dy, dx)
+    let sinAlpha = min(max(dr / d, -0.9999), 0.9999)
+    let alpha = asin(sinAlpha)
+    let phiL = theta + .pi * 0.5 + alpha
+    let phiR = theta - .pi * 0.5 - alpha
+
+    let cosL = cos(phiL)
+    let sinL = sin(phiL)
+    let cosR = cos(phiR)
+    let sinR = sin(phiR)
+
+    let q0L = CGPoint(x: p0.x + r0 * cosL, y: p0.y + r0 * sinL)
+    let q1L = CGPoint(x: p1.x + r1 * cosL, y: p1.y + r1 * sinL)
+    let q0R = CGPoint(x: p0.x + r0 * cosR, y: p0.y + r0 * sinR)
+
+    path.move(to: q0L)
+    path.addLine(to: q1L)
+    path.addArc(center: p1, radius: r1, startAngle: phiL, endAngle: phiR, clockwise: true)
+    path.addLine(to: q0R)
+    path.addArc(center: p0, radius: r0, startAngle: phiR, endAngle: phiL, clockwise: true)
+    path.closeSubpath()
+  }
+
+  /// 构建圆润饱满的圆盘包络丝带路径：
+  /// - Centripetal Catmull-Rom + 4 轮高斯光顺消除微颤与尖角；
+  /// - 饱满水滴渐宽（`u^0.85`）+ 柔和圆尾帽 + 22pt 饱满笔尖；
+  /// - 严格同绕向双圆外公切胶囊并集（配合 `fillRule = .nonZero` 一次光栅化，无叠色、无内缘凹陷、无折弯尖刺）。
+  static func smoothRibbonPath(
+    points rawPoints: [CGPoint],
+    style: SmoothRibbonStyle = .default,
+    widthScale: CGFloat = 1.0
+  ) -> CGPath {
+    let centerline = smoothCenterline(rawPoints, resampleSpacing: style.resampleSpacing)
+    let n = centerline.count
+    guard n >= 2 else { return CGMutablePath() }
+
+    var arcs: [CGFloat] = [0]
+    arcs.reserveCapacity(n)
+    var total: CGFloat = 0
+    for i in 1..<n {
+      total += hypot(centerline[i].x - centerline[i - 1].x, centerline[i].y - centerline[i - 1].y)
+      arcs.append(total)
+    }
+    guard total >= 0.5 else { return CGMutablePath() }
+
+    let growth = min(total / max(style.growthLength, normalEpsilon), 1)
+    let smoothGrowth = growth * (2 - growth)
+    let clampedScale = min(max(widthScale, 0.15), 1.0)
+    let tipRadius = style.maxWidth * 0.5 * clampedScale * min(smoothGrowth, 1)
+    guard tipRadius >= 0.4 else { return CGMutablePath() }
+
+    let tailRadius = min(style.tailMinRadius * clampedScale * min(smoothGrowth, 1), tipRadius * 0.45)
+
+    var radii: [CGFloat] = []
+    radii.reserveCapacity(n)
+    for i in 0..<n {
+      let u = min(max(arcs[i] / total, 0), 1)
+      let taper = CGFloat(pow(Double(u), Double(style.taperExponent)))
+      radii.append(tailRadius + (tipRadius - tailRadius) * taper)
+    }
+
+    let path = CGMutablePath()
+    for i in 0..<(n - 1) {
+      appendTaperedCapsule(
+        to: path,
+        from: centerline[i],
+        r0: radii[i],
+        to: centerline[i + 1],
+        r1: radii[i + 1]
+      )
+    }
+    return path
+  }
 }

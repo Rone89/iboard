@@ -410,10 +410,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
   }
 }
 
-/// 滑行时跟着手指画在键盘上的轨迹（几何见 `SwipeTrailGeometry`）：
-/// 单一 `CAShapeLayer`、无描边、按明暗外观自适应的轻透雾银灰填充；
-/// 融合受控预测超前补偿与 Chaikin 拐角平滑，抬手时以「向笔尖收束 + 透明度渐隐」消散，
-/// 低电量模式下自动限制淡出帧率以省电。不接触摸，也不进无障碍树。
+/// 滑行时跟着手指画在键盘上的 120Hz 液态丝带轨迹（几何见 `SwipeTrailGeometry`）：
+/// - 单一 `CAShapeLayer`、无描边、按明暗外观自适应的半透明光学填充；
+/// - 触摸移动瞬间零延迟直出当前帧，同时由弱引用 `CADisplayLink`（ProMotion 锁定 80–120Hz，低电量 15–30Hz）
+///   在降速/拐角驻留/抬手时驱动连续子像素时间尾迹流动与沿曲线收尾淡出，彻底消除尾部跳变与停顿僵直；
+/// - 纯显示用途，绝不改动交给解码器的原始采样；不接触摸，也不进无障碍树。
 final class GlideTrailView: UIView {
   /// 未显式传色时的兜底轨迹色，与 `KeyboardTheme.glideTrailColor` 的明暗自适应色保持一致。
   static let defaultFillColor = UIColor { traits in
@@ -422,10 +423,46 @@ final class GlideTrailView: UIView {
       : UIColor(white: 0.68, alpha: 0.32)
   }
 
+  /// ProMotion 120Hz 推荐帧率区间。
+  static let highRefreshFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+  /// 低电量模式省电帧率区间。
+  static let lowPowerFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+
+  private final class DisplayLinkProxy: NSObject {
+    weak var owner: GlideTrailView?
+    init(owner: GlideTrailView) { self.owner = owner }
+    @objc func tick(_ link: CADisplayLink) {
+      owner?.handleDisplayLinkTick(link)
+    }
+  }
+
+  private struct FadeState {
+    let frozenCenterline: [CGPoint]
+    let startWallTime: CFTimeInterval
+    let duration: CFTimeInterval
+  }
+
   private let shape = CAShapeLayer()
   private var currentFillColor: UIColor = GlideTrailView.defaultFillColor
+  private let style = SwipeTrailGeometry.SmoothRibbonStyle.default
 
   private(set) var geometry = SwipeTrailGeometry()
+
+  // 当前活跃笔画的近期带时间戳窗口与时钟锚点（供 120Hz CADisplayLink 连续推进尾部流逝）。
+  private var recentSamples: [SwipeTrailGeometry.TimedPoint] = []
+  private var anchorSampleMs: Double = 0
+  private var anchorWallTime: CFTimeInterval = 0
+  private var lastRenderWallTime: CFTimeInterval = 0
+  private var lastStrokeSampleCount = 0
+
+  // 预测向量指数平滑状态：避免 120Hz 触控预测帧间抖动造成笔尖微颤。
+  private var smoothedPredictedOffsets: [CGPoint] = []
+
+  // 抬手沿曲线收尾淡出状态与 120Hz 显示链路。
+  private var fadeState: FadeState?
+  private var displayLink: CADisplayLink?
+  private(set) var activePreferredFrameRateRange: CAFrameRateRange = GlideTrailView.highRefreshFrameRateRange
+  private var lastLowPowerMode = false
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -436,6 +473,11 @@ final class GlideTrailView: UIView {
     shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
     shape.strokeColor = nil
     shape.fillRule = .nonZero
+    shape.actions = [
+      "path": NSNull(),
+      "opacity": NSNull(),
+      "fillColor": NSNull(),
+    ]
     layer.addSublayer(shape)
     registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (trail: GlideTrailView, _: UITraitCollection) in
       trail.applyFillColor()
@@ -443,97 +485,338 @@ final class GlideTrailView: UIView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+  deinit {
+    stopDisplayLink()
+  }
+
   override func layoutSubviews() {
     super.layoutSubviews()
     shape.frame = bounds
   }
 
-  /// 是否正画着一条轨迹（淡出中的也算）。
-  var hasTrail: Bool { !geometry.isEmpty }
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window == nil {
+      stopDisplayLink()
+      if fadeState != nil {
+        finishFade()
+      }
+    } else if !recentSamples.isEmpty || fadeState != nil {
+      ensureDisplayLink(lowPowerMode: lastLowPowerMode)
+    }
+  }
 
-  /// 更新当前帧轨迹：`samples` 截取末尾窗口并叠加经方向与步长裁剪的 `predicted` 预测点，
-  /// 经 1 轮 Chaikin 切角平滑后重建丝带路径；`color` 按当前 `traitCollection` 解析后直接更新填充色。
-  ///
-  /// 每一笔都会先摘走上一笔残留的淡出动画并恢复不透明度，避免 `fillMode = .forwards`
-  /// 把新一笔的展示层压在透明度 0 上导致轨迹丢失。
-  func draw(_ samples: [GlideTyping.Sample], predicted: [CGPoint] = [], color: UIColor = GlideTrailView.defaultFillColor) {
+  /// 是否正画着一条轨迹（淡出中的也算）。
+  var hasTrail: Bool { !geometry.isEmpty || fadeState != nil }
+  /// 当前是否正处于抬手沿曲线淡出阶段。
+  var isFading: Bool { fadeState != nil }
+  /// 当前是否挂载了活跃的 `CADisplayLink`（仅滑行与 0.16s 淡出期间运行，静止零耗电）。
+  var isDisplayLinkRunning: Bool { displayLink != nil }
+
+  /// 更新当前帧轨迹：
+  /// 1. 立即摘除残留淡出态并恢复满不透明度，保证新一笔零丢失；
+  /// 2. 逆向截取足够覆盖 `maxArcLength` 与 `lifetimeMs` 的近期带时间戳采样；
+  /// 3. 对系统预测触点做连续速度/方向渐变过滤与轻柔帧间阻尼；
+  /// 4. 同帧直出 C¹ 二次贝塞尔丝带路径（0 额外延迟），并唤醒 120Hz `CADisplayLink` 接管后续平滑流逝。
+  func draw(
+    _ samples: [GlideTyping.Sample],
+    predicted: [CGPoint] = [],
+    color: UIColor = GlideTrailView.defaultFillColor
+  ) {
+    let now = CACurrentMediaTime()
     shape.removeAnimation(forKey: "fade")
-    geometry.reset()
+    let wasNewStroke = fadeState != nil
+      || recentSamples.isEmpty
+      || samples.count < lastStrokeSampleCount
+      || (samples.last?.milliseconds ?? 0) < anchorSampleMs
+    fadeState = nil
     currentFillColor = color
-    // 轨迹只展示最近 `windowLength`（150pt）的弧长：逆向截取末尾窗口再做平滑，避免长词滑行时每帧 O(N²) 重建整段历史。
-    let tailBudget = SwipeTrailGeometry.windowLength + 24
+    lastLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    // 逆向截取尾迹缓存窗口（多留 48pt 裕量供平滑滤波），避免长词滑行每帧全量拷贝。
+    let tailBudget = style.maxArcLength + 48
+    let latestMs = samples.last?.milliseconds ?? 0
+    let ageCutoff = latestMs - style.lifetimeMs - 40
     var startIndex = samples.count
     var accumulated: CGFloat = 0
     if !samples.isEmpty {
       startIndex = samples.count - 1
       var prev = samples[startIndex]
       while startIndex > 0, accumulated < tailBudget {
+        let candidate = samples[startIndex - 1]
         startIndex -= 1
-        let cur = samples[startIndex]
-        accumulated += hypot(prev.x - cur.x, prev.y - cur.y)
-        prev = cur
+        accumulated += hypot(prev.x - candidate.x, prev.y - candidate.y)
+        prev = candidate
+        if candidate.milliseconds < ageCutoff && accumulated >= style.maxArcLength * 0.5 {
+          break
+        }
       }
     }
-    var realPoints: [CGPoint] = []
-    realPoints.reserveCapacity(samples.count - startIndex)
+
+    recentSamples.removeAll(keepingCapacity: true)
+    recentSamples.reserveCapacity(samples.count - startIndex)
     for index in startIndex..<samples.count {
-      realPoints.append(CGPoint(x: samples[index].x, y: samples[index].y))
+      let s = samples[index]
+      recentSamples.append(SwipeTrailGeometry.TimedPoint(
+        point: CGPoint(x: s.x, y: s.y),
+        milliseconds: s.milliseconds
+      ))
     }
-    let clampedPredicted = SwipeTrailGeometry.clampedPredictedPoints(predicted, after: realPoints)
-    var windowPoints = realPoints
-    windowPoints.reserveCapacity(realPoints.count + clampedPredicted.count)
-    windowPoints.append(contentsOf: clampedPredicted)
-    geometry.replace(with: SwipeTrailGeometry.smoothed(windowPoints))
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
-    shape.opacity = 1
-    shape.path = geometry.path()
-    CATransaction.commit()
+
+    anchorSampleMs = latestMs
+    anchorWallTime = now
+    lastStrokeSampleCount = samples.count
+
+    let realPoints = SwipeTrailGeometry.continuousWindow(
+      from: recentSamples,
+      nowMs: latestMs,
+      maxArcLength: style.maxArcLength,
+      maxAgeMs: style.lifetimeMs
+    )
+    let rawPredicted = SwipeTrailGeometry.smoothPredictedPoints(predicted, after: realPoints)
+    updateSmoothedPredictedOffsets(
+      rawPredicted: rawPredicted,
+      anchor: realPoints.last,
+      resetEMA: wasNewStroke
+    )
+
+    let displayPoints = combinedDisplayPoints(realPoints: realPoints, idleMs: 0)
+    renderRibbon(displayPoints: displayPoints, opacity: 1, widthScale: 1, now: now)
+
+    if !displayPoints.isEmpty {
+      ensureDisplayLink(lowPowerMode: lastLowPowerMode)
+    } else {
+      stopDisplayLink()
+    }
   }
 
-  /// 抬手后重画一次冻结帧，并以「向笔尖收束 + 透明度渐隐」组合动画消散（0.18s 舒缓出曲线、动画键 "fade"），
-  /// 模型透明度立即置 0。低电量模式下将动画帧率限制在 15–30fps。淡出途中开始新的一笔时 `draw` 会把动画移走。
+  /// 抬手后启动 120Hz ProMotion「沿原曲线尾迹追入笔尖 + 柔和淡出」动效（0.16s）。
+  /// 相比对 `CAShapeLayer.path` 做直线顶点插值，沿曲线逐帧收尾绝不会在弯道上横向拉扯变形；
+  /// 低电量模式下自动将显示链路帧率限制在 15–30Hz。
   func fadeOut(lowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled) {
-    guard !geometry.isEmpty else { return }
-    let startPath = geometry.path()
-    let endPath = geometry.retractedPath()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    shape.path = startPath
-    shape.opacity = 0
-    CATransaction.commit()
-
-    let curve = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-    let fade = CABasicAnimation(keyPath: "opacity")
-    fade.fromValue = 1
-    fade.toValue = 0
-
-    let retract = CABasicAnimation(keyPath: "path")
-    retract.fromValue = startPath
-    retract.toValue = endPath
-
-    let group = CAAnimationGroup()
-    group.animations = [fade, retract]
-    group.duration = 0.18
-    group.timingFunction = curve
-    group.isRemovedOnCompletion = false
-    group.fillMode = .forwards
-    if lowPowerMode {
-      group.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+    lastLowPowerMode = lowPowerMode
+    activePreferredFrameRateRange = lowPowerMode ? Self.lowPowerFrameRateRange : Self.highRefreshFrameRateRange
+    let frozen = currentFrozenCenterline()
+    guard frozen.count >= 2 else {
+      clear()
+      return
     }
-    shape.add(group, forKey: "fade")
+    shape.removeAnimation(forKey: "fade")
+    let now = CACurrentMediaTime()
+    fadeState = FadeState(
+      frozenCenterline: frozen,
+      startWallTime: now,
+      duration: style.fadeDuration
+    )
+    recentSamples.removeAll(keepingCapacity: true)
+    smoothedPredictedOffsets.removeAll(keepingCapacity: true)
+    // 立即按 t=0 刷新首帧，确保抬手瞬间无闪烁；后续由 120Hz CADisplayLink 沿曲线平滑收尾。
+    renderRibbon(displayPoints: frozen, opacity: 1, widthScale: 1, now: now)
+    ensureDisplayLink(lowPowerMode: lowPowerMode)
   }
 
-  /// 立刻清空，不做动画（滑行被系统打断时）。
+  /// 立刻清空，不做动画（滑行被系统打断或键盘隐藏时）。
   func clear() {
     shape.removeAnimation(forKey: "fade")
+    fadeState = nil
+    recentSamples.removeAll(keepingCapacity: true)
+    smoothedPredictedOffsets.removeAll(keepingCapacity: true)
+    lastStrokeSampleCount = 0
+    stopDisplayLink()
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     shape.opacity = 1
     shape.path = nil
     CATransaction.commit()
     geometry.reset()
+  }
+
+  /// 供 `CADisplayLink` 与单元测试调用的单帧推进逻辑（传入单调时钟 `timestamp`）。
+  func stepDisplayFrame(at timestamp: CFTimeInterval) {
+    if let fade = fadeState {
+      let elapsed = max(0, timestamp - fade.startWallTime)
+      let t = min(max(CGFloat(elapsed / max(fade.duration, 0.001)), 0), 1)
+      if t >= 1 {
+        finishFade()
+        return
+      }
+      // 尾迹沿原曲线顺滑追入落点，同时保持圆润丰满、柔和渐隐。
+      let retractEase = 1 - CGFloat(pow(Double(1 - t), 2.0))
+      let alphaEase = Float(max(0, pow(Double(1 - t), 1.35)))
+      let remaining = SwipeTrailGeometry.sliceFromTip(
+        fade.frozenCenterline,
+        retainedFraction: 1 - retractEase
+      )
+      if remaining.count < 2 {
+        finishFade()
+        return
+      }
+      let widthScale = max(0.55, 1 - 0.30 * retractEase)
+      renderRibbon(displayPoints: remaining, opacity: alphaEase, widthScale: widthScale, now: timestamp)
+      return
+    }
+
+    guard !recentSamples.isEmpty else {
+      stopDisplayLink()
+      return
+    }
+    // 同一 120Hz VSync 周期内若 `touchesMoved` 刚刚渲染过，跳过重复构图节省 CPU。
+    if timestamp - lastRenderWallTime < 0.003 {
+      return
+    }
+    let idleMs = max(0, (timestamp - anchorWallTime) * 1000.0)
+    let effectiveNowMs = anchorSampleMs + idleMs
+    let realPoints = SwipeTrailGeometry.continuousWindow(
+      from: recentSamples,
+      nowMs: effectiveNowMs,
+      maxArcLength: style.maxArcLength,
+      maxAgeMs: style.lifetimeMs
+    )
+    if realPoints.count < 2 {
+      // 手指在原地驻留超过轨迹寿命：尾部已顺滑追至笔尖并消散，暂停链路待下次移动再唤醒。
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      shape.path = nil
+      CATransaction.commit()
+      geometry.reset()
+      smoothedPredictedOffsets.removeAll(keepingCapacity: true)
+      stopDisplayLink()
+      return
+    }
+    let displayPoints = combinedDisplayPoints(realPoints: realPoints, idleMs: idleMs)
+    renderRibbon(displayPoints: displayPoints, opacity: 1, widthScale: 1, now: timestamp)
+  }
+
+  private func handleDisplayLinkTick(_ link: CADisplayLink) {
+    stepDisplayFrame(at: CACurrentMediaTime())
+  }
+
+  private func ensureDisplayLink(lowPowerMode: Bool) {
+    let range = lowPowerMode ? Self.lowPowerFrameRateRange : Self.highRefreshFrameRateRange
+    activePreferredFrameRateRange = range
+    guard window != nil else { return }
+    if let existing = displayLink {
+      existing.preferredFrameRateRange = range
+      return
+    }
+    let proxy = DisplayLinkProxy(owner: self)
+    let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+    link.preferredFrameRateRange = range
+    link.add(to: .main, forMode: .common)
+    displayLink = link
+  }
+
+  private func stopDisplayLink() {
+    displayLink?.invalidate()
+    displayLink = nil
+  }
+
+  private func finishFade() {
+    fadeState = nil
+    stopDisplayLink()
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    shape.opacity = 0
+    shape.path = nil
+    CATransaction.commit()
+    geometry.reset()
+  }
+
+  private func updateSmoothedPredictedOffsets(
+    rawPredicted: [CGPoint],
+    anchor: CGPoint?,
+    resetEMA: Bool
+  ) {
+    guard let anchor, !rawPredicted.isEmpty else {
+      if resetEMA {
+        smoothedPredictedOffsets.removeAll(keepingCapacity: true)
+      } else if !smoothedPredictedOffsets.isEmpty {
+        // 预测暂时消失时按阻尼快速收敛到 0，避免笔尖一帧突缩。
+        smoothedPredictedOffsets = smoothedPredictedOffsets.compactMap { offset in
+          let next = CGPoint(x: offset.x * 0.45, y: offset.y * 0.45)
+          return hypot(next.x, next.y) >= 0.75 ? next : nil
+        }
+      }
+      return
+    }
+
+    let rawOffsets = rawPredicted.map { CGPoint(x: $0.x - anchor.x, y: $0.y - anchor.y) }
+    if resetEMA || smoothedPredictedOffsets.isEmpty {
+      smoothedPredictedOffsets = rawOffsets
+      return
+    }
+
+    let alpha: CGFloat = 0.62
+    var blended: [CGPoint] = []
+    blended.reserveCapacity(rawOffsets.count)
+    for (index, target) in rawOffsets.enumerated() {
+      let prev = index < smoothedPredictedOffsets.count ? smoothedPredictedOffsets[index] : target
+      blended.append(CGPoint(
+        x: prev.x + (target.x - prev.x) * alpha,
+        y: prev.y + (target.y - prev.y) * alpha
+      ))
+    }
+    smoothedPredictedOffsets = blended
+  }
+
+  private func combinedDisplayPoints(realPoints: [CGPoint], idleMs: Double) -> [CGPoint] {
+    guard realPoints.count >= 2, let anchor = realPoints.last else { return realPoints }
+    guard !smoothedPredictedOffsets.isEmpty else { return realPoints }
+    // 手指暂停移动超过 32ms 内，平滑收回预测超前段，避免笔尖悬空在静止手指前方。
+    let idleDecay = CGFloat(max(0, 1.0 - idleMs / 32.0))
+    guard idleDecay > 0.05 else { return realPoints }
+
+    var result = realPoints
+    result.reserveCapacity(realPoints.count + smoothedPredictedOffsets.count)
+    for offset in smoothedPredictedOffsets {
+      let scaledX = offset.x * idleDecay
+      let scaledY = offset.y * idleDecay
+      guard hypot(scaledX, scaledY) >= 0.5 else { continue }
+      result.append(CGPoint(x: anchor.x + scaledX, y: anchor.y + scaledY))
+    }
+    return result
+  }
+
+  private func currentFrozenCenterline() -> [CGPoint] {
+    if !recentSamples.isEmpty {
+      let idleMs = max(0, (CACurrentMediaTime() - anchorWallTime) * 1000.0)
+      let realPoints = SwipeTrailGeometry.continuousWindow(
+        from: recentSamples,
+        nowMs: anchorSampleMs + idleMs,
+        maxArcLength: style.maxArcLength,
+        maxAgeMs: style.lifetimeMs
+      )
+      let combined = combinedDisplayPoints(realPoints: realPoints, idleMs: idleMs)
+      if combined.count >= 2 {
+        return combined
+      }
+    }
+    return geometry.points
+  }
+
+  private func renderRibbon(
+    displayPoints: [CGPoint],
+    opacity: Float,
+    widthScale: CGFloat,
+    now: CFTimeInterval
+  ) {
+    lastRenderWallTime = now
+    if displayPoints.count >= 2 {
+      geometry.replace(with: displayPoints)
+    } else {
+      geometry.reset()
+    }
+    let ribbonPath = SwipeTrailGeometry.smoothRibbonPath(
+      points: displayPoints,
+      style: style,
+      widthScale: widthScale
+    )
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    shape.fillColor = currentFillColor.resolvedColor(with: traitCollection).cgColor
+    shape.opacity = opacity
+    shape.path = ribbonPath.isEmpty ? nil : ribbonPath
+    CATransaction.commit()
   }
 
   private func applyFillColor() {
