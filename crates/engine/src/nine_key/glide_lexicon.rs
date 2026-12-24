@@ -772,14 +772,22 @@ pub(super) fn score_nine_key_binary_lexicon(
         let last_two_same = bytes.len() >= 2
             && KEYPAD[usize::from(bytes[bytes.len() - 1] - b'a')]
                 == KEYPAD[usize::from(bytes[bytes.len() - 2] - b'a')];
+        let same_key_tail_syl = has_same_key_single_key_tail_syllable(&pinyin_key);
+        let eligible_end_repeat = decoder.has_end_repeat && last_two_same && !same_key_tail_syl;
+        let end_repeat_refund = if decoder.has_end_repeat && last_two_same && same_key_tail_syl {
+            END_REPEAT_LOOP_BONUS
+        } else {
+            0.0
+        };
         let free_repeats = if collapsed_len >= 6 { 2usize } else { 1usize }
             + usize::from(decoder.has_start_repeat && first_two_same)
-            + usize::from(decoder.has_end_repeat && last_two_same);
+            + usize::from(eligible_end_repeat);
         let excess_repeat_cap = if syl_count >= 4 { 0.12 } else { 0.32 };
         let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
             * LEX_EXCESS_REPEAT_COST)
             .min(excess_repeat_cap);
         let geom_cost = base_geom_cost
+            + end_repeat_refund
             + arc_pen
             + syl_count as f32 * LEX_SYLLABLE_COST
             + excess_repeat_pen;
@@ -904,6 +912,31 @@ fn extract_ordered_corner_anchor_keys(
         }
     }
     (seq, len, mask)
+}
+
+/// 判断一条带 `'` 全拼词条的最后一个音节是否全部落在上一音节末字母同一九键上
+///（如 `zhen'mo` 的 `n(6)+'mo(66)`、`hao'o` 的 `o(6)+'o(6)`、`hen'mo` 的 `n(6)+'mo(66)`）：
+/// 此类零位移纯同键尾音节不得套用音节内尾键回环奖励（`-0.95`），避免单音节滑行 `zhen(9436)` 在末键轻微减速时被 `zhen'mo` 反超。
+#[inline]
+pub(super) fn has_same_key_single_key_tail_syllable(pinyin_key: &str) -> bool {
+    let Some((prefix, last_syl)) = pinyin_key.rsplit_once('\'') else {
+        return false;
+    };
+    let Some(&prev_last_b) = prefix.as_bytes().iter().rev().find(|b| b.is_ascii_lowercase()) else {
+        return false;
+    };
+    let prev_digit = KEYPAD[usize::from(prev_last_b - b'a')];
+    let mut saw_letter = false;
+    for &b in last_syl.as_bytes() {
+        if !b.is_ascii_lowercase() {
+            continue;
+        }
+        saw_letter = true;
+        if KEYPAD[usize::from(b - b'a')] != prev_digit {
+            return false;
+        }
+    }
+    saw_letter
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1155,10 +1188,13 @@ fn score_nine_key_v3_index(
         }
         bin.for_each_nine_key_path_entries(entry_start, entry_count, per_path_entries, |entry| {
             let mut cost = base_geom_cost;
+            let same_key_tail_syl = has_same_key_single_key_tail_syllable(entry.pinyin_key);
+            let eligible_end_repeat =
+                decoder.has_end_repeat && entry.ends_with_repeat && !same_key_tail_syl;
             if decoder.has_start_repeat && entry.starts_with_repeat {
                 cost -= START_REPEAT_LOOP_BONUS;
             }
-            if decoder.has_end_repeat && entry.ends_with_repeat {
+            if eligible_end_repeat {
                 cost -= END_REPEAT_LOOP_BONUS;
             }
             let letter_len = entry
@@ -1174,7 +1210,7 @@ fn score_nine_key_v3_index(
             let hidden_repeats = letter_len.saturating_sub(collapsed_len);
             let free_repeats = if collapsed_len >= 6 { 2usize } else { 1usize }
                 + usize::from(decoder.has_start_repeat && entry.starts_with_repeat)
-                + usize::from(decoder.has_end_repeat && entry.ends_with_repeat);
+                + usize::from(eligible_end_repeat);
             let excess_repeat_cap = if entry.syl_count >= 4 { 0.12 } else { 0.32 };
             let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
                 * LEX_EXCESS_REPEAT_COST)
@@ -2253,7 +2289,12 @@ pub(super) fn nine_key_phrase_bonus(
     } else {
         0.45
     };
+    // 仅当不存在几何相近且覆盖至少 `collapsed_len` 键的合法单音节时，才认定多音节词真实超出了单音节跨度；
+    // 避免同折叠路径词（如 `9436` 上的 `zhe'mo`/`zhen'mo` 对单字 `zhen`）借末键回环奖励压低 `item_geom` 后误吃 `+1.22` 加分。
+    let single_covers_span = best_single_from_len[collapsed_len.min(16)].is_finite()
+        && best_single_from_len[collapsed_len.min(16)] <= best_single_geom + 0.35;
     let exceeds_single_span = collapsed_len >= 3
+        && !single_covers_span
         && item_geom + 0.05 < best_single_from_len[collapsed_len.min(16)]
         && item_geom <= best_single_geom + span_margin;
     if exceeds_single_span {
@@ -3339,5 +3380,30 @@ mod tests {
         assert_eq!(len, 4);
         assert_eq!(&seq[..len], &[0, 4, 5, 0]);
         assert_eq!(mask, (1 << 0) | (1 << 4) | (1 << 5));
+    }
+
+    #[test]
+    fn same_key_tail_syllable_and_single_span_guard_block_zhen_end_repeat_hijack() {
+        assert!(has_same_key_single_key_tail_syllable("zhen'mo"));
+        assert!(has_same_key_single_key_tail_syllable("zhen'o"));
+        assert!(has_same_key_single_key_tail_syllable("hao'o"));
+        assert!(has_same_key_single_key_tail_syllable("hen'mo"));
+        assert!(has_same_key_single_key_tail_syllable("shen'mo"));
+        assert!(!has_same_key_single_key_tail_syllable("zhen"));
+        assert!(!has_same_key_single_key_tail_syllable("chao'shi"));
+        assert!(!has_same_key_single_key_tail_syllable("zhen'de"));
+        assert!(!has_same_key_single_key_tail_syllable("zhe'mo"));
+
+        // 当 4 键单音节（如 `zhen 9436`）本身已贴合轨迹时，同折叠键长 2 音节词即使吃到末键回环折扣
+        // 使 `item_geom < best_single_from_len[4]`，也不得误触发 `exceeds_single_span` 的 `+1.22` 加分。
+        let mut best_single_from_len = [f32::INFINITY; 17];
+        for slot in &mut best_single_from_len[..=4] {
+            *slot = 0.43;
+        }
+        let bonus = nine_key_phrase_bonus(2, 4, -0.20, 0.43, &best_single_from_len, true, true);
+        assert!(
+            bonus <= 0.30,
+            "同折叠路径单音节存在时不应触发 exceeds_single_span(+1.22)，实际={bonus}"
+        );
     }
 }

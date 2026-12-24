@@ -17,8 +17,9 @@ use super::glide::{
     iso_distance_xy, NineKeyDecoder, END_REPEAT_LOOP_BONUS, START_REPEAT_LOOP_BONUS,
 };
 use super::glide_lexicon::{
-    collapsed_arc_mismatch_penalty, score_collapsed_path_dual, ShapeContext, LEX_ENDPOINT_REACH,
-    LEX_EXCESS_REPEAT_COST, LEX_REACH, LEX_SYLLABLE_COST,
+    collapsed_arc_mismatch_penalty, has_same_key_single_key_tail_syllable,
+    score_collapsed_path_dual, ShapeContext, LEX_ENDPOINT_REACH, LEX_EXCESS_REPEAT_COST, LEX_REACH,
+    LEX_SYLLABLE_COST,
 };
 use super::KEYPAD;
 use crate::pinyin::glide::GlideLexiconBin;
@@ -1071,13 +1072,16 @@ pub(super) fn score_nine_key_compositional(
                     if decoder.has_start_repeat && entry.starts_with_repeat {
                         cost -= START_REPEAT_LOOP_BONUS;
                     }
-                    if decoder.has_end_repeat && entry.ends_with_repeat {
+                    let eligible_end_repeat = decoder.has_end_repeat
+                        && entry.ends_with_repeat
+                        && !has_same_key_single_key_tail_syllable(entry.pinyin_key);
+                    if eligible_end_repeat {
                         cost -= END_REPEAT_LOOP_BONUS;
                     }
                     let hidden_repeats = letter_len.saturating_sub(jc.merged_len);
                     let free_repeats = 2usize
                         + usize::from(decoder.has_start_repeat && entry.starts_with_repeat)
-                        + usize::from(decoder.has_end_repeat && entry.ends_with_repeat);
+                        + usize::from(eligible_end_repeat);
                     let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
                         * LEX_EXCESS_REPEAT_COST)
                         .min(0.12);
@@ -1157,13 +1161,16 @@ pub(super) fn score_nine_key_compositional(
                 if decoder.has_start_repeat && *l_start_rep {
                     cost -= START_REPEAT_LOOP_BONUS;
                 }
-                if decoder.has_end_repeat && *r_end_rep {
+                let eligible_end_repeat = decoder.has_end_repeat
+                    && *r_end_rep
+                    && !has_same_key_single_key_tail_syllable(&full_pinyin);
+                if eligible_end_repeat {
                     cost -= END_REPEAT_LOOP_BONUS;
                 }
                 let hidden_repeats = letter_len.saturating_sub(jc.merged_len);
                 let free_repeats = 2usize
                     + usize::from(decoder.has_start_repeat && *l_start_rep)
-                    + usize::from(decoder.has_end_repeat && *r_end_rep);
+                    + usize::from(eligible_end_repeat);
                 let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
                     * LEX_EXCESS_REPEAT_COST)
                     .min(0.12);

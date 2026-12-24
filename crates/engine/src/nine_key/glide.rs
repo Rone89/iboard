@@ -1184,12 +1184,15 @@ impl NineKeyDecoder {
             0.0
         };
         let intra_mid_repeat_bonus = intra_mid_repeat_ev * MID_REPEAT_DWELL_BONUS;
+        let same_key_single_key_syl =
+            prev_key.is_some_and(|pk| syl.keys.iter().all(|&k| usize::from(k) == pk));
         let dp_ceiling = if max_delta.is_finite() {
-            let end_repeat_slack = if self.has_end_repeat && syl.ends_with_repeat {
-                END_REPEAT_LOOP_BONUS
-            } else {
-                0.0
-            };
+            let end_repeat_slack =
+                if self.has_end_repeat && syl.ends_with_repeat && !same_key_single_key_syl {
+                    END_REPEAT_LOOP_BONUS
+                } else {
+                    0.0
+                };
             let bonus_slack = start_repeat_bonus
                 + end_repeat_slack.max(boundary_repeat_bonus.max(intra_mid_repeat_bonus));
             let c = max_delta + bonus_slack - SYLLABLE_COST;
@@ -1340,6 +1343,7 @@ impl NineKeyDecoder {
         };
         let allow_end_repeat_bonus = self.has_end_repeat
             && syl.ends_with_repeat
+            && !same_key_single_key_syl
             && !(prev_key.is_none() && syl.keys.len() == 1 && self.has_start_repeat);
         // 音节频率先验 `syl.prior_penalty` 仅用于 `prune_beam` 剪枝排序，不写入纯几何代价 `delta`，
         // 彻底消除与词典整词权重双重计权（防止高频 `de(33)` 让「道德感」「得给」在几何阶段反超「饭店」「弟弟」）。
@@ -4725,6 +4729,32 @@ impl NineKeySession {
 
         // 收集同路径因重键折叠而落选的合法首音节拼音（如 `2→4` 选了 `24` 后附带 `cai`/`bai` -> `224`、`chi` -> `244`），
         // 写入 `glide_alt_spellings` 供「选拼音」栏直接展示并一键无损切换数字串。
+        // 严禁把 `best_digits` 本身已能拼出的首音节（如 `9436` 已含 `zhen`/`zhe`）误绑定到更长的末键重键串
+        // （如 `943666 zhen'mo` / `94366 zhe'mo`），否则点选 `zhen` 时会把 `9436` 篡改为 `zhen'mo`/`zhen'o`；
+        // 仅允许在 `best_digits` 更长且 `alt.digits` 恰好等于该单音节编码时作为缩短回退（如 `94366 -> 9436`）。
+        let grid = self.grid;
+        let has_only_same_key_tail = |digits: &str, prefix_len: usize| -> bool {
+            let bytes = digits.as_bytes();
+            if prefix_len == 0 || bytes.len() <= prefix_len {
+                return false;
+            }
+            let last_prefix = bytes[prefix_len - 1];
+            bytes[prefix_len..].iter().all(|&b| b == last_prefix)
+        };
+        let can_register_alt_spelling = |reading: &str, alt_digits: &str| -> bool {
+            let code = grid.encode(reading);
+            if code.is_empty()
+                || !alt_digits.starts_with(&code)
+                || has_only_same_key_tail(alt_digits, code.len())
+            {
+                return false;
+            }
+            if best_digits.starts_with(&code) {
+                alt_digits.len() < best_digits.len()
+            } else {
+                true
+            }
+        };
         let mut alt_spellings_scored: Vec<(String, String, f32)> = Vec::new();
         for alt in scored.iter() {
             if alt.digits == best_digits
@@ -4736,6 +4766,9 @@ impl NineKeySession {
             if let Some(&first_syl_id) = alt.syllable_ids.first() {
                 let syl = &table.syllables[usize::from(first_syl_id)];
                 for (r_idx, &reading) in syl.readings.iter().enumerate() {
+                    if !can_register_alt_spelling(reading, &alt.digits) {
+                        continue;
+                    }
                     let dict_bonus = weights
                         .get(reading)
                         .copied()
@@ -4759,6 +4792,9 @@ impl NineKeySession {
                 }
             } else if let Some((first_key, _, _)) = alt.top_full_keys.first() {
                 if let Some(first_reading) = first_key.split('\'').next().filter(|s| !s.is_empty()) {
+                    if !can_register_alt_spelling(first_reading, &alt.digits) {
+                        continue;
+                    }
                     let rank_cost = alt.score + 0.10;
                     if let Some(existing) = alt_spellings_scored
                         .iter_mut()
@@ -5232,8 +5268,13 @@ impl NineKeySession {
                 else {
                     continue;
                 };
-                if grid.syllable_code_len(first_reading) == 0
-                    || !opt.digits.starts_with(&grid.encode(first_reading))
+                let first_code = grid.encode(first_reading);
+                let tail_only_same_key = !first_code.is_empty()
+                    && opt.digits.len() > first_code.len()
+                    && opt.digits.as_bytes()[first_code.len()..]
+                        .iter()
+                        .all(|&b| b == first_code.as_bytes()[first_code.len() - 1]);
+                if first_code.is_empty() || !opt.digits.starts_with(&first_code) || tail_only_same_key
                 {
                     continue;
                 }
@@ -6804,6 +6845,95 @@ pub(super) mod tests {
         assert_eq!(snap.editing_text, "94543");
         assert_eq!(snap.nine_key_reading, "yi'jie");
         assert_eq!(snap.candidates.first().map(|c| c.word.as_str()), Some("一姐"));
+    }
+
+    #[test]
+    fn nine_key_glide_zhen_never_mutates_to_zheno_or_zhenmo_on_spelling_or_end_loop() {
+        let mut harness = test_session(
+            "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_z VALUES('zhen','z','真',890378),('zhen','z','镇',85458),('zhe','z','这',920000);\
+             CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhe''mo','zm','折磨',143253),('zhen''mo','zm','振膜',6587),('zhen''mo','zm','榛蘑',6310);",
+        );
+        let kb = nine_key_keyboard();
+        let pts = stroke_digits(&kb, "9436");
+        assert!(harness.session.glide(&kb, &pts).handled);
+        let snap = harness.session.snapshot();
+        assert_eq!(snap.editing_text, "9436");
+        assert_eq!(snap.nine_key_reading, "zhen");
+        assert_eq!(snap.candidates.first().map(|c| c.word.as_str()), Some("真"));
+
+        // 点选「选拼音」栏中的 `zhen` 绝不能通过 `glide_alt_spellings` 把 `9436` 篡改为 `943666 (zhen'mo)` 或 `94366 (zhen'o)`。
+        let zhen_idx = snap
+            .nine_key_spellings
+            .iter()
+            .position(|s| s == "zhen")
+            .expect("选拼音栏应包含 zhen");
+        assert!(harness.session.choose_spelling(zhen_idx).handled);
+        let after_choose = harness.session.snapshot();
+        assert_eq!(after_choose.editing_text, "9436");
+        assert_eq!(after_choose.nine_key_reading, "zhen");
+        assert_eq!(
+            after_choose.candidates.first().map(|c| c.word.as_str()),
+            Some("真")
+        );
+
+        // 即使在末键 `6` 上出现明显回环（触发 `has_end_repeat`）：
+        // 1) 同键尾音节词 `zhen'mo (943666)` 绝不获末键回环奖励，因此仅与 `zhen'mo` 竞争时 `zhen (9436)` 稳居首位；
+        // 2) 若真词 `zhe'mo (94366)` 在刻意末键回环下胜出，点选「选拼音」栏中的 `zhen` 也能无损缩短回 `9436 (zhen)`，绝不残留成 `zhen'o`。
+        let mut harness_zhenmo = test_session(
+            "CREATE TABLE tbl_1_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_1_z VALUES('zhen','z','真',890378),('zhen','z','镇',85458);\
+             CREATE TABLE tbl_2_z(key TEXT,jp TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_z VALUES('zhen''mo','zm','振膜',6587),('zhen''mo','zm','榛蘑',6310);",
+        );
+        let mut loop_pts = stroke_digits(&kb, "9436");
+        let (x6, y6) = kb.centers[DIGIT_REP_INDICES[4]];
+        let base_t = loop_pts.last().and_then(|p| p.time_ms).unwrap_or(200);
+        for (i, (dx, dy)) in [
+            (0.28f32, 0.0f32),
+            (0.0, 0.28),
+            (-0.28, 0.0),
+            (0.0, -0.26),
+            (0.24, 0.0),
+            (0.0, 0.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            loop_pts.push(GlidePoint {
+                x: x6 + dx * kb.key_width,
+                y: y6 + dy * kb.key_height,
+                time_ms: Some(base_t + ((i + 1) as u32) * 18),
+            });
+        }
+        assert!(harness_zhenmo.session.glide(&kb, &loop_pts).handled);
+        let loop_snap = harness_zhenmo.session.snapshot();
+        assert_eq!(loop_snap.editing_text, "9436");
+        assert_eq!(loop_snap.nine_key_reading, "zhen");
+        assert_eq!(
+            loop_snap.candidates.first().map(|c| c.word.as_str()),
+            Some("真")
+        );
+
+        // 即便 `best_digits` 落在刻意回环词 `94366 (zhe'mo)` 或其他同路径词 `94336 (yi'fen)` 上，
+        // 在选拼音栏点选 `zhen` 必须切换为精确的 `9436 (zhen)`，绝不能变成 `zhen'o (94366)` 或 `zhen'mo (943666)`。
+        harness.session.command(crate::Command::Cancel);
+        assert!(harness.session.glide(&kb, &loop_pts).handled);
+        let zhemo_snap = harness.session.snapshot();
+        let zhen_pos = zhemo_snap
+            .nine_key_spellings
+            .iter()
+            .position(|s| s == "zhen")
+            .expect("94366 选拼音栏应包含 zhen");
+        assert!(harness.session.choose_spelling(zhen_pos).handled);
+        let recovered = harness.session.snapshot();
+        assert_eq!(recovered.editing_text, "9436");
+        assert_eq!(recovered.nine_key_reading, "zhen");
+        assert_eq!(
+            recovered.candidates.first().map(|c| c.word.as_str()),
+            Some("真")
+        );
     }
 
     #[test]

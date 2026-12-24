@@ -9,8 +9,8 @@ use std::path::Path;
 
 use super::glide::{NineKeyDecoder, END_REPEAT_LOOP_BONUS, START_REPEAT_LOOP_BONUS};
 use super::glide_lexicon::{
-    collapsed_arc_mismatch_penalty, pack_collapsed_keys, score_collapsed_path_dual,
-    NineKeyLexiconHit, ShapeContext, LEX_ENDPOINT_REACH, LEX_REACH,
+    collapsed_arc_mismatch_penalty, has_same_key_single_key_tail_syllable, pack_collapsed_keys,
+    score_collapsed_path_dual, NineKeyLexiconHit, ShapeContext, LEX_ENDPOINT_REACH, LEX_REACH,
 };
 use super::KEYPAD;
 use crate::pinyin::glide::{quanpin_syllable_keys, MAX_GLIDE_LETTERS};
@@ -218,7 +218,10 @@ impl NineKeyUserGlideCache {
             if decoder.has_start_repeat && entry.starts_with_repeat {
                 cost -= START_REPEAT_LOOP_BONUS;
             }
-            if decoder.has_end_repeat && entry.ends_with_repeat {
+            let eligible_end_repeat = decoder.has_end_repeat
+                && entry.ends_with_repeat
+                && !has_same_key_single_key_tail_syllable(&entry.pinyin_key);
+            if eligible_end_repeat {
                 cost -= END_REPEAT_LOOP_BONUS;
             }
             let arc_pen =
@@ -226,7 +229,7 @@ impl NineKeyUserGlideCache {
             let hidden_repeats = entry.digits.len().saturating_sub(entry.collapsed.len());
             let free_repeats = if entry.collapsed.len() >= 6 { 2usize } else { 1usize }
                 + usize::from(decoder.has_start_repeat && entry.starts_with_repeat)
-                + usize::from(decoder.has_end_repeat && entry.ends_with_repeat);
+                + usize::from(eligible_end_repeat);
             let excess_repeat_cap = if entry.syl_count >= 4 { 0.12 } else { 0.32 };
             let excess_repeat_pen = (hidden_repeats.saturating_sub(free_repeats) as f32
                 * USER_EXCESS_REPEAT_COST)
