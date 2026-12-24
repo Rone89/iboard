@@ -178,8 +178,6 @@ impl CandidateScorer for SharedOnnxScorer {
             memo.by_text.shrink_to_fit();
             memo.uncond_by_text.clear();
             memo.uncond_by_text.shrink_to_fit();
-        }
-        if level >= 2 {
             self.lock().trim_memory(level);
         }
     }

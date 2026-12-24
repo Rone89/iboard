@@ -110,6 +110,10 @@ pub struct OnnxScorer {
     sentence_pool: usize,
     /// 从词表按频次预抽的高频单汉字探测池，供开放域零层首字续写零拷贝复用。
     open_starters: Arc<[String]>,
+    /// 本会话是否启用了 ORT CPU 内存池；仅在开启时响应 `trim_memory` 触发 arena 收缩。
+    memory_arena: bool,
+    /// `trim_memory` 标记：下次图运行时通过 `memory.enable_memory_arena_shrinkage` 将闲置 arena 块归还系统。
+    pending_arena_shrink: bool,
 }
 
 /// 建 ONNX Runtime 会话：`threads` 是一次图运行用几个线程；`memory_arena` 为假时关掉 CPU 内存池，每次运行完把张量的内存还给系统。
@@ -141,6 +145,13 @@ fn metadata(model_json: &str, vocab_json: &str) -> Result<(ModelInfo, Vocabulary
 }
 
 impl OnnxScorer {
+    /// 判断是否为精简档模型（`6×256` 或更小）：iOS 上对其启用受控 CPU 内存池并在 `trim_memory` 时收缩，
+    /// 消除每次滑行/多笔推理反复 `vm_allocate/vm_deallocate` 产生的 450+ 匿名零页缺页，同时保持 8×448 大模型关闭内存池严守 Jetsam。
+    pub fn is_compact_model(model_json: &str) -> bool {
+        serde_json::from_str::<ModelInfo>(model_json)
+            .is_ok_and(|info| info.layers <= 6 && info.width <= 256)
+    }
+
     /// `model` 是 ORT 格式的 `lm_step.ort` 的内容，`model_json` 与 `vocab_json` 是同一次导出的 `model.json` 和 `vocab.json`；`threads` 与 `memory_arena` 见 `session_builder`。
     pub fn load(
         model: &[u8],
@@ -151,7 +162,7 @@ impl OnnxScorer {
     ) -> Result<Self, LoadError> {
         let (info, vocabulary) = metadata(model_json, vocab_json)?;
         let session = session_builder(threads, memory_arena)?.commit_from_memory(model)?;
-        Ok(Self::with_session(session, info, vocabulary))
+        Ok(Self::with_session(session, info, vocabulary, memory_arena))
     }
 
     /// 同 [`OnnxScorer::load`]，但让 ONNX Runtime 自己读 `model` 这个文件。宿主用这一个：先把文件读进内存再交给运行时，加载的那一刻文件内容多一份，8x448 模型加载时的内存峰值因此高出约 30 MiB（iOS 模拟器里比加载前多 104 MiB，自己读是 74 MiB），而 iOS 键盘扩展有硬上限。
@@ -164,10 +175,15 @@ impl OnnxScorer {
     ) -> Result<Self, LoadError> {
         let (info, vocabulary) = metadata(model_json, vocab_json)?;
         let session = session_builder(threads, memory_arena)?.commit_from_file(model)?;
-        Ok(Self::with_session(session, info, vocabulary))
+        Ok(Self::with_session(session, info, vocabulary, memory_arena))
     }
 
-    fn with_session(session: Session, info: ModelInfo, vocabulary: Vocabulary) -> Self {
+    fn with_session(
+        session: Session,
+        info: ModelInfo,
+        vocabulary: Vocabulary,
+        memory_arena: bool,
+    ) -> Self {
         let open_starters = crate::generative_nwp::build_open_starters(&vocabulary);
         Self {
             session,
@@ -180,6 +196,8 @@ impl OnnxScorer {
             within_keystroke_budget: false,
             sentence_pool: msime_engine::ordering::SENTENCE_POOL,
             open_starters,
+            memory_arena,
+            pending_arena_shrink: false,
         }
     }
 
@@ -212,7 +230,19 @@ impl OnnxScorer {
         let n = step.nodes.len() as i64;
         let b = step.lengths.len() as i64;
         let w = step.width as i64;
-        let mut outputs = self.session.run(ort::inputs![
+        let shrink_opts = if self.pending_arena_shrink {
+            self.pending_arena_shrink = false;
+            match ort::session::RunOptions::new() {
+                Ok(mut opts) => {
+                    let _ = opts.set("memory.enable_memory_arena_shrinkage", "cpu:0");
+                    Some(opts)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let inputs = ort::inputs![
             "cache_k" => cache.k,
             "cache_v" => cache.v,
             "cache_h" => cache.h,
@@ -223,7 +253,12 @@ impl OnnxScorer {
             "candidates" => Tensor::from_array((vec![b, w], step.candidates))?,
             "steps" => Tensor::from_array((vec![b, w], step.steps))?,
             "lengths" => Tensor::from_array((vec![b], step.lengths))?,
-        ])?;
+        ];
+        let mut outputs = if let Some(ref opts) = shrink_opts {
+            self.session.run_with_options(inputs, opts)?
+        } else {
+            self.session.run(inputs)?
+        };
         let scores = outputs["scores"].try_extract_tensor::<f32>()?.1.to_vec();
         let missing = || ort::Error::new("lm_step returned no cache");
         let next = Cache {
@@ -457,6 +492,9 @@ impl CandidateScorer for OnnxScorer {
     }
 
     fn trim_memory(&mut self, level: u8) {
+        if level >= 1 && self.memory_arena {
+            self.pending_arena_shrink = true;
+        }
         if level >= 2 {
             self.forget();
             self.bos_cache = None;

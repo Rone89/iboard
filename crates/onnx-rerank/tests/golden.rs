@@ -384,3 +384,33 @@ fn open_domain_expansions_invokes_callback_and_ranks_cleanly() {
         assert!(pair[0].1 >= pair[1].1, "{proposed:?}");
     }
 }
+
+#[test]
+fn compact_model_classifier_separates_small_from_large() {
+    assert!(OnnxScorer::is_compact_model(
+        r#"{"layers":6,"heads":4,"head_dim":64,"width":256,"max_positions":256,"context_chars":64,"bos":2,"unk":1}"#
+    ));
+    assert!(!OnnxScorer::is_compact_model(
+        r#"{"layers":8,"heads":8,"head_dim":56,"width":448,"max_positions":256,"context_chars":64,"bos":2,"unk":1}"#
+    ));
+    assert!(!OnnxScorer::is_compact_model("not json"));
+}
+
+#[test]
+fn trim_memory_triggers_arena_shrinkage_without_score_drift() {
+    let mut scorer = scorer();
+    let all = cases();
+    let (context, keystrokes) = &all[0];
+    let first = &keystrokes[0];
+    let before = scorer.log_probabilities(context, &texts(first));
+    assert_within(&before, &first.scores, TOLERANCE, "before trim");
+
+    // 轻度与中度裁剪后触发下次推理的 arena 收缩，分值必须与基准一致。
+    scorer.trim_memory(1);
+    let after_light = scorer.log_probabilities(context, &texts(first));
+    assert_within(&after_light, &first.scores, TOLERANCE, "after trim(1)");
+
+    scorer.trim_memory(2);
+    let after_mid = scorer.log_probabilities(context, &texts(first));
+    assert_within(&after_mid, &first.scores, TOLERANCE, "after trim(2)");
+}

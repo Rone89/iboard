@@ -283,3 +283,82 @@ fn quanpin_diagnostics_separate_reading_and_hanzi_ranks() {
     assert!(!pool.is_empty());
     assert!(pool.iter().any(|row| row["reading"] == "nihao"));
 }
+
+#[test]
+fn nine_key_glide_records_single_and_continuation_stage_timings() {
+    let _profile_guard = crate::pinyin::glide::lock_glide_profile_for_test();
+    let fixture = Fixture::new(PROFILE_FIXTURE);
+    let mut session = fixture.session();
+    session.set_key_grid(Some(crate::KeyGrid::NineKey));
+
+    // 构造 3×3 九键几何（映射到 26 字母键位，兼容 GlideKeyboard）。
+    let digit_centers: [(f32, f32); 8] = [
+        (180.0, 60.0),  // 2: abc
+        (280.0, 60.0),  // 3: def
+        (80.0, 120.0),  // 4: ghi
+        (180.0, 120.0), // 5: jkl
+        (280.0, 120.0), // 6: mno
+        (80.0, 180.0),  // 7: pqrs
+        (180.0, 180.0), // 8: tuv
+        (280.0, 180.0), // 9: wxyz
+    ];
+    let letter_to_digit = [
+        0usize, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 7, 7, 7, 7,
+    ];
+    let mut centers = [(0.0f32, 0.0f32); 26];
+    for (idx, &d) in letter_to_digit.iter().enumerate() {
+        centers[idx] = digit_centers[d];
+    }
+    let kb = crate::pinyin::glide::GlideKeyboard {
+        centers,
+        semicolon: None,
+        key_width: 80.0,
+        key_height: 48.0,
+        landscape: false,
+        posture: crate::pinyin::glide::GlidePosture::default(),
+    };
+    let make_stroke = |letters: &str| -> Vec<crate::pinyin::glide::GlidePoint> {
+        let mut pts = Vec::new();
+        let bytes: Vec<usize> = letters.bytes().map(|b| usize::from(b - b'a')).collect();
+        let mut t = 0u32;
+        for pair in bytes.windows(2) {
+            let (x0, y0) = centers[pair[0]];
+            let (x1, y1) = centers[pair[1]];
+            for s in 0..5 {
+                let f = s as f32 / 5.0;
+                pts.push(crate::pinyin::glide::GlidePoint {
+                    x: x0 + (x1 - x0) * f,
+                    y: y0 + (y1 - y0) * f,
+                    time_ms: Some(t),
+                });
+                t += 16;
+            }
+        }
+        if let Some(&last) = bytes.last() {
+            pts.push(crate::pinyin::glide::GlidePoint {
+                x: centers[last].0,
+                y: centers[last].1,
+                time_ms: Some(t),
+            });
+        }
+        pts
+    };
+
+    crate::set_glide_profile_enabled(true);
+    crate::reset_glide_profile();
+    let first = session.glide(&kb, &make_stroke("nihao"));
+    let sample1 = take_sample();
+    assert!(first.handled, "九键首笔滑行应被处理");
+    assert_eq!(sample1.post_path, "single_stroke", "{sample1:?}");
+    assert!(sample1.post_collect_executed, "{sample1:?}");
+    assert!(sample1.matcher_ms >= 0.0 && sample1.beam_ms >= 0.0);
+
+    // 连续第二笔九键滑行应记录续滑词网格路径。
+    crate::reset_glide_profile();
+    let second = session.glide(&kb, &make_stroke("nihao"));
+    let sample2 = take_sample();
+    crate::set_glide_profile_enabled(false);
+    assert!(second.handled, "九键续滑应被处理");
+    assert_eq!(sample2.post_path, "continuation_lattice", "{sample2:?}");
+    assert!(sample2.post_multi_lattice_executed, "{sample2:?}");
+}

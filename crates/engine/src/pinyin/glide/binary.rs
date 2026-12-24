@@ -360,6 +360,31 @@ impl GlideLexiconBin {
         }
         let word_trie_root_children =
             word_trie.map(|wt| wt.root_children(&bytes, syllable_count));
+        // 仅对热结构清洁只读文件页（< 700 KB：音节 Bigram 表、词前缀树顶层、九键桶目录与热路径前段）
+        // 发出非阻塞 `MADV_WILLNEED` 预读提示：不增加任何脏内存/Jetsam 计费，压平冷启前几笔的页面表抖动。
+        #[cfg(unix)]
+        {
+            if has_bigram {
+                let bigram_len = syllable_count.saturating_mul(syllable_count);
+                let _ = bytes.advise_range(memmap2::Advice::WillNeed, bigram_offset, bigram_len);
+            }
+            if let Some(ref wt) = word_trie {
+                let hot_wt = (wt.node_count + 1).saturating_mul(4).min(256 * 1024);
+                let _ = bytes.advise_range(memmap2::Advice::WillNeed, wt.first_edge_offset, hot_wt);
+            }
+            if let Some(ref nk) = nine_key_index {
+                let _ = bytes.advise_range(
+                    memmap2::Advice::WillNeed,
+                    nk.buckets_offset,
+                    NK_BUCKET_TABLE_BYTES,
+                );
+                let hot_paths = nk
+                    .path_count
+                    .saturating_mul(NK_PATH_BYTES)
+                    .min(256 * 1024);
+                let _ = bytes.advise_range(memmap2::Advice::WillNeed, nk.paths_offset, hot_paths);
+            }
+        }
         Some(Self {
             bytes,
             syllable_count,

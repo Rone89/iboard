@@ -1041,12 +1041,17 @@ impl OnnxRerankers {
 fn load_onnx_reranker(directory: &Path) -> Option<msime_onnx_rerank::OnnxScorer> {
     let info = std::fs::read_to_string(directory.join("model.json")).ok()?;
     let vocabulary = std::fs::read_to_string(directory.join("vocab.json")).ok()?;
+    // iOS 键盘扩展对 8×448 大模型继续关闭 CPU 内存池以严守 Jetsam；
+    // 对精简档 6×256 模型启用受控 CPU 内存池（配合 `trim_memory` 触发 arena 收缩），
+    // 消除每次推理反复 `vm_allocate/vm_deallocate` 约 7.5 MiB logits 缓冲区带来的 450+ 匿名缺页。
+    let memory_arena =
+        RERANK_MEMORY_ARENA || msime_onnx_rerank::OnnxScorer::is_compact_model(&info);
     msime_onnx_rerank::OnnxScorer::load_file(
         &directory.join("lm_step.ort"),
         &info,
         &vocabulary,
         RERANK_MODEL_THREADS,
-        RERANK_MEMORY_ARENA,
+        memory_arena,
     )
     .ok()
 }

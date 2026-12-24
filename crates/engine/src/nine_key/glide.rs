@@ -1591,6 +1591,8 @@ fn decode_nine_key_hypotheses(
     english_cache: &mut NineKeyEnglishCache,
     mixed_english: Option<(Option<&EnglishDictionary>, usize)>,
 ) -> Option<DecodedNineKeyStroke> {
+    let prof_on = !config.is_preview && crate::pinyin::glide::glide_profile_enabled();
+    let t_matcher = prof_on.then(std::time::Instant::now);
     let PreparedNineKeyDecoder {
         decoder,
         centers,
@@ -1599,14 +1601,20 @@ fn decode_nine_key_hypotheses(
         iso_y,
         sample_points,
     } = build_nine_key_decoder(keyboard, points, config.is_preview, calibrator)?;
+    if let Some(t0) = t_matcher {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        crate::pinyin::glide::with_glide_profile_mut(|p| p.matcher_ms = ms);
+    }
     // 整词直评通道（`msime-glide.bin` 存在时数毫秒直达真实整词 + SHARK2 圆角兜底），
     // 同时合并个人词库直评命中，并在有整词通道时收紧音节束预算（仅作组合词/跨笔/生僻词兜底），同步提准降延迟。
+    let t_lex = prof_on.then(std::time::Instant::now);
     let mut lexicon_hits = if let Some(b) = bin {
         let lex_limit = if config.is_preview { 24 } else { 48 };
         score_nine_key_binary_lexicon(b, &decoder, centers, iso_x, iso_y, lex_limit, config.is_preview)
     } else {
         Vec::new()
     };
+    let lex_bin_ms = t_lex.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1000.0);
     // 超长四字轨迹（`!is_preview && arc_length >= 13.5`）在尚未命中高置信 3–4 字整词时，
     // 启动 2+2 双段组合直评；早退阈值随物理弧长自适应标定（真机 18–26 键轨迹允许按弧长比例放宽），
     // 让高置信真实整词 0.0 ms 跳过以保真机 <50ms 时延并杜绝反杀整词。
@@ -1616,6 +1624,7 @@ fn decode_nine_key_hypotheses(
         .map(|h| h.geom_cost)
         .fold(f32::INFINITY, f32::min);
     let whole_skip_limit = (decoder.arc_length * 0.25).max(3.6);
+    let t_comp = prof_on.then(std::time::Instant::now);
     let compositional_pairs = if best_whole_34_lex_geom <= whole_skip_limit {
         Vec::new()
     } else if let Some(b) = bin {
@@ -1623,6 +1632,15 @@ fn decode_nine_key_hypotheses(
     } else {
         Vec::new()
     };
+    if let Some(t0) = t_comp {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let hits = compositional_pairs.len();
+        crate::pinyin::glide::with_glide_profile_mut(|p| {
+            p.compositional_ms = ms;
+            p.compositional_hits = hits;
+        });
+    }
+    let t_lex_extra = prof_on.then(std::time::Instant::now);
     let user_hits = user_words_cache.score_entries(
         journal_path,
         &decoder,
@@ -1663,6 +1681,13 @@ fn decode_nine_key_hypotheses(
     } else {
         Vec::new()
     };
+    if let Some(t0) = t_lex_extra {
+        let extra_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        crate::pinyin::glide::with_glide_profile_mut(|p| {
+            p.lex_regular_ms = lex_bin_ms + extra_ms;
+        });
+    }
+    let t_beam = prof_on.then(std::time::Instant::now);
     let effective_config = if !lexicon_hits.is_empty() {
         // `MSGL` v3 九键折叠路径索引已全量直评 1–5 音节词库时，音节束搜索只需作组合词/跨笔/生僻词兜底；
         // 对超长 4 字轨迹（`arc_length > 14.0`，如词表外生僻 4 字词「谷歌邮箱」）保持 `144` 束宽防漏召回，
@@ -1949,6 +1974,10 @@ fn decode_nine_key_hypotheses(
         |hyp| hyp.digits.as_str(),
         |hyp| hyp.syllable_ids.clone(),
     );
+    if let Some(t0) = t_beam {
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        crate::pinyin::glide::with_glide_profile_mut(|p| p.beam_ms = ms);
+    }
     if hypotheses.is_empty() && lexicon_hits.is_empty() && english_hits.is_empty() {
         return None;
     }
@@ -2527,8 +2556,14 @@ impl NineKeySession {
             .dictionary
             .get_or_insert_with(|| open_dictionary(paths, options));
         dictionary.set_rescoring_context(rescoring_context);
+        let t_dict_rank =
+            (!config.is_preview && crate::pinyin::glide::glide_profile_enabled()).then(std::time::Instant::now);
         let weights =
             dictionary.best_weights_with_context(&all_keys, context.extra_context.as_deref());
+        if let Some(t0) = t_dict_rank {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            crate::pinyin::glide::with_glide_profile_mut(|p| p.dict_rank_ms = ms);
+        }
         let max_weight = weights.values().copied().max().unwrap_or(0).max(1) as f64;
         let trie_priors = glide_bin
             .as_deref()
@@ -2841,7 +2876,23 @@ impl NineKeySession {
             }
             batch_lookup_keys.extend(extra_keys);
         }
+        let prof_on = allow_oov_synthesis && crate::pinyin::glide::glide_profile_enabled();
+        let t_collect = prof_on.then(std::time::Instant::now);
         let exact_map = dictionary.exact_rows_for_keys(&batch_lookup_keys, 5);
+        if let Some(t0) = t_collect {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let n_readings = batch_lookup_keys.len();
+            let n_rows: usize = exact_map.values().map(Vec::len).sum();
+            crate::pinyin::glide::with_glide_profile_mut(|p| {
+                p.post_path = "single_stroke";
+                p.sqlite_or_fallback_ms = ms;
+                p.post_collect_batches_ms = ms;
+                p.post_collect_executed = true;
+                p.post_collect_readings = n_readings;
+                p.post_collect_rows = n_rows;
+                p.post_decode_ms = ms;
+            });
+        }
 
         let mut owned_rows: Vec<(String, String, String, i64, f32, bool)> = Vec::new();
         for key in &query_keys {
@@ -3144,6 +3195,8 @@ impl NineKeySession {
             if let Some(extra) = batch.context.extra_context.as_deref() {
                 combined_ctx.push_str(extra);
             }
+            let t_rerank = prof_on.then(std::time::Instant::now);
+            let mut ran_neural_rerank = false;
             if !combined_ctx.trim().is_empty() {
                 let oov_seeds: Vec<(String, String, f32)> = if allow_oov_synthesis {
                     key_meta
@@ -3156,7 +3209,7 @@ impl NineKeySession {
                 };
                 if let Some(scorer) = self.sentence_scorer.0.as_deref() {
                     let mut backend = GlideLmBackend::Scorer(scorer);
-                    rerank_joint_candidates_with_neural_lm(
+                    ran_neural_rerank = rerank_joint_candidates_with_neural_lm(
                         &mut ranked,
                         &combined_ctx,
                         false,
@@ -3187,7 +3240,7 @@ impl NineKeySession {
                     });
                     if let Some(reranker) = keyboard.as_mut() {
                         let mut backend = GlideLmBackend::Reranker(reranker);
-                        rerank_joint_candidates_with_neural_lm(
+                        ran_neural_rerank = rerank_joint_candidates_with_neural_lm(
                             &mut ranked,
                             &combined_ctx,
                             false,
@@ -3253,7 +3306,21 @@ impl NineKeySession {
                     }
                 }
                 if ran_onnx {
+                    ran_neural_rerank = true;
                     preserve_non_compositional_order(&mut ranked, &comp_words, pre_non_comp);
+                }
+            }
+            if let Some(t0) = t_rerank {
+                if ran_neural_rerank {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let n_cands = ranked.len();
+                    crate::pinyin::glide::with_glide_profile_mut(|p| {
+                        p.rerank_ms = ms;
+                        p.post_first_rerank_ms = ms;
+                        p.post_first_rerank_executed = true;
+                        p.post_first_rerank_candidates = n_cands;
+                        p.post_decode_ms = p.post_collect_batches_ms + ms;
+                    });
                 }
             }
         }
@@ -4455,7 +4522,19 @@ impl NineKeySession {
         {
             let mut trial = self.glide_strokes.clone();
             trial.push(current_stroke_seg.clone());
+            let t_lat = crate::pinyin::glide::glide_profile_enabled().then(std::time::Instant::now);
             let lattice = self.decode_lattice_for_batch(&trial, 16, true);
+            if let Some(t0) = t_lat {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let n_cands = lattice.len();
+                crate::pinyin::glide::with_glide_profile_mut(|p| {
+                    p.post_path = "continuation_lattice";
+                    p.post_multi_lattice_ms = ms;
+                    p.post_multi_lattice_executed = true;
+                    p.post_multi_lattice_candidates = n_cands;
+                    p.post_decode_ms = ms;
+                });
+            }
             if nk_diagnose_enabled() {
                 let seg_opts: Vec<String> = current_stroke_seg
                     .options
