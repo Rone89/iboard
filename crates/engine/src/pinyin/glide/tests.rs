@@ -1629,6 +1629,84 @@ fn msime_glide_bin_builds_loads_mmap_and_rejects_corrupt_files() {
 }
 
 #[test]
+fn syllable_bigram_contract_enforces_direction_oob_sentinel_and_umlaut_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let py_path = dir.path().join("py_bigram_contract.db");
+    let bin_path = dir.path().join("glide_bigram_contract.bin");
+    rusqlite::Connection::open(&py_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE tbl_2_n(key TEXT,value TEXT,weight INTEGER);\
+             CREATE TABLE tbl_2_s(key TEXT,value TEXT,weight INTEGER);\
+             CREATE TABLE tbl_2_l(key TEXT,value TEXT,weight INTEGER);\
+             CREATE TABLE tbl_2_j(key TEXT,value TEXT,weight INTEGER);\
+             INSERT INTO tbl_2_n VALUES('ni''hao','你好',900000),('nv''er','女儿',400000),('nve''dai','虐待',120000);\
+             INSERT INTO tbl_2_s VALUES('shao''deng','稍等',300000);\
+             INSERT INTO tbl_2_l VALUES('lve''guo','略过',250000);\
+             INSERT INTO tbl_2_j VALUES('ju''ti','具体',600000);",
+        )
+        .unwrap();
+
+    build_glide_lexicon_bin(&py_path, None, &bin_path).expect("build bigram contract bin");
+    let bin = GlideLexiconBin::load(&bin_path).expect("load bigram contract bin");
+    assert!(bin.has_syllable_bigram());
+
+    let intact = crate::pinyin::syllables::intact_pinyin_list();
+    assert_eq!(intact.len(), 421, "intact syllable contract must stay 421");
+    let id_of = |s: &str| intact.iter().position(|&x| x == s).unwrap();
+
+    // 1. prev -> next 方向性契约：正向有记录必显著优于未出现的反向组合。
+    let ni_hao = bin.syllable_bigram_penalty(id_of("ni"), id_of("hao"));
+    let hao_ni = bin.syllable_bigram_penalty(id_of("hao"), id_of("ni"));
+    assert!(
+        ni_hao < hao_ni && (hao_ni - super::binary::SYLLABLE_BIGRAM_MAX_PENALTY).abs() < 1e-6,
+        "prev->next orientation broken: ni->hao={ni_hao}, hao->ni={hao_ni}"
+    );
+    let shao_deng = bin.syllable_bigram_penalty(id_of("shao"), id_of("deng"));
+    let deng_shao = bin.syllable_bigram_penalty(id_of("deng"), id_of("shao"));
+    assert!(
+        shao_deng < deng_shao && (deng_shao - super::binary::SYLLABLE_BIGRAM_MAX_PENALTY).abs() < 1e-6,
+        "prev->next orientation broken: shao->deng={shao_deng}, deng->shao={deng_shao}"
+    );
+
+    // 2. 越界与哨兵 ID 契约：有二元表时不得静默返回 0.0 零罚分，必须返回最大罚分。
+    for (p, n) in [
+        (usize::from(u16::MAX), id_of("hao")),
+        (id_of("ni"), usize::from(u16::MAX)),
+        (intact.len(), id_of("hao")),
+        (id_of("ni"), intact.len()),
+    ] {
+        assert!(
+            (bin.syllable_bigram_penalty(p, n) - super::binary::SYLLABLE_BIGRAM_MAX_PENALTY).abs()
+                < 1e-6,
+            "OOB/sentinel ({p}, {n}) must return max penalty, got {}",
+            bin.syllable_bigram_penalty(p, n)
+        );
+    }
+
+    // 3. 10 个 umlaut 别名音节必须与规范音节返回逐位一致的转移罚分。
+    assert_eq!(
+        bin.syllable_bigram_penalty(id_of("lue"), id_of("guo")),
+        bin.syllable_bigram_penalty(id_of("lve"), id_of("guo")),
+        "lue->guo must canonicalize to lve->guo"
+    );
+    assert_eq!(
+        bin.syllable_bigram_penalty(id_of("nue"), id_of("dai")),
+        bin.syllable_bigram_penalty(id_of("nve"), id_of("dai")),
+        "nue->dai must canonicalize to nve->dai"
+    );
+    assert_eq!(
+        bin.syllable_bigram_penalty(id_of("jv"), id_of("ti")),
+        bin.syllable_bigram_penalty(id_of("ju"), id_of("ti")),
+        "jv->ti must canonicalize to ju->ti"
+    );
+    assert!(
+        bin.syllable_bigram_penalty(id_of("jv"), id_of("ti"))
+            < super::binary::SYLLABLE_BIGRAM_MAX_PENALTY
+    );
+}
+
+#[test]
 fn two_letter_edge_undershoot_fallback_rescues_short_quanpin_and_rejects_reverse() {
     let kb = keyboard();
     // 模拟单手滑 `ta` 时末尾向 `s`/`d` 方向缩手约 1.38 键（超出严格 1.25 端域，仍在宽松 1.65 端域内）。

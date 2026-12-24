@@ -142,13 +142,18 @@ impl NeuralReranker {
         true
     }
 
-    /// 在 `context`（截断至最后 64 字）下批量计算最多 `MAX_RERANK_PATHS` 条候选词/句的逐字平均自然对数概率。
-    /// 复用底层 `Reranker` 前缀缓存，供九键滑行同路径同码词与多笔整句语义消歧使用。
-    pub fn mean_log_probabilities(&mut self, context: &str, candidates: &[&str]) -> Option<Vec<f32>> {
-        if candidates.is_empty() {
+    /// 在 `context`（截断至最后 64 字）下批量计算最多 `max_paths` 条候选词/句的逐字平均自然对数概率。
+    /// 复用底层 `Reranker` 前缀缓存，供九键/26 键滑行语义消歧与高歧义九键多笔词网格使用（不改变常规整句重排 `MAX_RERANK_PATHS = 12` 契约）。
+    pub fn mean_log_probabilities_with_limit(
+        &mut self,
+        context: &str,
+        candidates: &[&str],
+        max_paths: usize,
+    ) -> Option<Vec<f32>> {
+        if candidates.is_empty() || max_paths == 0 {
             return Some(Vec::new());
         }
-        let scored = candidates.len().min(MAX_RERANK_PATHS);
+        let scored = candidates.len().min(max_paths);
         let means = self.reranker.log_probabilities(
             last_characters(context, CONTEXT_CHARACTERS),
             &candidates[..scored],

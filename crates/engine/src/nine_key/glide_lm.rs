@@ -99,8 +99,16 @@ fn select_neural_pool(
 
     let mut prefix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
     let mut suffix_counts: HashMap<String, usize> = HashMap::with_capacity(16);
-    let suffix_cap = (limit / 3).max(3);
-    let breadth_budget = if limit >= 16 {
+    // 放宽单尾词上限：末笔为清晰多字词（如「买水果」）时允许多个不同前序前缀同时带该尾词进入终审，
+    // 避免「去超市买水果」等第 5+ 前缀被 `suffix_cap = 4` 误拦截而让槽位浪费在弱尾词（如「求婚/蔬果」）上。
+    let suffix_cap = if limit >= 24 {
+        ((limit * 2) / 3).max(12)
+    } else {
+        (limit / 2).max(5)
+    };
+    let breadth_budget = if limit >= 24 {
+        9
+    } else if limit >= 16 {
         8
     } else {
         (limit * 2 / 3).max(6).min(limit)
@@ -126,14 +134,16 @@ fn select_neural_pool(
     }
 
     if limit >= 24 {
-        // 宿主共享 ONNX 28 槽大池采用分层轮转（Round-Robin）扩深：先让前 `breadth_budget`（8）个主前缀
-        // 依次补齐第 2、第 3 尾词（`8 × 3 = 24 <= 28`），再为前排主前缀补第 4 尾词，
-        // 彻底避免前几个高频短前缀独占深度槽位而饿死第 6–8 主前缀（如「找我们+老师」）。
-        for target_depth in 2..=4usize {
-            let max_rank = if target_depth <= 3 {
-                breadth_budget
-            } else {
-                4
+        // 24–28 槽大池采用分层轮转（Round-Robin）扩深：
+        // - 广度 9 槽：覆盖第 9 主前缀（如「去超市买+水果」）；
+        // - 28 槽（宿主 ONNX）：深度 2–3 覆盖前 8 主前缀，深度 4+ 覆盖前 4 主前缀；
+        // - 24 槽（内置九键模型）：深度 2–3 覆盖前 7 主前缀（保住「找我们+老师」），深度 4+ 覆盖前 3 主前缀（保住「我想吃+草莓」）。
+        let deep_width = if limit >= 28 { 8 } else { 7 };
+        let extra_depth_width = if limit >= 28 { 4 } else { 3 };
+        for target_depth in 2..=5usize {
+            let max_rank = match target_depth {
+                2 | 3 => deep_width,
+                _ => extra_depth_width,
             };
             for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
                 if picked.len() >= limit {
@@ -161,7 +171,7 @@ fn select_neural_pool(
             }
         }
     } else {
-        let top_prefix_cap = if limit >= 16 { 5 } else { 3 };
+        let top_prefix_cap = if limit >= 16 { 5 } else { 4 };
         // 2a) 优先回填前三主前缀（`p_rank < 3`）至 `top_prefix_cap` 槽，防止后续弱前缀次优尾词抢占主前缀第 3/4 尾词席位。
         for (m_idx, (idx, prefix, suffix)) in meta.iter().enumerate() {
             if picked.len() >= limit {
@@ -245,7 +255,7 @@ pub(super) fn rerank_joint_candidates_with_neural_lm(
     let eligible_indices = select_neural_pool(
         candidates,
         is_multi_stroke,
-        backend.pool_limit_for(is_multi_stroke),
+        backend.nine_key_pool_limit_for(is_multi_stroke),
     );
     if eligible_indices.len() < 2 {
         return false;
@@ -260,6 +270,25 @@ pub(super) fn rerank_joint_candidates_with_neural_lm(
     else {
         return false;
     };
+    if super::glide::nk_diagnose_enabled() {
+        let items: Vec<String> = eligible_indices
+            .iter()
+            .zip(penalties.iter())
+            .map(|(&idx, &p)| {
+                format!(
+                    "{}(pre={:.2}+lm={:.2}={:.2})",
+                    candidates[idx].word,
+                    candidates[idx].joint_score,
+                    p,
+                    candidates[idx].joint_score + p
+                )
+            })
+            .collect();
+        super::glide::nk_diag_log(&format!(
+            "[NK_DIAG_LM] multi={is_multi_stroke} ctx={trimmed_ctx:?} tail_bump={tail_bump:.2} pool({})={items:?}",
+            eligible_indices.len()
+        ));
+    }
 
     for (&cand_idx, &pen) in eligible_indices.iter().zip(penalties.iter()) {
         candidates[cand_idx].joint_score += pen;
@@ -683,6 +712,76 @@ mod tests {
         assert!(
             picked_words.contains(&"先问蓝狮"),
             "28 槽分层轮转池应同时保留首主前缀第 4 尾词: {picked_words:?}"
+        );
+    }
+
+    #[test]
+    fn multi_stroke_24_pool_protects_top_prefix_fourth_tail_and_common_suffix_ninth_prefix() {
+        // 1) 首位主前缀第 4 尾词（「我想吃草莓」）在 24 槽九键多笔池中不得被其他弱前缀饿死；
+        let mut list = vec![
+            cand("我想吃报废", "wo'xiang'chi'bao'fei", 2.0, -0.63),
+            cand("我想吃奥迪", "wo'xiang'chi'ao'di", 2.0, -0.49),
+            cand("我想吃保底", "wo'xiang'chi'bao'di", 2.0, -0.39),
+            cand("我想吃草莓", "wo'xiang'chi'cao'mei", 2.0, -0.27),
+        ];
+        for (i, pref) in [
+            "我想比", "我相比", "我想才", "我想次", "我想此", "我想哎", "我想必",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (j, tail) in ["报废", "奥迪", "保底"].iter().enumerate() {
+                list.push(cand(
+                    &format!("{pref}{tail}"),
+                    "wo'xiang'weak",
+                    2.0,
+                    0.10 + (i * 3 + j) as f32 * 0.05,
+                ));
+            }
+        }
+        list.sort_by(|a, b| a.joint_score.total_cmp(&b.joint_score));
+        let pool = select_neural_pool(&list, true, crate::glide_lm::MULTI_STROKE_RERANKER_PATHS);
+        let picked_words: Vec<&str> = pool.iter().map(|&i| list[i].word.as_str()).collect();
+        assert!(
+            picked_words.contains(&"我想吃草莓"),
+            "24 槽九键多笔池应保住首位主前缀第 4 尾词「我想吃草莓」: {picked_words:?}"
+        );
+
+        // 2) 第 9 主前缀共享高频尾词（「去超市买水果」）不得被过窄的 `suffix_cap` 误拦。
+        let mut suffix_list = Vec::new();
+        for (i, pref) in [
+            "去表示", "普遍是", "去便是", "如表示", "区表示", "取表示", "入表示", "如便是",
+            "去超市",
+        ]
+        .iter()
+        .enumerate()
+        {
+            suffix_list.push(cand(
+                &format!("{pref}买水果"),
+                "qu'prefix'mai'shui'guo",
+                2.0,
+                3.0 + i as f32 * 0.12,
+            ));
+            suffix_list.push(cand(
+                &format!("{pref}买求婚"),
+                "qu'prefix'mai'qiu'hun",
+                2.0,
+                3.9 + i as f32 * 0.12,
+            ));
+        }
+        suffix_list.sort_by(|a, b| a.joint_score.total_cmp(&b.joint_score));
+        let suffix_pool = select_neural_pool(
+            &suffix_list,
+            true,
+            crate::glide_lm::MULTI_STROKE_RERANKER_PATHS,
+        );
+        let suffix_words: Vec<&str> = suffix_pool
+            .iter()
+            .map(|&i| suffix_list[i].word.as_str())
+            .collect();
+        assert!(
+            suffix_words.contains(&"去超市买水果"),
+            "24 槽九键多笔池中共享真实尾词的第 9 主前缀「去超市买水果」不应被 suffix_cap 拦截: {suffix_words:?}"
         );
     }
 }

@@ -31,6 +31,8 @@ pub(crate) const NEURAL_SENTENCE_MAX_PEN: f32 = 5.20;
 pub(crate) const MULTI_STROKE_BOS_DEBIAS: f32 = 3.5;
 /// 宿主共享 `SentenceScorer`（如 iOS 前缀树批处理 ONNX）的多笔整句打分池上限：仅跑单次条件前向，28 槽可减少同尾词挤压长句漏审。
 pub(crate) const MAX_SCORER_PATHS: usize = 28;
+/// 内置 `NeuralReranker` 在多笔整句模式下的打分池上限（对标 Gboard T9 扩池策略，防止高歧义九键多笔前序前缀挤死目标句）。
+pub(crate) const MULTI_STROKE_RERANKER_PATHS: usize = 24;
 /// 宿主共享 `SentenceScorer` 的单笔贝叶斯 PMI 打分池上限：单笔带前文需同时评估条件与无条件两路，
 /// 12 槽已覆盖全部几何护栏内同路径与跨读音头部位竞争词，同时显著压低无内存池 iOS 扩展上的推理与分配开销。
 pub(crate) const SINGLE_STROKE_SCORER_PATHS: usize = 12;
@@ -61,6 +63,27 @@ impl GlideLmBackend<'_> {
         }
     }
 
+    /// 九键高歧义多笔词网格专用打分池上限（对齐 Gboard T9 相对 QWERTY 扩容策略，不影响 26 键滑行）。
+    #[inline]
+    pub(crate) fn nine_key_pool_limit_for(&self, is_multi_stroke: bool) -> usize {
+        match self {
+            GlideLmBackend::Scorer(_) => {
+                if is_multi_stroke {
+                    MAX_SCORER_PATHS
+                } else {
+                    SINGLE_STROKE_SCORER_PATHS
+                }
+            }
+            GlideLmBackend::Reranker(_) => {
+                if is_multi_stroke {
+                    MULTI_STROKE_RERANKER_PATHS
+                } else {
+                    MAX_RERANK_PATHS
+                }
+            }
+        }
+    }
+
     pub(crate) fn mean_log_probabilities(
         &mut self,
         context: &str,
@@ -69,14 +92,20 @@ impl GlideLmBackend<'_> {
         if candidates.is_empty() {
             return Some(Vec::new());
         }
-        let scored = candidates.len().min(self.pool_limit());
+        let max_paths = match self {
+            GlideLmBackend::Scorer(_) => MAX_SCORER_PATHS,
+            GlideLmBackend::Reranker(_) => MULTI_STROKE_RERANKER_PATHS,
+        };
+        let scored = candidates.len().min(max_paths);
         match self {
             GlideLmBackend::Scorer(s) => {
                 let tail = tail_chars(context, 64);
                 let out = s.log_probabilities(tail, &candidates[..scored]);
                 (out.len() == scored).then_some(out)
             }
-            GlideLmBackend::Reranker(r) => r.mean_log_probabilities(context, &candidates[..scored]),
+            GlideLmBackend::Reranker(r) => {
+                r.mean_log_probabilities_with_limit(context, &candidates[..scored], max_paths)
+            }
         }
     }
 }
@@ -325,7 +354,14 @@ mod tests {
         let backend = GlideLmBackend::Scorer(&scorer);
         assert_eq!(backend.pool_limit_for(false), SINGLE_STROKE_SCORER_PATHS);
         assert_eq!(backend.pool_limit_for(true), MAX_SCORER_PATHS);
+        assert_eq!(
+            backend.nine_key_pool_limit_for(false),
+            SINGLE_STROKE_SCORER_PATHS
+        );
+        assert_eq!(backend.nine_key_pool_limit_for(true), MAX_SCORER_PATHS);
         assert!(SINGLE_STROKE_SCORER_PATHS < MAX_SCORER_PATHS);
+        assert!(MULTI_STROKE_RERANKER_PATHS > MAX_RERANK_PATHS);
+        assert!(MULTI_STROKE_RERANKER_PATHS <= MAX_SCORER_PATHS);
     }
 
     #[test]

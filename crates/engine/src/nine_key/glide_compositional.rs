@@ -23,8 +23,8 @@ use super::glide_lexicon::{
 use super::KEYPAD;
 use crate::pinyin::glide::GlideLexiconBin;
 
-/// 启动九键双段组合的最小物理弧长与最少采样点数：严格避开日常 1–2 字词，仅覆盖 3–4 字超长轨迹。
-const MIN_COMP_ARC_LEN: f32 = 13.5;
+/// 启动九键双段组合的最小物理弧长与最少采样点数：避开日常 1–2 字词与短 3 字词，覆盖 24% 切角后的 4 字超长轨迹（如「谷歌邮箱」切角弧长 ~12.7）。
+const MIN_COMP_ARC_LEN: f32 = 11.5;
 const MIN_COMP_SAMPLES: usize = 36;
 /// 切分弧长分带数（覆盖 20%..80% 弧长的任意 2+2 切分比例）。
 const SPLIT_ZONES: usize = 5;

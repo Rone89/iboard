@@ -2170,17 +2170,19 @@ pub(super) fn nine_key_phrase_bonus(
         && item_geom + 0.05 < best_single_from_len[collapsed_len.min(16)]
         && item_geom <= best_single_geom + span_margin;
     if exceeds_single_span {
+        // 对真实长折叠路径（3 音节 `collapsed_len >= 6`、4 音节 `collapsed_len >= 8`）补平相对 2 音节的 `LEX_SYLLABLE_COST (0.32)` 净负偏置，
+        // 同时保持短路径（如 5 键 `64326 米饭`、6 键 `543543 姐姐`）的原门槛，严防隐藏重键塞入 4 音节幻觉词（如「你的答案」「记得记得」）。
         return if for_joint {
             match syl_n {
                 2 => 1.22,
-                3 => 1.44,
-                _ => 1.60,
+                3 => if collapsed_len >= 6 { 1.54 } else { 1.44 },
+                _ => if collapsed_len >= 8 { 1.80 } else { 1.60 },
             }
         } else {
             match syl_n {
                 2 => 1.05,
-                3 => 1.27,
-                _ => 1.43,
+                3 => if collapsed_len >= 6 { 1.37 } else { 1.27 },
+                _ => if collapsed_len >= 8 { 1.63 } else { 1.43 },
             }
         };
     }
@@ -2291,6 +2293,12 @@ pub(super) fn rank_joint_nine_key_candidates(
         best_single_from_len[k] = best_single_from_len[k].min(best_single_from_len[k + 1]);
     }
 
+    let diag_on = super::glide::nk_diagnose_enabled();
+    let mut diag_terms: HashMap<&str, (f32, f32, f32, f32, f32, f32, Option<f32>)> = if diag_on {
+        HashMap::with_capacity(inputs.len())
+    } else {
+        HashMap::new()
+    };
     let mut best_by_word: HashMap<&str, JointNineKeyCandidate> =
         HashMap::with_capacity(inputs.len());
     for (idx, item) in inputs.iter().enumerate() {
@@ -2396,6 +2404,21 @@ pub(super) fn rank_joint_nine_key_candidates(
             Some(existing) => joint_score < existing.joint_score,
         };
         if replace {
+            if diag_on {
+                let trie_c = extras.glide_trie_costs.get(idx).copied().flatten();
+                diag_terms.insert(
+                    item.word,
+                    (
+                        item.geom_cost,
+                        rel_freq,
+                        effective_phrase_bonus,
+                        ctx_bonus,
+                        personal_bonus,
+                        bos_particle_pen + rejected_pen,
+                        trie_c,
+                    ),
+                );
+            }
             best_by_word.insert(
                 item.word,
                 JointNineKeyCandidate {
@@ -2418,6 +2441,28 @@ pub(super) fn rank_joint_nine_key_candidates(
             .then_with(|| b.weight.cmp(&a.weight))
             .then_with(|| a.word.cmp(&b.word))
     });
+    if diag_on {
+        let top_diag: Vec<String> = out
+            .iter()
+            .take(12)
+            .map(|c| {
+                if let Some(&(g, rel, phr, ctx, pers, pen, tc)) = diag_terms.get(c.word.as_str()) {
+                    let t_str = tc.map_or_else(|| "-".to_owned(), |v| format!("{v:.2}"));
+                    format!(
+                        "{}:{}:{:.2}[g={:.2},rel={:.2},phr={:.2},ctx={:.2},pers={:.2},pen={:.2},trie={t_str},w={}]",
+                        c.word, c.canonical_pinyin, c.joint_score, g, rel, phr, ctx, pers, pen, c.weight
+                    )
+                } else {
+                    format!("{}:{}:{:.2}", c.word, c.canonical_pinyin, c.joint_score)
+                }
+            })
+            .collect();
+        super::glide::nk_diag_log(&format!(
+            "[NK_DIAG_RANK] total_in={} best_single_g={:.2} top={top_diag:?}",
+            inputs.len(),
+            best_single_geom
+        ));
+    }
     // 当首位已确认为单音节（`2–6` 键，如 `2→6` 对应 `an`/`ban`/`bao`/`cao`、`9→4→2→6` 对应 `xiao`/`xian`/`zhao`/`zhan`）时，
     // 先把每个几何竞争单音节读音的首选字依次排入前排，避免首读音的同音字占满首屏把同路径高频单字挤出候选栏；
     // 首位为多字词时不触发，零影响多字词排序。

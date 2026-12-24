@@ -349,10 +349,18 @@ fn run_single_set(
     let mut preview_ms = Vec::new();
     let mut misses = Vec::new();
 
+    let diag_filter = std::env::var("NK_DIAG_FILTER").ok();
     for &(reading, expected) in items {
         let pts = synth_stroke(kb, reading, style);
         if pts.len() < 2 {
             continue;
+        }
+        let diag_this = diag_filter
+            .as_deref()
+            .is_some_and(|f| f.split(',').any(|tok| !tok.is_empty() && expected.contains(tok)));
+        session.set_nine_key_glide_diagnose(diag_this);
+        if diag_this {
+            eprintln!("\n>>> [DIAG {label}] reading={reading} expected={expected}");
         }
         session.command(Command::Cancel).unwrap();
         session.reset_context();
@@ -368,6 +376,9 @@ fn run_single_set(
         let t0 = Instant::now();
         let _ = session.glide(kb, &pts);
         commit_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if diag_this {
+            session.set_nine_key_glide_diagnose(false);
+        }
 
         let snap = session.snapshot().unwrap();
         let pos = snap
@@ -473,14 +484,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ctx_top3 = 0usize;
     let mut ctx_ms = Vec::new();
     let mut ctx_misses = Vec::new();
+    let diag_filter = std::env::var("NK_DIAG_FILTER").ok();
     for &(ctx, reading, expected) in CONTEXT_PAIRS {
         let pts = synth_stroke(&kb, reading, StrokeStyle::Center);
+        let diag_this = diag_filter
+            .as_deref()
+            .is_some_and(|f| f.split(',').any(|tok| !tok.is_empty() && expected.contains(tok)));
+        session.set_nine_key_glide_diagnose(diag_this);
+        if diag_this {
+            eprintln!("\n>>> [DIAG context] ctx={ctx} reading={reading} expected={expected}");
+        }
         session.command(Command::Cancel)?;
         session.reset_context();
         session.set_rescoring_context(ctx);
         let t0 = Instant::now();
         let _ = session.glide(&kb, &pts);
         ctx_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if diag_this {
+            session.set_nine_key_glide_diagnose(false);
+        }
         let snap = session.snapshot()?;
         let pos = snap.candidates.iter().position(|c| c == expected);
         match pos {
@@ -523,7 +545,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut multi_top3 = 0usize;
     let mut multi_ms = Vec::new();
     let mut multi_misses = Vec::new();
+    let diag_filter = std::env::var("NK_DIAG_FILTER").ok();
     for &(ctx, strokes, expected) in MULTI_STROKE_CASES {
+        let diag_this = diag_filter
+            .as_deref()
+            .is_some_and(|f| f.split(',').any(|tok| !tok.is_empty() && expected.contains(tok)));
+        session.set_nine_key_glide_diagnose(diag_this);
+        if diag_this {
+            eprintln!("\n>>> [DIAG multi] ctx={ctx} strokes={strokes:?} expected={expected}");
+        }
         session.command(Command::Cancel)?;
         session.reset_context();
         session.set_rescoring_context(ctx);
@@ -533,6 +563,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let _ = session.glide(&kb, &pts);
             last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if diag_this {
+            session.set_nine_key_glide_diagnose(false);
         }
         multi_ms.push(last_ms);
         let snap = session.snapshot()?;

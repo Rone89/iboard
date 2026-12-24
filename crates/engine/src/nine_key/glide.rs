@@ -39,8 +39,13 @@ fn preserve_non_compositional_order(
 }
 
 #[inline]
-fn nk_diagnose_enabled() -> bool {
+pub(super) fn nk_diagnose_enabled() -> bool {
     NK_DIAGNOSE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn nk_diag_log(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 use super::glide_lattice::{
@@ -1884,8 +1889,8 @@ fn decode_nine_key_hypotheses(
                                 state.syllable_ids[usize::from(state.len - 1)],
                             )];
                             let mut best_bg = f32::INFINITY;
-                            for &p_id in prev_syl.reading_syl_ids.iter().take(3) {
-                                for &c_id in syl.reading_syl_ids.iter().take(3) {
+                            for &p_id in prev_syl.reading_syl_ids.iter().take(5) {
+                                for &c_id in syl.reading_syl_ids.iter().take(5) {
                                     let p = b.syllable_bigram_penalty(
                                         usize::from(p_id),
                                         usize::from(c_id),
@@ -1977,6 +1982,33 @@ fn decode_nine_key_hypotheses(
     if let Some(t0) = t_beam {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         crate::pinyin::glide::with_glide_profile_mut(|p| p.beam_ms = ms);
+    }
+    if nk_diagnose_enabled() {
+        let lex_top: Vec<String> = lexicon_hits
+            .iter()
+            .take(10)
+            .map(|h| format!("{}:{:.2}", h.pinyin_key, h.geom_cost))
+            .collect();
+        let comp_top: Vec<String> = compositional_pairs
+            .iter()
+            .take(10)
+            .map(|p| format!("{}:{:.2}", p.full_pinyin, p.geom_cost))
+            .collect();
+        let beam_top: Vec<String> = hypotheses
+            .iter()
+            .take(8)
+            .map(|h| format!("{}:{:.2}(p={:.2})", h.digits, h.geom_cost, h.prior))
+            .collect();
+        nk_diag_log(&format!(
+            "[NK_DIAG_DECODE] arc={:.2} samples={} whole34_g={:.2} skip_lim={:.2} lex({})={lex_top:?} comp({})={comp_top:?} beam({})={beam_top:?}",
+            decoder.arc_length,
+            decoder.count,
+            best_whole_34_lex_geom,
+            whole_skip_limit,
+            lexicon_hits.len(),
+            compositional_pairs.len(),
+            hypotheses.len(),
+        ));
     }
     if hypotheses.is_empty() && lexicon_hits.is_empty() && english_hits.is_empty() {
         return None;
@@ -3049,7 +3081,20 @@ impl NineKeySession {
             let oov_relief_baseline = oov_whole_4_baseline
                 .min(best_whole_3_lex_geom + NON_WHOLE_COMP_3CHAR_RELIEF_OFFSET);
             for (word, (full_py, digits, synth_w, geom_cost, dict_whole_w)) in comp_best {
-                if owned_rows.iter().any(|r| r.0 == word) {
+                if let Some(existing) = owned_rows.iter_mut().find(|r| r.0 == word) {
+                    // 若该 4 字真实词典整词此前仅由 Beam 以极低静态词频（如「谷歌邮箱」`w=100`）且未进 `word_trie`
+                    // 写入 `owned_rows`，而 2+2 双段组合确认其左右高频半词合成权重更高且几何在护栏内，
+                    // 则补升其有效词频并标记 `comp_words` 豁免 `+0.80` 树外罚分，避免被 2 字切角高词频词（如「观众」）淹没。
+                    if dict_whole_w.is_some()
+                        && !batch.lexicon_34_keys.contains(&existing.1)
+                        && (!best_whole_34_lex_geom.is_finite()
+                            || geom_cost <= best_whole_34_lex_geom + DICT_WHOLE_COMP_MAX_LAG)
+                    {
+                        if synth_w > existing.3 {
+                            existing.3 = synth_w;
+                        }
+                        comp_words.insert(word);
+                    }
                     continue;
                 } else if let Some(real_w) = dict_whole_w {
                     if best_whole_34_lex_geom.is_finite()

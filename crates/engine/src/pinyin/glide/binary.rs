@@ -46,6 +46,24 @@ fn intact_syllable_index() -> &'static HashMap<&'static str, u16> {
     })
 }
 
+/// 将 `intact_pinyin_list()` 中 10 个 `umlaut` 别名音节（`jv/jve/qv/qve/xv/xve/yv/yve/lue/nue`）
+/// O(1) 映射到构建期 `normalize_umlaut_aliases` 落表的规范音节下标，避免查表静默落入全零行。
+fn canonical_bigram_syllable_ids() -> &'static [usize] {
+    static MAP: OnceLock<Vec<usize>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let intact = intact_pinyin_list();
+        let index = intact_syllable_index();
+        intact
+            .iter()
+            .enumerate()
+            .map(|(i, &syl)| {
+                let canon = canonical_lattice_syllable(syl);
+                index.get(canon).map_or(i, |&id| usize::from(id))
+            })
+            .collect()
+    })
+}
+
 const MAGIC: &[u8; 4] = b"MSGL";
 const VERSION_V1: u32 = 1;
 const VERSION_V2: u32 = 2;
@@ -686,12 +704,23 @@ impl GlideLexiconBin {
     }
 
     /// 查询相邻音节 `(prev_syl, next_syl)` 的量化转移罚分（`0.0` 表示极自然高频组合，最高 [`SYLLABLE_BIGRAM_MAX_PENALTY`]）。
+    ///
+    /// 契约保证：
+    /// - 未携带二元表（`!has_bigram`）时恒返回 `0.0`；
+    /// - 携带二元表但任一 ID 越界（如哨兵 `u16::MAX`）时返回最大罚分 [`SYLLABLE_BIGRAM_MAX_PENALTY`]，绝不静默当成零罚分；
+    /// - 10 个 `umlaut` 别名音节（`lue/nue/jv/qv/xv/yv/...`）自动规约到其规范音节行列后再查表。
     #[inline]
     pub fn syllable_bigram_penalty(&self, prev_syl: usize, next_syl: usize) -> f32 {
-        if !self.has_bigram || prev_syl >= self.syllable_count || next_syl >= self.syllable_count {
+        if !self.has_bigram {
             return 0.0;
         }
-        let raw = self.bytes[self.bigram_offset + prev_syl * self.syllable_count + next_syl];
+        if prev_syl >= self.syllable_count || next_syl >= self.syllable_count {
+            return SYLLABLE_BIGRAM_MAX_PENALTY;
+        }
+        let canon = canonical_bigram_syllable_ids();
+        let p = canon.get(prev_syl).copied().unwrap_or(prev_syl);
+        let n = canon.get(next_syl).copied().unwrap_or(next_syl);
+        let raw = self.bytes[self.bigram_offset + p * self.syllable_count + n];
         if raw == 0 {
             SYLLABLE_BIGRAM_MAX_PENALTY
         } else {
