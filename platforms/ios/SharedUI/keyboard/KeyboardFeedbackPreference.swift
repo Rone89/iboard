@@ -412,6 +412,8 @@ enum KeyboardFeedbackPreference {
   static let soundPianoToneKey = "keyboardSoundPianoTone"
   /// 音效选择页展示样式（胶囊网格 / 详细列表）。
   static let soundPickerLayoutKey = "keyboardSoundPickerLayout"
+  /// 所选按键音包（`plugins.key_sound.pack`）的 App Group 镜像：让键盘首帧和唤醒立即读到最新选择，不必等后台重载共享文档。
+  static let soundPackMirrorKey = "keyboardSoundPack"
   static let hapticsKey = "keyboardHapticsEnabled"
   static let strengthKey = "keyboardHapticStrength"
   static let customHapticsKey = "keyboardCustomHapticsEnabled"
@@ -433,7 +435,7 @@ enum KeyboardFeedbackPreference {
 
   static let allSoundTuningLocalKeys: [String] = [
     soundVolumePercentKey, soundPitchKey, soundPitchSpreadKey,
-    soundPianoSourceKey, soundPianoToneKey,
+    soundPianoSourceKey, soundPianoToneKey, soundPackMirrorKey,
   ]
 
   static let allPressAnimationLocalKeys: [String] = [
@@ -506,6 +508,27 @@ enum KeyboardFeedbackPreference {
   static var soundPickerLayout: YKeySoundPickerLayout { soundPickerLayout(in: defaults) }
   static func soundPickerLayout(in defaults: UserDefaults) -> YKeySoundPickerLayout {
     YKeySoundPickerLayout(rawValue: defaults.string(forKey: soundPickerLayoutKey) ?? "") ?? .pills
+  }
+
+  static var mirroredSoundPack: String? { mirroredSoundPack(in: defaults) }
+  static func mirroredSoundPack(in defaults: UserDefaults) -> String? {
+    guard let raw = defaults.string(forKey: soundPackMirrorKey), !raw.isEmpty else { return nil }
+    return raw
+  }
+
+  /// 更新 App Group 中的按键音包镜像；仅在值非空且变化时写入，避免无谓触发偏好同步。
+  static func mirrorSoundPack(_ pack: String, in defaults: UserDefaults = KeyboardFeedbackPreference.defaults) {
+    guard !pack.isEmpty else { return }
+    if defaults.string(forKey: soundPackMirrorKey) != pack {
+      defaults.set(pack, forKey: soundPackMirrorKey)
+    }
+  }
+
+  /// 从共享偏好文档同步按键音包镜像；文档缺失（读盘失败）时保持现有镜像不变，不悄悄覆写成默认值。
+  static func mirrorSoundPack(from preferences: [String: Any]?,
+                              in defaults: UserDefaults = KeyboardFeedbackPreference.defaults) {
+    guard let preferences else { return }
+    mirrorSoundPack(KeySoundPackPolicy.selectedPack(in: preferences), in: defaults)
   }
 
   static var keyPreviewEnabled: Bool { keyPreviewEnabled(in: defaults) }

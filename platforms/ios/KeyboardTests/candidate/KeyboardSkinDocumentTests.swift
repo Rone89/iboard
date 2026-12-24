@@ -161,4 +161,94 @@ final class KeyboardSkinDocumentTests: XCTestCase {
     GlobalThemePreference.clearingCandidateColors(&onlyEditable)
     XCTAssertNil(GlobalThemePreference.customTheme(in: onlyEditable)["candidate_colors"])
   }
+
+  func testIOSSharedPathsMigratesLegacyRootEntriesIntoApplicationSupport() throws {
+    let fm = FileManager.default
+    let container = fm.temporaryDirectory.appendingPathComponent("group-migrate-\(UUID().uuidString)", isDirectory: true)
+    try fm.createDirectory(at: container, withIntermediateDirectories: true)
+    defer {
+      try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: container.path)
+      try? fm.removeItem(at: container)
+    }
+    IOSSharedPaths.resetMigrationCacheForTesting()
+
+    let legacyMSIME = container.appendingPathComponent("MSIME", isDirectory: true)
+    let legacySkins = container.appendingPathComponent("CustomSkins", isDirectory: true)
+    try fm.createDirectory(at: legacyMSIME, withIntermediateDirectories: true)
+    try fm.createDirectory(at: legacySkins, withIntermediateDirectories: true)
+    let prefsData = Data("{\"format_version\":1,\"revision\":5}".utf8)
+    let skinsData = Data("[{\"name\":\"test\"}]".utf8)
+    try prefsData.write(to: legacyMSIME.appendingPathComponent("preferences.json"))
+    try skinsData.write(to: legacySkins.appendingPathComponent("library.json"))
+
+    let resolved = IOSSharedPaths.persistentRoot(in: container, fileManager: fm)
+    let expected = container.appendingPathComponent("Library/Application Support", isDirectory: true)
+    XCTAssertEqual(resolved.standardizedFileURL, expected.standardizedFileURL)
+    XCTAssertEqual(try Data(contentsOf: expected.appendingPathComponent("MSIME/preferences.json")), prefsData)
+    XCTAssertEqual(try Data(contentsOf: expected.appendingPathComponent("CustomSkins/library.json")), skinsData)
+    XCTAssertFalse(fm.fileExists(atPath: legacyMSIME.path))
+    XCTAssertFalse(fm.fileExists(atPath: legacySkins.path))
+
+    // 只读容器无法建 Library/Application Support 时，若旧 MSIME 仍在根目录，应回退旧目录而不丢配置。
+    let roContainer = fm.temporaryDirectory.appendingPathComponent("group-ro-\(UUID().uuidString)", isDirectory: true)
+    let roLegacyMSIME = roContainer.appendingPathComponent("MSIME", isDirectory: true)
+    try fm.createDirectory(at: roLegacyMSIME, withIntermediateDirectories: true)
+    try prefsData.write(to: roLegacyMSIME.appendingPathComponent("preferences.json"))
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roContainer.path)
+    defer {
+      try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roContainer.path)
+      try? fm.removeItem(at: roContainer)
+    }
+    IOSSharedPaths.resetMigrationCacheForTesting()
+    let roResolved = IOSSharedPaths.persistentRoot(in: roContainer, fileManager: fm)
+    XCTAssertEqual(roResolved.standardizedFileURL, roContainer.standardizedFileURL)
+  }
+
+  func testRecoverPreferencesFromAppGroupMirrorsRescuesSkinAndSettings() throws {
+    _ = MetasequoiaInputSessionBridge(stateRoot: state)
+    let suite = "msime.test.recover.\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    // 空镜像不写入任何内容。
+    XCTAssertFalse(MetasequoiaInputSessionBridge.recoverPreferencesFromAppGroupMirrors(
+      stateRoot: state.path, defaults: defaults))
+
+    let design = CustomKeyboardSkin(background: 0x223344, keyBackground: 0xDDEEFF, cornerRadius: 12).normalized
+    defaults.set(try JSONEncoder().encode(design), forKey: CustomKeyboardSkinStore.key)
+    defaults.set(GlobalThemeCatalog.customId, forKey: GlobalThemePreference.key)
+    defaults.set(18.0, forKey: KeyboardLayoutPreference.heightAdjustmentKey)
+    defaults.set(5.0, forKey: KeyboardLayoutPreference.keySpacingKey)
+    defaults.set(8.0, forKey: KeyboardLayoutPreference.rowSpacingKey)
+    defaults.set("mechanical", forKey: KeyboardFeedbackPreference.soundPackMirrorKey)
+    defaults.set(["quanpin", "nineKey"], forKey: InputSchemePreference.enabledSchemesKey)
+    defaults.set("nineKey", forKey: "chineseInputScheme")
+
+    XCTAssertTrue(MetasequoiaInputSessionBridge.recoverPreferencesFromAppGroupMirrors(
+      stateRoot: state.path, defaults: defaults))
+    let document = try XCTUnwrap(MetasequoiaInputSessionBridge.loadSharedPreferences(stateRoot: state))
+    XCTAssertEqual(GlobalThemePreference.theme(in: document), GlobalThemeCatalog.customId)
+    XCTAssertEqual(GlobalThemePreference.design(in: document), design)
+    XCTAssertEqual(document["touch_keyboard_height_adjustment"] as? Int, 18)
+    XCTAssertEqual(document["touch_key_spacing_tenths"] as? Int, 50)
+    XCTAssertEqual(document["touch_row_spacing_tenths"] as? Int, 80)
+    XCTAssertEqual(KeySoundPackPolicy.selectedPack(in: document), "mechanical")
+    XCTAssertEqual(InputSchemePreference.selectedScheme(in: document), .nineKey)
+  }
+
+  func testReloadSharedPreferencesRejectsMissingRevisionZeroDocument() throws {
+    let bridge = MetasequoiaInputSessionBridge(stateRoot: state)
+    let prefsFile = state.appendingPathComponent("preferences.json")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: prefsFile.path))
+    try FileManager.default.removeItem(at: prefsFile)
+
+    let reloaded = expectation(description: "reload rejects missing document")
+    var accepted = true
+    bridge.reloadSharedPreferences { value in
+      accepted = value
+      reloaded.fulfill()
+    }
+    wait(for: [reloaded], timeout: 5)
+    XCTAssertFalse(accepted)
+  }
 }

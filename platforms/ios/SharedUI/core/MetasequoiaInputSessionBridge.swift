@@ -1104,6 +1104,11 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   ///
   /// Kept apart from `revision`, which counts the snapshots handed to the session: every local change bumps that one, so a document the settings app had just saved - one step past what the keyboard last read - compared lower and was dropped as stale.
   private var documentRevision: UInt64 = 0
+  /// 是否已经完成过至少一次磁盘共享偏好核对；完成后若磁盘修订号与本机覆写均无变化则直接跳过重复主线程刷新。
+  private var hasCompletedSharedPreferencesReload = false
+  /// 当前会话是否读到过磁盘上真实落盘的 `preferences.json`（`revision >= 1`）。
+  /// 只读模式且磁盘尚无偏好文件时为 false，避免键盘用空默认值反向覆盖 App Group 中已有的镜像设置。
+  private(set) var hasPersistedSharedPreferences = false
   private var appliedFuzzyPinyinRules: UInt32?
   private var suspended = false
   /// 引擎的组码网格，取值与 `msime_client_set_key_grid` 的 `grid` 相同：0 不用网格（26 键），1 九键，2 当前方案的 14 键，3 九键双拼，4 全拼 18 键，5 双拼 18 键。
@@ -1143,6 +1148,13 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
     self.appliedFuzzyPinyinRules = nil
     do {
       var bootstrap = Self.bootstrapOptions(resources: resources, stateRoot: stateRoot)
+      let bootstrapRoot = bootstrap["state_root"] as? String
+      let hadDocumentBeforePrepare: Bool = {
+        guard let bootstrapRoot else { return true }
+        return FileManager.default.fileExists(
+          atPath: URL(fileURLWithPath: bootstrapRoot, isDirectory: true)
+            .appendingPathComponent("preferences.json").path)
+      }()
       if !sharedStateWritable {
         bootstrap["read_only_state"] = true
         bootstrap["private_root"] = (privateRoot ?? Self.readOnlyPrivateRoot).path
@@ -1150,9 +1162,16 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
       options = try Self.callOptions(msimeClientPrepareHost,
                                      bootstrap)
       self.stateRoot = options["preferences_directory"] as? String
-        ?? bootstrap["state_root"] as? String
-      options["preferences"] = Self.hostOverrides(
-        applyingTo: options["preferences"] as? [String: Any] ?? [:])
+        ?? bootstrapRoot
+      self.hasPersistedSharedPreferences = sharedStateWritable || hadDocumentBeforePrepare
+      if sharesStateRoot, sharedStateWritable, !hadDocumentBeforePrepare, let resolvedRoot = self.stateRoot,
+         Self.recoverPreferencesFromAppGroupMirrors(stateRoot: resolvedRoot),
+         let recovered = Self.storedPreferences(stateRoot: resolvedRoot) {
+        options["preferences"] = Self.hostOverrides(applyingTo: recovered)
+      } else {
+        options["preferences"] = Self.hostOverrides(
+          applyingTo: options["preferences"] as? [String: Any] ?? [:])
+      }
     } catch {
       // 不吞掉底层原因。准备失败的理由几乎全是设备侧才成立的（资源校验、词库换代时的复制、共享容器不可用），
       // 只留一句中文的话，设备上就再也没有别的地方能读到它。
@@ -1234,16 +1253,27 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
           completion(false)
           return
         }
-        guard let revision = Self.strictUInt64(revision), revision >= self.documentRevision else {
+        guard let revision = Self.strictUInt64(revision),
+              revision > 0,
+              revision >= self.documentRevision else {
           completion(false)
           return
         }
+        self.hasPersistedSharedPreferences = true
         // Keep the session's engine configuration stable while the keyboard is
         // visible; applyLearningPreferences will update only the fuzzy-pinyin
         // contract below. This avoids changing the selected scheme underneath
         // UIKit while a Tauri settings write is being observed.
         let applied = (self.options["preferences"] as? [String: Any]) ?? [:]
         let overridden = Self.hostOverrides(applyingTo: preferences)
+        // 文档修订号未前进且合并本机覆写后的偏好完全一致时跳过重复应用，避免每次无变更唤醒在主线程重跑全量 UI/诊断刷新。
+        if self.hasCompletedSharedPreferencesReload,
+           revision == self.documentRevision,
+           NSDictionary(dictionary: overridden).isEqual(to: applied) {
+          completion(false)
+          return
+        }
+        self.hasCompletedSharedPreferencesReload = true
         self.options["preferences"] = overridden
         self.revision = max(self.revision, revision)
         self.documentRevision = revision
@@ -1519,42 +1549,143 @@ final class MetasequoiaInputSessionBridge: @unchecked Sendable {
   /// Returns the revision the document is at afterwards, or nil when nothing was written.
   ///
   /// Every write that changes the App Group document (`marksCloudSync`) is a settings change, from the settings app or from the keyboard, so it marks the settings section for the next cloud sync. A mutation that leaves the document as it was writes nothing and marks nothing; cloud sync applying the cloud's settings runs inside `CloudSyncState.suppressingMarks`.
+  /// 当 `preferences.json` 意外缺失并被重建成空文档，但 App Group `UserDefaults` 中仍保留着用户自定义皮肤、主题、音效包、几何或方案镜像时，
+  /// 自动将存活镜像回填进新建文档，避免随后的 `mirror` 将 `UserDefaults` 一并抹成出厂默认。
+  /// 全新安装时 `defaults` 不含这些键，不写入任何内容并返回 false。
+  @discardableResult
+  static func recoverPreferencesFromAppGroupMirrors(
+    stateRoot: String,
+    defaults: UserDefaults = InputSchemePreference.appGroupDefaults
+  ) -> Bool {
+    let storedDesign: CustomKeyboardSkin? = defaults.data(forKey: CustomKeyboardSkinStore.key).flatMap { data in
+      guard data.count <= 1_000_000 else { return nil }
+      return (try? JSONDecoder().decode(CustomKeyboardSkin.self, from: data))?.normalized
+    }
+    let storedTheme: String? = {
+      guard let raw = defaults.string(forKey: GlobalThemePreference.key),
+            GlobalThemeCatalog.contains(raw),
+            raw != GlobalThemeCatalog.defaultId else { return nil }
+      return raw
+    }()
+    let storedEnabledSchemes: [ChineseInputScheme]? = defaults.stringArray(forKey: InputSchemePreference.enabledSchemesKey)
+      .map { raw in ChineseInputScheme.allCases.filter { raw.contains($0.rawValue) && $0.isOfferedByEdition } }
+      .flatMap { $0.isEmpty ? nil : $0 }
+    let storedSelectedScheme: ChineseInputScheme? = defaults.string(forKey: "chineseInputScheme")
+      .flatMap(ChineseInputScheme.init(rawValue:))
+      .flatMap { $0.isOfferedByEdition ? $0 : nil }
+    let storedKeySpacing = (defaults.object(forKey: KeyboardLayoutPreference.keySpacingKey) as? NSNumber)?.doubleValue
+    let storedRowSpacing = (defaults.object(forKey: KeyboardLayoutPreference.rowSpacingKey) as? NSNumber)?.doubleValue
+    let storedHeight = (defaults.object(forKey: KeyboardLayoutPreference.heightAdjustmentKey) as? NSNumber)?.doubleValue
+    let storedSoundPack: String? = {
+      guard let pack = KeyboardFeedbackPreference.mirroredSoundPack(in: defaults),
+            pack != KeySoundPackPolicy.defaultPack else { return nil }
+      return pack
+    }()
+    let storedTraditional = defaults.object(forKey: "chineseOutputUsesTraditional") as? Bool == true
+    let storedTwentySixStyle = defaults.string(forKey: "keyboard.style.twentySixKey")
+      .flatMap(TouchTwentySixKeyStyle.init(rawValue:))
+    let storedNineStyle = defaults.string(forKey: "keyboard.style.nineKey")
+      .flatMap(TouchNineKeyStyle.init(rawValue:))
+    let storedNumberRow = defaults.object(forKey: "keyboard.numberRow") as? Bool
+
+    let hasRecoverableState = storedDesign != nil
+      || storedTheme != nil
+      || storedEnabledSchemes != nil
+      || storedSelectedScheme != nil
+      || storedKeySpacing != nil
+      || storedRowSpacing != nil
+      || storedHeight != nil
+      || storedSoundPack != nil
+      || storedTraditional
+      || storedTwentySixStyle != nil
+      || storedNineStyle != nil
+      || storedNumberRow == true
+    guard hasRecoverableState else { return false }
+
+    let recovered = CloudSyncState.suppressingMarks {
+      persistSharedPreferences(stateRoot: stateRoot, marksCloudSync: false) { preferences in
+        if let storedDesign, let value = CustomKeyboardSkin.documentValue(storedDesign) {
+          var custom = GlobalThemePreference.customTheme(in: preferences)
+          custom["keyboard"] = value
+          preferences["custom_theme"] = custom
+        }
+        if let storedTheme {
+          preferences["global_theme"] = storedTheme
+        }
+        if storedEnabledSchemes != nil || storedSelectedScheme != nil {
+          let enabled = storedEnabledSchemes ?? InputSchemePreference.enabledSchemes
+          let selected = storedSelectedScheme ?? enabled[0]
+          if let mapping = Self.schemeMapping(selected, enabledSchemes: enabled) {
+            mapping(&preferences)
+          }
+        }
+        if storedKeySpacing != nil || storedRowSpacing != nil || storedHeight != nil,
+           let mapping = Self.geometryMapping(keySpacing: storedKeySpacing,
+                                              rowSpacing: storedRowSpacing,
+                                              heightAdjustment: storedHeight) {
+          mapping(&preferences)
+        }
+        if let storedSoundPack {
+          KeySoundPackPolicy.choose(storedSoundPack, document: &preferences)
+        }
+        if storedTraditional {
+          preferences[ChineseOutputPreference.documentKey] = true
+        }
+        if let storedTwentySixStyle {
+          preferences[TouchKeyLayoutStyle.twentySixKeyDocumentKey] = storedTwentySixStyle.rawValue
+        }
+        if let storedNineStyle {
+          preferences[TouchKeyLayoutStyle.nineKeyDocumentKey] = storedNineStyle.rawValue
+        }
+        if let storedNumberRow, storedNumberRow {
+          preferences[TouchKeyLayoutStyle.numberRowDocumentKey] = true
+        }
+      }
+    }
+    return recovered != nil
+  }
+
   private static func persistSharedPreferences(stateRoot: String, marksCloudSync: Bool,
                                                _ mutate: (inout [String: Any]) -> Void) -> UInt64? {
     let directory = Data(stateRoot.utf8)
     guard !directory.isEmpty, directory.count <= 16_384 else { return nil }
-    guard let stored = try? callDirectory(msimeClientLoadPreferences, directory),
-          let storedRevision = Self.strictUInt64(stored["revision"]),
-          let previous = stored["preferences"] as? [String: Any] else { return nil }
-    var preferences = previous
-    mutate(&preferences)
-    guard !NSDictionary(dictionary: preferences).isEqual(to: previous) else {
-      return storedRevision
-    }
-    let document: [String: Any] = ["format_version": 1, "revision": storedRevision,
-                                   "preferences": preferences]
-    guard JSONSerialization.isValidJSONObject(document),
-          let snapshot = try? JSONSerialization.data(withJSONObject: document),
-          snapshot.count <= Self.preferencesDocumentLimit else { return nil }
-    let saved: [String: Any]
-    do {
-      saved = try directory.withUnsafeBytes { directoryBytes -> [String: Any] in
-        try snapshot.withUnsafeBytes { snapshotBytes -> [String: Any] in
-          let value = try decode(msimeClientSavePreferences(
-            directoryBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(directory.count),
-            storedRevision,
-            snapshotBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(snapshot.count)))
-          guard let dictionary = value as? [String: Any] else {
-            throw InputBridgeFailure.invalidResponse
-          }
-          return dictionary
-        }
+    // 跨进程（设置 App 与键盘扩展）并发写盘时可能偶发 CAS 修订号冲突，有界重试最多 3 次避免设置修改静默丢失或回弹。
+    for _ in 0..<3 {
+      guard let stored = try? callDirectory(msimeClientLoadPreferences, directory),
+            let storedRevision = Self.strictUInt64(stored["revision"]),
+            let previous = stored["preferences"] as? [String: Any] else { return nil }
+      var preferences = previous
+      mutate(&preferences)
+      guard !NSDictionary(dictionary: preferences).isEqual(to: previous) else {
+        return storedRevision
       }
-    } catch {
-      return nil
+      let document: [String: Any] = ["format_version": 1, "revision": storedRevision,
+                                     "preferences": preferences]
+      guard JSONSerialization.isValidJSONObject(document),
+            let snapshot = try? JSONSerialization.data(withJSONObject: document),
+            snapshot.count <= Self.preferencesDocumentLimit else { return nil }
+      do {
+        let saved: [String: Any] = try directory.withUnsafeBytes { directoryBytes -> [String: Any] in
+          try snapshot.withUnsafeBytes { snapshotBytes -> [String: Any] in
+            let value = try decode(msimeClientSavePreferences(
+              directoryBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(directory.count),
+              storedRevision,
+              snapshotBytes.bindMemory(to: MSIMEByte.self).baseAddress, UInt(snapshot.count)))
+            guard let dictionary = value as? [String: Any] else {
+              throw InputBridgeFailure.invalidResponse
+            }
+            return dictionary
+          }
+        }
+        if marksCloudSync { CloudSyncState.shared.markDirty(.settings) }
+        return Self.strictUInt64(saved["revision"]) ?? storedRevision
+      } catch {
+        // 仅在修订号并发冲突时重试；其他校验或存储错误立刻返回失败。
+        let message = error.localizedDescription.lowercased()
+        guard message.contains("conflict") || message.contains("revision") else { return nil }
+      }
     }
-    if marksCloudSync { CloudSyncState.shared.markDirty(.settings) }
-    return Self.strictUInt64(saved["revision"]) ?? storedRevision
+    return nil
   }
 
   /// Apply a global theme change made in this keyboard (a GlobalThemePreference mapping) to the live session and the shared document. The caller mirrors the document into the App Group afterwards.

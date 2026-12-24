@@ -306,7 +306,7 @@ struct NativeSkinStudioView: View {
             updateScoped(main: { $0.cornerRadius = value }, override: { $0.cornerRadius = value })
           }
         ),
-        range: 0...20,
+        range: 0...25,
         step: 0.5,
         identifier: "nativeSkinCornerRadiusSlider"
       )

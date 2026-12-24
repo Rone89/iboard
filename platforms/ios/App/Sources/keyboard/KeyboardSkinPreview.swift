@@ -451,7 +451,8 @@ struct KeyboardSkinPreview: View {
   /// 九键「iOS 原生」皮肤预览：5 等宽列 × 4 等高行，全键使用统一浅/深键面色，左下 ABC 与右下回车跨两行。
   private var nineKeyIOSNative: some View {
     let colGap: CGFloat = effectiveKeySpacingOverride ?? 6
-    let spacing = effectiveRowSpacing
+    // 与真机 `IOSNativeNineKeyView.nativeRowSpacing`（7 pt）对齐，使单行键高与圆角比例所见即所得。
+    let spacing: CGFloat = CGFloat(resolvedSkin.design?.rowSpacing ?? 7.0)
     let col = (Self.keysWidth - colGap * 4) / 5
     let spaceWidth = col * 2 + colGap
     return GeometryReader { proxy in

@@ -2961,8 +2961,8 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(preedit.isHidden)
     XCTAssertEqual(preedit.configuration?.title ?? "", "", "the strip draws no spelling")
     XCTAssertNil(preedit.configuration?.image, "no top-left editing pen")
-    // 全拼宿主快照显示分词；输入框里的拼音样式预编辑使用同一出口。
-    XCTAssertEqual(controller.inlineMarkedText, "ni'hao", "分词拼音写入输入框")
+    // 全拼宿主快照显示分词；输入框里的拼音样式预编辑统一以空格分词展示。
+    XCTAssertEqual(controller.inlineMarkedText, "ni hao", "空格分词拼音写入输入框")
     let candidate = try button("candidate-1", in: controller)
     let candidateFrame = candidate.convert(candidate.bounds, to: strip)
     XCTAssertLessThanOrEqual(candidateFrame.minX, reading.convert(reading.bounds, to: strip).maxX + 2.5,

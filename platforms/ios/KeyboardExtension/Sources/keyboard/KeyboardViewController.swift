@@ -853,9 +853,25 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   var isPresented = false
   /// 这一次显示时键盘视图在窗口里（`viewDidAppear` 那一刻）。只有进过窗口的键盘，后来不在窗口里才说明宿主把它带走了（`maintenanceTick`，#10910）；进程内构造、从不进窗口的控制器（测试）不受影响。
   var appearedInWindow = false
-  /// 上一次给整棵按键树换装（`applyKeyboardSkin` 里的 `recolor`）时的皮肤和 trait。`viewWillAppear` 和 `viewIsAppearing` 拿它和现在的比，都没变就不再重新换装。
+  /// 决定按键皮肤视觉与阴影解析的特征子集：避免无关 trait（如 `activeAppearance`、`preferredContentSizeCategory` 等）变化时误触发整棵按键树重涂。
+  struct KeyboardSkinTraitKey: Equatable {
+    let userInterfaceStyle: UIUserInterfaceStyle
+    let accessibilityContrast: UIAccessibilityContrast
+    let userInterfaceLevel: UIUserInterfaceLevel
+    let displayScale: CGFloat
+
+    init(_ traits: UITraitCollection) {
+      self.userInterfaceStyle = traits.userInterfaceStyle
+      self.accessibilityContrast = traits.accessibilityContrast
+      self.userInterfaceLevel = traits.userInterfaceLevel
+      self.displayScale = traits.displayScale
+    }
+  }
+
+  /// 上一次给整棵按键树换装（`applyKeyboardSkin` 里的 `recolor`）时的皮肤和视觉特征。`viewWillAppear` 和 `viewIsAppearing` 拿它和现在的比，都没变就不再重新换装。
   var appliedKeySkin: KeyboardTheme?
-  var appliedKeySkinTraits: UITraitCollection?
+  var appliedKeySkinTraits: KeyboardSkinTraitKey?
+  var currentSkinTraitKey: KeyboardSkinTraitKey { KeyboardSkinTraitKey(traitCollection) }
   /// 上一次换装是否套用了 Lokey 扁平键帽视觉样式，便于在 `.lokey` 与其他样式之间实时切换时完整重涂。
   var appliedLokeyKeycapStyle: Bool?
   /// 防止 `applyKeyboardSkin` 内部调用 `updateKeyboardLayout` 时再次触发换肤重入。
@@ -1286,20 +1302,25 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     let loadedMemory = DiagnosticLog.MemorySample.current()
     translations.onArrival = { [weak self] in self?.renderCandidateStrip() }
     // 方案以共享文档为准。会话在本控制器创建时已经同步读过一次文档，先把其中记的方案抄进 App Group 镜像再按镜像行事，不额外读盘；否则在 `viewWillAppear` 的后台重载回来之前，键盘会先按镜像里的旧方案（比如双拼）画出来并开始接收按键。
-    InputSchemePreference.mirror(session.sharedPreferences)
-    TouchShuangpinLayoutPreference.mirror(session.sharedPreferences)
-    TouchWubiLayoutPreference.mirror(session.sharedPreferences)
-    TouchKeyLayoutStyle.mirror(session.sharedPreferences)
-    // 首帧用已读的共享文档，不先用旧镜像画一帧、等后台重载回来再改高度。
-    if let preferences = session.sharedPreferences {
-      mirrorSharedKeyboardGeometry(preferences)
+    // 若当前处于只读模式且磁盘尚无落盘文档（`!session.hasPersistedSharedPreferences`），保留 App Group 已有镜像，避免空默认文档将其覆盖。
+    if session.hasPersistedSharedPreferences {
+      InputSchemePreference.mirror(session.sharedPreferences)
+      TouchShuangpinLayoutPreference.mirror(session.sharedPreferences)
+      TouchWubiLayoutPreference.mirror(session.sharedPreferences)
+      TouchKeyLayoutStyle.mirror(session.sharedPreferences)
+      // 首帧用已读的共享文档，不先用旧镜像画一帧、等后台重载回来再改高度。
+      if let preferences = session.sharedPreferences {
+        mirrorSharedKeyboardGeometry(preferences)
+      }
+      TouchBackspaceSyllablePreference.mirror(session.sharedPreferences)
+      // 冷启动即按共享文档同步按键音镜像，并尽早启动后台解码，使首帧后第一下击键就命中自定义音效。
+      KeyboardFeedbackPreference.mirrorSoundPack(from: session.sharedPreferences, in: feedbackDefaults)
+      NineKeySwipeDigits.mirror(session.sharedPreferences)
+      // 输入习惯（学习、调频、离线释义、候选翻译与语言）同理以文档为准。镜像里没写过释义开关时读作开启，而文档默认关闭（`candidate_english_gloss` 是 opt-in）；不先抄过来，下面按镜像算出的顶栏会多留一行释义，键盘高 4pt，等后台重载把文档抄进镜像后又缩回去，文档没有更新时重载不抄，就一直按镜像显示释义。
+      InputHabitPreference.mirror(InputHabitPreference.settings(in: session.sharedPreferences))
     }
-    TouchBackspaceSyllablePreference.mirror(session.sharedPreferences)
     keyLayoutStyle = TouchKeyLayoutStyle.mirrored
-    NineKeySwipeDigits.mirror(session.sharedPreferences)
     nineKeySwipeDigits = NineKeySwipeDigits.mirrored
-    // 输入习惯（学习、调频、离线释义、候选翻译与语言）同理以文档为准。镜像里没写过释义开关时读作开启，而文档默认关闭（`candidate_english_gloss` 是 opt-in）；不先抄过来，下面按镜像算出的顶栏会多留一行释义，键盘高 4pt，等后台重载把文档抄进镜像后又缩回去，文档没有更新时重载不抄，就一直按镜像显示释义。
-    InputHabitPreference.mirror(InputHabitPreference.settings(in: session.sharedPreferences))
     shuangpinLayout = TouchShuangpinLayoutPreference.layout
     wubiLayout = TouchWubiLayoutPreference.layout
     inputScheme = InputSchemePreference.scheme
@@ -1322,7 +1343,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     refreshPronunciationTable()
     glossLineCount = currentGlossLines()
     // 简繁与方案同理以共享文档为准：先把会话创建时读到的文档里记的字形抄进镜像，否则在后台重载回来之前（文档没有更新时它根本不会抄），键盘按镜像里的旧字形转换上屏文字。
-    ChineseOutputPreference.mirror(session.sharedPreferences)
+    if session.hasPersistedSharedPreferences {
+      ChineseOutputPreference.mirror(session.sharedPreferences)
+    }
     usesTraditionalOutput = ChineseOutputPreference.usesTraditional
     oneHandedMode = KeyboardLayoutPreference.oneHanded
     oneHandedSidePanel = TouchOneHandedSidePanel(in: session.sharedPreferences)
@@ -1367,6 +1390,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     updateCandidateStrip(preedit: "", candidates: [])
     // `installKeyboard` 刚按当前皮肤造完并装饰好所有可见按键；这里只刷背景、顶栏与回车样式，跳过对刚建按键的整棵重涂，真正的进窗补走交给 `viewIsAppearing`。
     applyKeyboardSkin(recolorBuiltKeys: false)
+    synchronizeKeySoundPack(preferMirror: false)
     synchronizeInputContext()
     synchronizeReplyKeyboard()
     // The host going to the background may end the extension without a viewWillDisappear.
@@ -1531,8 +1555,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       GlideBeamEngine.shared.releaseForMemoryPressure()
     }
     #endif
-    // 完全访问和按键音开关都可能在两次出现之间变了；包先按会话手上的文档开始加载，重读之后选择变了再换。
-    synchronizeKeySoundPack()
+    // 键盘唤出时清除音频退避并恢复复音槽；优先读 App Group 镜像立刻加载最新所选音效包，不等异步会话重建与磁盘重载，文档重读后再以文档对齐。
+    keySounds.prepareForPresentation()
+    synchronizeKeySoundPack(preferMirror: true)
     let rebuildsSession = session.dictionarySessionSuspended
     appGroupLockActivity.begin { [weak self] in self?.releaseLocksBeforeSuspension() }
     let resumeStart = ProcessInfo.processInfo.systemUptime
@@ -1562,9 +1587,9 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     candidateGlossRequestedGeneration = nil
     translations.cancel()
     onlineCandidates.cancel()
-    renderCandidateStrip()
     scheduleCandidateGlosses()
     // 换了季节必须整棵重新换装（见上面 `refreshSeason` 的注释）；否则只在皮肤变了时才在这里重走按键树，trait 和窗口外建过的按键留给 `viewIsAppearing`。
+    // `applyKeyboardSkin` 末尾已负责刷新候选条，这里不再重复调用 `renderCandidateStrip()`。
     applyKeyboardSkin(onlyIfChanged: !seasonChanged)
     synchronizeReplyKeyboard()
     startCountingKeyPresses()
@@ -1600,7 +1625,8 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       self.synchronizeOnlineCandidatePreference()
       self.synchronizeChineseOutputPreference()
       self.applyLearningPreferences()
-      self.synchronizeKeySoundPack()
+      KeyboardFeedbackPreference.mirrorSoundPack(from: self.session.sharedPreferences, in: self.feedbackDefaults)
+      self.synchronizeKeySoundPack(preferMirror: false)
       let translationRouteChanged = self.synchronizeTranslationRoute()
       if translationSettingsChanged || translationRouteChanged {
         self.translations.cancel()
@@ -1615,7 +1641,7 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
   override func viewIsAppearing(_ animated: Bool) {
     super.viewIsAppearing(animated)
     if keySkinNeedsWindowPass || appliedKeySkin != activeSkin
-      || appliedKeySkinTraits != traitCollection || appliedLokeyKeycapStyle != usesLokeyKeycapStyle {
+      || appliedKeySkinTraits != currentSkinTraitKey || appliedLokeyKeycapStyle != usesLokeyKeycapStyle {
       applyKeyboardSkin()
     }
     if adjustOverlay == nil {
@@ -1732,36 +1758,23 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     GlidePerformanceTimelineRecorder.shared.configure(
       directory: directory, enabled: GlidePerformanceTimelineRecorder.isPreferenceEnabled && !diagnosticLogSuppressed)
     // 性能时间线开着时同步打开引擎逐笔阶段计时（matcher/beam/词典/组词/重排），关闭时一并关闭。
-    session.setGlideProfileSampleEnabled(GlidePerformanceTimelineRecorder.shared.isEnabled)
-    // P0 真机自诊断探针（临时）：每次诊断配置把进程内关键状态写成 JSON，拷到扩展自己沙盒
-    //（Mac 经 devicectl 可拉），定位“开关没读到 / App Group 不对 / 目录不可写”三类问题。
-    let probe: [String: Any] = [
-      "ts": ISO8601DateFormatter().string(from: Date()),
-      "app_group": MSIMEAppEdition.appGroupIdentifier,
-      "state_directory": directory,
-      "session_state_directory": session.stateDirectory ?? "nil",
-      "shared_writable": MetasequoiaInputSessionBridge.sharedStateIsWritable(),
-      "full_access": hasFullAccess,
-      "incognito": incognito,
-      "diagnostic_log_suppressed": diagnosticLogSuppressed,
-      "touch_enabled": GlideStartTouchRecorder.isPreferenceEnabled,
-      "timeline_enabled": GlidePerformanceTimelineRecorder.isPreferenceEnabled,
-      "diagnostic_log_enabled": enabled,
-      "take_probe": session.debugTakeGlideProfileRaw(),
-    ]
-    let probeDirectory = IOSSharedPaths.applicationSupport
-    try? FileManager.default.createDirectory(at: probeDirectory, withIntermediateDirectories: true)
-    if let probeData = try? JSONSerialization.data(withJSONObject: probe, options: [.prettyPrinted, .sortedKeys]) {
-      try? probeData.write(to: probeDirectory.appendingPathComponent("MSIME-debug-probe.json"))
-    }
-    // 把组容器里的两份滑行日志镜像到扩展沙盒（Mac 经 devicectl 可拉；组容器被设备策略挡住拉不了）。
-    let exportDirectory = probeDirectory.appendingPathComponent("MSIME-export", isDirectory: true)
-    try? FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
-    for name in [GlideStartTouchRecorder.fileName, GlidePerformanceTimelineRecorder.fileName] {
-      let source = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(name)
-      let destination = exportDirectory.appendingPathComponent(name)
-      try? FileManager.default.removeItem(at: destination)
-      try? FileManager.default.copyItem(at: source, to: destination)
+    let timelineEnabled = GlidePerformanceTimelineRecorder.shared.isEnabled
+    let touchEnabled = GlideStartTouchRecorder.shared.isEnabled
+    session.setGlideProfileSampleEnabled(timelineEnabled)
+    // 仅在开发者显式开启滑行录制开关时才在后台低优先级队列镜像导出日志，默认唤醒路径零同步磁盘 I/O 与 FFI 探测。
+    if touchEnabled || timelineEnabled {
+      let sourceDirectory = directory
+      DispatchQueue.global(qos: .utility).async {
+        let exportDirectory = IOSSharedPaths.applicationSupport.appendingPathComponent("MSIME-export", isDirectory: true)
+        try? FileManager.default.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        for name in [GlideStartTouchRecorder.fileName, GlidePerformanceTimelineRecorder.fileName] {
+          let source = URL(fileURLWithPath: sourceDirectory, isDirectory: true).appendingPathComponent(name)
+          guard FileManager.default.fileExists(atPath: source.path) else { continue }
+          let destination = exportDirectory.appendingPathComponent(name)
+          try? FileManager.default.removeItem(at: destination)
+          try? FileManager.default.copyItem(at: source, to: destination)
+        }
+      }
     }
     glideGesture.startThresholdCurve = Self.resolvedStartThresholdCurve()
     // 键位几何的调试导出跟着诊断日志开关走（#10018）；刚打开时把已注册的那份补写出来，不必等布局再变。
@@ -4360,11 +4373,17 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
                    selected: KeyboardFeedbackPreference.soundEnabled) { [weak self] in
         KeyboardFeedbackPreference.set(!KeyboardFeedbackPreference.soundEnabled,
                                        forKey: KeyboardFeedbackPreference.soundKey)
-        self?.synchronizeKeySoundPack()
-        if KeyboardFeedbackPreference.soundEnabled {
+        self?.synchronizeKeySoundPack(preferMirror: true)
+        if let self, self.soundEnabled {
           // 系统只给开了完全访问的键盘播放按键音（`playInputClick` 和音效包都是），没有权限时开关打开了也一声不响，要当场说明原因。
-          if self?.hasFullAccess == false { self?.showDiagnostic("按键音需要开启键盘的“允许完全访问”。") }
-          UIDevice.current.playInputClick()
+          if !self.hasFullAccess { self.showDiagnostic("按键音需要开启键盘的“允许完全访问”。") }
+          if let wanted = self.wantedKeySoundPack,
+             wanted != YKeySoundCatalog.systemPackID,
+             self.keySounds.loaded?.pack == wanted {
+            _ = self.keySounds.play(keyClass: .standard, secure: false, tuning: self.keySoundTuning)
+          } else {
+            UIDevice.current.playInputClick()
+          }
         }
         self?.updateShortcutButtons()
       },
@@ -7787,12 +7806,11 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     return languages
   }
 
-  /// 当前输入状态是否关闭输入框内未确认拼音（不写入 `markedText`，改为在候选词上方独立拼音行展示）：
-  /// 14/18 键，以及非就地组字、非日语、非本地模式的中文输入（含 26 键与九键）均不在宿主输入框内插入未确认拼音。
+  /// 当前输入状态是否关闭输入框内未确认拼音（不写入 `markedText`）：
+  /// 仅自带独立读音行的 14/18 键关闭宿主输入框预编辑；
+  /// 九键与 26 键中文输入均对齐苹果原生，将已输入的全部拼音以空格分词实时写入宿主输入框。
   var suppressesInlineComposition: Bool {
-    if typesLetterGrid { return true }
-    guard isChineseMode, !isInLocalMode, !inputScheme.composesInPlace, !inputScheme.isJapanese else { return false }
-    return true
+    typesLetterGrid
   }
 
   /// 候选词上方独立拼音行当前应当展示的未确认拼音读音（含滑行实时预览读音）。
@@ -7874,7 +7892,13 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
       return (usesNativeNineKeyTopSpellingRow || (isChineseMode && !isInLocalMode && !inputScheme.isJapanese))
         && !(activeGlideLivePreview?.reading.isEmpty ?? true)
     }
-    return hasComposition && !inputScheme.isMandarinNineKey && suppressesInlineComposition && !topBarComposingReading.isEmpty
+    return hasComposition
+      && !inputScheme.isMandarinNineKey
+      && isChineseMode
+      && !isInLocalMode
+      && !inputScheme.composesInPlace
+      && !inputScheme.isJapanese
+      && !topBarComposingReading.isEmpty
   }
 
   /// 当前方案与按键样式是否在顶栏常驻预留顶部拼音带空间（`26pt` 拼音行 + `6pt` 行距 = `32pt`，按方案与样式判断，空闲、组字、中英文与 123 切换全程高度恒定、按键不跳动）：
@@ -9683,15 +9707,21 @@ final class KeyboardViewController: UIInputViewController, UIGestureRecognizerDe
     if rows(pickerLandscape) != rows(isLandscape) { closeKeyboardPicker() }
   }
 
-  /// 按当前的按键音开关、完全访问和共享偏好（`plugins.key_sound.pack`）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
-  func synchronizeKeySoundPack() {
+  /// 按当前的按键音开关、完全访问、App Group 镜像和共享偏好（`plugins.key_sound.pack`）决定要加载哪个音效包。同一个包不会重新加载，所以键盘每次出现、偏好每次重读之后都调用。
+  func synchronizeKeySoundPack(preferMirror: Bool = false) {
     let preferences = session.sharedPreferences
+    let mirrored = KeyboardFeedbackPreference.mirroredSoundPack(in: feedbackDefaults)
     wantedKeySoundPack = KeySoundPackPolicy.wantedPack(
-      soundEnabled: KeyboardFeedbackPreference.soundEnabled, fullAccess: hasFullAccess, preferences: preferences)
+      soundEnabled: soundEnabled,
+      fullAccess: hasFullAccess,
+      preferences: preferences,
+      mirrored: mirrored,
+      preferMirror: preferMirror
+    )
     keySounds.want(
       wantedKeySoundPack,
-      pianoSource: KeyboardFeedbackPreference.soundPianoSource,
-      pianoTone: KeyboardFeedbackPreference.soundPianoTone
+      pianoSource: KeyboardFeedbackPreference.soundPianoSource(in: feedbackDefaults),
+      pianoTone: KeyboardFeedbackPreference.soundPianoTone(in: feedbackDefaults)
     )
   }
 

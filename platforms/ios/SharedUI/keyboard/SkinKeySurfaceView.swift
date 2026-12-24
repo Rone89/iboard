@@ -23,7 +23,15 @@ final class SkinKeySurfaceView: UIView {
   static func path(in rect: CGRect, shape: SkinKeyShape, radius: CGFloat) -> UIBezierPath {
     switch shape {
     case .rounded:
-      return UIBezierPath(roundedRect: rect, cornerRadius: min(radius, min(rect.width, rect.height) / 2))
+      let minSide = min(rect.width, rect.height)
+      let clamped = max(min(radius, minSide / 2), 0)
+      // UIKit 的 `UIBezierPath(roundedRect:cornerRadius:)` 在 `cornerRadius > minSide * 0.32` 时会提前退化为半高胶囊；
+      // 超过该阈值改用 `CGPath(roundedRect:cornerWidth:cornerHeight:transform:)` 保持与真机一致的真实圆角半径，
+      // 直至 `clamped == minSide / 2` 时才呈现完整半圆胶囊。
+      if clamped > minSide * 0.32 {
+        return UIBezierPath(cgPath: CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil))
+      }
+      return UIBezierPath(roundedRect: rect, cornerRadius: clamped)
     case .capsule:
       return UIBezierPath(roundedRect: rect, cornerRadius: min(rect.width, rect.height) / 2)
     case .pebble:

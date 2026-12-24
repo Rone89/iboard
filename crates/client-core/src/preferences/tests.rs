@@ -4698,7 +4698,7 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
             ..TouchKeyboardSkinDesign::default()
         },
         TouchKeyboardSkinDesign {
-            corner_radius: 21.0,
+            corner_radius: 26.0,
             ..TouchKeyboardSkinDesign::default()
         },
         TouchKeyboardSkinDesign {
@@ -4750,7 +4750,7 @@ fn custom_theme_keyboard_matches_apple_fields_and_bounds() {
         },
         TouchKeyboardSkinDesign {
             twenty_six_key: Some(TouchKeyboardSkinLayoutOverrides {
-                corner_radius: Some(25.0),
+                corner_radius: Some(26.0),
                 ..TouchKeyboardSkinLayoutOverrides::default()
             }),
             ..TouchKeyboardSkinDesign::default()

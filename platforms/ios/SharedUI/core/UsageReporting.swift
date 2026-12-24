@@ -30,7 +30,7 @@ enum UsageReporting {
 
   /// The App Group directory with the queue, the random install id, the session marker and crash records.
   static var directory: URL? {
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: InputSchemePreference.appGroupIdentifier)?
+    IOSSharedPaths.sharedDataRoot(for: InputSchemePreference.appGroupIdentifier)?
       .appendingPathComponent("MSIME/telemetry", isDirectory: true)
   }
 

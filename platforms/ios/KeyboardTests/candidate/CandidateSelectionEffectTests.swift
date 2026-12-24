@@ -381,7 +381,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let qComposingHeight = try XCTUnwrap(qController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
     XCTAssertEqual(qComposingHeight, qIdleHeight, accuracy: 0.5, "26 键输入拼音后总高应保持不变")
 
-    XCTAssertEqual(qController.inlineMarkedText, "", "26 键未确认拼音不应写入宿主输入框")
+    XCTAssertEqual(qController.inlineMarkedText, "n", "26 键中文输入应将拼音实时写入宿主输入框")
     let qTopBar = try XCTUnwrap(descendants(qController.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
     })
@@ -430,7 +430,8 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let nComposingHeight = try XCTUnwrap(nController.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant)
     XCTAssertEqual(nComposingHeight, nIdleHeight, accuracy: 0.5, "iOS 原生九键输入拼音后总高应保持不变")
 
-    XCTAssertEqual(nController.inlineMarkedText, "", "九键未选定候选拼音前不应写入宿主输入框")
+    XCTAssertFalse(nController.inlineMarkedText.isEmpty, "九键输入应将完整拼音实时写入宿主输入框")
+    XCTAssertFalse(nController.inlineMarkedText.contains { $0.isNumber }, "九键写入输入框的应是拼音而非数字")
     let nTopBar = try XCTUnwrap(descendants(nController.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar"
     })
@@ -483,7 +484,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     let nLockedBubble = try XCTUnwrap(descendants(nTopBar).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_lockedPrefixBubble"
     })
-    XCTAssertEqual(nController.inlineMarkedText, "", "刚按完 746946 尚未点选拼音时输入框应保持为空")
+    XCTAssertEqual(nController.inlineMarkedText, "pin yin", "按完 746946 时输入框应实时显示全部空格分词拼音")
     XCTAssertFalse(nTopBar.isHidden)
     XCTAssertTrue(nLockedBubble.isHidden, "尚未选中任何候选拼音时最左侧选中气泡应隐藏")
     let pinButton = try XCTUnwrap(descendants(nTopBar).compactMap { $0 as? UIButton }.first {
@@ -491,7 +492,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     })
     pinButton.sendActions(for: .primaryActionTriggered)
     nController.view.layoutIfNeeded()
-    XCTAssertEqual(nController.inlineMarkedText, "", "点选 pin 后暂不写入宿主输入框")
+    XCTAssertEqual(nController.inlineMarkedText, "pin yin", "点选 pin 后输入框应保持显示全部空格分词拼音")
     XCTAssertFalse(nTopBar.isHidden)
     XCTAssertFalse(nLockedBubble.isHidden, "点选 pin 后最左侧应展示已选拼音气泡")
     XCTAssertNotEqual(nLockedBubble.backgroundColor, .clear, "最左侧已选拼音应带选中气泡底色")
@@ -517,7 +518,7 @@ final class CandidateSelectionEffectTests: XCTestCase {
     })
     yinButton.sendActions(for: .primaryActionTriggered)
     nController.view.layoutIfNeeded()
-    XCTAssertEqual(nController.inlineMarkedText, "", "继续点选 yin 后仍不提前写入宿主输入框")
+    XCTAssertEqual(nController.inlineMarkedText, "pin yin", "继续点选 yin 后输入框应继续显示完整空格分词拼音直至上屏")
     XCTAssertFalse(nTopBar.isHidden, "全部音节选完后顶栏保持可见以展示最左侧合并选中气泡")
     XCTAssertFalse(nLockedBubble.isHidden)
     XCTAssertEqual(nPrefixLabel.text, "pin'yin", "yin 应合并进入最左侧同一个选中气泡，以 ' 分词显示为 pin'yin")

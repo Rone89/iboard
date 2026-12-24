@@ -55,7 +55,7 @@ struct SkinLayoutOverrides: Codable, Equatable, Hashable, Sendable {
   var normalized: SkinLayoutOverrides? {
     var result = self
     result.keyOpacity = keyOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.25...1) : 1 }
-    result.cornerRadius = cornerRadius.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...20) : 8 }
+    result.cornerRadius = cornerRadius.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...25) : 8 }
     result.borderWidth = borderWidth.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...2) : 0 }
     result.shadow = shadow.map { $0.isFinite ? SharedNumber.clamped($0, to: 0...0.4) : 0 }
     result.rowSpacing = rowSpacing.map { $0.isFinite ? SharedNumber.clamped($0, to: 4...14) : 10 }
@@ -206,7 +206,7 @@ struct CustomKeyboardSkin: Codable, Equatable, Hashable, Sendable {
     result.keyForeground &= 0xFFFFFF
     result.accent &= 0xFFFFFF
     result.actionBackground &= 0xFFFFFF
-    result.cornerRadius = cornerRadius.isFinite ? SharedNumber.clamped(cornerRadius, to: 0...20) : 8
+    result.cornerRadius = cornerRadius.isFinite ? SharedNumber.clamped(cornerRadius, to: 0...25) : 8
     result.borderWidth = borderWidth.isFinite ? SharedNumber.clamped(borderWidth, to: 0...2) : 0
     result.shadow = shadow.isFinite ? SharedNumber.clamped(shadow, to: 0...0.4) : 0
     result.keyOpacity = keyOpacity.map { $0.isFinite ? SharedNumber.clamped($0, to: 0.25...1) : 1 }
@@ -359,7 +359,7 @@ enum CustomSkinLibrary {
     do {
       let data = try JSONEncoder().encode(items)
       try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try data.write(to: file, options: .atomic)
+      try data.write(to: file, options: IOSSharedPaths.protectedAtomicWriteOptions)
       return true
     } catch { return false }
   }

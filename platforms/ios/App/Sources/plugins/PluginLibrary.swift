@@ -63,11 +63,14 @@ import SwiftUI
     update { PluginCatalogPolicy.setTable(pack.kind, id: pack.id, enabled: enabled, document: &$0) }
   }
 
-  /// 设为当前音效包：写 `plugins.key_sound.pack`，并打开按键音开关（选用即使用，与桌面「设为当前音效包」同时打开按键音一样）。
+  /// 设为当前音效包：写 `plugins.key_sound.pack` 并同步 App Group 镜像，同时打开按键音开关（选用即使用，与桌面「设为当前音效包」同时打开按键音一样）。
   func chooseKeySound(_ pack: PluginPackage) -> Bool {
     let saved = update { KeySoundPackPolicy.choose(pack.id, document: &$0) }
-    if saved && !KeyboardFeedbackPreference.soundEnabled {
-      KeyboardFeedbackPreference.set(true, forKey: KeyboardFeedbackPreference.soundKey)
+    if saved {
+      KeyboardFeedbackPreference.mirrorSoundPack(pack.id)
+      if !KeyboardFeedbackPreference.soundEnabled {
+        KeyboardFeedbackPreference.set(true, forKey: KeyboardFeedbackPreference.soundKey)
+      }
     }
     soundEnabled = KeyboardFeedbackPreference.soundEnabled
     return saved

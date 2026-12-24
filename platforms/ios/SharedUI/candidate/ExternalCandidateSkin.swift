@@ -23,7 +23,7 @@ struct ExternalCandidateSkin: Equatable {
 
   /// The directory the settings app imports skins into; the keyboard extension shares it through the App Group.
   static var defaultRoot: URL? {
-    FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: InputSchemePreference.appGroupIdentifier)?
+    IOSSharedPaths.sharedDataRoot(for: InputSchemePreference.appGroupIdentifier)?
       .appendingPathComponent("MSIME", isDirectory: true)
       .appendingPathComponent("skins", isDirectory: true)
   }

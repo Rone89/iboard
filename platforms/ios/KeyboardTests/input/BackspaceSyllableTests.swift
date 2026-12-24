@@ -65,23 +65,29 @@ final class BackspaceSyllableTests: XCTestCase {
     return controller
   }
 
-  /// 从键盘实际展示的拼音行核对删除粒度；同时检查没有用行内预编辑替代顶栏。
+  /// 从键盘实际展示的拼音行核对删除粒度；同时校验宿主输入框里的行内预编辑与顶栏保持一致。
   private func spelling(_ controller: KeyboardViewController, _ document: Document) throws -> String {
-    XCTAssertEqual(document.markedText, "")
     XCTAssertTrue(document.text.isEmpty)
     let preview = try XCTUnwrap(descendants(controller.view).first {
       $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar_previewReading"
     } as? UILabel)
+    let displayed: String
     if controller.hasComposition {
       XCTAssertFalse(controller.nativeNineKeyTopSpellingBar.isHidden)
       if controller.showsQuanpinGlideTopSpellingBar {
         // 26 键滑行态对齐原生九键顶栏直排/合并气泡，无左侧重复 `previewLabel`。
         XCTAssertTrue(preview.isHidden)
-        return controller.topBarComposingReading.filter(\.isLetter)
+        displayed = controller.topBarComposingReading.filter(\.isLetter)
+      } else {
+        XCTAssertFalse(preview.isHidden)
+        displayed = (preview.text ?? "").filter(\.isLetter)
       }
-      XCTAssertFalse(preview.isHidden)
+      XCTAssertEqual(document.markedText.filter(\.isLetter), displayed, "宿主输入框行内预编辑应与当前拼音保持同步")
+    } else {
+      XCTAssertEqual(document.markedText, "")
+      displayed = (preview.text ?? "").filter(\.isLetter)
     }
-    return (preview.text ?? "").filter(\.isLetter)
+    return displayed
   }
 
   private func key(_ letter: Character, in controller: KeyboardViewController) throws -> UIButton {

@@ -802,7 +802,7 @@ impl TouchKeyboardSkinLayoutOverrides {
             return false;
         }
         valid_optional_number(self.key_opacity, 0.25, 1.0)
-            && valid_optional_number(self.corner_radius, 0.0, 20.0)
+            && valid_optional_number(self.corner_radius, 0.0, 25.0)
             && valid_optional_number(self.border_width, 0.0, 2.0)
             && valid_optional_number(self.shadow, 0.0, 0.4)
             && valid_optional_number(self.row_spacing, 4.0, 14.0)
@@ -830,7 +830,7 @@ impl TouchKeyboardSkinLayoutOverrides {
             .map(|value| normalized_number(value, 0.25, 1.0, 1.0));
         self.corner_radius = self
             .corner_radius
-            .map(|value| normalized_number(value, 0.0, 20.0, 8.0));
+            .map(|value| normalized_number(value, 0.0, 25.0, 8.0));
         self.border_width = self
             .border_width
             .map(|value| normalized_number(value, 0.0, 2.0, 0.0));
@@ -1011,7 +1011,7 @@ impl TouchKeyboardSkinDesign {
         ];
         if colors.into_iter().flatten().any(|color| color > 0xFFFFFF)
             || !self.corner_radius.is_finite()
-            || !(0.0..=20.0).contains(&self.corner_radius)
+            || !(0.0..=25.0).contains(&self.corner_radius)
             || !self.border_width.is_finite()
             || !(0.0..=2.0).contains(&self.border_width)
             || !self.shadow.is_finite()
@@ -1068,7 +1068,7 @@ impl TouchKeyboardSkinDesign {
         self.key_foreground &= 0xFFFFFF;
         self.accent &= 0xFFFFFF;
         self.action_background &= 0xFFFFFF;
-        self.corner_radius = normalized_number(self.corner_radius, 0.0, 20.0, 8.0);
+        self.corner_radius = normalized_number(self.corner_radius, 0.0, 25.0, 8.0);
         self.border_width = normalized_number(self.border_width, 0.0, 2.0, 0.0);
         self.shadow = normalized_number(self.shadow, 0.0, 0.4, 0.0);
         if self.pattern > 3 {

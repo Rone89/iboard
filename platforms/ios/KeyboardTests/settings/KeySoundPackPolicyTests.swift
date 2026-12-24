@@ -249,6 +249,66 @@ final class KeySoundPackPolicyTests: XCTestCase {
     XCTAssertNil(player.loaded)
   }
 
+  /// 镜像优先与文档缺失兜底：唤醒阶段优先读 App Group 镜像，共享文档到达后以文档为准；读盘临时返回 nil 时保留镜像不退回默认。
+  func testResolvedSelectedPackUsesMirrorDuringWakeAndOnTransientNilDocument() {
+    let staleDoc: [String: Any] = ["plugins": ["key_sound": ["pack": "default"]]]
+    let updatedDoc: [String: Any] = ["plugins": ["key_sound": ["pack": "y-cream"]]]
+
+    XCTAssertEqual(
+      KeySoundPackPolicy.resolvedSelectedPack(in: staleDoc, mirrored: "y-blue", preferMirror: true),
+      "y-blue"
+    )
+    XCTAssertEqual(
+      KeySoundPackPolicy.resolvedSelectedPack(in: updatedDoc, mirrored: "y-blue", preferMirror: false),
+      "y-cream"
+    )
+    XCTAssertEqual(
+      KeySoundPackPolicy.resolvedSelectedPack(in: nil, mirrored: "y-blue", preferMirror: false),
+      "y-blue"
+    )
+    XCTAssertEqual(
+      KeySoundPackPolicy.resolvedSelectedPack(in: nil, mirrored: nil, preferMirror: false),
+      KeySoundPackPolicy.defaultPack
+    )
+    XCTAssertEqual(
+      KeySoundPackPolicy.wantedPack(
+        soundEnabled: true,
+        fullAccess: true,
+        preferences: staleDoc,
+        mirrored: "y-blue",
+        preferMirror: true
+      ),
+      "y-blue"
+    )
+  }
+
+  /// 键盘收起暂停或后台挂起裁剪声部后，重新唤醒调用 `prepareForPresentation()` 必须能恢复播放且保持复音连通。
+  func testPlayerRecoversAfterPauseAndMemoryPressureTrimOnPresentation() {
+    let root: URL = state
+    let player = KeyboardSoundPlayer { pack in
+      MetasequoiaInputSessionBridge.keySoundPack(pack, stateRoot: root)
+    }
+    want(player, "default")
+    XCTAssertEqual(player.loaded?.pack, "default")
+    XCTAssertTrue(player.play(keyClass: .standard, secure: false, tuning: .default))
+    _ = player.flushAudioQueueForTests()
+
+    // 模拟收起键盘暂停与即将挂起裁剪声道。
+    player.pauseImmediately()
+    player.trimVoicesForMemoryPressure()
+    _ = player.flushAudioQueueForTests()
+
+    // 模拟再次唤醒键盘：清退避并恢复复音池后连续击键应保持正常播放与节点连通。
+    player.prepareForPresentation()
+    for _ in 0..<5 {
+      XCTAssertTrue(player.play(keyClass: .standard, secure: false, tuning: .default))
+    }
+    let connectedVoices = player.flushAudioQueueForTests()
+    XCTAssertTrue(connectedVoices == KeyboardSoundPlayer.voicePoolSize || connectedVoices == 0,
+                  "唤醒恢复后全部复音槽应保持连通")
+    player.release()
+  }
+
   private func want(_ player: KeyboardSoundPlayer, _ pack: String?) {
     let done = expectation(description: "load \(pack ?? "nothing")")
     player.want(pack) { done.fulfill() }

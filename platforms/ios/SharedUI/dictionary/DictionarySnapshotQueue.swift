@@ -60,7 +60,7 @@ final class DictionarySnapshotQueue: @unchecked Sendable {
   }
   private let directory: URL?
   private static let processLock = NSLock()
-  init(directory: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: MSIMEAppEdition.appGroupIdentifier)) {
+  init(directory: URL? = IOSSharedPaths.sharedDataRoot(for: MSIMEAppEdition.appGroupIdentifier)) {
     self.directory = directory?.appendingPathComponent("DictionarySnapshots", isDirectory: true)
   }
   private static func digest(_ value: String) -> Bool {

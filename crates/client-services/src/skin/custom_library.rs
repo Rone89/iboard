@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].name, "我的夜色");
         assert_eq!(created[0].design.background, 0x151022);
-        assert_eq!(created[0].design.corner_radius, 20.0);
+        assert_eq!(created[0].design.corner_radius, 25.0);
         assert_eq!(created[0].design.pattern, 0);
         assert_eq!(created[0].design.pattern_opacity, Some(0.5));
         assert_eq!(created[0].design.photo_position, Some(0.0));

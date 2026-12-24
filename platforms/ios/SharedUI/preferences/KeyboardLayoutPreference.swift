@@ -693,12 +693,15 @@ final class TouchOffsetTrainer {
   private let defaults: UserDefaults
   private let storageKey: String
   private var snapshot: Snapshot
+  private var lastLoadedData: Data?
   private var pendingUpdates = 0
 
   init(defaults: UserDefaults = KeyboardLayoutPreference.defaults, storageKey: String = defaultStorageKey) {
     self.defaults = defaults
     self.storageKey = storageKey
-    self.snapshot = Self.load(from: defaults, key: storageKey)
+    let raw = defaults.data(forKey: storageKey)
+    self.lastLoadedData = raw
+    self.snapshot = Self.decode(raw)
   }
 
   var totalSampleCount: Int {
@@ -746,7 +749,10 @@ final class TouchOffsetTrainer {
     pendingUpdates += 1
     let shouldPersist = pendingUpdates >= Self.persistEveryUpdates
     let dataToSave = shouldPersist ? encodeLocked() : nil
-    if shouldPersist { pendingUpdates = 0 }
+    if shouldPersist {
+      pendingUpdates = 0
+      lastLoadedData = dataToSave
+    }
     lock.unlock()
 
     if let dataToSave {
@@ -797,6 +803,7 @@ final class TouchOffsetTrainer {
     }
     pendingUpdates = 0
     let data = encodeLocked()
+    lastLoadedData = data
     lock.unlock()
     if let data {
       defaults.set(data, forKey: storageKey)
@@ -807,16 +814,25 @@ final class TouchOffsetTrainer {
   func reset() {
     lock.lock()
     snapshot = Snapshot()
+    lastLoadedData = nil
     pendingUpdates = 0
     lock.unlock()
     defaults.removeObject(forKey: storageKey)
   }
 
-  /// 从持久层重新加载（例如设置 App 清空后键盘下次出现时同步）。
+  /// 从持久层重新加载（例如设置 App 清空后键盘下次出现时同步）；原始数据未变时跳过 JSON 反序列化，避免拖慢唤醒主线程。
   func reload() {
-    let loaded = Self.load(from: defaults, key: storageKey)
+    let raw = defaults.data(forKey: storageKey)
+    lock.lock()
+    if raw == lastLoadedData {
+      lock.unlock()
+      return
+    }
+    lock.unlock()
+    let loaded = Self.decode(raw)
     lock.lock()
     snapshot = loaded
+    lastLoadedData = raw
     pendingUpdates = 0
     lock.unlock()
   }
@@ -835,8 +851,8 @@ final class TouchOffsetTrainer {
     try? JSONEncoder().encode(snapshot)
   }
 
-  private static func load(from defaults: UserDefaults, key: String) -> Snapshot {
-    guard let data = defaults.data(forKey: key),
+  private static func decode(_ data: Data?) -> Snapshot {
+    guard let data,
           let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) else {
       return Snapshot()
     }

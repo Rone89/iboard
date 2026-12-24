@@ -925,7 +925,7 @@ final class LokeyLayoutTests: XCTestCase {
 
       keyN.sendActions(for: .primaryActionTriggered)
       controller.view.layoutIfNeeded()
-      XCTAssertEqual(controller.inlineMarkedText, "", "26 键中文未确认拼音不应写入宿主输入框")
+      XCTAssertEqual(controller.inlineMarkedText, "n", "26 键中文输入应将拼音实时写入宿主输入框")
       let updatedDescendants = allSubviews(in: controller.view)
       let topSpellingBar = try XCTUnwrap(updatedDescendants.first { $0.accessibilityIdentifier == "iosNativeNineKeyTopSpellingBar" })
       XCTAssertFalse(topSpellingBar.isHidden, "26 键组字时候选上方应展示独立拼音行")

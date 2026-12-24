@@ -65,8 +65,7 @@ struct VocabularyReviewStore {
 
   /// 背单词的进度和词书默认放在哪里：App Group 下的 `MSIME`，键盘扩展的「加入生词本」写的也是这里（`PersonalWordbookStore`）。
   static var defaultRoot: URL {
-    FileManager.default.containerURL(
-      forSecurityApplicationGroupIdentifier: InputSchemePreference.appGroupIdentifier)?
+    IOSSharedPaths.sharedDataRoot(for: InputSchemePreference.appGroupIdentifier)?
       .appendingPathComponent("MSIME", isDirectory: true)
       ?? IOSSharedPaths.applicationSupport
   }

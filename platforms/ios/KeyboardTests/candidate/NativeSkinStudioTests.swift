@@ -62,7 +62,7 @@ final class NativeSkinStudioTests: XCTestCase {
 
     let normalized = dirty.normalized
     XCTAssertEqual(normalized.keyOpacity ?? 0, 0.25, accuracy: 0.001)
-    XCTAssertEqual(normalized.cornerRadius, 20.0, accuracy: 0.001)
+    XCTAssertEqual(normalized.cornerRadius, 25.0, accuracy: 0.001)
     XCTAssertEqual(normalized.rowSpacing ?? 0, 4.0, accuracy: 0.001)
     XCTAssertEqual(normalized.keySpacing ?? 0, 10.0, accuracy: 0.001)
     XCTAssertEqual(normalized.heightAdjustment ?? 0, 48.0, accuracy: 0.001)
@@ -221,7 +221,7 @@ final class NativeSkinStudioTests: XCTestCase {
 
     var design = CustomKeyboardSkin.nativeBase()
     design.keyOpacity = 0.25
-    design.cornerRadius = 20.0
+    design.cornerRadius = 25.0
     XCTAssertTrue(GlobalThemePreference.apply(design))
 
     let controller = KeyboardViewController()
@@ -241,7 +241,7 @@ final class NativeSkinStudioTests: XCTestCase {
         btn.configuration?.background.customView,
         "原生九键按钮 \(btn.accessibilityIdentifier ?? "") 不得叠加 SkinKeySurfaceView，否则低透明度大圆角会产生双层边缘重影"
       )
-      XCTAssertEqual(btn.configuration?.background.cornerRadius ?? 0, 20.0, accuracy: 0.1)
+      XCTAssertEqual(btn.configuration?.background.cornerRadius ?? 0, 25.0, accuracy: 0.1)
       if btn !== nativeView.returnButton {
         let resolved = btn.configuration?.background.backgroundColor?.resolvedColor(
           with: UITraitCollection(userInterfaceStyle: .dark))
@@ -605,7 +605,7 @@ final class NativeSkinStudioTests: XCTestCase {
 
     var design = CustomKeyboardSkin.nativeBase()
     design.keyOpacity = 0.25
-    design.cornerRadius = 20.0
+    design.cornerRadius = 25.0
     XCTAssertTrue(GlobalThemePreference.apply(design))
 
     let controller = KeyboardViewController()
@@ -655,10 +655,18 @@ final class NativeSkinStudioTests: XCTestCase {
       Double(rgba[(y * width + x) * 4 + 3]) / 255.0
     }
 
-    // 20pt 大圆角：左上角顶点 (1, 1) 必须被裁切透明；距顶部 6pt 水平居中（避开文字）应为单层 25% 透明而非不透明或双层叠加（~44%）
-    XCTAssertLessThan(alphaAt(1, 1), 0.05, "20pt 大圆角按键左上角像素必须透明，不能画成直角")
+    // 25pt 满圆角：九键按键左上角顶点 (1, 1) 与 (6, 2) 必须被裁切透明；距顶部 6pt 水平居中（避开文字）应为单层 25% 透明而非不透明或双层叠加（~44%）
+    XCTAssertLessThan(alphaAt(1, 1), 0.05, "25pt 大圆角按键左上角像素必须透明，不能画成直角")
+    XCTAssertLessThan(alphaAt(6, 2), 0.05, "25pt 胶囊圆角按键左上肩部像素也应被裁切透明")
     let topEdgeFillAlpha = alphaAt(width / 2, 5)
     XCTAssertEqual(topEdgeFillAlpha, 0.25, accuracy: 0.06, "单层 25% 透明按键填充区应渲染真实约 25% alpha")
+
+    // 验证 SkinKeySurfaceView 在 18pt（> 32% 短边）不会提前退化为 24.5pt 半高胶囊，而在 25pt 时完整达到半高胶囊
+    let keyRect = CGRect(x: 0, y: 0, width: 80, height: 49)
+    let path18 = SkinKeySurfaceView.path(in: keyRect, shape: .rounded, radius: 18)
+    let path25 = SkinKeySurfaceView.path(in: keyRect, shape: .rounded, radius: 25)
+    XCTAssertTrue(path18.contains(CGPoint(x: 2, y: 18)), "18pt 圆角在 y=18 应已贴近左直边，不应提前退化为 24.5pt 胶囊")
+    XCTAssertFalse(path25.contains(CGPoint(x: 2, y: 14)), "25pt 胶囊圆角在 y=14 左肩部应在圆弧之外")
 
     // 切到胶囊键形 + 玻璃材质时，九键应切换为单层 SkinKeySurfaceView 且底层 backgroundColor 保持透明
     var glassCapsule = CustomKeyboardSkin.nativeBase()

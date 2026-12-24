@@ -60,8 +60,7 @@ enum CommunityLibrary {
   }
 
   private static func resolvedDirectory(_ directory: URL?) -> URL? {
-    directory ?? FileManager.default.containerURL(
-      forSecurityApplicationGroupIdentifier: InputSchemePreference.appGroupIdentifier)
+    directory ?? IOSSharedPaths.sharedDataRoot(for: InputSchemePreference.appGroupIdentifier)
   }
 
   private static func file(in directory: URL) -> URL {

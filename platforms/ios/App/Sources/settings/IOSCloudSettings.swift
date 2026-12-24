@@ -82,6 +82,7 @@ enum IOSCloudSettings {
       WubiProfilePreference.mirror(document)
       ChineseOutputPreference.usesTraditional = ChineseOutputPreference.current(in: document)
       GlobalThemePreference.mirror(document)
+      KeyboardFeedbackPreference.mirrorSoundPack(from: document)
     }
   }
 }

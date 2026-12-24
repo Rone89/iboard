@@ -630,7 +630,7 @@ final class KeyboardSkinTests: XCTestCase {
     design.actionBackground = 0xFFFFFF
     CustomKeyboardSkinStore.save(design)
     let stored = CustomKeyboardSkinStore.current
-    XCTAssertEqual(stored.cornerRadius, 20)
+    XCTAssertEqual(stored.cornerRadius, 25)
     XCTAssertEqual(stored.borderWidth, 0)
     XCTAssertEqual(stored.pattern, 0)
     XCTAssertEqual(stored.keyBackground, 0x132536)

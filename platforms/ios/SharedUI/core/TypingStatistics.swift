@@ -1034,8 +1034,8 @@ struct TypingStatisticsStore {
   let directory: URL?
 
   init() {
-    directory = FileManager.default.containerURL(
-      forSecurityApplicationGroupIdentifier: MSIMEAppEdition.appGroupIdentifier)?.appendingPathComponent("MSIME", isDirectory: true)
+    directory = IOSSharedPaths.sharedDataRoot(for: MSIMEAppEdition.appGroupIdentifier)?
+      .appendingPathComponent("MSIME", isDirectory: true)
   }
 
   init(directory: URL?) {

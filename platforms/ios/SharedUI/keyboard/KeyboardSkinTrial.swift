@@ -23,7 +23,7 @@ struct KeyboardSkinTrialStore {
   /// `stateRoot` is for tests, like `MetasequoiaInputSessionBridge.updateSharedPreferences`'s.
   init(directory: URL? = nil, defaults: UserDefaults = KeyboardFeedbackPreference.defaults,
        stateRoot: URL? = nil) throws {
-    guard let directory = directory ?? FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: InputSchemePreference.appGroupIdentifier) else {
+    guard let directory = directory ?? IOSSharedPaths.sharedDataRoot(for: InputSchemePreference.appGroupIdentifier) else {
       throw PersonalDictionaryStore.StoreError.unavailable
     }
     self.file = directory.appendingPathComponent("KeyboardSkinTrial.json")

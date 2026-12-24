@@ -253,13 +253,20 @@ extension KeyboardViewController {
     let spellingCaret = inputScheme.hasSpellingCaret && !wubiGrid
     visibleCaretSpelling = spellingCaret ? snapshot.editingTextWithCaret : nil
     let japaneseReading = inputScheme.isJapanese && !snapshot.reading.isEmpty ? snapshot.reading : nil
-    // 26 键、九键及 14/18 键的中文输入不在宿主输入框内写入未确认拼音（`markedText`）；
-    // 九键已选拼音留在候选拼音栏最左侧的同一个选中气泡内，待选词确认后直接上屏汉字；
-    // 英文模式、本地输入模式、日语与就地组字（韩语/注音/越南语）仍按原规则写入 `markedText`。
+    // 九键与 26 键中文输入对齐苹果原生：将已输入的全部拼音以空格分词写入宿主输入框（`markedText`，如 `ms mo s`、`ni hao`），
+    // 同时九键顶部候选拼音栏保留「最左侧已确认拼音气泡 + 右侧当前未确认音节候选」；
+    // 14/18 键（自带独立读音行）维持关闭，英文、本地模式、日语与就地组字（韩语/注音/越南语）按原规则写入 `markedText`。
+    let useSpaceSeparatedPinyin = isChineseMode
+      && !isInLocalMode
+      && !inputScheme.composesInPlace
+      && !inputScheme.isJapanese
+      && !inputScheme.drawsKeysAsGlyphs
     showInlineComposition(hasComposition && !suppressesInlineComposition
       ? InlineCompositionPolicy.markedText(
         inPlace: isChineseMode && inputScheme.composesInPlace, style: .pinyin,
-        drawsKeysAsGlyphs: isChineseMode && inputScheme.drawsKeysAsGlyphs, phrasePrefix: snapshot.phrasePrefix, preedit: shownPreedit,
+        drawsKeysAsGlyphs: isChineseMode && inputScheme.drawsKeysAsGlyphs,
+        spaceSeparatedSyllables: useSpaceSeparatedPinyin,
+        phrasePrefix: snapshot.phrasePrefix, preedit: shownPreedit,
         editingText: snapshot.editingText, japaneseReading: japaneseReading)
       : "")
     visibleInputGeneration = snapshot.generation

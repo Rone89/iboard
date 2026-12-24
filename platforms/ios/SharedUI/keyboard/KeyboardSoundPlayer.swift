@@ -30,6 +30,8 @@ final class KeyboardSoundPlayer {
   private var target: String?
   /// 区分同一 `pack` 下的子变体（例如钢琴的真琴/合成、柔音/正常）。
   private var targetVariantKey: String?
+  private var lastPianoSource: YKeySoundPianoSource = .recorded
+  private var lastPianoTone: YKeySoundPianoTone = .mellow
   /// 每次换目标都前进，被新的选择赶超的那次加载回来后直接丢弃。
   private var generation: UInt64 = 0
   private let loadQueue = DispatchQueue(label: "app.msime.ios.key-sound-load", qos: .userInitiated)
@@ -64,8 +66,10 @@ final class KeyboardSoundPlayer {
         guard let self else { return }
         self.worker.handleMediaServicesReset()
         guard let pack = self.target else { return }
+        let source = self.lastPianoSource
+        let tone = self.lastPianoTone
         self.release()
-        self.want(pack)
+        self.want(pack, pianoSource: source, pianoTone: tone)
       }
     })
     observers.append(center.addObserver(
@@ -77,9 +81,9 @@ final class KeyboardSoundPlayer {
       MainActor.assumeIsolated {
         guard let self else { return }
         if rawType == AVAudioSession.InterruptionType.began.rawValue {
-          self.worker.pauseImmediately()
+          self.worker.handleInterruptionBegan()
         } else if rawType == AVAudioSession.InterruptionType.ended.rawValue {
-          self.worker.clearBackoff()
+          self.worker.handleInterruptionEnded()
         }
       }
     })
@@ -138,6 +142,8 @@ final class KeyboardSoundPlayer {
     guard variantKey != targetVariantKey else { completion?(); return }
     target = pack
     targetVariantKey = variantKey
+    lastPianoSource = pianoSource
+    lastPianoTone = pianoTone
     generation &+= 1
     let generation = generation
     let resolve = resolve
@@ -230,6 +236,11 @@ final class KeyboardSoundPlayer {
   /// 键盘收起或页面离开时立即暂停引擎并释放硬件占用（保留已解码的轻量 PCM 缓冲，下次按键瞬间恢复）。
   func pauseImmediately() {
     worker.pauseImmediately()
+  }
+
+  /// 键盘重新唤出时清除退避并恢复完整复音槽，避免后台挂起或中断后长久卡在单声道或退避窗口内。
+  func prepareForPresentation() {
+    worker.prepareForPresentation()
   }
 
   /// 内存警告时暂停引擎并将并发声部收缩为单路，既释放音频缓冲开销又不让自定义按键音退回系统音。
@@ -446,11 +457,45 @@ final class KeyboardSoundPlayer {
       }
     }
 
+    func prepareForPresentation() {
+      queue.async { [weak self] in
+        guard let self else { return }
+        self.trimmedForMemoryPressure = false
+        self.retryAfter = 0
+        self.nextBackoff = 0.25
+        // 扩展从后台恢复时系统可能已经停用音频会话，下次发声前重新确认并激活。
+        if self.engine?.isRunning != true {
+          self.sessionActive = false
+        }
+      }
+    }
+
+    func handleInterruptionBegan() {
+      queue.async { [weak self] in
+        guard let self else { return }
+        self.pauseOnQueue()
+        self.sessionActive = false
+      }
+    }
+
+    func handleInterruptionEnded() {
+      queue.async { [weak self] in
+        guard let self else { return }
+        // 音频中断结束后必须重新激活 `AVAudioSession` 并按需重建引擎，不能沿用中断前的 `sessionActive`。
+        self.sessionActive = false
+        self.engineNeedsRebuild = true
+        self.retryAfter = 0
+        self.nextBackoff = 0.25
+      }
+    }
+
     func handleRouteOrConfigChange() {
       queue.async { [weak self] in
         guard let self else { return }
+        self.sessionActive = false
         self.engineNeedsRebuild = true
         self.retryAfter = 0
+        self.nextBackoff = 0.25
       }
     }
 
@@ -510,14 +555,29 @@ final class KeyboardSoundPlayer {
       let activePool = trimmedForMemoryPressure ? 1 : voices.count
       let index = nextVoiceIndex % activePool
       nextVoiceIndex &+= 1
-      let voice = voices[index]
-      // 防止路由变化或系统重置期间节点意外断连时调用 `player.play()` 触发 ObjC `NSException`。
-      guard voice.player.engine === engine,
-            engine.isRunning,
-            !engine.outputConnectionPoints(for: voice.player, outputBus: 0).isEmpty,
-            !engine.outputConnectionPoints(for: voice.varispeed, outputBus: 0).isEmpty else {
+      var voice = voices[index]
+      // 防止路由变化或系统重置期间节点意外断连时调用 `player.play()` 触发 ObjC `NSException`；
+      // 遇到断连时当场重置会话并重建一次引擎重试，不把本次按键直接吞掉。
+      if voice.player.engine !== engine
+        || !engine.isRunning
+        || engine.outputConnectionPoints(for: voice.player, outputBus: 0).isEmpty
+        || engine.outputConnectionPoints(for: voice.varispeed, outputBus: 0).isEmpty {
+        sessionActive = false
         engineNeedsRebuild = true
-        return
+        guard ensureEngineRunningOnQueue(now: now),
+              let recoveredEngine = self.engine,
+              !voices.isEmpty else {
+          return
+        }
+        booster?.globalGain = boostDecibels
+        voice = voices[index % voices.count]
+        guard voice.player.engine === recoveredEngine,
+              recoveredEngine.isRunning,
+              !recoveredEngine.outputConnectionPoints(for: voice.player, outputBus: 0).isEmpty,
+              !recoveredEngine.outputConnectionPoints(for: voice.varispeed, outputBus: 0).isEmpty else {
+          engineNeedsRebuild = true
+          return
+        }
       }
       voice.varispeed.rate = rate
       voice.player.volume = playerVolume
@@ -526,6 +586,17 @@ final class KeyboardSoundPlayer {
         voice.player.play()
       }
       scheduleIdlePauseOnQueue()
+    }
+
+    private func activateAudioSessionOnQueue(_ session: AVAudioSession) throws {
+      if respectHostRecordingSession && borrowedSessionCategory == nil {
+        borrowedSessionCategory = session.category
+      }
+      if session.category != .ambient || !session.categoryOptions.contains(.mixWithOthers) {
+        try session.setCategory(.ambient, options: .mixWithOthers)
+      }
+      try session.setActive(true)
+      sessionActive = true
     }
 
     private func ensureEngineRunningOnQueue(now: TimeInterval) -> Bool {
@@ -538,15 +609,9 @@ final class KeyboardSoundPlayer {
       }
       if !sessionActive {
         do {
-          if respectHostRecordingSession {
-            borrowedSessionCategory = session.category
-          }
-          if session.category != .ambient {
-            try session.setCategory(.ambient)
-          }
-          try session.setActive(true)
-          sessionActive = true
+          try activateAudioSessionOnQueue(session)
         } catch {
+          sessionActive = false
           applyBackoff(now: now)
           return false
         }
@@ -565,9 +630,27 @@ final class KeyboardSoundPlayer {
           nextBackoff = 0.25
           retryAfter = 0
         } catch {
+          // 扩展从后台恢复或被其他 App 打断后，系统常在不知会的情况下停用会话或重置音频单元：
+          // 当场强制重新激活 `AVAudioSession` 并重建引擎自愈重试一次，避免从此永久哑火。
+          sessionActive = false
           engineNeedsRebuild = true
-          applyBackoff(now: now)
-          return false
+          do {
+            try activateAudioSessionOnQueue(session)
+            rebuildEngineOnQueue()
+            guard let rebuilt = self.engine else {
+              applyBackoff(now: now)
+              return false
+            }
+            rebuilt.prepare()
+            try rebuilt.start()
+            nextBackoff = 0.25
+            retryAfter = 0
+          } catch {
+            sessionActive = false
+            engineNeedsRebuild = true
+            applyBackoff(now: now)
+            return false
+          }
         }
       }
       return true
@@ -652,6 +735,9 @@ final class KeyboardSoundPlayer {
       }
       if respectHostRecordingSession {
         releaseBorrowedSessionIfNeeded()
+      } else {
+        // 键盘收起或空闲休眠后进程随时可能被挂起，下次发声前重新确认音频会话活性。
+        sessionActive = false
       }
     }
 
@@ -670,7 +756,7 @@ final class KeyboardSoundPlayer {
 
     private func applyBackoff(now: TimeInterval) {
       retryAfter = now + nextBackoff
-      nextBackoff = Swift.min(nextBackoff * 2.0, 4.0)
+      nextBackoff = Swift.min(nextBackoff * 2.0, 1.0)
     }
   }
 }

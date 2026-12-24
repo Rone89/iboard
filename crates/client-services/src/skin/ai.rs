@@ -888,7 +888,7 @@ fn parse(text: &str) -> Result<Vec<AiSkinPlan>, AiSkinError> {
             || crate::has_disallowed_control_with_options(&source.description, false)
             || crate::has_disallowed_control_with_options(&source.artwork_prompt, false)
             || !source.corner_radius.is_finite()
-            || !(0.0..=20.0).contains(&source.corner_radius)
+            || !(0.0..=25.0).contains(&source.corner_radius)
             || !source.border_width.is_finite()
             || !(0.0..=2.0).contains(&source.border_width)
             || !source.shadow.is_finite()

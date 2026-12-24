@@ -22,6 +22,22 @@ enum KeySoundPackPolicy {
     return pack.isEmpty ? defaultPack : pack
   }
 
+  /// 结合共享文档与 App Group 镜像解析当前选中的音效包：
+  /// - `preferMirror` 为 true（例如键盘刚唤醒、后台文档重载尚未完成）且镜像非空时优先用镜像；
+  /// - 否则以共享文档为准，仅在文档暂不可用（`preferences == nil`）时回退到镜像，避免读盘瞬时失败把音效重置回默认。
+  static func resolvedSelectedPack(in preferences: [String: Any]?, mirrored: String?, preferMirror: Bool = false) -> String {
+    if preferMirror, let mirrored, !mirrored.isEmpty {
+      return mirrored
+    }
+    if let preferences {
+      return selectedPack(in: preferences)
+    }
+    if let mirrored, !mirrored.isEmpty {
+      return mirrored
+    }
+    return defaultPack
+  }
+
   /// 偏好里的音量：0–100 的 JSON 整数，别的值（缺失、布尔、小数、越界）按默认的 50。
   static func volume(in preferences: [String: Any]?) -> Int {
     guard let volume = SharedNumber.strictInt(keySound(in: preferences)?["volume"]), (0...100).contains(volume) else {
@@ -212,8 +228,11 @@ enum KeySoundPackPolicy {
   }
 
   /// 键盘该加载哪个包：按键音开着而且有完全访问时是选中的包，否则为 nil（不加载，已加载的放掉）。没有完全访问时系统不让键盘扩展播放自己的声音。
-  static func wantedPack(soundEnabled: Bool, fullAccess: Bool, preferences: [String: Any]?) -> String? {
-    soundEnabled && fullAccess ? selectedPack(in: preferences) : nil
+  static func wantedPack(soundEnabled: Bool, fullAccess: Bool, preferences: [String: Any]?,
+                         mirrored: String? = nil, preferMirror: Bool = false) -> String? {
+    soundEnabled && fullAccess
+      ? resolvedSelectedPack(in: preferences, mirrored: mirrored, preferMirror: preferMirror)
+      : nil
   }
 
   /// 这一下按键的声音。`loaded` 是键盘已经加载好的样本，`wanted` 是 `wantedPack` 的结果：选中 `"system"` 时直接走系统声；两者是同一个包时播包里的样本，否则退回系统按键声。

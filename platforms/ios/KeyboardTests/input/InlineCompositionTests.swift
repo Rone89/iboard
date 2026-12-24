@@ -43,6 +43,12 @@ final class InlineCompositionTests: XCTestCase {
                                                       editingText: "nihao", japaneseReading: nil), "")
     XCTAssertEqual(InlineCompositionPolicy.markedText(inPlace: false, style: .raw, phrasePrefix: "", preedit: "ni'hao",
                                                       editingText: "nihao", japaneseReading: nil), "nihao")
+    XCTAssertEqual(InlineCompositionPolicy.markedText(inPlace: false, style: .pinyin, spaceSeparatedSyllables: true,
+                                                      phrasePrefix: "", preedit: "ms'mo's",
+                                                      editingText: "67667", japaneseReading: nil), "ms mo s")
+    XCTAssertEqual(InlineCompositionPolicy.markedText(inPlace: false, style: .pinyin, spaceSeparatedSyllables: true,
+                                                      phrasePrefix: "你", preedit: "hao'ma",
+                                                      editingText: "42662", japaneseReading: nil), "你hao ma")
   }
 }
 
@@ -95,15 +101,20 @@ final class InlineCompositionDefaultTests: XCTestCase {
       let chip = try view("candidate-1", in: controller)
       firstCandidateX.append(chip.convert(chip.bounds, to: controller.view).minX)
     }
-    XCTAssertEqual(controller.inlineMarkedText.replacingOccurrences(of: "'", with: ""), "nihao")
+    XCTAssertEqual(controller.inlineMarkedText, "ni hao")
+    XCTAssertEqual(controller.inlineMarkedText.replacingOccurrences(of: " ", with: ""), "nihao")
     XCTAssertEqual(Set(firstCandidateX).count, 1, "the first candidate moved: \(firstCandidateX)")
   }
 
   func testNineKeyMarksPinyinRatherThanDigits() throws {
     let controller = controller(.nineKey)
-    for digit in [6, 4] { try tap({ $0.accessibilityIdentifier == "nineKey\(digit)" }, in: controller) }
+    for digit in [6, 4, 4, 2, 6] {
+      try tap({
+        $0.accessibilityIdentifier == "iosNativeNineKey\(digit)" || $0.accessibilityIdentifier == "nineKey\(digit)"
+      }, in: controller)
+    }
     let marked = controller.inlineMarkedText
-    XCTAssertFalse(marked.isEmpty)
+    XCTAssertEqual(marked, "ni hao")
     XCTAssertFalse(marked.contains { $0.isNumber }, marked)
     let preedit = try XCTUnwrap(try view("preeditButton", in: controller) as? UIButton)
     XCTAssertEqual(preedit.configuration?.title ?? "", "", "the strip draws no reading")
@@ -224,7 +235,7 @@ final class InlineCompositionCommitTests: XCTestCase {
     document.selection = NSRange(location: 1, length: 0)
     let keyboard = try keyboard(document)
     keyboard.render(.init(isHandled: true, preedit: "ni'hao", editingText: "nihao"))
-    XCTAssertEqual(document.text as String, "甲ni'hao丙")
+    XCTAssertEqual(document.text as String, "甲ni hao丙")
     XCTAssertNotNil(document.marked)
     document.calls = []
     keyboard.render(.init(isHandled: true, commitText: "你好"))
@@ -250,7 +261,7 @@ final class InlineCompositionCommitTests: XCTestCase {
     for letter in ["N", "I", "H", "A", "O"] {
       try tap({ $0.accessibilityLabel == "字母 \(letter)" }, in: keyboard)
     }
-    XCTAssertEqual((document.text as String).replacingOccurrences(of: "'", with: ""), "nihao")
+    XCTAssertEqual(document.text as String, "ni hao")
     try tap({ $0.accessibilityIdentifier == "candidate-1" }, in: keyboard)
     let committed = document.text as String
     XCTAssertFalse(committed.isEmpty)

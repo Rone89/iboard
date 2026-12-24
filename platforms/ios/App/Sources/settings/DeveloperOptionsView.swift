@@ -285,6 +285,7 @@ private enum DeveloperDiagnostics {
     ChineseOutputPreference.mirror(document)
     WubiProfilePreference.mirror(document)
     GlobalThemePreference.mirror(document)
+    KeyboardFeedbackPreference.mirrorSoundPack(from: document)
     return true
   }
 

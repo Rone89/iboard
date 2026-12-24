@@ -2046,7 +2046,7 @@ extension KeyboardViewController {
     let skin = activeSkin
     let lokeyVisual = usesLokeyKeycapStyle
     let reskinsKeys = !onlyIfChanged || appliedKeySkin != skin || appliedLokeyKeycapStyle != lokeyVisual
-      || (view.window != nil && (keySkinNeedsWindowPass || appliedKeySkinTraits != traitCollection))
+      || (view.window != nil && (keySkinNeedsWindowPass || appliedKeySkinTraits != currentSkinTraitKey))
     let latestSelectionConfig = resolvedCandidateSelectionConfig(for: skin)
     if latestSelectionConfig != candidateSelectionConfig {
       candidateSelectionConfig = latestSelectionConfig
@@ -2069,7 +2069,6 @@ extension KeyboardViewController {
     updateLanguageModeButton()
     updateSchemeButton()
     updateShortcutButtons()
-    renderCandidateStrip()
     updateSpellingStrip()
     updateSpaceKeyTitle()
     exitLocalModeButton.configuration?.baseForegroundColor = candidatePalette?.accent ?? skin.accent
@@ -2153,7 +2152,7 @@ extension KeyboardViewController {
       }
     }
     appliedKeySkin = skin
-    appliedKeySkinTraits = traitCollection
+    appliedKeySkinTraits = currentSkinTraitKey
     appliedLokeyKeycapStyle = lokeyVisual
     // 在窗口外走完的这一遍，阴影色仍按默认外观解析，下一次出现还要再走。
     keySkinNeedsWindowPass = view.window == nil

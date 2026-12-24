@@ -315,7 +315,7 @@ Section("键帽设计") {
   }
   VStack(alignment: .leading) {
     Text("圆角 · \(Int(design.cornerRadius))")
-    Slider(value: value(\.cornerRadius), in: 0...20, step: 1, onEditingChanged: trackSlider)
+    Slider(value: value(\.cornerRadius), in: 0...25, step: 1, onEditingChanged: trackSlider)
       .accessibilityIdentifier("customSkinCornerRadius")
   }
   VStack(alignment: .leading) {

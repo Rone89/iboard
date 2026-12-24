@@ -83,8 +83,8 @@ struct KeyboardLayoutSettingsView: View {
   @State private var previewSoundPlayer = KeyboardSoundPlayer(respectHostRecordingSession: true, idlePauseInterval: 3.0)
   @State private var lastSoundPreviewTime: TimeInterval = 0
   @State private var previewKeyClassCursor = 0
-  /// 选中的按键音包，取自共享文档。
-  @State private var keySoundPack = KeySoundPackPolicy.defaultPack
+  /// 选中的按键音包，优先读 App Group 镜像避免首帧闪回默认，再由共享文档对齐。
+  @State private var keySoundPack = KeyboardFeedbackPreference.mirroredSoundPack ?? KeySoundPackPolicy.defaultPack
   /// 本机能播的按键音包；目录还没读出来时为 nil。
   @State private var keySoundPacks: [KeySoundPackPolicy.Pack]?
   @State private var keySoundSaveFailed = false
@@ -1012,14 +1012,21 @@ struct KeyboardLayoutSettingsView: View {
     )
   }
 
-  /// 写进共享文档的 `plugins.key_sound.pack`，键盘下次出现时换上；写不进去时这一行回到已存的选择。
+  /// 写进共享文档的 `plugins.key_sound.pack` 并同步写入 App Group 镜像，键盘下次唤醒首帧即刻生效；写不进去时回到已存的选择。
   @discardableResult
   private func persistKeySoundPack(_ id: String) -> Bool {
     let saved = MetasequoiaInputSessionBridge.updateSharedPreferences { KeySoundPackPolicy.choose(id, document: &$0) }
     keySoundSaveFailed = !saved
-    keySoundPack = saved ? id : KeySoundPackPolicy.selectedPack(in: MetasequoiaInputSessionBridge.loadSharedPreferences())
     if saved {
+      keySoundPack = id
+      KeyboardFeedbackPreference.mirrorSoundPack(id)
       previewKeyClassCursor = 0
+    } else if let loaded = MetasequoiaInputSessionBridge.loadSharedPreferences() {
+      let persisted = KeySoundPackPolicy.selectedPack(in: loaded)
+      keySoundPack = persisted
+      KeyboardFeedbackPreference.mirrorSoundPack(persisted)
+    } else if let mirrored = KeyboardFeedbackPreference.mirroredSoundPack {
+      keySoundPack = mirrored
     }
     return saved
   }
@@ -1171,7 +1178,14 @@ struct KeyboardLayoutSettingsView: View {
     boardSwipeDismiss = KeyboardLayoutPreference.boardSwipeDismiss
     spaceSwipeCandidate = KeyboardLayoutPreference.spaceSwipeCandidate
     quickSymbols = KeyboardLayoutPreference.quickPunctuationSymbols.joined()
-    keySoundPack = KeySoundPackPolicy.selectedPack(in: preferences)
+    let resolvedPack = KeySoundPackPolicy.resolvedSelectedPack(
+      in: preferences,
+      mirrored: KeyboardFeedbackPreference.mirroredSoundPack
+    )
+    keySoundPack = resolvedPack
+    if preferences != nil {
+      KeyboardFeedbackPreference.mirrorSoundPack(resolvedPack)
+    }
     if soundEnabled {
       previewSoundPlayer.want(keySoundPack, pianoSource: currentPianoSource, pianoTone: currentPianoTone)
     }
