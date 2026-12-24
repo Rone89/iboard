@@ -115,6 +115,44 @@ final class GlideTypingTests: XCTestCase {
     XCTAssertFalse(lift(partial + [sample(56, 420)]))
   }
 
+  func testNineKeyFastGapEscapeAndCurvedLiftStartWithoutFalseTap() {
+    let rects = Dictionary(uniqueKeysWithValues: (2...9).map { digit in
+      let x = CGFloat((digit - 1) % 3) * 86
+      let y = CGFloat((digit - 1) / 3) * 56
+      return (digit, CGRect(x: x, y: y, width: 80, height: 49))
+    })
+    let frames = GlideTyping.nineKeyFrames(from: rects)
+    let key9 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 9)!
+    let down9 = CGPoint(x: frames[key9].midX, y: frames[key9].midY)
+    // 从 9 键斜向左上方 4 键快滑，恰好经过第 2/3 排行缝（y = 108.5，键缝中央）且位移超过 32pt：应直接逃逸起滑，不再被行缝拒启。
+    let rowGapPoint = CGPoint(x: frames[GlideTyping.nineKeyRepresentativeIndex(forDigit: 8)!].midX, y: 108.5)
+    XCTAssertNil(GlideTyping.keyIndex(at: rowGapPoint, in: frames))
+    XCTAssertTrue(GlideTyping.startsGlide(
+      downKey: key9, down: down9, current: rowGapPoint, frames: frames,
+      velocity: 680, elapsedSinceDown: 0.08, thresholdCurve: .smoothDecay))
+    // 仅在 9 键上边缘行缝微滑 20pt（未达九键键缝逃逸门槛）：不能误起滑。
+    let tinyGapSlip = CGPoint(x: down9.x - 10, y: 108.5)
+    XCTAssertFalse(GlideTyping.startsGlide(
+      downKey: key9, down: CGPoint(x: down9.x, y: frames[key9].minY + 12), current: tinyGapSlip,
+      frames: frames, velocity: 220, elapsedSinceDown: 0.05, thresholdCurve: .smoothDecay))
+    // 140ms 的 3 键折角快滑（4→2→6，如「好」）：尽管弯曲比 > 1.2 且时长 > 100ms，抬手补判仍应救回。
+    let key4 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 4)!
+    let key2 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 2)!
+    let key6 = GlideTyping.nineKeyRepresentativeIndex(forDigit: 6)!
+    let p4 = CGPoint(x: frames[key4].midX, y: frames[key4].midY)
+    let p2 = CGPoint(x: frames[key2].midX, y: frames[key2].midY)
+    let p6 = CGPoint(x: frames[key6].midX, y: frames[key6].midY)
+    let curveSamples: [GlideTyping.Sample] = [
+      .init(x: p4.x, y: p4.y, milliseconds: 0),
+      .init(x: p2.x, y: p2.y, milliseconds: 70),
+      .init(x: p6.x, y: p6.y, milliseconds: 140),
+    ]
+    let curvePath = hypot(p2.x - p4.x, p2.y - p4.y) + hypot(p6.x - p2.x, p6.y - p2.y)
+    XCTAssertTrue(GlideTyping.startsNineKeyAtLift(
+      downKey: key4, samples: curveSamples, frames: frames, pathLength: curvePath,
+      rapidTyping: false, startedInGap: false, timeSinceLastTap: 1.0, curve: .smoothDecay))
+  }
+
   func testAGlideStartsOverAnotherLetterFarEnoughSideways() {
     let frames = Self.frames
     let g = GlideTyping.letters.firstIndex(of: "g")!

@@ -916,19 +916,16 @@ impl NineKeyDecoder {
                         1.0 + NINE_KEY_CORNER_ALIGN_RELAX * s.turn
                     };
                     let mut c = align_d_sq * (ALIGN_WEIGHT / corner_relax);
-                    // 键体半宽为 0.50；平直掠过显著超出键外（> 0.65）的未进入邻键施加严厉二次凸惩罚（18.0）防白嫖邻键；
-                    // 真实拐弯点（`s.turn >= 0.25`）温和放宽切角门槛，避免 24% 自然圆角切弯把目标键罚死。
-                    let out_threshold = if s.turn >= 0.25 {
-                        0.65 + (0.22 * s.turn.min(0.85))
-                    } else {
-                        0.65
-                    };
+                    // 键体半宽为 0.50；平直掠过（`s.turn < 0.16`）显著超出键外（> 0.65）的未进入邻键维持严厉二次凸惩罚（18.0）防白嫖邻键；
+                    // 真实拐弯与快滑圆角（`s.turn ∈ [0.16, 0.30]`）平滑过渡放宽切角门槛与权重，消除 `0.25` 阶跃把快滑圆角目标键罚死。
+                    let corner_blend = ((s.turn - 0.16) / 0.14).clamp(0.0, 1.0);
+                    let out_threshold = 0.65 + (0.22 * s.turn.min(0.85)) * corner_blend;
                     if cell_d > out_threshold {
                         let out = cell_d - out_threshold;
-                        let out_weight = if s.turn >= 0.25 { 9.5 } else { 18.0 };
+                        let out_weight = 18.0 - 8.5 * corner_blend;
                         c += out * out * out_weight;
                     }
-                    if s.rel_speed > NINE_KEY_FAST_PASS_SPEED_RATIO && s.turn < 0.25 {
+                    if s.rel_speed > NINE_KEY_FAST_PASS_SPEED_RATIO && s.turn < 0.18 {
                         let excess = (s.rel_speed - NINE_KEY_FAST_PASS_SPEED_RATIO).min(2.0);
                         c += excess * NINE_KEY_FAST_PASS_ALIGN_PENALTY;
                     }

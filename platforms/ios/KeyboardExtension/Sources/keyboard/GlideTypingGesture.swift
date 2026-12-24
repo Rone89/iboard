@@ -207,14 +207,11 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
         state = .failed
         return
       }
+      let coalesced = event.coalescedTouches(for: touch) ?? [touch]
       let current = touch.location(in: view)
       let allowVertical = allowsVerticalGlide(downKey, downLocation, current)
       touchRecord?.addEvent(x: current.x, y: current.y, milliseconds: (touch.timestamp - downTime) * 1000,
                             allowVertical: allowVertical)
-      let elapsed = touch.timestamp - downTime
-      let velocity: CGFloat = elapsed >= 0.014
-        ? hypot(current.x - downLocation.x, current.y - downLocation.y) / CGFloat(elapsed)
-        : 0
       let isNineKey = GlideTyping.isNineKeyFrames(frames)
       // 时长闸策略：相邻两次移动事件间一旦开始移动，就把移动前的参照点锁存为原点，保留首步真实位移与耗时；没动则把参照点前移。
       if startThresholdCurve == .gatedDecay, !isNineKey, moveOrigin == nil {
@@ -250,18 +247,37 @@ final class GlideTypingGestureRecognizer: UIGestureRecognizer {
           gboardSlideUpGuardCleared = true
         }
       }
-      if GlideTyping.startsGlide(downKey: downKey, down: downLocation, current: current, frames: frames,
-                                 allowsVerticalGlide: allowVertical,
-                                 rapidTyping: rapidTypingAtDown,
-                                 startedInGap: startedInGap,
-                                 velocity: velocity,
-                                 semicolon: semicolon,
-                                 timeSinceLastTap: timeSinceLastTapAtDown,
-                                 elapsedSinceDown: elapsed,
-                                 thresholdCurve: startThresholdCurve,
-                                 moveOrigin: moveOrigin,
-                                 elapsedSinceMove: moveOrigin == nil ? nil : touch.timestamp - moveOriginTime,
-                                 slideUpGuardCleared: gboardSlideUpGuardCleared) {
+      // 九键 240Hz 快滑可能在一帧内跨过邻键又落回键缝/边界：优先检查当前帧点，未命中时再补扫本帧合并触点。
+      let checkCandidates: [(point: CGPoint, time: TimeInterval, allowVert: Bool)] = {
+        var list: [(CGPoint, TimeInterval, Bool)] = [(current, touch.timestamp, allowVertical)]
+        if isNineKey, coalesced.count > 1 {
+          for sub in coalesced where sub !== touch {
+            let pt = sub.location(in: view)
+            list.append((pt, sub.timestamp, allowsVerticalGlide(downKey, downLocation, pt)))
+          }
+        }
+        return list
+      }()
+      let triggered = checkCandidates.contains { cand in
+        let candElapsed = cand.time - downTime
+        let candVelocity: CGFloat = candElapsed >= 0.014
+          ? hypot(cand.point.x - downLocation.x, cand.point.y - downLocation.y) / CGFloat(candElapsed)
+          : 0
+        return GlideTyping.startsGlide(
+          downKey: downKey, down: downLocation, current: cand.point, frames: frames,
+          allowsVerticalGlide: cand.allowVert,
+          rapidTyping: rapidTypingAtDown,
+          startedInGap: startedInGap,
+          velocity: candVelocity,
+          semicolon: semicolon,
+          timeSinceLastTap: timeSinceLastTapAtDown,
+          elapsedSinceDown: candElapsed,
+          thresholdCurve: startThresholdCurve,
+          moveOrigin: moveOrigin,
+          elapsedSinceMove: moveOrigin == nil ? nil : cand.time - moveOriginTime,
+          slideUpGuardCleared: gboardSlideUpGuardCleared)
+      }
+      if triggered {
         guard canBeginFromDown() else {
           finishTouchRecord("aborted")
           state = .failed

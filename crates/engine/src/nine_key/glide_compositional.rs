@@ -797,7 +797,8 @@ pub(super) fn score_nine_key_compositional(
 
     let shape_ctx = ShapeContext::from_decoder(decoder, centers, iso_x, iso_y);
     let debug_scale: u64 = if cfg!(debug_assertions) { 8 } else { 1 };
-    let side_budget = Duration::from_millis(3 * debug_scale);
+    // 真机上 2+2 组合单侧仅 3ms 会在 4 字长词（如「谷歌邮箱」「高德导航」）中途截断，放宽至 6ms 保障真机完整扫描。
+    let side_budget = Duration::from_millis(6 * debug_scale);
     let mut dp_buf = [f32::INFINITY; 96];
     let mut next_dp_buf = [f32::INFINITY; 96];
 

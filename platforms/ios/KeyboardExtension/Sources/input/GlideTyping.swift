@@ -79,6 +79,9 @@ enum GlideTyping {
   static let nineKeyFastStartThreshold: CGFloat = 0.36
   /// 判定九键主动快滑的最小初速度阈值（pt/s）。
   static let nineKeyFastVelocity: CGFloat = 320
+  /// 九键在 2–9 数字键区键缝/行缝中逃逸起滑的最小位移（按 `min(键宽, 键高)` 算，约 31.8pt），
+  /// 避免斜向快滑穿行 6–7pt 键缝时连续数帧被拒启（真机曾因此滞后 150–200ms / 156pt）。
+  static let nineKeyGapEscapeThreshold: CGFloat = 0.65
   /// 九键起手落在键缝吸附时的起滑比例（约 27pt），防止键缝点按回正误起滑行。
   static let nineKeyGapStartThreshold: CGFloat = 0.55
   /// 九键连续点按节律（240ms 内刚敲过数字键）下的起滑比例（约 30.4pt），防止快打蹭边抢走普通点按。
@@ -482,7 +485,38 @@ enum GlideTyping {
     return nearest != downKey
   }
 
-  /// 在 `downKey` 上按下、从 `down` 移到 `current` 的一根手指是否开始滑行：手指此刻在另一个字母键上（或 26 键字母区键缝/行缝中已跨向他键），且满足位移与防误触门槛。
+  /// 判断九键起滑检查时落在 2–9 行缝/列缝里的点是否仍在数字键区内部且已跨向另一枚数字键一侧。
+  /// 严格限制在 2–9 整体包围盒内，并以至多 12pt 的键缝容差吸附最近数字键，避开键 1（`@/.`）、左侧符号栏与底部空格行。
+  private static func isInNineKeyLetterGap(
+    _ point: CGPoint,
+    downRect: CGRect,
+    frames: [CGRect]
+  ) -> Bool {
+    var minX = CGFloat.greatestFiniteMagnitude
+    var maxX = -CGFloat.greatestFiniteMagnitude
+    var minY = CGFloat.greatestFiniteMagnitude
+    var maxY = -CGFloat.greatestFiniteMagnitude
+    var hasValidFrame = false
+    for frame in frames where !frame.isEmpty {
+      hasValidFrame = true
+      minX = min(minX, frame.minX)
+      maxX = max(maxX, frame.maxX)
+      minY = min(minY, frame.minY)
+      maxY = max(maxY, frame.maxY)
+    }
+    guard hasValidFrame,
+          point.x >= minX, point.x <= maxX,
+          point.y >= minY, point.y <= maxY else {
+      return false
+    }
+    let gapPadding: CGFloat = 12
+    guard let nearest = nearestKeyIndex(at: point, in: frames, maxGapPadding: gapPadding) else {
+      return false
+    }
+    return frames[nearest] != downRect
+  }
+
+  /// 在 `downKey` 上按下、从 `down` 移到 `current` 的一根手指是否开始滑行：手指此刻在另一个字母键上（或字母区/九键区键缝/行缝中已跨向他键），且满足位移与防误触门槛。
   /// - 九键按 `min(键宽, 键高)` 区分常态（`0.42`）、主动快滑（`0.36`）、键缝起手（`0.55`）与连打节律（`0.62`），并对短距跨键施加轻度目标键内缩过滤 1–4pt 边缘蹭键，兼顾短距竖滑跟手与快打防误触；
   /// - 26 键提高起滑距离（常态 `0.72`、键缝起手 `0.85`、连打节律 `0.95` 倍键宽），短距跨键时要求进入目标键内部（避开贴边 1–3pt 蹭键误触）；若触点沿横排行缝或列间纵缝滑行且仍在字母区包围盒内并偏向他键，满足至少 `0.85` 倍键宽（不低于当前曲线门槛）即可直接起滑；同向角标保护时仍要求横向明显占优，防止斜滑角标被误抢；
   /// - 时长闸策略（`.gatedDecay`）下，距离从 `moveOrigin`（手开始移动前的参照点）量起、回落时间取 `elapsedSinceMove`，并且最短按住时长对任何位移都不豁免：走得再快也要先满足时长。
@@ -504,13 +538,18 @@ enum GlideTyping {
     let hitKey = keyIndex(at: current, in: frames)
     let targetRect: CGRect?
     let escapedViaGap: Bool
-    if let key = hitKey, key != downKey {
+    if let key = hitKey, frames[key] != rect {
       targetRect = frames[key]
       escapedViaGap = false
     } else if let semi = semicolon, !semi.isEmpty, semi.contains(current) {
       // 微软双拼第 27 键 `;`（`ing` 韵母）允许作为滑行经过或收尾目标键（如 `l→;` 打 `ling`）。
       targetRect = semi
       escapedViaGap = false
+    } else if nineKey,
+              hitKey == nil,
+              isInNineKeyLetterGap(current, downRect: rect, frames: frames) {
+      targetRect = nil
+      escapedViaGap = true
     } else if !nineKey,
               hitKey == nil,
               isInTwentySixKeyLetterGap(current, downKey: downKey, downRect: rect, frames: frames) {
@@ -572,19 +611,23 @@ enum GlideTyping {
       return false
     }
     if nineKey {
-      guard let targetRect else { return false }
       let minSide = min(rect.width, rect.height)
-      let insetRatioX: CGFloat = spec.fastDeliberateSwipe ? 0.05 : 0.08
-      let insetRatioY: CGFloat = spec.fastDeliberateSwipe ? 0.06 : 0.10
-      let coreInsetX = min(targetRect.width * insetRatioX, 5)
-      let coreInsetY = min(targetRect.height * insetRatioY, 5)
-      let enteredTargetCore = distance >= minSide * 0.85
-        || targetRect.insetBy(dx: coreInsetX, dy: coreInsetY).contains(current)
-      guard enteredTargetCore else { return false }
-      if allowsVerticalGlide {
-        return distance >= minSide * spec.distanceRatio
+      let effectiveRatio = escapedViaGap
+        ? max(spec.distanceRatio, nineKeyGapEscapeThreshold)
+        : spec.distanceRatio
+      if let targetRect {
+        let insetRatioX: CGFloat = spec.fastDeliberateSwipe ? 0.05 : 0.08
+        let insetRatioY: CGFloat = spec.fastDeliberateSwipe ? 0.06 : 0.10
+        let coreInsetX = min(targetRect.width * insetRatioX, 5)
+        let coreInsetY = min(targetRect.height * insetRatioY, 5)
+        let enteredTargetCore = distance >= minSide * 0.85
+          || targetRect.insetBy(dx: coreInsetX, dy: coreInsetY).contains(current)
+        guard enteredTargetCore else { return false }
       }
-      return dx >= rect.width * spec.distanceRatio || dy >= rect.height * 1.45
+      if allowsVerticalGlide {
+        return distance >= minSide * effectiveRatio
+      }
+      return dx >= rect.width * effectiveRatio || dy >= rect.height * 1.45
     }
     let effectiveRatio = escapedViaGap
       ? max(spec.distanceRatio, twentySixKeyGapEscapeThreshold)
@@ -616,7 +659,7 @@ enum GlideTyping {
   ) -> Bool {
     guard !startedInGap, samples.count >= 3, isNineKeyFrames(frames),
           frames.indices.contains(downKey), let first = samples.first, let last = samples.last,
-          (14...100).contains(last.milliseconds), frames[downKey].contains(CGPoint(x: first.x, y: first.y))
+          (14...180).contains(last.milliseconds), frames[downKey].contains(CGPoint(x: first.x, y: first.y))
     else { return false }
     let down = CGPoint(x: first.x, y: first.y)
     let end = CGPoint(x: last.x, y: last.y)
@@ -625,11 +668,25 @@ enum GlideTyping {
     let span = min(rect.width, rect.height)
     let distance = hypot(end.x - down.x, end.y - down.y)
     let elapsed = last.milliseconds / 1000
-    guard rect.insetBy(dx: rect.width * 0.25, dy: rect.height * 0.25).contains(end),
-          distance >= span * 0.85, pathLength <= distance * 1.2,
+    // 宽扁九键（80×49pt）横向内缩收紧至至多 12pt（避免 25% 缩掉 20pt 吞掉横滑），纵向保持 25% 防邻排边缘蹭键。
+    let insetX = min(rect.width * 0.16, 12)
+    let insetY = rect.height * 0.25
+    let visitedDistinctKeys: Int = {
+      var visited = Set<Int>()
+      for s in samples {
+        if let k = keyIndex(at: CGPoint(x: s.x, y: s.y), in: frames),
+           let digit = nineKeyDigit(forIndex: k) {
+          visited.insert(digit)
+        }
+      }
+      return visited.count
+    }()
+    let isMultiKeyCurve = visitedDistinctKeys >= 3 && pathLength >= span * 1.35 && distance >= span * 0.65
+    guard rect.insetBy(dx: insetX, dy: insetY).contains(end),
+          isMultiKeyCurve || (distance >= span * 0.85 && pathLength <= distance * 1.2),
           samples.dropFirst().dropLast().contains(where: {
             $0.milliseconds > 0 && $0.milliseconds < last.milliseconds
-              && hypot($0.x - end.x, $0.y - end.y) <= distance * 0.65
+              && hypot($0.x - end.x, $0.y - end.y) <= max(distance * 0.65, span * 0.75)
           }) else { return false }
     return startsGlide(
       downKey: downKey, down: down, current: end, frames: frames,

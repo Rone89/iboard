@@ -24,9 +24,9 @@ pub(super) const NINE_KEY_CORNER_ALIGN_RELAX: f32 = 0.65;
 /// 起止采样点对齐加权，保住首尾落键锚定。
 pub(super) const NINE_KEY_ENDPOINT_ALIGN_WEIGHT: f32 = 1.35;
 /// 判定中段高速路过某键（如对角滑行高速掠过中心键 `5`）的相对速度门槛。
-pub(super) const NINE_KEY_FAST_PASS_SPEED_RATIO: f32 = 1.35;
+pub(super) const NINE_KEY_FAST_PASS_SPEED_RATIO: f32 = 1.45;
 /// 高速路过键位的对齐附加罚分系数（超额上界钳位到 2.0），抑制对角快掠中段键（如 `滑行 2→9` 掠过 `6` 误判 `欢迎`、`庄 6→4` 掠过 `5` 误判 `专辑`）。
-pub(super) const NINE_KEY_FAST_PASS_ALIGN_PENALTY: f32 = 0.95;
+pub(super) const NINE_KEY_FAST_PASS_ALIGN_PENALTY: f32 = 0.75;
 /// 跳过中段蓄意减速谷时的最大附加罚分（同时作用于位置通道与 SHARK2 形状通道）。
 pub(super) const NINE_KEY_SKIPPED_SLOW_VALLEY_COST: f32 = 1.15;
 /// 宽弦（`±4` 步）圆角拐点检测余弦阈值（约 72°）。
@@ -847,6 +847,65 @@ fn extract_ordered_dwell_keys(
     (seq, len, mask)
 }
 
+/// 为无停顿快滑提取按时间顺序排列的高置信内部拐点/减速谷锚点键序（至多 4 键）：
+/// 仅选取贴近键心（`<= 0.48` 键格）的清晰转向拐点或减速谷，既能在 8×8 大桶深处过滤 >95% 无关路径，
+/// 又避免因单个圆角切弯偏离键心而把正确目标词漏扫。
+fn extract_ordered_corner_anchor_keys(
+    samples: &[super::glide::Sample],
+    cell_centers: &[(f32, f32); 8],
+) -> ([u8; 8], usize, u8) {
+    let n = samples.len();
+    if n < 5 {
+        return ([0u8; 8], 0, 0);
+    }
+    const MAX_ANCHOR_R_SQ: f32 = 0.48 * 0.48;
+    // `(time_idx, key, confidence)`，confidence 越大越靠近键心且转角越尖锐
+    let mut raw: Vec<(usize, u8, f32)> = Vec::with_capacity(12);
+    for (idx, s) in samples.iter().enumerate().take(n - 2).skip(2) {
+        if !s.corner && s.slow_valley <= 0.25 {
+            continue;
+        }
+        let mut best_k = None;
+        let mut best_d2 = MAX_ANCHOR_R_SQ;
+        for (k, &(cx, cy)) in cell_centers.iter().enumerate() {
+            let d2 = (s.x - cx).powi(2) + (s.y - cy).powi(2);
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_k = Some(k as u8);
+            }
+        }
+        let Some(k) = best_k else {
+            continue;
+        };
+        let conf = (MAX_ANCHOR_R_SQ - best_d2) * 3.0 + s.turn + s.slow_valley * 0.8;
+        if let Some(last) = raw.last_mut() {
+            if last.1 == k {
+                if conf > last.2 {
+                    *last = (idx, k, conf);
+                }
+                continue;
+            }
+        }
+        raw.push((idx, k, conf));
+    }
+    if raw.len() > 4 {
+        raw.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        raw.truncate(4);
+        raw.sort_by_key(|item| item.0);
+    }
+    let mut seq = [0u8; 8];
+    let mut len = 0usize;
+    let mut mask = 0u8;
+    for &(_, k, _) in &raw {
+        if len == 0 || seq[len - 1] != k {
+            seq[len] = k;
+            len += 1;
+            mask |= 1u8 << k;
+        }
+    }
+    (seq, len, mask)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_nine_key_v3_index(
     bin: &GlideLexiconBin,
@@ -862,9 +921,9 @@ fn score_nine_key_v3_index(
     let (per_bucket_paths, budget, path_pool_cap, per_path_entries) = if is_preview {
         (420usize, Duration::from_millis(4 * debug_scale), 16usize, 8usize)
     } else if decoder.arc_length > 14.0 {
-        (2400usize, Duration::from_millis(12 * debug_scale), 36usize, 14usize)
+        (3000usize, Duration::from_millis(18 * debug_scale), 36usize, 14usize)
     } else {
-        (1200usize, Duration::from_millis(8 * debug_scale), 32usize, 14usize)
+        (1500usize, Duration::from_millis(12 * debug_scale), 32usize, 14usize)
     };
 
     let loop_allowance = if decoder.has_start_repeat { 0.65 } else { 0.0 }
@@ -912,11 +971,13 @@ fn score_nine_key_v3_index(
     let started = Instant::now();
     let mut evaluated = 0usize;
     let mut timed_out = false;
+    let mut top_bucket_seen = [0usize; 2];
 
-    for &(sk, ek, _) in &bucket_pairs {
+    for (bi, &(sk, ek, _)) in bucket_pairs.iter().enumerate() {
         if timed_out {
             break;
         }
+        let mut bucket_seen = 0usize;
         let keep_going = bin.for_each_nine_key_bucket_paths(
             sk,
             ek,
@@ -926,6 +987,7 @@ fn score_nine_key_v3_index(
             per_bucket_paths,
             |packed, entry_start, entry_count, _best_word_cost| {
                 evaluated += 1;
+                bucket_seen += 1;
                 if evaluated & 63 == 0 && !best_paths.is_empty() && started.elapsed() >= budget {
                     timed_out = true;
                     return false;
@@ -971,34 +1033,56 @@ fn score_nine_key_v3_index(
                 true
             },
         );
+        if bi < top_bucket_seen.len() {
+            top_bucket_seen[bi] = bucket_seen;
+        }
         if !keep_going {
             break;
         }
     }
 
-    // 对长轨迹且带 >=3 处物理停顿（>=115ms）的慢滑，利用零拷贝停顿键时序子序列补扫大桶深处，
-    // 让低频但轨迹清晰的长词（如 `(9,4)` 桶内排 #15,993 的 `wei'hua'bing`）在 `<1ms` 内进入竞争池；快滑零触发。
-    if !is_preview && decoder.arc_length > 11.0 {
+    // 对中长轨迹（`arc_length > 10.0`）做大桶深处零拷贝补扫：
+    // - 慢滑优先使用 >=3 处物理停顿键序；
+    // - 无停顿快滑改用 >=2 处贴近键心的高置信拐点/减速谷键序（连同起止桶形成 >=4 键强约束），
+    //   在 <1–2ms 内捞回排在大桶 3000+ 位的常见长词（如 `晚上好/早上好(#3991)`、`收货地址(#3420)`、`微信消息(#2193)`），
+    //   彻底消除「慢滑有停顿能出、一滑快就漏扫」的体验落差。
+    if !is_preview && decoder.arc_length > 10.0 {
         let (dwell_seq, dwell_len, dwell_mask) =
             extract_ordered_dwell_keys(&decoder.samples[..decoder.count], &shape_ctx.cell_centers);
-        if dwell_len >= 3 {
-            let backfill_budget = budget + Duration::from_millis(4 * debug_scale);
+        let (corner_seq, corner_len, corner_mask) = if dwell_len >= 3 {
+            ([0u8; 8], 0usize, 0u8)
+        } else {
+            extract_ordered_corner_anchor_keys(
+                &decoder.samples[..decoder.count],
+                &shape_ctx.cell_centers,
+            )
+        };
+        let (anchor_slice, anchor_mask): (&[u8], u8) = if dwell_len >= 3 {
+            (&dwell_seq[..dwell_len], dwell_mask)
+        } else if corner_len >= 2 {
+            (&corner_seq[..corner_len], corner_mask)
+        } else {
+            (&[], 0u8)
+        };
+        if !anchor_slice.is_empty() {
+            let backfill_budget = budget + Duration::from_millis(6 * debug_scale);
             let mut backfill_eval = 0usize;
             let mut backfill_timed_out = false;
-            for &(sk, ek, _) in bucket_pairs.iter().take(2) {
+            for (bi, &(sk, ek, _)) in bucket_pairs.iter().take(2).enumerate() {
                 if backfill_timed_out {
                     break;
                 }
+                let skip_first = top_bucket_seen[bi];
                 let keep = bin.for_each_nine_key_bucket_paths_matching_dwell_seq(
                     sk,
                     ek,
                     lex_present_mask,
-                    dwell_mask,
-                    &dwell_seq[..dwell_len],
+                    anchor_mask,
+                    anchor_slice,
                     min_collapsed,
                     max_collapsed,
-                    per_bucket_paths,
-                    600,
+                    skip_first,
+                    700,
                     |packed, entry_start, entry_count, _best_word_cost| {
                         backfill_eval += 1;
                         if backfill_eval & 31 == 0
@@ -1007,6 +1091,9 @@ fn score_nine_key_v3_index(
                         {
                             backfill_timed_out = true;
                             return false;
+                        }
+                        if best_paths.iter().any(|item| item.0 == packed) {
+                            return true;
                         }
                         let klen = (packed >> 48) as usize;
                         if !(2..=16).contains(&klen) {
@@ -1019,7 +1106,7 @@ fn score_nine_key_v3_index(
                         let Some(cost) = score_collapsed_path_dual(
                             &keys[..klen],
                             decoder,
-                            &shape_ctx,
+                            shape_ctx,
                             &mut dp_buf,
                             &mut next_dp_buf,
                             is_preview,
@@ -3210,5 +3297,47 @@ mod tests {
         assert!((w85 - 0.35).abs() < 1e-6);
         assert!((w89 - w91).abs() < 1e-6);
         assert!((collapsed_path_shape_weight(12, 0.98) - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_ordered_corner_anchor_keys_selects_top_four_in_time_order_and_skips_far_cuts() {
+        let centers: [(f32, f32); 8] = [
+            (1.0, 0.0), // 2 (k=0)
+            (2.0, 0.0), // 3 (k=1)
+            (0.0, 1.0), // 4 (k=2)
+            (1.0, 1.0), // 5 (k=3)
+            (2.0, 1.0), // 6 (k=4)
+            (0.0, 2.0), // 7 (k=5)
+            (1.0, 2.0), // 8 (k=6)
+            (2.0, 2.0), // 9 (k=7)
+        ];
+        let mk = |x: f32, y: f32, corner: bool, turn: f32, slow_valley: f32| Sample {
+            x,
+            y,
+            slow: false,
+            dwell: false,
+            corner,
+            turn,
+            rel_speed: 1.0,
+            slow_valley,
+        };
+        // 0..2 首端跳过，末 2 点跳过；中间放 5 个清晰拐点 + 1 个偏离键心 >0.48 的大圆角切弯点
+        let samples = vec![
+            mk(2.0, 2.0, false, 0.0, 0.0),
+            mk(1.5, 1.0, false, 0.0, 0.0),
+            mk(1.02, 0.01, true, 0.90, 0.0), // k=0 (非常贴近键心 + 强拐点)
+            mk(1.03, 0.02, true, 0.40, 0.0), // 相邻重复 k=0 应去重
+            mk(2.01, 1.02, true, 0.85, 0.0), // k=4
+            mk(0.45, 1.45, true, 0.80, 0.0), // 距全部键心 > 0.48，应跳过
+            mk(0.05, 2.03, true, 0.92, 0.0), // k=5
+            mk(0.18, 1.18, true, 0.35, 0.0), // k=2 (较弱置信，应被前 4 强拐点挤掉)
+            mk(1.01, 0.02, false, 0.20, 0.85), // k=0 (减速谷强锚点)
+            mk(2.0, 1.0, false, 0.0, 0.0),
+            mk(2.0, 1.0, false, 0.0, 0.0),
+        ];
+        let (seq, len, mask) = extract_ordered_corner_anchor_keys(&samples, &centers);
+        assert_eq!(len, 4);
+        assert_eq!(&seq[..len], &[0, 4, 5, 0]);
+        assert_eq!(mask, (1 << 0) | (1 << 4) | (1 << 5));
     }
 }
